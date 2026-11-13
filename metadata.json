@@ -1,0 +1,6 @@
+{
+  "name": "OpenJarvis Studio",
+  "description": "Sistema Operacional Holográfico J.A.R.V.I.S. (Stark HUD) em Português do Brasil com Reator de Áudio WebGL/Canvas em tempo real, Reconhecimento de Voz Contínuo e Function Calling com Gemini.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

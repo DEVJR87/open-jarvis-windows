@@ -1,0 +1,2279 @@
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import {
+  Mic,
+  MicOff,
+  Radio,
+  Volume2,
+  VolumeX,
+  Settings,
+  Send,
+  ShieldCheck,
+  Eye,
+  EyeOff,
+  Cpu,
+  Filter,
+  LayoutGrid,
+} from 'lucide-react';
+import {
+  INITIAL_QUICK_LAUNCH_ITEMS,
+  INITIAL_ROUTINES,
+  INITIAL_HOLOGRAPHIC_PANEL,
+  INITIAL_TIMERS,
+  INITIAL_TASKS,
+  INITIAL_CHAT_HISTORY,
+  INITIAL_SYSTEM_LOGS,
+  INITIAL_EVOLUTIONARY_MEMORIES,
+  HOLOGRAPHIC_VOICE_PROMPTS,
+} from './data/jarvisCatalogPtBr';
+import {
+  QuickLaunchItem,
+  PcRoutine,
+  HolographicPanelData,
+  HudTimer,
+  HudTask,
+  ChatMessage,
+  SystemLogEntry,
+  VoiceEngineState,
+  FunctionCallRecord,
+  EvolutionaryMemoryItem,
+} from './types/jarvisPtBr';
+import { StarkAudioReactorCanvas } from './components/StarkAudioReactorCanvas';
+import { LeftHudWing, LeftWingTab } from './components/LeftHudWing';
+import { RightHudWing } from './components/RightHudWing';
+import { LocalBridgeModal } from './components/LocalBridgeModal';
+
+interface SpeechRecognitionInstance {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  start: () => void;
+  stop: () => void;
+  abort?: () => void;
+  onresult: ((event: unknown) => void) | null;
+  onerror: ((event: unknown) => void) | null;
+  onend: (() => void) | null;
+}
+
+const STORAGE_KEY_CATALOG = 'stark_hud_catalog_v3';
+const STORAGE_KEY_MEMORIES = 'stark_hud_evolutionary_memory_v1';
+
+export default function App() {
+  // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO)
+  const [hudVisible, setHudVisible] = useState<boolean>(false);
+  // Painel flutuante específico aberto sob demanda quando hudVisible === false
+  const [onDemandWing, setOnDemandWing] = useState<'none' | 'left' | 'right'>(
+    'none'
+  );
+  const [leftTabOverride, setLeftTabOverride] =
+    useState<LeftWingTab>('routines');
+
+  // Controle de visibilidade temporária da legenda holográfica abaixo da esfera
+  const [subtitleVisible, setSubtitleVisible] = useState<boolean>(false);
+
+  const [clockStr, setClockStr] = useState<string>('14:00:00');
+  const [dateStr, setDateStr] = useState<string>('SEX // 13 NOV 2026');
+  const [telemetry, setTelemetry] = useState({
+    cpu: 12,
+    ram: 38,
+    micAmp: 4,
+    isNativeWindows: false,
+  });
+
+  const [ecoMode, setEcoMode] = useState<boolean>(true);
+  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(false);
+
+  const [items, setItems] = useState<QuickLaunchItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_CATALOG);
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // ignore
+    }
+    return INITIAL_QUICK_LAUNCH_ITEMS;
+  });
+  const [routines] = useState<PcRoutine[]>(INITIAL_ROUTINES);
+  const [memories, setMemories] = useState<EvolutionaryMemoryItem[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_MEMORIES);
+      if (saved) return JSON.parse(saved);
+    } catch {
+      // ignore
+    }
+    return INITIAL_EVOLUTIONARY_MEMORIES;
+  });
+
+  const [activePanel, setActivePanel] = useState<HolographicPanelData>(
+    INITIAL_HOLOGRAPHIC_PANEL
+  );
+  const [panelHistory, setPanelHistory] = useState<HolographicPanelData[]>([
+    INITIAL_HOLOGRAPHIC_PANEL,
+  ]);
+  const [timers, setTimers] = useState<HudTimer[]>(INITIAL_TIMERS);
+  const [tasks, setTasks] = useState<HudTask[]>(INITIAL_TASKS);
+
+  const [messages, setMessages] = useState<ChatMessage[]>(INITIAL_CHAT_HISTORY);
+  const [logs, setLogs] = useState<SystemLogEntry[]>(INITIAL_SYSTEM_LOGS);
+  const [voiceState, setVoiceState] = useState<VoiceEngineState>('idle');
+  const [alwaysListening, setAlwaysListening] = useState<boolean>(false);
+  const [micStreamActive, setMicStreamActive] = useState<boolean>(false);
+  const [ttsEnabled, setTtsEnabled] = useState<boolean>(true);
+  const [liveTranscript, setLiveTranscript] = useState<string>('');
+  const [lastSpokenText, setLastSpokenText] = useState<string>('');
+  const [commandInput, setCommandInput] = useState<string>('');
+
+  const [bridgeOnline, setBridgeOnline] = useState<boolean>(false);
+  const [isBridgeModalOpen, setIsBridgeModalOpen] = useState<boolean>(false);
+
+  // Singleton Refs para Áudio, Reconhecimento de Voz, Anti-Eco e Lock Anti-429
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
+  const restartTimeoutRef = useRef<number | null>(null);
+  const subtitleTimeoutRef = useRef<number | null>(null);
+  const isJarvisSpeakingRef = useRef<boolean>(false);
+  const isProcessingCommandRef = useRef<boolean>(false);
+  const lastCommandMetaRef = useRef<{ text: string; time: number }>({
+    text: '',
+    time: 0,
+  });
+  const screenUploadInputRef = useRef<HTMLInputElement | null>(null);
+
+  const alwaysListeningRef = useRef<boolean>(alwaysListening);
+  alwaysListeningRef.current = alwaysListening;
+  const wakeWordOnlyRef = useRef<boolean>(wakeWordOnly);
+  wakeWordOnlyRef.current = wakeWordOnly;
+  const isNativeWindowsRef = useRef<boolean>(telemetry.isNativeWindows);
+  isNativeWindowsRef.current = telemetry.isNativeWindows;
+  const hudVisibleRef = useRef<boolean>(hudVisible);
+  hudVisibleRef.current = hudVisible;
+
+  // Exibe a legenda holográfica temporariamente e oculta após silêncio
+  const triggerSubtitleBriefly = useCallback((durationMs = 5500) => {
+    setSubtitleVisible(true);
+    if (subtitleTimeoutRef.current) {
+      window.clearTimeout(subtitleTimeoutRef.current);
+    }
+    subtitleTimeoutRef.current = window.setTimeout(() => {
+      if (!isJarvisSpeakingRef.current && !isProcessingCommandRef.current) {
+        setSubtitleVisible(false);
+      }
+    }, durationMs);
+  }, []);
+
+  // Carrega estado persistido em disco (jarvis-memory.json) ao iniciar
+  useEffect(() => {
+    fetch('/api/jarvis/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((disk) => {
+        if (!disk) return;
+        if (Array.isArray(disk.memories) && disk.memories.length > 0) {
+          setMemories(disk.memories);
+        }
+        if (Array.isArray(disk.tasks) && disk.tasks.length > 0) {
+          setTasks(disk.tasks);
+        }
+        if (Array.isArray(disk.items) && disk.items.length > 0) {
+          setItems(disk.items);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Salva no localStorage + sincroniza com arquivo local jarvis-memory.json
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(items));
+      localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(memories));
+    } catch {
+      // ignore
+    }
+    const syncTimer = window.setTimeout(() => {
+      fetch('/api/jarvis/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ memories, tasks, items }),
+      }).catch(() => {});
+    }, 600);
+    return () => window.clearTimeout(syncTimer);
+  }, [items, memories, tasks]);
+
+  // Cleanup completo no desmonte do componente (Zero Memory Leaks)
+  useEffect(() => {
+    return () => {
+      if (restartTimeoutRef.current) {
+        window.clearTimeout(restartTimeoutRef.current);
+      }
+      if (subtitleTimeoutRef.current) {
+        window.clearTimeout(subtitleTimeoutRef.current);
+      }
+      if (recognitionRef.current) {
+        recognitionRef.current.onresult = null;
+        recognitionRef.current.onerror = null;
+        recognitionRef.current.onend = null;
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
+        }
+      }
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((track) => track.stop());
+      }
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        audioCtxRef.current.close().catch(() => {});
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    };
+  }, []);
+
+  // Relógio a cada 1s e Telemetria Real a cada 3.5s
+  useEffect(() => {
+    const updateClock = () => {
+      const now = new Date();
+      setClockStr(now.toTimeString().slice(0, 8));
+      setDateStr(
+        now
+          .toLocaleDateString('pt-BR', {
+            weekday: 'short',
+            day: '2-digit',
+            month: 'short',
+            year: 'numeric',
+          })
+          .toUpperCase()
+      );
+    };
+    updateClock();
+    const clockTimer = setInterval(updateClock, 1000);
+
+    const fetchTelemetry = async () => {
+      if (document.hidden) return;
+      try {
+        const res = await fetch('/api/jarvis/telemetry');
+        if (res.ok) {
+          const data = await res.json();
+          setTelemetry((prev) => ({
+            ...prev,
+            cpu: data.cpuPct ?? prev.cpu,
+            ram: data.ramPct ?? prev.ram,
+            isNativeWindows: Boolean(data.isNativeWindows),
+          }));
+        }
+      } catch {
+        // ignore
+      }
+    };
+    fetchTelemetry();
+    const telemetryTimer = setInterval(fetchTelemetry, 3500);
+
+    return () => {
+      clearInterval(clockTimer);
+      clearInterval(telemetryTimer);
+    };
+  }, []);
+
+  const getOrCreateAudioContext = useCallback((): AudioContext | null => {
+    try {
+      const Ctor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      if (!Ctor) return null;
+      if (!audioCtxRef.current || audioCtxRef.current.state === 'closed') {
+        audioCtxRef.current = new Ctor();
+      }
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      return audioCtxRef.current;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const playStarkAlarm = useCallback(() => {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return;
+
+    [880, 1174.66, 1567.98].forEach((freq, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, ctx.currentTime + idx * 0.14);
+      gain.gain.setValueAtTime(0.15, ctx.currentTime + idx * 0.14);
+      gain.gain.exponentialRampToValueAtTime(
+        0.001,
+        ctx.currentTime + idx * 0.14 + 0.35
+      );
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(ctx.currentTime + idx * 0.14);
+      osc.stop(ctx.currentTime + idx * 0.14 + 0.36);
+    });
+  }, [getOrCreateAudioContext]);
+
+  useEffect(() => {
+    const timerInterval = setInterval(() => {
+      setTimers((prev) => {
+        if (!prev.some((t) => t.running && !t.completed)) return prev;
+        return prev.map((tm) => {
+          if (!tm.running || tm.completed) return tm;
+          if (tm.remainingSeconds <= 1) {
+            playStarkAlarm();
+            return {
+              ...tm,
+              remainingSeconds: 0,
+              running: false,
+              completed: true,
+            };
+          }
+          return { ...tm, remainingSeconds: tm.remainingSeconds - 1 };
+        });
+      });
+    }, 1000);
+    return () => clearInterval(timerInterval);
+  }, [playStarkAlarm]);
+
+  const appendLog = useCallback(
+    (
+      level: SystemLogEntry['level'],
+      command: string,
+      detail: string,
+      latencyMs = 4
+    ) => {
+      const now = new Date().toTimeString().slice(0, 8);
+      setLogs((prev) => [
+        {
+          id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          timestamp: now,
+          level,
+          command,
+          detail,
+          latencyMs,
+        },
+        ...prev.slice(0, 49),
+      ]);
+    },
+    []
+  );
+
+  // Verifica se a Ponte 3001 está ativa (com timeout curto de 900ms)
+  const checkLocalBridge = useCallback(async () => {
+    const t0 = performance.now();
+    try {
+      const ctrl = new AbortController();
+      const timer = window.setTimeout(() => ctrl.abort(), 900);
+      const res = await fetch('http://localhost:3001/status', {
+        signal: ctrl.signal,
+      });
+      window.clearTimeout(timer);
+      if (res.ok) {
+        setBridgeOnline(true);
+        appendLog(
+          'BRIDGE',
+          'BRIDGE.HANDSHAKE(3001) -> ONLINE',
+          'Ponte Local Windows conectada na porta 3001.',
+          Math.round(performance.now() - t0)
+        );
+        return true;
+      }
+    } catch {
+      setBridgeOnline(false);
+    }
+    return false;
+  }, [appendLog]);
+
+  useEffect(() => {
+    checkLocalBridge();
+  }, [checkLocalBridge]);
+
+  // Síntese de Voz com Proteção Anti-Auto-Eco + Legenda Furtiva Temporária
+  const speakJarvis = useCallback(
+    (text: string) => {
+      setLastSpokenText(text);
+      triggerSubtitleBriefly(6500);
+
+      if (
+        !ttsEnabled ||
+        typeof window === 'undefined' ||
+        !('speechSynthesis' in window)
+      ) {
+        setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
+        return;
+      }
+
+      try {
+        isJarvisSpeakingRef.current = true;
+        if (recognitionRef.current) {
+          try {
+            recognitionRef.current.stop();
+          } catch {
+            // ignore
+          }
+        }
+
+        window.speechSynthesis.cancel();
+        const utter = new SpeechSynthesisUtterance(text);
+        utter.lang = 'pt-BR';
+        utter.rate = 1.08;
+        utter.pitch = 0.95;
+
+        const voices = window.speechSynthesis.getVoices();
+        const ptVoice =
+          voices.find(
+            (v) =>
+              v.lang.toLowerCase().includes('pt-br') &&
+              (v.name.toLowerCase().includes('natural') ||
+                v.name.toLowerCase().includes('google') ||
+                v.name.toLowerCase().includes('antonio') ||
+                v.name.toLowerCase().includes('daniel'))
+          ) || voices.find((v) => v.lang.toLowerCase().includes('pt'));
+
+        if (ptVoice) utter.voice = ptVoice;
+
+        const resumeListeningAfterSpeech = () => {
+          isJarvisSpeakingRef.current = false;
+          triggerSubtitleBriefly(4000);
+          if (alwaysListeningRef.current && recognitionRef.current) {
+            if (restartTimeoutRef.current) {
+              window.clearTimeout(restartTimeoutRef.current);
+            }
+            restartTimeoutRef.current = window.setTimeout(() => {
+              try {
+                recognitionRef.current?.start();
+                setVoiceState('listening');
+              } catch {
+                setVoiceState('idle');
+              }
+            }, 220);
+          } else {
+            setVoiceState('idle');
+          }
+        };
+
+        utter.onstart = () => {
+          setSubtitleVisible(true);
+          setVoiceState('speaking');
+        };
+        utter.onend = resumeListeningAfterSpeech;
+        utter.onerror = resumeListeningAfterSpeech;
+
+        window.speechSynthesis.speak(utter);
+      } catch {
+        isJarvisSpeakingRef.current = false;
+        setVoiceState('idle');
+      }
+    },
+    [ttsEnabled, triggerSubtitleBriefly]
+  );
+
+  // Executa comandos no Windows (com timeout rápido de 900ms na porta 3001)
+  const executeOnWindows = useCallback(
+    async (
+      name: string,
+      category: 'game' | 'app' | 'folder',
+      targetPath: string,
+      itemId?: string
+    ): Promise<FunctionCallRecord> => {
+      const now = new Date().toTimeString().slice(0, 8);
+      const t0 = performance.now();
+
+      if (isNativeWindowsRef.current) {
+        try {
+          const nativeRes = await fetch('/api/jarvis/execute-native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ category, targetPath }),
+          });
+          if (nativeRes.ok) {
+            const nativeData = await nativeRes.json();
+            if (nativeData.nativeExecuted) {
+              appendLog(
+                'BRIDGE',
+                nativeData.command,
+                `Aberto nativamente pelo Servidor Windows: ${name}`,
+                Math.round(performance.now() - t0)
+              );
+              return {
+                id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                name: 'executarComandoPC',
+                args: { alvo: name, tipo: category, caminho: targetPath },
+                windowsCommand: nativeData.command,
+                executionMode: 'nativo_pc',
+                status: 'sucesso',
+                timestamp: now,
+              };
+            }
+          }
+        } catch {
+          // fallback para ponte 3001
+        }
+      }
+
+      const winCmd =
+        category === 'folder'
+          ? `explorer.exe "${targetPath}"`
+          : `start "" "${targetPath}"`;
+
+      if (bridgeOnline) {
+        try {
+          const ctrl = new AbortController();
+          const timer = window.setTimeout(() => ctrl.abort(), 900);
+          const res = await fetch('http://localhost:3001/execute', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ itemId, name, category, targetPath }),
+            signal: ctrl.signal,
+          });
+          window.clearTimeout(timer);
+          if (res.ok) {
+            appendLog(
+              'BRIDGE',
+              winCmd,
+              `Executado via Ponte 3001: ${name}`,
+              Math.round(performance.now() - t0)
+            );
+            return {
+              id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              name: 'executarComandoPC',
+              args: { alvo: name, tipo: category, caminho: targetPath },
+              windowsCommand: winCmd,
+              executionMode: 'bridge_real',
+              status: 'sucesso',
+              timestamp: now,
+            };
+          }
+        } catch {
+          setBridgeOnline(false);
+        }
+      }
+
+      appendLog(
+        'TOOL',
+        winCmd,
+        `[Simulação Preview] No seu PC via Iniciar-Jarvis.bat abrirá: "${name}".`,
+        Math.round(performance.now() - t0)
+      );
+
+      return {
+        id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: 'executarComandoPC',
+        args: { alvo: name, tipo: category, caminho: targetPath },
+        windowsCommand: winCmd,
+        executionMode: 'simulacao_web',
+        status: 'sucesso',
+        timestamp: now,
+      };
+    },
+    [bridgeOnline, appendLog]
+  );
+
+  // ============================================================================
+  // ROTEADOR LOCAL INTELIGENTE (0ms DE LATÊNCIA / ZERO CONSUMO DE COTA GEMINI)
+  // Intercepta comandos de HUD, jogos, apps, pastas, rotinas, volume, timers e hora
+  // ============================================================================
+  const tryLocalVoiceAndSystemRouter = useCallback(
+    async (rawText: string): Promise<boolean> => {
+      const now = new Date().toTimeString().slice(0, 8);
+      const norm = rawText
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/^jarvis[,.\s!]*/i, '')
+        .trim();
+
+      const replyAndRecord = (
+        reply: string,
+        calls: FunctionCallRecord[] = []
+      ) => {
+        setMessages((prev) => [
+          {
+            id: `j-loc-${Date.now()}`,
+            sender: 'jarvis',
+            text: reply,
+            timestamp: now,
+            functionCalls: calls,
+          },
+          ...prev,
+        ]);
+        speakJarvis(reply);
+      };
+
+      // 1. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
+      if (
+        /\b(mostrar|mostra|abrir|abre|ativar|ativa|ligar|liga|exibir|exibe)\s+(o\s+|a\s+)?(hud|interface|tudo|painel completo|visor)\b/.test(
+          norm
+        ) ||
+        /\b(modo tatico|interface tatica|hud completo)\b/.test(norm)
+      ) {
+        setHudVisible(true);
+        setOnDemandWing('none');
+        appendLog(
+          'INFO',
+          'HUD.SET_MODE("TACTICAL_FULL")',
+          'Interface tática completa ativada em 0ms.',
+          1
+        );
+        replyAndRecord('Interface tática ativada, chefe.');
+        return true;
+      }
+
+      // 2. OCULTAR HUD / MODO FURTIVO ("ocultar HUD", "esconder HUD", "limpar tela", "modo furtivo")
+      if (
+        /\b(ocultar|oculta|esconder|esconde|fechar|fecha|desativar|desativa|recolher|recolhe)\s+(o\s+|a\s+)?(hud|interface|tudo|visor)\b/.test(
+          norm
+        ) ||
+        /\b(limpar tela|limpa a tela|modo furtivo|modo minimalista|apenas a esfera|so a esfera)\b/.test(
+          norm
+        )
+      ) {
+        setHudVisible(false);
+        setOnDemandWing('none');
+        appendLog(
+          'INFO',
+          'HUD.SET_MODE("STEALTH_PURE")',
+          'Modo Furtivo ativado (apenas esfera central).',
+          1
+        );
+        replyAndRecord('Modo furtivo ativado. Tela limpa, chefe.');
+        return true;
+      }
+
+      // 3. FECHAR PAINEL FLUTUANTE SOB DEMANDA ("fechar painel", "ocultar painel")
+      if (
+        /\b(fechar|fecha|ocultar|oculta|esconder|esconde|recolher|recolhe)\s+(o\s+)?(painel|janela|aba)\b/.test(
+          norm
+        )
+      ) {
+        setOnDemandWing('none');
+        replyAndRecord('Painel recolhido, chefe.');
+        return true;
+      }
+
+      // 4. ABERTURA INTELIGENTE SOB DEMANDA (Painel Específico mantendo o resto oculto)
+      if (
+        /\b(mostra|mostrar|exibir|ver|abrir|abre)\s+(as\s+|os\s+|minhas\s+|meus\s+)?(rotinas|jogos|games|apps|aplicativos|programas|pastas|diretorios|memorias|memoria|tarefas|timers|cronometros)\b/.test(
+          norm
+        )
+      ) {
+        let targetTab: LeftWingTab = 'routines';
+        let label = 'rotinas';
+        if (norm.includes('jogo') || norm.includes('game')) {
+          targetTab = 'game';
+          label = 'jogos';
+        } else if (
+          norm.includes('app') ||
+          norm.includes('aplicativo') ||
+          norm.includes('programa')
+        ) {
+          targetTab = 'app';
+          label = 'aplicativos';
+        } else if (norm.includes('pasta') || norm.includes('diretorio')) {
+          targetTab = 'folder';
+          label = 'pastas';
+        } else if (norm.includes('memoria')) {
+          targetTab = 'memory';
+          label = 'memória evolutiva';
+        }
+        setLeftTabOverride(targetTab);
+        if (!hudVisibleRef.current) {
+          setOnDemandWing('left');
+        }
+        replyAndRecord(
+          `Projetando o painel de ${label}, chefe. Diga "fechar painel" quando quiser recolhê-lo.`
+        );
+        return true;
+      }
+
+      if (
+        /\b(mostra|mostrar|abrir|abre|ver)\s+(o\s+)?(roteiro|codigo|resultado|painel lateral|projecao)\b/.test(
+          norm
+        )
+      ) {
+        if (!hudVisibleRef.current) {
+          setOnDemandWing('right');
+        }
+        replyAndRecord('Projetando o visor de resultados, chefe.');
+        return true;
+      }
+
+      // 5. QUE HORAS SÃO / DATA / STATUS DO SISTEMA (0ms)
+      if (
+        /\b(que horas sao|qual o horario|me diz as horas|hora atual|horas)\b/.test(
+          norm
+        )
+      ) {
+        const currentHm = new Date().toTimeString().slice(0, 5);
+        replyAndRecord(`Agora são exatamente ${currentHm}, chefe.`);
+        return true;
+      }
+
+      if (/\b(que dia e hoje|qual a data|data de hoje)\b/.test(norm)) {
+        const fullDate = new Date().toLocaleDateString('pt-BR', {
+          weekday: 'long',
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        });
+        replyAndRecord(`Hoje é ${fullDate}, chefe.`);
+        return true;
+      }
+
+      if (
+        /\b(status do sistema|relatorio do sistema|uso de cpu|como esta o pc|telemetria)\b/.test(
+          norm
+        )
+      ) {
+        replyAndRecord(
+          `Sistemas operando em perfeita estabilidade, chefe. CPU em ${telemetry.cpu}% e memória RAM em ${telemetry.ram}%.`
+        );
+        return true;
+      }
+
+      // 6. ACIONAR ROTINAS COMPOSTAS POR VOZ ("modo live", "prepara o pc para a live", "modo trabalho", "modo gameplay")
+      const matchedRoutine = routines.find((rt) => {
+        const rName = rt.name
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        const rTrig = rt.triggerPhrase
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        return (
+          norm.includes(rName) ||
+          norm.includes(rTrig) ||
+          (norm.includes('live') && rName.includes('live')) ||
+          (norm.includes('gravacao') && rName.includes('gravacao')) ||
+          (norm.includes('trabalho') && rName.includes('trabalho')) ||
+          (norm.includes('gameplay') && rName.includes('gameplay')) ||
+          (norm.includes('competitivo') && rName.includes('competitivo'))
+        );
+      });
+
+      if (
+        matchedRoutine &&
+        /\b(modo|rotina|prepara|preparar|iniciar|inicia|ativar|ativa|ligar)\b/.test(
+          norm
+        )
+      ) {
+        const recs: FunctionCallRecord[] = [];
+        for (const itemId of matchedRoutine.itemIds) {
+          const found = items.find((i) => i.id === itemId);
+          if (found) {
+            const r = await executeOnWindows(
+              found.name,
+              found.category,
+              found.targetPath,
+              found.id
+            );
+            recs.push(r);
+          }
+        }
+        replyAndRecord(
+          `Protocolo "${matchedRoutine.name}" acionado instantaneamente, chefe.`,
+          recs
+        );
+        return true;
+      }
+
+      // 7. CONTROLE DE VOLUME DO WINDOWS (0ms)
+      if (/\b(aumentar|aumenta|subir|sobe|mais)\s+(o\s+)?volume\b/.test(norm)) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'aumentar_volume', param: 'vol+' }),
+        }).catch(() => {});
+        replyAndRecord('Volume do sistema aumentado, chefe.');
+        return true;
+      }
+
+      if (
+        /\b(diminuir|diminui|baixar|baixa|abaixar|menos)\s+(o\s+)?volume\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'diminuir_volume', param: 'vol-' }),
+        }).catch(() => {});
+        replyAndRecord('Volume reduzido, chefe.');
+        return true;
+      }
+
+      if (/\b(mutar|mudo|tirar o som|silenciar o pc)\b/.test(norm)) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'mutar_volume', param: 'mute' }),
+        }).catch(() => {});
+        replyAndRecord('Áudio do Windows alternado, chefe.');
+        return true;
+      }
+
+      // 8. ABRIR JOGOS, APPS, SITES OU PASTAS DIRETAMENTE (0ms)
+      if (
+        /\b(abrir|abre|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar)\b/.test(
+          norm
+        )
+      ) {
+        // 8a. Verifica se bate com algum item do Catálogo (nome ou apelidos)
+        const matchedCatalogItem = items.find((item) => {
+          const itemNorm = item.name
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '');
+          if (norm.includes(itemNorm)) return true;
+          return (item.voiceAliases || []).some((alias) => {
+            const aliasNorm = alias
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '');
+            return aliasNorm.length >= 2 && norm.includes(aliasNorm);
+          });
+        });
+
+        if (matchedCatalogItem) {
+          const rec = await executeOnWindows(
+            matchedCatalogItem.name,
+            matchedCatalogItem.category,
+            matchedCatalogItem.targetPath,
+            matchedCatalogItem.id
+          );
+          replyAndRecord(
+            matchedCatalogItem.category === 'folder'
+              ? `Abrindo a pasta ${matchedCatalogItem.name}, chefe.`
+              : `Iniciando ${matchedCatalogItem.name} imediatamente, chefe.`,
+            [rec]
+          );
+          return true;
+        }
+
+        // 8b. Sites rápidos e utilitários nativos do Windows
+        const directTargets: Array<{
+          keywords: string[];
+          name: string;
+          category: 'app' | 'folder' | 'game';
+          path: string;
+        }> = [
+          {
+            keywords: ['youtube'],
+            name: 'Microsoft Edge (YouTube)',
+            category: 'app',
+            path: 'microsoft-edge:https://www.youtube.com',
+          },
+          {
+            keywords: ['google'],
+            name: 'Microsoft Edge (Google)',
+            category: 'app',
+            path: 'microsoft-edge:https://www.google.com',
+          },
+          {
+            keywords: ['github'],
+            name: 'Microsoft Edge (GitHub)',
+            category: 'app',
+            path: 'microsoft-edge:https://github.com',
+          },
+          {
+            keywords: ['twitch'],
+            name: 'Microsoft Edge (Twitch)',
+            category: 'app',
+            path: 'microsoft-edge:https://www.twitch.tv',
+          },
+          {
+            keywords: ['edge', 'navegador'],
+            name: 'Microsoft Edge',
+            category: 'app',
+            path: 'microsoft-edge:',
+          },
+          {
+            keywords: ['bloco de notas', 'notepad'],
+            name: 'Bloco de Notas',
+            category: 'app',
+            path: 'notepad.exe',
+          },
+          {
+            keywords: ['calculadora', 'calc'],
+            name: 'Calculadora do Windows',
+            category: 'app',
+            path: 'calc.exe',
+          },
+          {
+            keywords: ['gerenciador de tarefas', 'taskmgr'],
+            name: 'Gerenciador de Tarefas',
+            category: 'app',
+            path: 'taskmgr.exe',
+          },
+          {
+            keywords: ['explorador de arquivos', 'explorer', 'meu computador'],
+            name: 'Windows Explorer',
+            category: 'folder',
+            path: 'C:\\',
+          },
+        ];
+
+        const matchedDirect = directTargets.find((dt) =>
+          dt.keywords.some((kw) => norm.includes(kw))
+        );
+        if (matchedDirect) {
+          const rec = await executeOnWindows(
+            matchedDirect.name,
+            matchedDirect.category,
+            matchedDirect.path
+          );
+          replyAndRecord(`Abrindo ${matchedDirect.name}, chefe.`, [rec]);
+          return true;
+        }
+      }
+
+      // 9. CRIAR TIMER RÁPIDO POR VOZ ("timer de 5 minutos", "cronômetro de 30 segundos")
+      const timerMatch = norm.match(
+        /\b(?:timer|cronometro|alarme)\s+(?:de\s+)?(\d+)\s*(minuto|minutos|segundo|segundos|hora|horas)\b/
+      );
+      if (timerMatch) {
+        const val = parseInt(timerMatch[1], 10);
+        const unit = timerMatch[2];
+        const totalSecs = unit.startsWith('hora')
+          ? val * 3600
+          : unit.startsWith('minuto')
+          ? val * 60
+          : val;
+        setTimers((prev) => [
+          {
+            id: `tm-${Date.now()}`,
+            label: `TIMER DE ${val} ${unit.toUpperCase()}`,
+            totalSeconds: totalSecs,
+            remainingSeconds: totalSecs,
+            running: true,
+            completed: false,
+          },
+          ...prev,
+        ]);
+        replyAndRecord(
+          `Cronômetro de ${val} ${unit} iniciado, chefe. Avisarei com sinal sonoro.`
+        );
+        return true;
+      }
+
+      // 10. SALVAR MEMÓRIA EVOLUTIVA DIRETA ("lembra que...", "memoriza que...")
+      const memMatch = rawText.match(
+        /^(?:jarvis[,.\s!]*)?(?:lembra|lembre|memoriza|memorize|guarda na mem[oó]ria)\s+que\s+(.+)$/i
+      );
+      if (memMatch && memMatch[1]) {
+        const fato = memMatch[1].trim();
+        const newMem: EvolutionaryMemoryItem = {
+          id: `mem-${Date.now()}`,
+          categoria: 'preferencia',
+          fatoOuRegra: fato,
+          learnedAt: now.slice(0, 5),
+        };
+        setMemories((prev) => [newMem, ...prev]);
+        appendLog(
+          'MEMORY',
+          'MEMORY.LOCAL_COMMIT()',
+          `Diretriz gravada em 0ms: ${fato}`,
+          2
+        );
+        replyAndRecord(
+          `Registrado na minha memória evolutiva permanente, chefe: "${fato}".`
+        );
+        return true;
+      }
+
+      return false;
+    },
+    [items, routines, telemetry.cpu, telemetry.ram, executeOnWindows, appendLog, speakJarvis]
+  );
+
+  // Processa ordens de voz e texto (1º Roteador Local 0ms -> 2º Gemini API com Lock Anti-429)
+  const processUserCommand = useCallback(
+    async (rawCommand: string, viaVoice = false) => {
+      const cleanCmd = rawCommand.trim();
+      if (!cleanCmd) return;
+
+      if (
+        viaVoice &&
+        wakeWordOnlyRef.current &&
+        !cleanCmd.toLowerCase().includes('jarvis')
+      ) {
+        return;
+      }
+
+      // Filtro anti-duplicação (evita disparos repetidos em menos de 2.5s)
+      const nowMs = Date.now();
+      if (
+        lastCommandMetaRef.current.text.toLowerCase() ===
+          cleanCmd.toLowerCase() &&
+        nowMs - lastCommandMetaRef.current.time < 2500
+      ) {
+        return;
+      }
+      lastCommandMetaRef.current = { text: cleanCmd, time: nowMs };
+
+      const now = new Date().toTimeString().slice(0, 8);
+      triggerSubtitleBriefly(6500);
+
+      setMessages((prev) => [
+        {
+          id: `u-${Date.now()}`,
+          sender: 'user',
+          text: cleanCmd,
+          timestamp: now,
+          viaVoice,
+        },
+        ...prev,
+      ]);
+
+      // Camada 1: Tenta resolver em 0ms no Roteador Local (HUD, Apps, Jogos, Rotinas, Volume, Hora, Timers)
+      const handledLocally = await tryLocalVoiceAndSystemRouter(cleanCmd);
+      if (handledLocally) {
+        return;
+      }
+
+      // Camada 2: Pergunta complexa -> Envia ao Gemini com trava contra chamadas concorrentes
+      if (isProcessingCommandRef.current) {
+        return;
+      }
+      isProcessingCommandRef.current = true;
+      setVoiceState('processing');
+      const t0 = performance.now();
+
+      try {
+        const res = await fetch('/api/jarvis/command', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            userMessage: cleanCmd,
+            catalogItems: items,
+            routines,
+            currentTasks: tasks,
+            evolutionaryMemories: memories,
+          }),
+        });
+
+        const data = await res.json();
+        if (!res.ok || data.error) {
+          throw new Error(
+            data.error || 'Falha na comunicação com o núcleo Gemini.'
+          );
+        }
+
+        const executedCalls: FunctionCallRecord[] = [];
+        const rawCalls = Array.isArray(data.functionCalls)
+          ? data.functionCalls
+          : [];
+
+        for (const fc of rawCalls) {
+          const args = (fc.args || {}) as Record<string, unknown>;
+
+          switch (fc.name) {
+            case 'controlarInterfaceHUD': {
+              const acao = String(args.acao || 'mostrar_hud');
+              if (acao === 'mostrar_hud') {
+                setHudVisible(true);
+                setOnDemandWing('none');
+              } else if (acao === 'ocultar_hud') {
+                setHudVisible(false);
+                setOnDemandWing('none');
+              } else if (acao === 'fechar_painel') {
+                setOnDemandWing('none');
+              } else if (acao === 'abrir_painel_rotinas') {
+                if (!hudVisibleRef.current) setOnDemandWing('left');
+              } else if (acao === 'abrir_painel_resultado') {
+                if (!hudVisibleRef.current) setOnDemandWing('right');
+              }
+              executedCalls.push({
+                id: `fc-hud-${Date.now()}`,
+                name: 'controlarInterfaceHUD',
+                args,
+                windowsCommand: `HUD.CONTROL("${acao}")`,
+                executionMode: 'hud_interno',
+                status: 'sucesso',
+                timestamp: now,
+              });
+              break;
+            }
+
+            case 'executarComandoPC': {
+              const alvo = String(args.alvo || 'Aplicativo');
+              const tipoRaw = String(args.tipo || 'app').toLowerCase();
+              const tipo: 'game' | 'app' | 'folder' =
+                tipoRaw === 'game' || tipoRaw === 'folder' ? tipoRaw : 'app';
+              const caminho = String(args.caminho || alvo);
+              const rec = await executeOnWindows(alvo, tipo, caminho);
+              executedCalls.push(rec);
+              break;
+            }
+
+            case 'executarRotinaPC': {
+              const nomeRotina = String(args.nomeRotina || '');
+              const matched =
+                routines.find(
+                  (r) =>
+                    r.name.toLowerCase().includes(nomeRotina.toLowerCase()) ||
+                    nomeRotina.toLowerCase().includes(r.name.toLowerCase())
+                ) || routines[0];
+
+              for (const itemId of matched.itemIds) {
+                const found = items.find((i) => i.id === itemId);
+                if (found) {
+                  const rec = await executeOnWindows(
+                    found.name,
+                    found.category,
+                    found.targetPath,
+                    found.id
+                  );
+                  executedCalls.push(rec);
+                }
+              }
+              break;
+            }
+
+            case 'controlarSistemaWindows': {
+              const operacao = String(args.operacao || 'aumentar_volume');
+              const parametro = String(args.parametro || '');
+              const conteudoArquivo = String(args.conteudoArquivo || '');
+
+              const sysRes = await fetch('/api/jarvis/execute-native', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  operation: operacao,
+                  param: parametro,
+                  fileContent: conteudoArquivo,
+                }),
+              });
+              const sysData = await sysRes.json();
+              executedCalls.push({
+                id: `fc-sys-${Date.now()}`,
+                name: 'controlarSistemaWindows',
+                args,
+                windowsCommand:
+                  sysData.command || `WINDOWS.${operacao}(${parametro})`,
+                executionMode: sysData.nativeExecuted
+                  ? 'nativo_pc'
+                  : 'simulacao_web',
+                status: 'sucesso',
+                timestamp: now,
+              });
+              break;
+            }
+
+            case 'salvarMemoriaEvolutiva': {
+              const catRaw = String(
+                args.categoria || 'preferencia'
+              ) as EvolutionaryMemoryItem['categoria'];
+              const fato = String(args.fatoOuRegra || '');
+              if (fato) {
+                const newMem: EvolutionaryMemoryItem = {
+                  id: `mem-${Date.now()}`,
+                  categoria: catRaw,
+                  fatoOuRegra: fato,
+                  learnedAt: now.slice(0, 5),
+                };
+                setMemories((prev) => [newMem, ...prev]);
+                appendLog(
+                  'MEMORY',
+                  `MEMORY.LEARN("${catRaw}")`,
+                  `Nova diretriz aprendida: ${fato}`,
+                  6
+                );
+                executedCalls.push({
+                  id: `fc-mem-${Date.now()}`,
+                  name: 'salvarMemoriaEvolutiva',
+                  args,
+                  windowsCommand: `MEMORY.COMMIT("${fato}")`,
+                  executionMode: 'hud_interno',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              }
+              break;
+            }
+
+            case 'abrirPainelHolografico': {
+              const novoPainel: HolographicPanelData = {
+                id: `holo-${Date.now()}`,
+                modulo: String(args.modulo || 'nota'),
+                titulo: String(
+                  args.titulo || 'PROJEÇÃO HOLOGRÁFICA J.A.R.V.I.S.'
+                ).toUpperCase(),
+                conteudo: String(args.conteudo || ''),
+                linguagem: String(args.linguagem || 'markdown'),
+                timestamp: now.slice(0, 5),
+                sources: data.searchSources || [],
+              };
+              setActivePanel(novoPainel);
+              setPanelHistory((prev) => [novoPainel, ...prev.slice(0, 7)]);
+              // Abertura Inteligente Sob Demanda: se o HUD estiver oculto, abre APENAS o painel flutuante direito!
+              if (!hudVisibleRef.current) {
+                setOnDemandWing('right');
+              }
+              executedCalls.push({
+                id: `fc-holo-${Date.now()}`,
+                name: 'abrirPainelHolografico',
+                args,
+                windowsCommand: `HUD.PROJECT_PANEL(modulo="${novoPainel.modulo}")`,
+                executionMode: 'hud_interno',
+                status: 'sucesso',
+                timestamp: now,
+              });
+              break;
+            }
+
+            case 'gerenciarTarefasETimers': {
+              const acao = String(args.acao || 'adicionar_tarefa');
+              const descricao = String(args.descricao || 'Lembrete Tático');
+              const tempoSegundos = Number(args.tempoSegundos || 0);
+
+              if (acao === 'criar_timer' || tempoSegundos > 0) {
+                const secs = tempoSegundos > 0 ? tempoSegundos : 120;
+                setTimers((prev) => [
+                  {
+                    id: `tm-${Date.now()}`,
+                    label: descricao.toUpperCase(),
+                    totalSeconds: secs,
+                    remainingSeconds: secs,
+                    running: true,
+                    completed: false,
+                  },
+                  ...prev,
+                ]);
+              } else if (acao === 'concluir_tarefa') {
+                setTasks((prev) =>
+                  prev.map((t) =>
+                    t.title.toLowerCase().includes(descricao.toLowerCase())
+                      ? { ...t, done: true }
+                      : t
+                  )
+                );
+              } else {
+                setTasks((prev) => [
+                  {
+                    id: `tk-${Date.now()}`,
+                    title: descricao,
+                    done: false,
+                    createdAt: now.slice(0, 5),
+                  },
+                  ...prev,
+                ]);
+              }
+
+              executedCalls.push({
+                id: `fc-task-${Date.now()}`,
+                name: 'gerenciarTarefasETimers',
+                args,
+                windowsCommand: `HUD.TIMER_TASK(${acao}, "${descricao}")`,
+                executionMode: 'hud_interno',
+                status: 'sucesso',
+                timestamp: now,
+              });
+              break;
+            }
+
+            default:
+              break;
+          }
+        }
+
+        const reply =
+          data.reply || 'Protocolo executado conforme suas instruções, chefe.';
+
+        if (
+          Array.isArray(data.searchSources) &&
+          data.searchSources.length > 0 &&
+          !rawCalls.some(
+            (c: { name: string }) => c.name === 'abrirPainelHolografico'
+          )
+        ) {
+          const searchPanel: HolographicPanelData = {
+            id: `holo-search-${Date.now()}`,
+            modulo: 'pesquisa',
+            titulo: 'PESQUISA GOOGLE EM TEMPO REAL // J.A.R.V.I.S.',
+            conteudo: reply,
+            timestamp: now.slice(0, 5),
+            sources: data.searchSources,
+          };
+          setActivePanel(searchPanel);
+          setPanelHistory((prev) => [searchPanel, ...prev.slice(0, 7)]);
+          if (!hudVisibleRef.current) {
+            setOnDemandWing('right');
+          }
+        }
+
+        appendLog(
+          'INFO',
+          `GEMINI.SYNAPSE(${executedCalls.length} tools)`,
+          `Processado em ${Math.round(performance.now() - t0)}ms.`,
+          Math.round(performance.now() - t0)
+        );
+
+        setMessages((prev) => [
+          {
+            id: `j-${Date.now()}`,
+            sender: 'jarvis',
+            text: reply,
+            timestamp: new Date().toTimeString().slice(0, 8),
+            functionCalls: executedCalls,
+          },
+          ...prev,
+        ]);
+
+        speakJarvis(reply);
+      } catch {
+        const fallbackMsg =
+          'Sistemas locais prontos, chefe. Diga o programa ou comando que deseja acionar.';
+        speakJarvis(fallbackMsg);
+      } finally {
+        isProcessingCommandRef.current = false;
+      }
+    },
+    [
+      items,
+      routines,
+      tasks,
+      memories,
+      tryLocalVoiceAndSystemRouter,
+      executeOnWindows,
+      appendLog,
+      speakJarvis,
+      triggerSubtitleBriefly,
+    ]
+  );
+
+  // Visão Computacional ("ANALISAR TELA")
+  const analyzeImageBase64 = async (dataUrl: string) => {
+    setVoiceState('processing');
+    triggerSubtitleBriefly(8000);
+    const now = new Date().toTimeString().slice(0, 8);
+    appendLog(
+      'TOOL',
+      'VISION.SCAN_SCREEN()',
+      'Enviando captura de tela para análise visual do J.A.R.V.I.S...'
+    );
+
+    try {
+      const res = await fetch('/api/jarvis/vision', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageDataUrl: dataUrl }),
+      });
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        throw new Error(data.error || 'Falha na visão computacional');
+      }
+
+      const visionPanel: HolographicPanelData = {
+        id: `holo-vis-${Date.now()}`,
+        modulo: 'visao',
+        titulo: 'ANÁLISE VISUAL DA TELA // STARK VISION',
+        conteudo: data.detailedMarkdown,
+        timestamp: now.slice(0, 5),
+      };
+      setActivePanel(visionPanel);
+      setPanelHistory((prev) => [visionPanel, ...prev.slice(0, 7)]);
+      if (!hudVisibleRef.current) {
+        setOnDemandWing('right');
+      }
+
+      setMessages((prev) => [
+        {
+          id: `vis-${Date.now()}`,
+          sender: 'jarvis',
+          text: data.spokenSummary,
+          timestamp: now,
+        },
+        ...prev,
+      ]);
+      speakJarvis(data.spokenSummary);
+    } catch {
+      setVoiceState('idle');
+    }
+  };
+
+  const handleCaptureScreenVision = async () => {
+    if (navigator.mediaDevices?.getDisplayMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: true,
+        });
+        const video = document.createElement('video');
+        video.srcObject = stream;
+        await video.play();
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.min(1280, video.videoWidth || 1280);
+        canvas.height = Math.min(720, video.videoHeight || 720);
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+        }
+        stream.getTracks().forEach((t) => t.stop());
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+        await analyzeImageBase64(dataUrl);
+        return;
+      } catch {
+        screenUploadInputRef.current?.click();
+        return;
+      }
+    }
+    screenUploadInputRef.current?.click();
+  };
+
+  const handleFileUploadVision = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        analyzeImageBase64(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Inicializa Microfone (Singleton AudioContext/AnalyserNode) + Reconhecimento de Voz Contínuo Seguro
+  const startAudioAndVoiceEngine = useCallback(async () => {
+    if (!micStreamRef.current && navigator.mediaDevices?.getUserMedia) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        micStreamRef.current = stream;
+        const audioCtx = getOrCreateAudioContext();
+        if (audioCtx && !analyserRef.current) {
+          const source = audioCtx.createMediaStreamSource(stream);
+          const analyser = audioCtx.createAnalyser();
+          analyser.fftSize = 256;
+          analyser.smoothingTimeConstant = 0.78;
+          source.connect(analyser);
+          analyserRef.current = analyser;
+        }
+        setMicStreamActive(true);
+      } catch {
+        // fallback para animação harmônica caso sem microfone físico
+      }
+    }
+
+    const SpeechCtor =
+      ((window as unknown as Record<string, unknown>).SpeechRecognition ||
+        (window as unknown as Record<string, unknown>)
+          .webkitSpeechRecognition) as
+        | (new () => SpeechRecognitionInstance)
+        | undefined;
+
+    if (!SpeechCtor) return;
+
+    if (recognitionRef.current) {
+      recognitionRef.current.onresult = null;
+      recognitionRef.current.onerror = null;
+      recognitionRef.current.onend = null;
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+
+    const recognition = new SpeechCtor();
+    recognition.lang = 'pt-BR';
+    recognition.continuous = true;
+    recognition.interimResults = true;
+
+    recognition.onresult = (event: unknown) => {
+      if (isJarvisSpeakingRef.current) return;
+
+      const ev = event as {
+        resultIndex: number;
+        results: {
+          length: number;
+          [index: number]: {
+            isFinal: boolean;
+            0: { transcript: string };
+          };
+        };
+      };
+
+      let interim = '';
+      let finalChunk = '';
+      for (let i = ev.resultIndex; i < ev.results.length; i++) {
+        const piece = ev.results[i][0].transcript;
+        if (ev.results[i].isFinal) {
+          finalChunk += piece;
+        } else {
+          interim += piece;
+        }
+      }
+
+      if (interim) {
+        setLiveTranscript(interim);
+        triggerSubtitleBriefly(4000);
+      }
+      if (finalChunk.trim()) {
+        setLiveTranscript('');
+        processUserCommand(finalChunk.trim(), true);
+      }
+    };
+
+    recognition.onerror = (event: unknown) => {
+      const errCode = (event as { error?: string })?.error;
+      if (
+        errCode === 'not-allowed' ||
+        errCode === 'service-not-allowed' ||
+        errCode === 'audio-capture'
+      ) {
+        alwaysListeningRef.current = false;
+        setAlwaysListening(false);
+        setVoiceState('idle');
+        return;
+      }
+      if (!alwaysListeningRef.current) {
+        setVoiceState('idle');
+      }
+    };
+
+    recognition.onend = () => {
+      if (isJarvisSpeakingRef.current) return;
+      if (alwaysListeningRef.current) {
+        if (restartTimeoutRef.current) {
+          window.clearTimeout(restartTimeoutRef.current);
+        }
+        restartTimeoutRef.current = window.setTimeout(() => {
+          if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
+          try {
+            recognition.start();
+            setVoiceState('listening');
+          } catch {
+            setVoiceState('idle');
+          }
+        }, 250);
+      } else {
+        setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
+      }
+    };
+
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+      setVoiceState('listening');
+    } catch {
+      setVoiceState('idle');
+    }
+  }, [getOrCreateAudioContext, processUserCommand, triggerSubtitleBriefly]);
+
+  const stopAudioAndVoiceEngine = useCallback(() => {
+    setAlwaysListening(false);
+    alwaysListeningRef.current = false;
+    if (restartTimeoutRef.current) {
+      window.clearTimeout(restartTimeoutRef.current);
+    }
+    if (recognitionRef.current) {
+      recognitionRef.current.onresult = null;
+      recognitionRef.current.onerror = null;
+      recognitionRef.current.onend = null;
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    setVoiceState('idle');
+  }, []);
+
+  const handleToggleCoreListening = useCallback(() => {
+    if (voiceState === 'listening') {
+      stopAudioAndVoiceEngine();
+    } else {
+      setAlwaysListening(true);
+      alwaysListeningRef.current = true;
+      startAudioAndVoiceEngine();
+    }
+  }, [voiceState, stopAudioAndVoiceEngine, startAudioAndVoiceEngine]);
+
+  const handleToggleAlwaysListening = () => {
+    const next = !alwaysListening;
+    setAlwaysListening(next);
+    alwaysListeningRef.current = next;
+    if (next && voiceState !== 'listening') {
+      startAudioAndVoiceEngine();
+    } else if (!next && voiceState === 'listening') {
+      stopAudioAndVoiceEngine();
+    }
+  };
+
+  // Atalhos globais de teclado (Ctrl+Shift+J = Microfone | Alt+H = Alternar HUD | Esc = Fechar painel / Modo Furtivo)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') || (e.ctrlKey && e.code === 'Space')) {
+        e.preventDefault();
+        handleToggleCoreListening();
+      } else if (e.altKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        setHudVisible((prev) => !prev);
+        setOnDemandWing('none');
+      } else if (e.key === 'Escape') {
+        if (onDemandWing !== 'none') {
+          setOnDemandWing('none');
+        } else if (hudVisible) {
+          setHudVisible(false);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleToggleCoreListening, onDemandWing, hudVisible]);
+
+  const handleVolumeLevelUpdate = useCallback((amp: number) => {
+    setTelemetry((prev) =>
+      prev.micAmp === amp ? prev : { ...prev, micAmp: amp }
+    );
+  }, []);
+
+  const handleQuickItem = async (item: QuickLaunchItem) => {
+    setVoiceState('critical');
+    const rec = await executeOnWindows(
+      item.name,
+      item.category,
+      item.targetPath,
+      item.id
+    );
+    const spoken =
+      item.category === 'folder'
+        ? `Diretório ${item.name} aberto no Windows Explorer, chefe.`
+        : `Iniciando ${item.name} imediatamente, chefe.`;
+    setMessages((prev) => [
+      {
+        id: `ql-${Date.now()}`,
+        sender: 'jarvis',
+        text: spoken,
+        timestamp: new Date().toTimeString().slice(0, 8),
+        functionCalls: [rec],
+      },
+      ...prev,
+    ]);
+    speakJarvis(spoken);
+  };
+
+  const handleQuickRoutine = async (routine: PcRoutine) => {
+    setVoiceState('critical');
+    const recs: FunctionCallRecord[] = [];
+    for (const id of routine.itemIds) {
+      const target = items.find((i) => i.id === id);
+      if (target) {
+        const r = await executeOnWindows(
+          target.name,
+          target.category,
+          target.targetPath,
+          target.id
+        );
+        recs.push(r);
+      }
+    }
+    const spoken = `Protocolo "${routine.name}" executado. ${recs.length} recursos acionados no Windows, chefe.`;
+    setMessages((prev) => [
+      {
+        id: `rt-${Date.now()}`,
+        sender: 'jarvis',
+        text: spoken,
+        timestamp: new Date().toTimeString().slice(0, 8),
+        functionCalls: recs,
+      },
+      ...prev,
+    ]);
+    speakJarvis(spoken);
+  };
+
+  const handleManualSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commandInput.trim() || voiceState === 'processing') return;
+    processUserCommand(commandInput.trim(), false);
+    setCommandInput('');
+  };
+
+  const isWindowsReady = telemetry.isNativeWindows || bridgeOnline;
+  const showActiveSubtitle =
+    Boolean(liveTranscript) ||
+    voiceState === 'speaking' ||
+    voiceState === 'processing' ||
+    subtitleVisible;
+
+  return (
+    <div
+      className={`relative w-screen h-screen overflow-hidden flex flex-col justify-between select-none transition-colors duration-500 ${
+        hudVisible
+          ? 'stark-grid-bg p-3 sm:p-4'
+          : 'bg-[#02060d] p-4'
+      } ${ecoMode ? 'eco-flat' : ''}`}
+    >
+      <input
+        ref={screenUploadInputRef}
+        type="file"
+        accept="image/*"
+        className="hidden"
+        onChange={handleFileUploadVision}
+      />
+
+      {/* Moldura sci-fi sutil apenas quando o HUD Tático está visível */}
+      {hudVisible && (
+        <div className="pointer-events-none fixed inset-2 border border-[#00f3ff]/15 rounded-2xl transition-opacity duration-500" />
+      )}
+
+      {/* =================================================================== */}
+      {/* 1. MODO PURO J.A.R.V.I.S. (FURTIVO: hudVisible === false)           */}
+      {/* Apenas a Esfera Reativa Central + Legenda Sutil Temporária         */}
+      {/* =================================================================== */}
+      {!hudVisible && (
+        <div className="relative w-full h-full flex flex-col items-center justify-center">
+          {/* Esfera Holográfica Central Imponente (460px - 530px) */}
+          <div className="relative flex flex-col items-center justify-center">
+            <StarkAudioReactorCanvas
+              voiceState={voiceState}
+              analyserRef={analyserRef}
+              micActive={micStreamActive}
+              ecoMode={ecoMode}
+              stealthMode={true}
+              onVolumeChange={handleVolumeLevelUpdate}
+              onClickCore={handleToggleCoreListening}
+            />
+
+            {/* Legenda Holográfica Sutil (aparece apenas quando você fala ou o Jarvis responde e some em silêncio) */}
+            <div
+              className={`mt-4 max-w-xl px-6 py-2.5 text-center transition-all duration-500 ${
+                showActiveSubtitle && (liveTranscript || lastSpokenText)
+                  ? 'opacity-100 translate-y-0'
+                  : 'opacity-0 translate-y-2 pointer-events-none'
+              }`}
+            >
+              <p className="font-sans text-sm sm:text-base text-cyan-50/95 tracking-wide leading-relaxed drop-shadow-[0_0_12px_rgba(0,243,255,0.35)]">
+                {liveTranscript ? (
+                  <span className="text-[#ff9900] font-semibold">
+                    &ldquo;{liveTranscript}...&rdquo;
+                  </span>
+                ) : (
+                  lastSpokenText
+                )}
+              </p>
+            </div>
+          </div>
+
+          {/* ABERTURA INTELIGENTE SOB DEMANDA: Painel Flutuante Esquerdo (Rotinas/Jogos/Timers) */}
+          {onDemandWing === 'left' && (
+            <div className="fixed left-4 top-6 bottom-6 w-[350px] sm:w-[390px] z-30 animate-in fade-in slide-in-from-left-6 duration-300">
+              <LeftHudWing
+                items={items}
+                routines={routines}
+                timers={timers}
+                tasks={tasks}
+                memories={memories}
+                activeTabOverride={leftTabOverride}
+                onCloseFloating={() => setOnDemandWing('none')}
+                onExecuteItem={handleQuickItem}
+                onExecuteRoutine={handleQuickRoutine}
+                onAddTimer={(label, secs) =>
+                  setTimers((prev) => [
+                    {
+                      id: `tm-${Date.now()}`,
+                      label,
+                      totalSeconds: secs,
+                      remainingSeconds: secs,
+                      running: true,
+                      completed: false,
+                    },
+                    ...prev,
+                  ])
+                }
+                onToggleTimer={(id) =>
+                  setTimers((prev) =>
+                    prev.map((t) =>
+                      t.id === id
+                        ? { ...t, running: !t.running, completed: false }
+                        : t
+                    )
+                  )
+                }
+                onDeleteTimer={(id) =>
+                  setTimers((prev) => prev.filter((t) => t.id !== id))
+                }
+                onAddTask={(title) =>
+                  setTasks((prev) => [
+                    {
+                      id: `tk-${Date.now()}`,
+                      title,
+                      done: false,
+                      createdAt: clockStr.slice(0, 5),
+                    },
+                    ...prev,
+                  ])
+                }
+                onToggleTask={(id) =>
+                  setTasks((prev) =>
+                    prev.map((t) =>
+                      t.id === id ? { ...t, done: !t.done } : t
+                    )
+                  )
+                }
+                onDeleteTask={(id) =>
+                  setTasks((prev) => prev.filter((t) => t.id !== id))
+                }
+                onAddMemory={(fato) =>
+                  setMemories((prev) => [
+                    {
+                      id: `mem-${Date.now()}`,
+                      categoria: 'preferencia',
+                      fatoOuRegra: fato,
+                      learnedAt: clockStr.slice(0, 5),
+                    },
+                    ...prev,
+                  ])
+                }
+                onDeleteMemory={(id) =>
+                  setMemories((prev) => prev.filter((m) => m.id !== id))
+                }
+              />
+            </div>
+          )}
+
+          {/* ABERTURA INTELIGENTE SOB DEMANDA: Painel Flutuante Direito (Roteiros/Códigos/Pesquisa) */}
+          {onDemandWing === 'right' && (
+            <div className="fixed right-4 top-6 bottom-6 w-[360px] sm:w-[440px] z-30 animate-in fade-in slide-in-from-right-6 duration-300">
+              <RightHudWing
+                activePanel={activePanel}
+                panelHistory={panelHistory}
+                onSelectPanel={setActivePanel}
+                messages={messages}
+                logs={logs}
+                onClearLogs={() => setLogs([])}
+                floatingOnlyPanel={true}
+                onCloseFloating={() => setOnDemandWing('none')}
+              />
+            </div>
+          )}
+
+          {/* Micro-ícone quase invisível no canto inferior direito (opacity-20 hover:opacity-100) */}
+          <div className="fixed bottom-4 right-4 z-40 flex items-center gap-2 opacity-20 hover:opacity-100 transition-opacity duration-300">
+            <button
+              type="button"
+              onClick={handleToggleCoreListening}
+              className={`p-2.5 rounded-full border transition-colors ${
+                voiceState === 'listening'
+                  ? 'bg-[#ff9900]/25 border-[#ff9900] text-[#ff9900]'
+                  : 'bg-[#040d1a]/90 border-[#00f3ff]/40 text-[#00f3ff] hover:bg-[#00f3ff] hover:text-[#02060d]'
+              }`}
+              title={
+                voiceState === 'listening'
+                  ? 'Microfone Ativo (Clique para pausar ou Ctrl+Shift+J)'
+                  : 'Ativar Microfone (ou clique na Esfera / Ctrl+Shift+J)'
+              }
+            >
+              {voiceState === 'listening' ? (
+                <Mic className="w-4 h-4" />
+              ) : (
+                <MicOff className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setHudVisible(true);
+                setOnDemandWing('none');
+              }}
+              className="p-2.5 rounded-full bg-[#040d1a]/90 border border-[#00f3ff]/40 text-[#00f3ff] hover:bg-[#00f3ff] hover:text-[#02060d] transition-colors"
+              title="Mostrar HUD Completo (ou diga 'Jarvis, mostrar HUD' / Alt+H)"
+            >
+              <LayoutGrid className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* =================================================================== */}
+      {/* 2. MODO TÁTICO COMPLETO (hudVisible === true)                       */}
+      {/* Ativado por voz ("Jarvis, mostrar HUD") ou pelo micro-ícone         */}
+      {/* =================================================================== */}
+      {hudVisible && (
+        <>
+          {/* CANTOS SUPERIORES DO HUD */}
+          <div className="relative z-20 flex items-start justify-between gap-3 animate-in fade-in duration-300">
+            <div className="flex flex-wrap items-center gap-3.5 px-3.5 py-2 rounded-lg hud-panel">
+              <div>
+                <div className="font-display text-lg sm:text-xl font-extrabold tracking-widest text-[#00f3ff] tabular-nums leading-none">
+                  {clockStr}
+                </div>
+                <div className="font-mono text-[10px] text-cyan-300/75 tracking-wider mt-1">
+                  {dateStr}
+                </div>
+              </div>
+
+              <div className="h-7 w-px bg-[#00f3ff]/25 hidden sm:block" />
+
+              <div className="grid grid-cols-3 gap-3 font-mono text-[11px] tabular-nums">
+                <div>
+                  <div className="text-[9px] text-cyan-400/70">CPU REAL</div>
+                  <div className="font-bold text-cyan-100">{telemetry.cpu}%</div>
+                </div>
+                <div>
+                  <div className="text-[9px] text-cyan-400/70">RAM USADA</div>
+                  <div className="font-bold text-cyan-100">{telemetry.ram}%</div>
+                </div>
+                <div>
+                  <div className="text-[9px] text-cyan-400/70">MIC FFT</div>
+                  <div className="font-bold text-[#ff9900]">
+                    {telemetry.micAmp}dB
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="hidden xl:flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setHudVisible(false);
+                  setOnDemandWing('none');
+                }}
+                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#ff9900]/15 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border-[#ff9900]/50 flex items-center gap-1.5 transition-colors"
+                title="Ocultar todos os painéis e deixar apenas a Esfera Central (ou diga 'Jarvis, modo furtivo')"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+                <span>MODO FURTIVO (SÓ ESFERA)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setEcoMode((e) => !e)}
+                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                  ecoMode
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                    : 'bg-[#040d1a] text-cyan-300 border-[#00f3ff]/30'
+                }`}
+                title="Reduz o consumo gráfico da GPU para quase 0%"
+              >
+                <Cpu className="w-3.5 h-3.5" />
+                <span>
+                  {ecoMode ? 'ECO GPU: ATIVO' : 'MODO 60FPS'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleCaptureScreenVision}
+                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#040d1a] hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/40 flex items-center gap-1.5 transition-colors"
+                title="O J.A.R.V.I.S. captura e analisa o que está na sua tela agora"
+              >
+                <Eye className="w-3.5 h-3.5" />
+                <span>ANALISAR TELA</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-lg hud-panel">
+              <div className="flex items-center gap-2 pr-2 border-r border-[#00f3ff]/25">
+                <ShieldCheck
+                  className={`w-4 h-4 shrink-0 ${
+                    isWindowsReady ? 'text-emerald-400' : 'text-[#ff9900]'
+                  }`}
+                />
+                <div className="font-mono text-left">
+                  <div className="text-[9px] text-cyan-400/70">MOTOR WINDOWS</div>
+                  <div
+                    className={`text-[11px] font-bold ${
+                      isWindowsReady ? 'text-emerald-400' : 'text-[#ff9900]'
+                    }`}
+                  >
+                    {telemetry.isNativeWindows
+                      ? 'NATIVO (.BAT ATIVO)'
+                      : bridgeOnline
+                      ? 'PONTE 3001 ONLINE'
+                      : 'SIMULAÇÃO PREVIEW'}
+                  </div>
+                </div>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsBridgeModalOpen(true)}
+                className="px-3 py-1.5 rounded bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/40 font-mono text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              >
+                <Settings className="w-3.5 h-3.5" />
+                <span>INSTALAR .BAT &amp; ATALHOS</span>
+              </button>
+            </div>
+          </div>
+
+          {/* ÁREA CENTRAL DO HUD */}
+          <div className="relative z-10 flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12 gap-4 items-center my-2 animate-in fade-in zoom-in-95 duration-300">
+            <div className="hidden lg:block lg:col-span-3 h-full min-h-0">
+              <LeftHudWing
+                items={items}
+                routines={routines}
+                timers={timers}
+                tasks={tasks}
+                memories={memories}
+                activeTabOverride={leftTabOverride}
+                onExecuteItem={handleQuickItem}
+                onExecuteRoutine={handleQuickRoutine}
+                onAddTimer={(label, secs) =>
+                  setTimers((prev) => [
+                    {
+                      id: `tm-${Date.now()}`,
+                      label,
+                      totalSeconds: secs,
+                      remainingSeconds: secs,
+                      running: true,
+                      completed: false,
+                    },
+                    ...prev,
+                  ])
+                }
+                onToggleTimer={(id) =>
+                  setTimers((prev) =>
+                    prev.map((t) =>
+                      t.id === id
+                        ? { ...t, running: !t.running, completed: false }
+                        : t
+                    )
+                  )
+                }
+                onDeleteTimer={(id) =>
+                  setTimers((prev) => prev.filter((t) => t.id !== id))
+                }
+                onAddTask={(title) =>
+                  setTasks((prev) => [
+                    {
+                      id: `tk-${Date.now()}`,
+                      title,
+                      done: false,
+                      createdAt: clockStr.slice(0, 5),
+                    },
+                    ...prev,
+                  ])
+                }
+                onToggleTask={(id) =>
+                  setTasks((prev) =>
+                    prev.map((t) =>
+                      t.id === id ? { ...t, done: !t.done } : t
+                    )
+                  )
+                }
+                onDeleteTask={(id) =>
+                  setTasks((prev) => prev.filter((t) => t.id !== id))
+                }
+                onAddMemory={(fato) =>
+                  setMemories((prev) => [
+                    {
+                      id: `mem-${Date.now()}`,
+                      categoria: 'preferencia',
+                      fatoOuRegra: fato,
+                      learnedAt: clockStr.slice(0, 5),
+                    },
+                    ...prev,
+                  ])
+                }
+                onDeleteMemory={(id) =>
+                  setMemories((prev) => prev.filter((m) => m.id !== id))
+                }
+              />
+            </div>
+
+            <div className="col-span-1 lg:col-span-6 h-full min-h-0 flex flex-col items-center justify-center relative">
+              <div className="flex-1 min-h-0 flex items-center justify-center w-full">
+                <StarkAudioReactorCanvas
+                  voiceState={voiceState}
+                  analyserRef={analyserRef}
+                  micActive={micStreamActive}
+                  ecoMode={ecoMode}
+                  stealthMode={false}
+                  onVolumeChange={handleVolumeLevelUpdate}
+                  onClickCore={handleToggleCoreListening}
+                />
+              </div>
+
+              <div className="w-full max-w-xl px-4 py-2 rounded-lg hud-panel text-center space-y-1">
+                <div className="flex items-center justify-center gap-2 font-mono text-[10px] tracking-widest uppercase">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      voiceState === 'listening'
+                        ? 'bg-[#00f3ff] animate-ping'
+                        : voiceState === 'speaking' || voiceState === 'critical'
+                        ? 'bg-[#ff9900] animate-ping'
+                        : 'bg-cyan-400'
+                    }`}
+                  />
+                  <span className="text-[#00f3ff] font-bold">
+                    {voiceState === 'listening'
+                      ? 'CAPTANDO COMANDO DE VOZ EM PORTUGUÊS...'
+                      : voiceState === 'speaking'
+                      ? 'SÍNTESE VOCAL J.A.R.V.I.S. EM TRANSMISSÃO'
+                      : voiceState === 'processing'
+                      ? 'PROCESSANDO SINAPSE GEMINI...'
+                      : 'DIGA "OCULTAR HUD" PARA VOLTAR AO MODO FURTIVO'}
+                  </span>
+                </div>
+                <p className="text-xs sm:text-sm text-cyan-50 font-medium line-clamp-2">
+                  {liveTranscript ? (
+                    <span className="text-[#ff9900] font-semibold">
+                      &ldquo;{liveTranscript}...&rdquo;
+                    </span>
+                  ) : (
+                    lastSpokenText || 'Pronto para ordens de voz ou texto, chefe.'
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="hidden lg:block lg:col-span-3 h-full min-h-0">
+              <RightHudWing
+                activePanel={activePanel}
+                panelHistory={panelHistory}
+                onSelectPanel={setActivePanel}
+                messages={messages}
+                logs={logs}
+                onClearLogs={() => setLogs([])}
+              />
+            </div>
+          </div>
+
+          {/* CONSOLE INFERIOR DE VOZ & TEXTO */}
+          <div className="relative z-20 flex flex-col gap-2 max-w-4xl w-full mx-auto animate-in fade-in duration-300">
+            <div className="flex items-center justify-center gap-1.5 overflow-x-auto hud-scroll py-0.5">
+              {HOLOGRAPHIC_VOICE_PROMPTS.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  onClick={() => processUserCommand(prompt, false)}
+                  disabled={voiceState === 'processing'}
+                  className="px-2.5 py-1 rounded bg-[#040d1a]/90 hover:bg-[#00f3ff]/20 border border-[#00f3ff]/30 text-[11px] font-mono text-cyan-200 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                >
+                  &ldquo;{prompt}&rdquo;
+                </button>
+              ))}
+            </div>
+
+            <div className="p-2 rounded-xl hud-panel flex flex-wrap sm:flex-nowrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleCoreListening}
+                className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
+                  voiceState === 'listening'
+                    ? 'bg-[#ff9900] text-[#02060d]'
+                    : 'bg-[#00f3ff] text-[#02060d] hover:bg-cyan-300'
+                }`}
+              >
+                {voiceState === 'listening' ? (
+                  <>
+                    <MicOff className="w-4 h-4" />
+                    <span>PAUSAR VOZ</span>
+                  </>
+                ) : (
+                  <>
+                    <Mic className="w-4 h-4" />
+                    <span>FALAR (PT-BR)</span>
+                  </>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleAlwaysListening}
+                className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                  alwaysListening
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                    : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                }`}
+                title="Mantém o microfone sempre ouvindo continuamente"
+              >
+                <Radio
+                  className={`w-3.5 h-3.5 ${
+                    alwaysListening ? 'animate-pulse text-emerald-400' : ''
+                  }`}
+                />
+                <span className="hidden md:inline">
+                  ESCUTA CONTÍNUA: {alwaysListening ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setWakeWordOnly((w) => !w)}
+                className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                  wakeWordOnly
+                    ? 'bg-[#ff9900]/20 text-[#ff9900] border-[#ff9900]/50'
+                    : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                }`}
+                title="Quando ativo, na escuta por voz o assistente só executa frases que contiverem a palavra 'Jarvis'"
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">
+                  FILTRO &ldquo;JARVIS&rdquo;: {wakeWordOnly ? 'ON' : 'OFF'}
+                </span>
+              </button>
+
+              <form
+                onSubmit={handleManualSubmit}
+                className="flex-1 flex items-center gap-2 min-w-[200px]"
+              >
+                <input
+                  type="text"
+                  value={commandInput}
+                  onChange={(e) => setCommandInput(e.target.value)}
+                  placeholder="Digite um comando ou diga 'Ocultar HUD' para modo furtivo..."
+                  className="w-full rounded-lg bg-[#02060d]/90 border border-[#00f3ff]/30 px-3.5 py-2 text-xs sm:text-sm text-cyan-50 placeholder:text-cyan-500/50 focus:border-[#00f3ff] focus:outline-none font-sans"
+                />
+                <button
+                  type="submit"
+                  disabled={!commandInput.trim() || voiceState === 'processing'}
+                  className="px-3.5 py-2 rounded-lg bg-[#00f3ff]/20 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/40 font-display text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-40 shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">EXECUTAR</span>
+                </button>
+              </form>
+
+              <button
+                type="button"
+                onClick={() => setTtsEnabled((v) => !v)}
+                className={`p-2 rounded-lg border transition-colors shrink-0 ${
+                  ttsEnabled
+                    ? 'bg-[#00f3ff]/15 border-[#00f3ff]/40 text-[#00f3ff]'
+                    : 'bg-[#02060d] border-cyan-900 text-cyan-600'
+                }`}
+                title={
+                  ttsEnabled
+                    ? 'Voz do J.A.R.V.I.S. Ativada'
+                    : 'Voz do J.A.R.V.I.S. Silenciada'
+                }
+              >
+                {ttsEnabled ? (
+                  <Volume2 className="w-4 h-4" />
+                ) : (
+                  <VolumeX className="w-4 h-4" />
+                )}
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      {/* Modal de Configuração de Atalhos e Instalador .BAT */}
+      <LocalBridgeModal
+        isOpen={isBridgeModalOpen}
+        onClose={() => setIsBridgeModalOpen(false)}
+        items={items}
+        bridgeOnline={bridgeOnline}
+        isNativeWindowsServer={telemetry.isNativeWindows}
+        onCheckBridge={checkLocalBridge}
+        onSaveItem={(newItem) => setItems((prev) => [newItem, ...prev])}
+        onDeleteItem={(id) =>
+          setItems((prev) => prev.filter((item) => item.id !== id))
+        }
+      />
+    </div>
+  );
+}

@@ -1,0 +1,81 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Orbitron', sans-serif;
+    --font-sans: 'Rajdhani', sans-serif;
+    --font-mono: 'JetBrains Mono', monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #02060d;
+    color: #e0faff;
+    overflow: hidden;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  h1, h2, h3, .font-display {
+    font-family: var(--font-display);
+  }
+
+  code, pre, .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Grade tática holográfica ultra-leve (Zero GPU Blur) */
+.stark-grid-bg {
+  background-color: #02060d;
+  background-image:
+    radial-gradient(circle at 50% 50%, rgba(0, 243, 255, 0.07) 0%, rgba(2, 6, 13, 0.98) 65%),
+    linear-gradient(rgba(0, 243, 255, 0.035) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 243, 255, 0.035) 1px, transparent 1px);
+  background-size: 100% 100%, 44px 44px, 44px 44px;
+}
+
+/* Painel Holográfico Otimizado (Sem backdrop-filter pesado na GPU) */
+.hud-panel {
+  background-color: rgba(4, 13, 26, 0.92);
+  border: 1px solid rgba(0, 243, 255, 0.32);
+}
+
+/* Inclinação sutil de visor nas asas laterais (desativada automaticamente no Modo Eco) */
+@media (min-width: 1024px) {
+  .hud-wing-left {
+    transform: perspective(1100px) rotateY(6deg);
+    transform-origin: left center;
+    will-change: transform;
+  }
+  .hud-wing-right {
+    transform: perspective(1100px) rotateY(-6deg);
+    transform-origin: right center;
+    will-change: transform;
+  }
+  .eco-flat .hud-wing-left,
+  .eco-flat .hud-wing-right {
+    transform: none;
+  }
+}
+
+.hud-scroll::-webkit-scrollbar {
+  width: 4px;
+  height: 4px;
+}
+.hud-scroll::-webkit-scrollbar-track {
+  background: rgba(2, 6, 13, 0.6);
+}
+.hud-scroll::-webkit-scrollbar-thumb {
+  background: rgba(0, 243, 255, 0.35);
+  border-radius: 2px;
+}
+.hud-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 243, 255, 0.7);
+}
