@@ -92,7 +92,7 @@ export default function App() {
   });
 
   const [ecoMode, setEcoMode] = useState<boolean>(true);
-  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(false);
+  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(true);
 
   const [items, setItems] = useState<QuickLaunchItem[]>(() => {
     try {
@@ -165,6 +165,30 @@ export default function App() {
   const interimCommitTimerRef = useRef<number | null>(null);
   const pendingInterimRef = useRef<string>('');
   const speakingSafetyTimerRef = useRef<number | null>(null);
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  // Janela de conversa ativa de 12 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis" a cada frase)
+  const activeConversationUntilRef = useRef<number>(0);
+
+  const hasWakeWordPhonetic = useCallback((text: string): boolean => {
+    const norm = text
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)\b/.test(
+      norm
+    );
+  }, []);
+
+  const isWakeWordOrFollowUpActive = useCallback(
+    (text: string): boolean => {
+      if (!wakeWordOnlyRef.current) return true;
+      if (hasWakeWordPhonetic(text)) return true;
+      if (Date.now() < activeConversationUntilRef.current) return true;
+      return false;
+    },
+    [hasWakeWordPhonetic]
+  );
 
   const handleSaveElevenLabsConfig = useCallback(
     (next: ElevenLabsVoiceConfig) => {
@@ -508,6 +532,9 @@ export default function App() {
         }
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
+        // Abre uma janela de 12 segundos de conversa contínua após o J.A.R.V.I.S. responder,
+        // para que o usuário possa responder ou corrigir sem repetir "Jarvis" imediatamente!
+        activeConversationUntilRef.current = Date.now() + 12000;
         triggerSubtitleBriefly(4000);
         if (alwaysListeningRef.current && recognitionRef.current) {
           if (restartTimeoutRef.current) {
@@ -734,10 +761,12 @@ export default function App() {
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
-        .replace(/^jarvis[,.\s!]*/i, '')
+        .replace(/^(?:ei\s+|oi\s+|ola\s+|fala\s+|ok\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)[,.\s!]*/i, '')
+        .replace(/\b(jarvis|jarves|javes|javis|jarvi|djarvis)\b/gi, '')
         .replace(/\bf[\s.]*p[\s.]*s\b/g, 'fps')
         .replace(/\b(efps|efe pe esse|efepeesse|frames|frame rate|taxa de quadros|contador da nvidia|contador de quadros)\b/g, 'fps')
         .replace(/\b(ark raiders|arque raiders|arc riders|ark riders|arque riders|arc raider|ark raider)\b/g, 'arc raiders')
+        .replace(/\b(f\s*1\s*25|f125|formula\s*1\s*25|f1\s*2025)\b/g, 'f1 25')
         .replace(/[?!.,;:]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
@@ -986,9 +1015,125 @@ export default function App() {
         return true;
       }
 
-      // 6. CONVERSA CASUAL E NATURAL + HORAS / DATA / HARDWARE (0ms)
+      // 5.5 FECHAR QUALQUER JOGO OU PROGRAMA ABERTO NO WINDOWS ("fechar o jogo F1 25", "fechar OBS", "sair do jogo")
       if (
-        /^(ola|oi|boas|bom dia|boa tarde|boa noite|e ai|fala jarvis|ei jarvis| tudo bem|como estas|como vai|tudo tranquilo|tudo fixe|estas ai|ta ai)$/.test(
+        /\b(fechar|fecha|feche|encerrar|encerra|encerre|sair|sai|desligar|desliga|terminar|termina|matar|mata)\b/.test(
+          norm
+        ) &&
+        !/\b(hud|interface|painel|janela|aba|fps|overlay|gravacao|som|volume)\b/.test(
+          norm
+        )
+      ) {
+        const closeTarget = norm
+          .replace(
+            /^(?:por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
+            ''
+          )
+          .replace(
+            /^(?:fechar|fecha me|fecha|feche|encerrar|encerra|encerre|sair|sai|desligar|desliga|terminar|termina|matar|mata)\s+/i,
+            ''
+          )
+          .replace(
+            /^(?:para mim\s+|pra mim\s+|me\s+)?(?:do\s+|da\s+|de\s+|o\s+|a\s+|os\s+|as\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|aplicacao\s+|app\s+)?(?:do\s+|da\s+|de\s+|chamado\s+)?/i,
+            ''
+          )
+          .replace(
+            /\s+(?:no meu pc|no computador|no windows|por favor|agora|chefe)$/i,
+            ''
+          )
+          .trim();
+
+        const queryToSend =
+          closeTarget && closeTarget.length >= 2
+            ? closeTarget
+            : /\b(jogo|game)\b/.test(norm)
+            ? 'jogo'
+            : '';
+
+        if (queryToSend) {
+          try {
+            const t0 = performance.now();
+            const closeRes = await fetch('/api/jarvis/smart-close', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ query: queryToSend }),
+            });
+            const closeData = await closeRes.json();
+            const elapsed = Math.round(performance.now() - t0);
+
+            if (closeData && closeData.ok) {
+              const rec: FunctionCallRecord = {
+                id: `fc-close-${Date.now()}`,
+                name: 'controlarSistemaWindows',
+                args: {
+                  operacao: 'fechar_programa',
+                  parametro: closeData.closedName || queryToSend,
+                },
+                windowsCommand:
+                  closeData.command || `Stop-Process "${queryToSend}" -Force`,
+                executionMode: closeData.nativeExecuted
+                  ? 'nativo_pc'
+                  : 'simulacao_web',
+                status: 'sucesso',
+                timestamp: now,
+              };
+              appendLog(
+                'BRIDGE',
+                `WIN32.SMART_CLOSE("${closeData.closedName || queryToSend}")`,
+                `Processo encerrado no Windows: ${closeData.command || queryToSend}`,
+                elapsed
+              );
+              replyAndRecord(
+                closeData.spokenReply ||
+                  `Feito, chefe! Já encerrei o ${closeData.closedName || queryToSend}.`,
+                [rec]
+              );
+              return true;
+            }
+          } catch {
+            // Prossegue caso falhe a rede
+          }
+        }
+      }
+
+      // 6. CORREÇÃO HUMANA E APRENDIZADO IMEDIATO ("não digas assim, diz que é 1 hora da madrugada")
+      if (
+        /\b(nao digas|nao diga|nao fala|nao fale|prefiro que digas|prefiro que fales|diz antes|fala antes)\b/.test(
+          norm
+        )
+      ) {
+        const afterDizMatch = rawText.match(
+          /(?:diz\s+que\s+[eé]|diz\s+assim|diz\s+antes|diz|diga|fala\s+que\s+[eé]|fala)\s+(.+)$/i
+        );
+        const preferredPhrase = afterDizMatch?.[1]?.trim() || '';
+        const newMem: EvolutionaryMemoryItem = {
+          id: `mem-corr-${Date.now()}`,
+          categoria: 'preferencia',
+          fatoOuRegra: `Preferência de fala do chefe: ${rawText.trim()}`,
+          learnedAt: now.slice(0, 5),
+        };
+        setMemories((prev) => [newMem, ...prev]);
+        appendLog(
+          'MEMORY',
+          'MEMORY.LEARN_CORRECTION()',
+          `Correção aprendida em 0ms: ${rawText.trim()}`,
+          2
+        );
+        if (preferredPhrase) {
+          replyAndRecord(
+            `Tens toda a razão, chefe! Desculpa lá: ${preferredPhrase}. Já guardei aqui para falar sempre assim contigo.`
+          );
+        } else {
+          replyAndRecord(
+            'Tens razão, chefe! Já anotei aqui na minha memória para falar exatamente como preferes daqui para a frente.'
+          );
+        }
+        return true;
+      }
+
+      // 6.1 CONVERSA CASUAL E NATURAL + HORAS HUMANAS / DATA / HARDWARE (0ms)
+      if (
+        /^(ola|oi|boas|bom dia|boa tarde|boa noite|e ai|fala|ei|tudo bem|como estas|como vai|tudo tranquilo|tudo fixe|estas ai|ta ai)$/.test(
           norm
         ) ||
         /\b(tudo bem contigo|como estas hoje|como voce esta|estas a ouvir|me ouve|consegue me ouvir)\b/.test(
@@ -997,8 +1142,8 @@ export default function App() {
       ) {
         replyAndRecord(
           pickCasual([
-            'Tudo ótimo por aqui, chefe! Estou te ouvindo perfeitamente. O que manda hoje?',
-            'Fala comigo! Estou 100% ligado e pronto pra te ajudar. O que vamos jogar ou fazer agora?',
+            'Tudo impecável por aqui, chefe! Estou te ouvindo alto e claro. O que manda agora?',
+            'Fala comigo! Estou cem por cento ligado e pronto pra te ajudar. O que vamos jogar ou fazer?',
             'Tudo tranquilo por aqui! Diz-me lá, o que precisas que eu faça no PC?',
           ])
         );
@@ -1006,16 +1151,18 @@ export default function App() {
       }
 
       if (
-        /\b(obrigado|valeu|muito obrigado|agradecido|boa jarvis|muito bem|excelente|perfeito)\b/.test(
+        /\b(obrigado|valeu|muito obrigado|agradecido|boa|muito bem|excelente|perfeito|ate ja|descansa)\b/.test(
           norm
         ) &&
         norm.split(' ').length <= 5
       ) {
+        // Fecha a janela ativa de 12s após o agradecimento para não captar conversas paralelas depois
+        activeConversationUntilRef.current = 0;
         replyAndRecord(
           pickCasual([
-            'Tamo junto, chefe! Sempre às ordens.',
-            'De nada! Qualquer coisa é só chamar.',
-            'É pra isso que eu estou aqui! Se precisar de mais alguma coisa é só falar.',
+            'Tamo junto, chefe! Qualquer coisa é só chamar pelo meu nome.',
+            'De nada! Estou aqui em silêncio na escuta, se precisar é só dizer Jarvis.',
+            'É pra isso que eu estou aqui! Quando precisar de novo, é só chamar Jarvis.',
           ])
         );
         return true;
@@ -1032,12 +1179,63 @@ export default function App() {
       }
 
       if (
-        /\b(que horas sao|qual o horario|me diz as horas|hora atual|diz me as horas)\b/.test(
+        /\b(que horas sao|que horas|qual o horario|me diz as horas|hora atual|diz me as horas|tem horas)\b/.test(
           norm
         )
       ) {
-        const currentHm = new Date().toTimeString().slice(0, 5);
-        replyAndRecord(`Agora são ${currentHm}, chefe.`);
+        const d = new Date();
+        const h = d.getHours();
+        const m = d.getMinutes();
+        let periodo = 'da manhã';
+        if (h >= 0 && h < 6) periodo = 'da madrugada';
+        else if (h >= 12 && h < 19) periodo = 'da tarde';
+        else if (h >= 19) periodo = 'da noite';
+
+        const hora12 = h % 12 === 0 ? 12 : h % 12;
+        const nomesHora: Record<number, string> = {
+          1: 'uma',
+          2: 'duas',
+          3: 'três',
+          4: 'quatro',
+          5: 'cinco',
+          6: 'seis',
+          7: 'sete',
+          8: 'oito',
+          9: 'nove',
+          10: 'dez',
+          11: 'onze',
+          12: 'doze',
+        };
+
+        let humanTimeStr = '';
+        if (h === 0 && m === 0) {
+          humanTimeStr = 'Agora é meia-noite em ponto, chefe.';
+        } else if (h === 12 && m === 0) {
+          humanTimeStr = 'Agora é meio-dia em ponto, chefe.';
+        } else {
+          const verbo = hora12 === 1 || h === 0 || h === 12 ? 'é' : 'são';
+          const nomeH =
+            h === 0
+              ? 'meia-noite'
+              : h === 12
+              ? 'meio-dia'
+              : m === 0
+              ? `${nomesHora[hora12]} ${hora12 === 1 ? 'hora' : 'horas'}`
+              : nomesHora[hora12];
+          const minTexto =
+            m === 0
+              ? ''
+              : m === 30
+              ? ' e meia'
+              : m === 15
+              ? ' e quinze'
+              : ` e ${m}`;
+          humanTimeStr =
+            h === 0 || h === 12
+              ? `Agora ${verbo} ${nomeH}${minTexto}, chefe.`
+              : `Agora ${verbo} ${nomeH}${minTexto} ${periodo}, chefe.`;
+        }
+        replyAndRecord(humanTimeStr);
         return true;
       }
 
@@ -1466,13 +1664,12 @@ export default function App() {
       const cleanCmd = rawCommand.trim();
       if (!cleanCmd) return;
 
-      if (
-        viaVoice &&
-        wakeWordOnlyRef.current &&
-        !cleanCmd.toLowerCase().includes('jarvis')
-      ) {
+      if (viaVoice && !isWakeWordOrFollowUpActive(cleanCmd)) {
         return;
       }
+
+      // Se o usuário falou com o J.A.R.V.I.S. (dizendo "Jarvis" ou na janela ativa), renova por mais 12s
+      activeConversationUntilRef.current = Date.now() + 12000;
 
       const nowMs = Date.now();
       if (
@@ -1520,6 +1717,7 @@ export default function App() {
             routines,
             currentTasks: tasks,
             evolutionaryMemories: memories,
+            recentMessages: messagesRef.current.slice(0, 8),
           }),
         });
 
@@ -1804,6 +2002,7 @@ export default function App() {
       routines,
       tasks,
       memories,
+      isWakeWordOrFollowUpActive,
       tryLocalVoiceAndSystemRouter,
       executeOnWindows,
       appendLog,
@@ -1982,14 +2181,26 @@ export default function App() {
       }
 
       if (finalChunk.trim()) {
+        const candidate = finalChunk.trim();
         pendingInterimRef.current = '';
         setLiveTranscript('');
-        processUserCommand(finalChunk.trim(), true);
+        if (!isWakeWordOrFollowUpActive(candidate)) {
+          return;
+        }
+        processUserCommand(candidate, true);
         return;
       }
 
       const cleanInterim = interim.trim();
       if (cleanInterim) {
+        // Se o modo Wake-Word ("JARVIS") estiver ativo e o usuário estiver conversando com outra pessoa
+        // (sem dizer "Jarvis" e fora da janela de 12s de resposta), ignora completamente!
+        if (!isWakeWordOrFollowUpActive(cleanInterim)) {
+          pendingInterimRef.current = '';
+          setLiveTranscript('');
+          return;
+        }
+
         pendingInterimRef.current = cleanInterim;
         setLiveTranscript(cleanInterim);
         triggerSubtitleBriefly(4000);
@@ -1998,7 +2209,11 @@ export default function App() {
         // Não espera o motor do Edge demorar 3s para marcar isFinal!
         interimCommitTimerRef.current = window.setTimeout(() => {
           const toRun = pendingInterimRef.current.trim();
-          if (toRun && !isJarvisSpeakingRef.current) {
+          if (
+            toRun &&
+            !isJarvisSpeakingRef.current &&
+            isWakeWordOrFollowUpActive(toRun)
+          ) {
             pendingInterimRef.current = '';
             setLiveTranscript('');
             processUserCommand(toRun, true);
@@ -2034,7 +2249,9 @@ export default function App() {
           interimCommitTimerRef.current = null;
         }
         setLiveTranscript('');
-        processUserCommand(leftover, true);
+        if (isWakeWordOrFollowUpActive(leftover)) {
+          processUserCommand(leftover, true);
+        }
       }
 
       if (isJarvisSpeakingRef.current) return;
@@ -2063,7 +2280,12 @@ export default function App() {
     } catch {
       setVoiceState('idle');
     }
-  }, [getOrCreateAnalyser, processUserCommand, triggerSubtitleBriefly]);
+  }, [
+    getOrCreateAnalyser,
+    isWakeWordOrFollowUpActive,
+    processUserCommand,
+    triggerSubtitleBriefly,
+  ]);
 
   const stopAudioAndVoiceEngine = useCallback(() => {
     setAlwaysListening(false);

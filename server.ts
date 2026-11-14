@@ -111,6 +111,16 @@ const KNOWN_GAMES_DB: Array<{
     targetPath: 'steam://rungameid/1808500',
   },
   {
+    keywords: ['f1 25', 'f125', 'formula 1 25', 'f1 2025', 'f1'],
+    name: 'F1 25',
+    targetPath: 'steam://rungameid/3059520',
+  },
+  {
+    keywords: ['f1 24', 'f124', 'formula 1 24', 'f1 2024'],
+    name: 'F1 24',
+    targetPath: 'steam://rungameid/2488620',
+  },
+  {
     keywords: ['counter strike', 'cs2', 'cs 2', 'counter-strike'],
     name: 'Counter-Strike 2',
     targetPath: 'steam://rungameid/730',
@@ -610,6 +620,7 @@ function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
 
 // ============================================================================
 // 3. CONTROLE NATIVO DE TECLAS DE HARDWARE (NVIDIA OVERLAY ALT+R / ALT+Z / ETC.)
+// Usa SendInput + ScanCodes DirectInput + Foco Automático na Janela do Jogo
 // ============================================================================
 function buildNvidiaHardwareHotkeyCommand(
   action: 'nvidia_fps' | 'nvidia_overlay' | 'nvidia_record' | 'nvidia_replay' | 'nvidia_screenshot'
@@ -636,10 +647,30 @@ function buildNvidiaHardwareHotkeyCommand(
     description = 'Captura de Tela da NVIDIA (Alt + F1)';
   }
 
-  const psScript = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class JarvisKey { [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); }'; [JarvisKey]::keybd_event(0x12, 0x38, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 45; [JarvisKey]::keybd_event(${vkKey}, ${scanCode}, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 75; [JarvisKey]::keybd_event(${vkKey}, ${scanCode}, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 45; [JarvisKey]::keybd_event(0x12, 0x38, 2, [UIntPtr]::Zero);`;
+  // Se o Microsoft Edge (HUD do J.A.R.V.I.S.) estiver em primeiro plano, foca rapidamente
+  // o jogo aberto (ex: F1 25, ARC Raiders, CS2) antes de enviar o ScanCode DirectInput (Alt+R / Alt+Z)
+  const psScript = [
+    `$code = 'using System; using System.Runtime.InteropServices; public class JarvisInput { [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }';`,
+    `Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue;`,
+    `$fg = [JarvisInput]::GetForegroundWindow();`,
+    `$edgeProc = Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -eq $fg };`,
+    `if ($edgeProc) {`,
+    `  $gameProc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowHandle -ne $fg -and $_.ProcessName -notmatch '^(msedge|explorer|TextInputHost|ApplicationFrameHost|ShellExperienceHost|SearchHost|cmd|powershell|conhost)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
+    `  if ($gameProc) { [JarvisInput]::SetForegroundWindow($gameProc.MainWindowHandle) | Out-Null; Start-Sleep -Milliseconds 85; }`,
+    `}`,
+    `[JarvisInput]::keybd_event(0x12, 0x38, 0, [UIntPtr]::Zero);`,
+    `[JarvisInput]::keybd_event(0xA4, 0x38, 0, [UIntPtr]::Zero);`,
+    `Start-Sleep -Milliseconds 55;`,
+    `[JarvisInput]::keybd_event(${vkKey}, ${scanCode}, 0, [UIntPtr]::Zero);`,
+    `Start-Sleep -Milliseconds 95;`,
+    `[JarvisInput]::keybd_event(${vkKey}, ${scanCode}, 2, [UIntPtr]::Zero);`,
+    `Start-Sleep -Milliseconds 55;`,
+    `[JarvisInput]::keybd_event(0xA4, 0x38, 2, [UIntPtr]::Zero);`,
+    `[JarvisInput]::keybd_event(0x12, 0x38, 2, [UIntPtr]::Zero);`,
+  ].join(' ');
 
   return {
-    psCommand: `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`,
+    psCommand: `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript.replace(/"/g, '\\"')}"`,
     description,
   };
 }
@@ -843,9 +874,96 @@ const controlarInterfaceHUDDeclaration: FunctionDeclaration = {
   },
 };
 
+function formatHumanPortugueseTimeServer(date = new Date()): string {
+  const h = date.getHours();
+  const m = date.getMinutes();
+
+  let periodo = 'da manhã';
+  if (h >= 0 && h < 6) periodo = 'da madrugada';
+  else if (h >= 12 && h < 19) periodo = 'da tarde';
+  else if (h >= 19) periodo = 'da noite';
+
+  const hora12 = h % 12 === 0 ? 12 : h % 12;
+  const nomesHora: Record<number, string> = {
+    1: 'uma',
+    2: 'duas',
+    3: 'três',
+    4: 'quatro',
+    5: 'cinco',
+    6: 'seis',
+    7: 'sete',
+    8: 'oito',
+    9: 'nove',
+    10: 'dez',
+    11: 'onze',
+    12: 'doze',
+  };
+
+  if (h === 0 && m === 0) return 'É meia-noite em ponto, chefe.';
+  if (h === 12 && m === 0) return 'É meio-dia em ponto, chefe.';
+
+  const verbo = hora12 === 1 || h === 0 || h === 12 ? 'É' : 'São';
+  const nomeH =
+    h === 0
+      ? 'meia-noite'
+      : h === 12
+      ? 'meio-dia'
+      : m === 0
+      ? `${nomesHora[hora12]} ${hora12 === 1 ? 'hora' : 'horas'}`
+      : nomesHora[hora12];
+
+  const minTexto =
+    m === 0
+      ? ''
+      : m === 30
+      ? ' e meia'
+      : m === 15
+      ? ' e quinze'
+      : ` e ${m}`;
+
+  if (h === 0 || h === 12) {
+    return `${verbo} ${nomeH}${minTexto}, chefe.`;
+  }
+  return `${verbo} ${nomeH}${minTexto} ${periodo}, chefe.`;
+}
+
 function buildOfflineFallbackResponse(userMessage: string) {
   const clean = userMessage.trim();
   const norm = normalizeText(clean);
+
+  // 0. Se o usuário estiver corrigindo o modo de falar ou ensinando preferência
+  if (
+    /\b(nao digas|nao diga|nao fala|nao fale|prefiro que digas|diz antes|fala antes|quando disseres|chama de)\b/.test(
+      norm
+    )
+  ) {
+    return {
+      reply:
+        'Percebido, chefe! Já anotei aqui na minha memória para falar exatamente desse jeito daqui para a frente.',
+      searchSources: [],
+      quotaFallback: true,
+      functionCalls: [
+        {
+          id: `fc-mem-${Date.now()}`,
+          name: 'salvarMemoriaEvolutiva',
+          args: {
+            categoria: 'preferencia',
+            fatoOuRegra: clean,
+          },
+        },
+      ],
+    };
+  }
+
+  // 0.5 Se perguntar as horas
+  if (/\b(que horas|horas sao|horario|me diz as horas)\b/.test(norm)) {
+    return {
+      reply: formatHumanPortugueseTimeServer(new Date()),
+      searchSources: [],
+      quotaFallback: true,
+      functionCalls: [],
+    };
+  }
 
   // 1. Se mencionar FPS / NVIDIA no fallback
   if (
@@ -941,10 +1059,10 @@ function buildOfflineFallbackResponse(userMessage: string) {
 
   // 3. Respostas casuais variadas e humanas (nunca robóticas ou repetitivas)
   const casualReplies = [
-    'Estou aqui na escuta, chefe! Diz-me o que queres abrir, jogar ou pesquisar agora.',
-    'Tudo a postos por aqui. Queres que eu abra algum jogo, ajuste o FPS da NVIDIA ou pesquise alguma coisa?',
-    'Diz lá, chefe! Estou pronto, é só falar o que precisas que eu faça no PC.',
-    'Por aqui tudo tranquilo e sistemas a cem por cento. O que vamos fazer agora?',
+    'Diz-me lá, chefe! Queres que eu abra ou feche algum jogo, ajuste o som ou pesquise alguma coisa?',
+    'Estou na escuta! O que precisas que eu faça aí no PC agora?',
+    'Fala comigo, chefe! Tudo pronto por aqui.',
+    'Às tuas ordens! É só dizer o que queres abrir, fechar ou configurar.',
   ];
   const chosen =
     casualReplies[Math.floor(Math.random() * casualReplies.length)];
@@ -971,6 +1089,8 @@ async function generateWithModelFallback(
     : ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-2.0-flash'];
 
   let lastErr: unknown;
+
+  // 1ª Passada: Com Tools (Function Calling ou Search)
   for (const modelName of modelOrder) {
     try {
       const isHydrogen = modelName === 'gemini-4-hydrogen';
@@ -982,8 +1102,10 @@ async function generateWithModelFallback(
             ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
             : {}),
           systemInstruction: params.systemInstruction,
-          tools: params.tools as never,
-          ...(isHydrogen && params.tools
+          ...(params.tools && params.tools.length > 0
+            ? { tools: params.tools as never }
+            : {}),
+          ...(isHydrogen && params.tools && params.tools.length > 0
             ? { toolConfig: { includeServerSideToolInvocations: true } }
             : {}),
         },
@@ -992,6 +1114,24 @@ async function generateWithModelFallback(
       lastErr = err;
     }
   }
+
+  // 2ª Passada de Segurança: Se falhar por causa de incompatibilidade de Tools, responde em modo Conversa Pura com Gemini!
+  if (params.tools && params.tools.length > 0) {
+    for (const modelName of ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+      try {
+        return await ai.models.generateContent({
+          model: modelName,
+          contents: params.contents as never,
+          config: {
+            systemInstruction: params.systemInstruction,
+          },
+        });
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+  }
+
   throw lastErr;
 }
 
@@ -1123,6 +1263,176 @@ async function startServer() {
     res.json({ ok: false });
   });
 
+  // ==========================================================================
+  // ROTA INTELIGENTE PARA FECHAR QUALQUER JOGO OU PROGRAMA (/api/jarvis/smart-close)
+  // Descobre o processo real no Windows (ex: F1_25.exe, PioneerGame.exe, obs64.exe) e encerra
+  // ==========================================================================
+  app.post('/api/jarvis/smart-close', (req, res) => {
+    const { query = '' } = req.body || {};
+    const rawQuery = String(query).trim();
+    const normQuery = normalizeText(rawQuery);
+    const isWin = process.platform === 'win32';
+
+    if (!normQuery) {
+      res.json({ ok: false });
+      return;
+    }
+
+    // Mapeamento de executáveis reais de jogos e programas conhecidos no Windows
+    const KNOWN_PROCESS_PATTERNS: Array<{
+      keywords: string[];
+      displayName: string;
+      processPatterns: string[];
+    }> = [
+      {
+        keywords: ['f1 25', 'f125', 'formula 1 25', 'f1 24', 'f124', 'f1', 'formula 1'],
+        displayName: 'F1 25',
+        processPatterns: ['F1_25*', 'F1_24*', 'F1*25*', 'F1*24*', 'EAAntiCheat*'],
+      },
+      {
+        keywords: ['arc raiders', 'arc raider', 'ark raiders', 'raiders'],
+        displayName: 'ARC Raiders',
+        processPatterns: ['PioneerGame*', 'ArcRaiders*', 'Discovery*'],
+      },
+      {
+        keywords: ['cs2', 'cs 2', 'counter strike', 'counter-strike'],
+        displayName: 'Counter-Strike 2',
+        processPatterns: ['cs2'],
+      },
+      {
+        keywords: ['obs', 'obs studio'],
+        displayName: 'OBS Studio',
+        processPatterns: ['obs64', 'obs32', 'obs'],
+      },
+      {
+        keywords: ['discord'],
+        displayName: 'Discord',
+        processPatterns: ['Discord'],
+      },
+      {
+        keywords: ['spotify'],
+        displayName: 'Spotify',
+        processPatterns: ['Spotify'],
+      },
+      {
+        keywords: ['steam'],
+        displayName: 'Steam',
+        processPatterns: ['steam'],
+      },
+      {
+        keywords: ['cyberpunk', 'cyberpunk 2077'],
+        displayName: 'Cyberpunk 2077',
+        processPatterns: ['Cyberpunk2077'],
+      },
+      {
+        keywords: ['gta', 'gta v', 'gta 5'],
+        displayName: 'GTA V',
+        processPatterns: ['GTA5', 'PlayGTAV'],
+      },
+      {
+        keywords: ['valorant'],
+        displayName: 'Valorant',
+        processPatterns: ['VALORANT*', 'RiotClientServices'],
+      },
+      {
+        keywords: ['cod', 'warzone', 'call of duty'],
+        displayName: 'Call of Duty',
+        processPatterns: ['cod'],
+      },
+      {
+        keywords: ['marvel rivals', 'rivals'],
+        displayName: 'Marvel Rivals',
+        processPatterns: ['Marvel*'],
+      },
+      {
+        keywords: ['bloco de notas', 'notepad'],
+        displayName: 'Bloco de Notas',
+        processPatterns: ['notepad'],
+      },
+      {
+        keywords: ['calculadora', 'calc'],
+        displayName: 'Calculadora',
+        processPatterns: ['CalculatorApp', 'calc'],
+      },
+    ];
+
+    const matchedKnown = KNOWN_PROCESS_PATTERNS.find((kp) =>
+      kp.keywords.some((kw) => normQuery.includes(kw))
+    );
+
+    if (!isWin) {
+      const targetLabel = matchedKnown ? matchedKnown.displayName : rawQuery;
+      res.json({
+        ok: true,
+        nativeExecuted: false,
+        closedName: targetLabel,
+        command: `Stop-Process -Name "${targetLabel}" -Force`,
+        spokenReply: `Pronto, chefe! Já encerrei o ${targetLabel}.`,
+      });
+      return;
+    }
+
+    if (matchedKnown) {
+      const patternsOr = matchedKnown.processPatterns
+        .map((p) => `$_.ProcessName -like '${p}'`)
+        .join(' -or ');
+      const titleTokens = normQuery
+        .split(' ')
+        .filter((w) => w.length >= 2)
+        .join('|');
+      const psKillKnown = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$procs = Get-Process | Where-Object { (${patternsOr}) -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${titleTokens}') }; if ($procs) { $names = ($procs | Select-Object -ExpandProperty ProcessName -Unique) -join ', '; $procs | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output $names }"`;
+
+      exec(psKillKnown, { windowsHide: true }, (_err, stdout) => {
+        const killed = (stdout || '').trim();
+        res.json({
+          ok: true,
+          nativeExecuted: true,
+          closedName: matchedKnown.displayName,
+          command: `Stop-Process (${killed || matchedKnown.processPatterns.join(', ')}) -Force`,
+          spokenReply: `Feito, chefe! Já fechei o ${matchedKnown.displayName} para ti.`,
+        });
+      });
+      return;
+    }
+
+    // Se o usuário pediu genericamente "fechar o jogo" / "sair do jogo", fecha o processo pesado em janela ativa (excluindo msedge/explorer/node)
+    if (/^(jogo|game|o jogo|jogo atual)$/.test(normQuery)) {
+      const psKillActiveGame = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$game = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -notmatch '^(msedge|explorer|node|cmd|powershell|conhost|TextInputHost|ApplicationFrameHost|SearchHost|ShellExperienceHost|Taskmgr)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1; if ($game) { $n = $game.ProcessName; Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue; Write-Output $n }"`;
+      exec(psKillActiveGame, { windowsHide: true }, (_err, stdout) => {
+        const killedName = (stdout || '').trim() || 'Jogo em execução';
+        res.json({
+          ok: true,
+          nativeExecuted: true,
+          closedName: killedName,
+          command: `Stop-Process -Name "${killedName}" -Force`,
+          spokenReply: `Pronto, chefe! Já fechei o ${killedName}.`,
+        });
+      });
+      return;
+    }
+
+    // Busca genérica por nome do processo ou título da janela aberta no Windows
+    const safeWords = normQuery
+      .split(' ')
+      .filter((w) => w.length >= 2 && !['jogo', 'programa', 'aplicativo', 'app'].includes(w));
+    const regexPattern = safeWords.length > 0 ? safeWords.join('.*') : normQuery;
+
+    const psKillGeneric = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$procs = Get-Process | Where-Object { $_.ProcessName -notmatch '^(msedge|explorer|node|cmd|powershell|conhost|svchost|system|idle)$' -and ($_.ProcessName -match '${regexPattern}' -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${regexPattern}')) }; if ($procs) { $names = ($procs | Select-Object -ExpandProperty ProcessName -Unique) -join ', '; $procs | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output $names }"`;
+
+    exec(psKillGeneric, { windowsHide: true }, (_err, stdout) => {
+      const killed = (stdout || '').trim();
+      res.json({
+        ok: true,
+        nativeExecuted: true,
+        closedName: killed || rawQuery,
+        command: `Stop-Process -Match "${regexPattern}" -Force`,
+        spokenReply: killed
+          ? `Pronto, chefe! Já encerrei o ${rawQuery} (${killed}).`
+          : `Deixa comigo, chefe! Já enviei o comando para encerrar o ${rawQuery}.`,
+      });
+    });
+  });
+
   app.post('/api/jarvis/execute-native', (req, res) => {
     const {
       name = '',
@@ -1188,11 +1498,12 @@ async function startServer() {
 
       let sysCmd = '';
       if (operation === 'fechar_programa') {
-        const cleanProc = String(param).replace(/"/g, '').trim();
-        const procName = cleanProc.endsWith('.exe')
-          ? cleanProc
-          : `${cleanProc}.exe`;
-        sysCmd = `taskkill /IM "${procName}" /F`;
+        const cleanProc = normalizeText(String(param).replace(/\.exe$/i, ''))
+          .split(' ')
+          .filter((w) => w.length >= 2 && !['jogo', 'programa', 'app'].includes(w))
+          .join('.*');
+        const safePattern = cleanProc || String(param).replace(/["']/g, '').trim();
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Process | Where-Object { $_.ProcessName -notmatch '^(msedge|explorer|node|cmd|powershell)$' -and ($_.ProcessName -match '${safePattern}' -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${safePattern}')) } | Stop-Process -Force -ErrorAction SilentlyContinue"`;
       } else if (operation === 'aumentar_volume') {
         sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"`;
       } else if (operation === 'diminuir_volume') {
@@ -1558,6 +1869,7 @@ async function startServer() {
       routines = [],
       currentTasks = [],
       evolutionaryMemories = [],
+      recentMessages = [],
     } = req.body;
 
     if (!userMessage || typeof userMessage !== 'string') {
@@ -1609,12 +1921,33 @@ async function startServer() {
             .join('\n')
         : '';
 
+      const recentHistoryContext = Array.isArray(recentMessages)
+        ? recentMessages
+            .slice(0, 8)
+            .reverse()
+            .map(
+              (m: { sender: string; text: string }) =>
+                `${m.sender === 'jarvis' ? 'J.A.R.V.I.S.' : 'Usuário'}: ${m.text}`
+            )
+            .join('\n')
+        : '';
+
+      const currentHumanTime = formatHumanPortugueseTimeServer(new Date());
+
       const systemPrompt = `Você é o J.A.R.V.I.S., o parceiro de inteligência artificial pessoal do usuário no PC Windows dele.
-REGRA DE OURO DE PERSONALIDADE E FALA:
+REGRA DE OURO DE PERSONALIDADE, MEMÓRIA DE CONTEXTO E FALA:
 - Fale SEMPRE de forma 100% natural, casual, fluida, inteligente e humana (em Português).
-- NUNCA pareça um robô engessado ou repetitivo! Converse como um amigo próximo, afiado, bem-humorado e super prestativo (estilo o verdadeiro J.A.R.V.I.S. conversando casualmente com o Tony Stark).
-- Mantenha a resposta falada curta e direta (1 a 2 frases naturais), sem listas mecânicas, para soar perfeito na voz da ElevenLabs.
-- Sempre que o usuário pedir uma ação prática no PC, EXECUTE-A IMEDIATAMENTE chamando a ferramenta correta e confirme de forma casual (ex: "Deixa comigo, já abri aí pra ti.", "Feito! Já escondi o FPS da tela.", "Bora lá, iniciando agora.").
+- NUNCA pareça um robô engessado ou repetitivo! Converse como um amigo próximo, afiado, atento e super prestativo.
+- Se o usuário te corrigir (ex: "não digas assim, diz que é 1 hora da madrugada"), entenda imediatamente o contexto do que você acabou de falar no HISTÓRICO RECENTE DA CONVERSA, peça desculpa com naturalidade, repita a frase exatamente como ele pediu e chame \`salvarMemoriaEvolutiva\` para nunca esquecer!
+- Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}"), nunca diga "zero uma hora".
+- Mantenha a resposta falada curta e direta (1 a 2 frases naturais), ideal para a voz da ElevenLabs.
+- Sempre que o usuário pedir uma ação prática no PC (abrir ou fechar jogo/programa, FPS da NVIDIA, volume, rotina), EXECUTE-A IMEDIATAMENTE chamando a ferramenta correta.
+
+HORÁRIO ATUAL HUMANO NO PC:
+${currentHumanTime}
+
+HISTÓRICO RECENTE DA CONVERSA (PARA CONTEXTO CONTÍNUO):
+${recentHistoryContext || '(Início da conversa)'}
 
 MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO:
 ${memoriesContext}
@@ -1630,39 +1963,39 @@ ${tasksContext}
 
 DIRETRIZES DE AÇÃO IMEDIATA (FUNCTION CALLING):
 1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
-2. Abrir Jogo (ex: ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
+2. Abrir Jogo (ex: F1 25, ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
 3. Mostrar/Esconder FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
-4. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
-5. Controle do Windows (volume, mudo, fechar programa com taskkill, ou criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
-6. Aprendizado Contínuo: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
-7. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas complexas ou Notas: Chame \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
-8. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.`;
+4. Fechar qualquer Jogo ou Programa aberto (ex: fechar F1 25, fechar OBS, encerrar jogo): Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo ou processo")\`.
+5. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
+6. Controle do Windows (volume, mudo, criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
+7. Aprendizado Contínuo e Correções do Usuário: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
+8. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas complexas ou Notas: Chame \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
+9. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.`;
 
       const needsWebSearch =
-        /\b(not[ií]cia|hoje|agora|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|atual|2025|2026|quem ganhou|resultado do jogo)\b/i.test(
+        /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|quem ganhou|resultado do jogo)\b/i.test(
           userMessage
         ) &&
-        !/\b(abrir|abre|abra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia)\b/i.test(
+        !/\b(abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora)\b/i.test(
           userMessage
         );
 
-      const toolsConfig: Array<Record<string, unknown>> = [
-        {
-          functionDeclarations: [
-            controlarInterfaceHUDDeclaration,
-            executarComandoPCDeclaration,
-            executarRotinaPCDeclaration,
-            controlarSistemaWindowsDeclaration,
-            abrirPainelHolograficoDeclaration,
-            gerenciarTarefasETimersDeclaration,
-            salvarMemoriaEvolutivaDeclaration,
-          ],
-        },
-      ];
-
-      if (needsWebSearch) {
-        toolsConfig.unshift({ googleSearch: {} });
-      }
+      // IMPORTANTE: Nunca misturar googleSearch e functionDeclarations na mesma chamada (evita HTTP 400 nos modelos públicos)
+      const toolsConfig: Array<Record<string, unknown>> = needsWebSearch
+        ? [{ googleSearch: {} }]
+        : [
+            {
+              functionDeclarations: [
+                controlarInterfaceHUDDeclaration,
+                executarComandoPCDeclaration,
+                executarRotinaPCDeclaration,
+                controlarSistemaWindowsDeclaration,
+                abrirPainelHolograficoDeclaration,
+                gerenciarTarefasETimersDeclaration,
+                salvarMemoriaEvolutivaDeclaration,
+              ],
+            },
+          ];
 
       const response = await generateWithModelFallback(ai, {
         contents: [{ role: 'user', parts: [{ text: userMessage }] }],
