@@ -9,6 +9,8 @@ import {
   Database,
   Sliders,
   Radio,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
 import {
   ElevenLabsVoiceConfig,
@@ -16,8 +18,10 @@ import {
   ElevenLabsRemoteVoice,
   PRESET_JARVIS_VOICES,
   fetchElevenLabsVoices,
+  synthesizeElevenLabsSpeechBlob,
   clearElevenLabsAudioCache,
   getMemoryCacheCount,
+  sanitizeElevenLabsApiKey,
 } from '../services/elevenLabsTts';
 
 interface ElevenLabsVoiceModalProps {
@@ -36,11 +40,17 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   onTestVoice,
 }) => {
   const [draft, setDraft] = useState<ElevenLabsVoiceConfig>(config);
+  const [showKey, setShowKey] = useState<boolean>(false);
   const [accountVoices, setAccountVoices] = useState<ElevenLabsRemoteVoice[]>(
     []
   );
   const [loadingVoices, setLoadingVoices] = useState<boolean>(false);
   const [voiceError, setVoiceError] = useState<string>('');
+  const [testingVoice, setTestingVoice] = useState<boolean>(false);
+  const [testFeedback, setTestFeedback] = useState<{
+    ok: boolean;
+    msg: string;
+  } | null>(null);
   const [savedNotice, setSavedNotice] = useState<boolean>(false);
   const [cacheCount, setCacheCount] = useState<number>(() =>
     getMemoryCacheCount()
@@ -50,6 +60,16 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   );
 
   if (!isOpen) return null;
+
+  const updateDraftAndPersist = (
+    updater: (prev: ElevenLabsVoiceConfig) => ElevenLabsVoiceConfig
+  ) => {
+    setDraft((prev) => {
+      const next = updater(prev);
+      onSaveConfig(next);
+      return next;
+    });
+  };
 
   const handleLoadMyVoices = async () => {
     setVoiceError('');
@@ -72,7 +92,12 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   };
 
   const handleSave = () => {
-    onSaveConfig(draft);
+    const cleaned: ElevenLabsVoiceConfig = {
+      ...draft,
+      apiKey: sanitizeElevenLabsApiKey(draft.apiKey),
+    };
+    setDraft(cleaned);
+    onSaveConfig(cleaned);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 2000);
   };
@@ -80,6 +105,46 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   const handleClearCache = async () => {
     await clearElevenLabsAudioCache();
     setCacheCount(0);
+  };
+
+  const handleTestLiveVoice = async () => {
+    setTestFeedback(null);
+    const cleaned: ElevenLabsVoiceConfig = {
+      ...draft,
+      apiKey: sanitizeElevenLabsApiKey(draft.apiKey),
+    };
+    setDraft(cleaned);
+    onSaveConfig(cleaned);
+
+    if (!cleaned.apiKey) {
+      setTestFeedback({
+        ok: false,
+        msg: 'Cole sua chave da ElevenLabs (começa com sk_...) no Passo 1 acima para ouvir a voz neural.',
+      });
+      return;
+    }
+
+    setTestingVoice(true);
+    try {
+      // Pré-valida e armazena no cache o áudio da ElevenLabs antes de tocar na Esfera
+      await synthesizeElevenLabsSpeechBlob(samplePhrase, cleaned);
+      setCacheCount(getMemoryCacheCount());
+      setTestFeedback({
+        ok: true,
+        msg: `✓ Áudio Neural ElevenLabs gerado com sucesso (${cleaned.voiceName || cleaned.voiceId})! Reproduzindo na esfera...`,
+      });
+      onTestVoice(cleaned, samplePhrase);
+    } catch (err: unknown) {
+      setTestFeedback({
+        ok: false,
+        msg:
+          err instanceof Error
+            ? err.message
+            : 'Erro ao sintetizar voz na ElevenLabs.',
+      });
+    } finally {
+      setTestingVoice(false);
+    }
   };
 
   return (
@@ -121,7 +186,10 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   type="checkbox"
                   checked={draft.enabled}
                   onChange={(e) =>
-                    setDraft((d) => ({ ...d, enabled: e.target.checked }))
+                    updateDraftAndPersist((d) => ({
+                      ...d,
+                      enabled: e.target.checked,
+                    }))
                   }
                   className="accent-[#00f3ff]"
                 />
@@ -129,20 +197,35 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
               </label>
             </div>
 
-            <input
-              type="password"
-              value={draft.apiKey}
-              onChange={(e) =>
-                setDraft((d) => ({ ...d, apiKey: e.target.value }))
-              }
-              placeholder="Cole aqui sua chave xi-api-key da ElevenLabs (ex: sk_...)"
-              className="w-full rounded-lg bg-[#040d1a] border border-[#00f3ff]/35 px-3.5 py-2 font-mono text-xs text-cyan-50 placeholder:text-cyan-500/40 focus:border-[#00f3ff] focus:outline-none"
-            />
+            <div className="flex items-center gap-2">
+              <input
+                type={showKey ? 'text' : 'password'}
+                value={draft.apiKey}
+                onChange={(e) => {
+                  const val = sanitizeElevenLabsApiKey(e.target.value);
+                  updateDraftAndPersist((d) => ({ ...d, apiKey: val }));
+                }}
+                placeholder="Cole aqui sua chave da ElevenLabs (começa com sk_...)"
+                className="flex-1 rounded-lg bg-[#040d1a] border border-[#00f3ff]/35 px-3.5 py-2 font-mono text-xs text-cyan-50 placeholder:text-cyan-500/40 focus:border-[#00f3ff] focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowKey((s) => !s)}
+                title={showKey ? 'Ocultar chave' : 'Mostrar chave colada'}
+                className="px-2.5 py-2 rounded-lg bg-[#040d1a] border border-[#00f3ff]/35 text-cyan-300 hover:text-white font-mono text-xs flex items-center gap-1"
+              >
+                {showKey ? (
+                  <EyeOff className="w-4 h-4" />
+                ) : (
+                  <Eye className="w-4 h-4" />
+                )}
+              </button>
+            </div>
             <p className="text-[11px] text-cyan-300/70 leading-relaxed">
-              Sua chave fica salva localmente no seu navegador (
-              <code className="text-[#ff9900]">localStorage</code>). Caso esteja
-              em branco ou os créditos acabem, o J.A.R.V.I.S. faz{' '}
-              <em>fallback</em> automático para o sintetizador nativo sem travar.
+              Sua chave (começa com <code className="text-[#00f3ff]">sk_</code>)
+              é salva automaticamente no seu navegador. Ao criar a chave na
+              ElevenLabs, deixe-a <strong>Unrestricted</strong> (ou marque a
+              permissão <strong>Text to Speech: Access</strong>).
             </p>
           </div>
 
@@ -191,7 +274,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                       (v) => v.voice_id === e.target.value
                     );
                     if (selected) {
-                      setDraft((d) => ({
+                      updateDraftAndPersist((d) => ({
                         ...d,
                         voiceId: selected.voice_id,
                         voiceName: selected.name,
@@ -218,7 +301,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                     key={preset.id}
                     type="button"
                     onClick={() =>
-                      setDraft((d) => ({
+                      updateDraftAndPersist((d) => ({
                         ...d,
                         voiceId: preset.id,
                         voiceName: preset.name,
@@ -256,7 +339,10 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   type="text"
                   value={draft.voiceId}
                   onChange={(e) =>
-                    setDraft((d) => ({ ...d, voiceId: e.target.value }))
+                    updateDraftAndPersist((d) => ({
+                      ...d,
+                      voiceId: e.target.value.trim(),
+                    }))
                   }
                   placeholder="Ex: onwK4e9ZLuTAKqWW03F9"
                   className="w-full rounded bg-[#040d1a] border border-[#00f3ff]/30 px-3 py-1.5 font-mono text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
@@ -270,7 +356,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                 <select
                   value={draft.modelId}
                   onChange={(e) =>
-                    setDraft((d) => ({
+                    updateDraftAndPersist((d) => ({
                       ...d,
                       modelId: e.target.value as ElevenLabsModelId,
                     }))
@@ -313,7 +399,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   step={0.05}
                   value={draft.stability}
                   onChange={(e) =>
-                    setDraft((d) => ({
+                    updateDraftAndPersist((d) => ({
                       ...d,
                       stability: parseFloat(e.target.value),
                     }))
@@ -336,7 +422,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   step={0.05}
                   value={draft.similarityBoost}
                   onChange={(e) =>
-                    setDraft((d) => ({
+                    updateDraftAndPersist((d) => ({
                       ...d,
                       similarityBoost: parseFloat(e.target.value),
                     }))
@@ -359,7 +445,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   step={0.05}
                   value={draft.style}
                   onChange={(e) =>
-                    setDraft((d) => ({
+                    updateDraftAndPersist((d) => ({
                       ...d,
                       style: parseFloat(e.target.value),
                     }))
@@ -390,6 +476,18 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
               </button>
             </div>
 
+            {testFeedback && (
+              <div
+                className={`p-2.5 rounded border font-mono text-xs ${
+                  testFeedback.ok
+                    ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                    : 'bg-red-500/15 border-red-400/50 text-red-300'
+                }`}
+              >
+                {testFeedback.msg}
+              </div>
+            )}
+
             <div className="space-y-2">
               <span className="block font-mono text-[10px] text-cyan-300/80">
                 FRASE DE TESTE (SINCRONIZADA COM A ESFERA CENTRAL):
@@ -403,15 +501,18 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                 />
                 <button
                   type="button"
-                  onClick={() => {
-                    onSaveConfig(draft);
-                    onTestVoice(draft, samplePhrase);
-                    setTimeout(() => setCacheCount(getMemoryCacheCount()), 1500);
-                  }}
-                  className="px-4 py-2 rounded-lg bg-[#ff9900] hover:bg-amber-400 text-[#02060d] font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shrink-0"
+                  onClick={handleTestLiveVoice}
+                  disabled={testingVoice}
+                  className="px-4 py-2 rounded-lg bg-[#ff9900] hover:bg-amber-400 text-[#02060d] font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shrink-0 disabled:opacity-50"
                 >
-                  <Radio className="w-4 h-4" />
-                  <span>TESTAR VOZ DO J.A.R.V.I.S.</span>
+                  <Radio
+                    className={`w-4 h-4 ${testingVoice ? 'animate-spin' : ''}`}
+                  />
+                  <span>
+                    {testingVoice
+                      ? 'SINTETIZANDO NA ELEVENLABS...'
+                      : 'TESTAR VOZ DO J.A.R.V.I.S.'}
+                  </span>
                 </button>
               </div>
             </div>

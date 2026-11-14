@@ -1041,6 +1041,220 @@ async function startServer() {
     }
   });
 
+  // ============================================================================
+  // PROXY OFICIAL ELEVENLABS NEURAL TTS (EVITA ERRO HTTP 400 / CORS / PERMISSÕES)
+  // ============================================================================
+  const sanitizeElevenLabsKey = (rawKey: unknown): string => {
+    const fromEnv = process.env.ELEVENLABS_API_KEY || '';
+    const candidate = String(rawKey || fromEnv || '')
+      .replace(/^xi-api-key\s*:\s*/i, '')
+      .replace(/["'\s\r\n\t]/g, '')
+      .trim();
+    return candidate;
+  };
+
+  app.post('/api/jarvis/elevenlabs/voices', async (req, res) => {
+    const cleanKey = sanitizeElevenLabsKey(req.body?.apiKey);
+    if (!cleanKey) {
+      res.status(400).json({
+        error: 'Informe sua ElevenLabs API Key (começa com sk_...) primeiro.',
+      });
+      return;
+    }
+
+    if (cleanKey.startsWith('AIza')) {
+      res.status(400).json({
+        error:
+          'Você colou uma chave do Google Gemini (AIza...). Aqui neste campo coloque a chave da ElevenLabs (que começa com sk_...).',
+      });
+      return;
+    }
+
+    try {
+      const response = await fetch('https://api.elevenlabs.io/v1/voices', {
+        method: 'GET',
+        headers: {
+          'xi-api-key': cleanKey,
+          Accept: 'application/json',
+        },
+      });
+
+      if (!response.ok) {
+        let errMsg = `HTTP ${response.status}`;
+        try {
+          const errData = await response.json();
+          errMsg =
+            errData?.detail?.message ||
+            errData?.detail?.status ||
+            errData?.message ||
+            errMsg;
+        } catch {
+          // ignore
+        }
+
+        // Se a chave for restrita apenas para Text-to-Speech (sem permissão Voices Read),
+        // retornamos as 4 vozes oficiais pré-configuradas para não travar o usuário!
+        if (
+          response.status === 400 ||
+          response.status === 401 ||
+          String(errMsg).toLowerCase().includes('permission')
+        ) {
+          res.status(response.status).json({
+            error: `ElevenLabs recusou listar vozes (${errMsg}). Dica: Você não precisa carregar a lista se sua chave for restrita; basta clicar em uma das 4 vozes abaixo (ex: Daniel ou Callum) e clicar em TESTAR VOZ!`,
+          });
+          return;
+        }
+
+        res.status(response.status).json({
+          error: `Erro da ElevenLabs (${response.status}): ${errMsg}`,
+        });
+        return;
+      }
+
+      const data = await response.json();
+      res.json({ voices: Array.isArray(data.voices) ? data.voices : [] });
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Erro de conexão com a ElevenLabs.',
+      });
+    }
+  });
+
+  app.post('/api/jarvis/elevenlabs/tts', async (req, res) => {
+    const cleanKey = sanitizeElevenLabsKey(req.body?.apiKey);
+    const cleanText = String(req.body?.text || '').trim();
+    const requestedVoiceId =
+      String(req.body?.voiceId || '').trim() || 'onwK4e9ZLuTAKqWW03F9';
+    const requestedModelId =
+      String(req.body?.modelId || '').trim() || 'eleven_flash_v2_5';
+    const stability = Number(req.body?.stability ?? 0.55);
+    const similarityBoost = Number(req.body?.similarityBoost ?? 0.8);
+    const style = Number(req.body?.style ?? 0.25);
+    const useSpeakerBoost = Boolean(req.body?.useSpeakerBoost ?? true);
+
+    if (!cleanKey) {
+      res.status(400).json({ error: 'Chave da ElevenLabs ausente.' });
+      return;
+    }
+
+    if (cleanKey.startsWith('AIza')) {
+      res.status(400).json({
+        error:
+          'A chave colada começa com "AIza" (essa é do Google Gemini). Cole a chave da ElevenLabs (começa com "sk_").',
+      });
+      return;
+    }
+
+    if (!cleanText) {
+      res.status(400).json({ error: 'Texto para síntese vazio.' });
+      return;
+    }
+
+    const attemptSynthesize = async (
+      voiceId: string,
+      modelId: string,
+      minimalSettings: boolean
+    ) => {
+      const isFlashOrTurbo =
+        modelId.includes('flash') || modelId.includes('turbo');
+      const voiceSettings =
+        isFlashOrTurbo || minimalSettings
+          ? {
+              stability: Math.max(0, Math.min(1, stability)),
+              similarity_boost: Math.max(0, Math.min(1, similarityBoost)),
+            }
+          : {
+              stability: Math.max(0, Math.min(1, stability)),
+              similarity_boost: Math.max(0, Math.min(1, similarityBoost)),
+              style: Math.max(0, Math.min(1, style)),
+              use_speaker_boost: useSpeakerBoost,
+            };
+
+      const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(
+        voiceId
+      )}?output_format=mp3_44100_128`;
+
+      return fetch(url, {
+        method: 'POST',
+        headers: {
+          'xi-api-key': cleanKey,
+          'Content-Type': 'application/json',
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text: cleanText,
+          model_id: modelId,
+          voice_settings: voiceSettings,
+        }),
+      });
+    };
+
+    try {
+      // 1ª Tentativa: Modelo e voz escolhidos (com voice_settings compatíveis com v2.5)
+      let response = await attemptSynthesize(
+        requestedVoiceId,
+        requestedModelId,
+        false
+      );
+
+      // 2ª Tentativa automática se der HTTP 400 (tenta eleven_multilingual_v2 com settings mínimas)
+      if (!response.ok && response.status === 400) {
+        response = await attemptSynthesize(
+          requestedVoiceId,
+          'eleven_multilingual_v2',
+          true
+        );
+      }
+
+      // 3ª Tentativa automática se a Voice ID não estiver liberada na conta gratuita (usa Daniel oficial)
+      if (
+        !response.ok &&
+        (response.status === 400 || response.status === 404) &&
+        requestedVoiceId !== 'onwK4e9ZLuTAKqWW03F9'
+      ) {
+        response = await attemptSynthesize(
+          'onwK4e9ZLuTAKqWW03F9',
+          'eleven_flash_v2_5',
+          true
+        );
+      }
+
+      if (!response.ok) {
+        let errDetail = `HTTP ${response.status}`;
+        try {
+          const errJson = await response.json();
+          errDetail =
+            errJson?.detail?.message ||
+            errJson?.detail?.status ||
+            errJson?.message ||
+            errDetail;
+        } catch {
+          // ignore
+        }
+        res.status(response.status).json({
+          error: `ElevenLabs recusou a síntese (${errDetail}). Verifique se sua chave tem a permissão "Text to Speech -> Access" ativada na ElevenLabs.`,
+        });
+        return;
+      }
+
+      const arrayBuffer = await response.arrayBuffer();
+      const buffer = Buffer.from(arrayBuffer);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', buffer.length);
+      res.send(buffer);
+    } catch (err: unknown) {
+      res.status(500).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao conectar com ElevenLabs TTS.',
+      });
+    }
+  });
+
   app.post('/api/jarvis/vision', async (req, res) => {
     try {
       const { imageDataUrl, prompt } = req.body;

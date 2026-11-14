@@ -177,48 +177,68 @@ export function getMemoryCacheCount(): number {
   return memoryAudioCache.size;
 }
 
+export function sanitizeElevenLabsApiKey(rawKey: string): string {
+  return String(rawKey || '')
+    .replace(/^xi-api-key\s*:\s*/i, '')
+    .replace(/["'\s\r\n\t]/g, '')
+    .trim();
+}
+
 /**
  * Busca todas as vozes disponíveis na conta ElevenLabs do usuário
  */
 export async function fetchElevenLabsVoices(
   apiKey: string
 ): Promise<ElevenLabsRemoteVoice[]> {
-  const cleanKey = apiKey.trim();
+  const cleanKey = sanitizeElevenLabsApiKey(apiKey);
   if (!cleanKey) {
     throw new Error('Informe sua ElevenLabs API Key (xi-api-key) primeiro.');
   }
 
-  const res = await fetch('https://api.elevenlabs.io/v1/voices', {
-    method: 'GET',
-    headers: {
-      'xi-api-key': cleanKey,
-      Accept: 'application/json',
-    },
-  });
-
-  if (!res.ok) {
+  if (cleanKey.startsWith('AIza')) {
     throw new Error(
-      `Falha ao carregar vozes da ElevenLabs (HTTP ${res.status}). Verifique sua API Key.`
+      'Você colou uma chave do Google Gemini (AIza...). Cole aqui a chave da ElevenLabs (começa com sk_...).'
     );
   }
 
-  const data = await res.json();
+  const res = await fetch('/api/jarvis/elevenlabs/voices', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ apiKey: cleanKey }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(
+      data?.error ||
+        `Falha ao carregar vozes da ElevenLabs (HTTP ${res.status}). Verifique sua API Key.`
+    );
+  }
+
   return Array.isArray(data.voices) ? data.voices : [];
 }
 
 /**
- * Gera ou recupera do Cache o Blob MP3 da ElevenLabs com optimize_streaming_latency=3
+ * Gera ou recupera do Cache o Blob MP3 da ElevenLabs com compatibilidade total para Flash v2.5 / Multilingual v2
  */
 export async function synthesizeElevenLabsSpeechBlob(
   text: string,
   config: ElevenLabsVoiceConfig
 ): Promise<{ blob: Blob; fromCache: boolean }> {
   const cleanText = text.trim();
-  const cleanKey = config.apiKey.trim();
+  const cleanKey = sanitizeElevenLabsApiKey(config.apiKey);
   const voiceId = config.voiceId.trim() || DEFAULT_ELEVENLABS_CONFIG.voiceId;
 
   if (!cleanKey) {
     throw new Error('ELEVENLABS_KEY_MISSING');
+  }
+
+  if (cleanKey.startsWith('AIza')) {
+    throw new Error(
+      'Chave incorreta: você colou uma chave Gemini (AIza...) no lugar da chave ElevenLabs (sk_...).'
+    );
   }
 
   const cacheKey = buildCacheKey(cleanText, config);
@@ -227,26 +247,20 @@ export async function synthesizeElevenLabsSpeechBlob(
     return { blob: cached, fromCache: true };
   }
 
-  const url = `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(
-    voiceId
-  )}/stream?optimize_streaming_latency=3`;
-
-  const response = await fetch(url, {
+  const response = await fetch('/api/jarvis/elevenlabs/tts', {
     method: 'POST',
     headers: {
-      'xi-api-key': cleanKey,
       'Content-Type': 'application/json',
-      Accept: 'audio/mpeg',
     },
     body: JSON.stringify({
+      apiKey: cleanKey,
       text: cleanText,
-      model_id: config.modelId || 'eleven_flash_v2_5',
-      voice_settings: {
-        stability: config.stability ?? 0.55,
-        similarity_boost: config.similarityBoost ?? 0.8,
-        style: config.style ?? 0.25,
-        use_speaker_boost: config.useSpeakerBoost ?? true,
-      },
+      voiceId,
+      modelId: config.modelId || 'eleven_flash_v2_5',
+      stability: config.stability ?? 0.55,
+      similarityBoost: config.similarityBoost ?? 0.8,
+      style: config.style ?? 0.25,
+      useSpeakerBoost: config.useSpeakerBoost ?? true,
     }),
   });
 
@@ -254,11 +268,11 @@ export async function synthesizeElevenLabsSpeechBlob(
     let errDetail = `HTTP ${response.status}`;
     try {
       const errJson = await response.json();
-      errDetail = errJson?.detail?.message || errJson?.message || errDetail;
+      errDetail = errJson?.error || errJson?.message || errDetail;
     } catch {
       // ignore
     }
-    throw new Error(`ElevenLabs TTS Error: ${errDetail}`);
+    throw new Error(errDetail);
   }
 
   const blob = await response.blob();
