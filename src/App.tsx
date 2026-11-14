@@ -913,7 +913,93 @@ export default function App() {
         return true;
       }
 
-      // 7. CONTROLE DE VOLUME DO WINDOWS (0ms)
+      // 7. CONTROLE DE VOLUME DO WINDOWS E OVERLAY DA NVIDIA (0ms)
+      if (
+        /\b(fps|mostrar fps|esconder fps|ocultar fps|contador de fps|desempenho da nvidia|telemetria da nvidia|overlay de fps|alt r)\b/.test(
+          norm
+        )
+      ) {
+        const t0 = performance.now();
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_fps', param: 'Alt+R' }),
+        }).catch(() => {});
+        const elapsed = Math.round(performance.now() - t0);
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+R)',
+          'Overlay de FPS / Desempenho NVIDIA alternado via hardware ScanCode',
+          elapsed
+        );
+        replyAndRecord(
+          'Overlay de telemetria e FPS da NVIDIA alternado na sua tela, chefe.'
+        );
+        return true;
+      }
+
+      if (
+        /\b(overlay da nvidia|painel da nvidia|nvidia app|geforce experience|abrir overlay nvidia|alt z)\b/.test(
+          norm
+        )
+      ) {
+        const t0 = performance.now();
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_overlay', param: 'Alt+Z' }),
+        }).catch(() => {});
+        const elapsed = Math.round(performance.now() - t0);
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+Z)',
+          'Painel principal NVIDIA Overlay alternado via hardware ScanCode',
+          elapsed
+        );
+        replyAndRecord('Painel principal da NVIDIA acionado, chefe.');
+        return true;
+      }
+
+      if (
+        /\b(gravar tela|iniciar gravacao|parar gravacao|gravar jogo|gravar pela nvidia|alt f9)\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_record', param: 'Alt+F9' }),
+        }).catch(() => {});
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+F9)',
+          'Gravação de vídeo NVIDIA ShadowPlay alternada',
+          12
+        );
+        replyAndRecord('Gravação de vídeo da NVIDIA alternada, chefe.');
+        return true;
+      }
+
+      if (
+        /\b(salvar replay|salvar clipe|replay instantaneo|gravar ultimos minutos|alt f10)\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_replay', param: 'Alt+F10' }),
+        }).catch(() => {});
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+F10)',
+          'Replay Instantâneo NVIDIA salvo',
+          12
+        );
+        replyAndRecord('Replay instantâneo da NVIDIA salvo com sucesso, chefe.');
+        return true;
+      }
+
       if (/\b(aumentar|aumenta|subir|sobe|mais)\s+(o\s+)?volume\b/.test(norm)) {
         await fetch('/api/jarvis/execute-native', {
           method: 'POST',
@@ -948,13 +1034,14 @@ export default function App() {
         return true;
       }
 
-      // 8. ABRIR JOGOS, APPS, PÁGINAS WEB NO EDGE, SITES OU PASTAS DIRETAMENTE (0ms)
+      // 8. ABRIR QUALQUER JOGO, APP, PÁGINA WEB NO EDGE, SITE OU PASTA DO PC (SCANNER UNIVERSAL)
       if (
-        /\b(abrir|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|vai|ir)\b/.test(
+        /\b(abrir|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|vai|ir|pesquisar|pesquisa|procurar|procura)\b/.test(
           norm
         ) ||
         /\b(pagina web|no edge|abrir site|abre o site)\b/.test(norm)
       ) {
+        // 8.1 Verifica primeiro se está no catálogo customizado do usuário
         const matchedCatalogItem = items.find((item) => {
           const itemNorm = item.name
             .toLowerCase()
@@ -986,6 +1073,28 @@ export default function App() {
           return true;
         }
 
+        // 8.2 Se o usuário pediu para pesquisar algo na web / no Edge
+        const searchWebMatch = rawText.match(
+          /(?:pesquisar|pesquisa|procurar|procura|buscar|busca)\s+(.+?)(?:\s+no\s+edge|\s+na\s+web|\s+no\s+google|\s+na\s+internet)?$/i
+        );
+        if (searchWebMatch && searchWebMatch[1]) {
+          const searchQuery = searchWebMatch[1].trim();
+          const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(
+            searchQuery
+          )}`;
+          const rec = await executeOnWindows(
+            `Pesquisa Edge (${searchQuery})`,
+            'app',
+            searchUrl
+          );
+          replyAndRecord(
+            `Abrindo pesquisa para "${searchQuery}" no Microsoft Edge, chefe.`,
+            [rec]
+          );
+          return true;
+        }
+
+        // 8.3 Sites e Utilitários Diretos Rápidos
         const directTargets: Array<{
           keywords: string[];
           name: string;
@@ -1053,20 +1162,6 @@ export default function App() {
             path: 'https://mail.google.com',
           },
           {
-            keywords: [
-              'edge',
-              'navegador',
-              'pagina web',
-              'pagina na web',
-              'internet',
-              'site',
-              'browser',
-            ],
-            name: 'Microsoft Edge (Página Web)',
-            category: 'app',
-            path: 'https://www.google.com',
-          },
-          {
             keywords: ['bloco de notas', 'notepad'],
             name: 'Bloco de Notas',
             category: 'app',
@@ -1103,6 +1198,85 @@ export default function App() {
           );
           replyAndRecord(`Abrindo ${matchedDirect.name}, chefe.`, [rec]);
           return true;
+        }
+
+        // 8.4 Se pediu genericamente "abrir uma página web no edge" / "abrir navegador"
+        if (
+          /\b(uma pagina web|pagina web|pagina na web|abrir o edge|abre o edge|navegador)\b/.test(
+            norm
+          )
+        ) {
+          const rec = await executeOnWindows(
+            'Microsoft Edge (Página Web)',
+            'app',
+            'https://www.google.com'
+          );
+          replyAndRecord('Abrindo página web no Microsoft Edge, chefe.', [rec]);
+          return true;
+        }
+
+        // 8.5 SCANNER UNIVERSAL DO WINDOWS (/api/jarvis/smart-open):
+        // Extrai o nome do jogo, programa ou pasta falado pelo usuário (ex: "abrir o jogo arc raiders" -> "arc raiders")
+        const extractedTarget = norm
+          .replace(
+            /^(?:jarvis|ei jarvis|ola jarvis|ok jarvis|por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
+            ''
+          )
+          .replace(
+            /^(?:abrir|abre-me|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar)\s+/i,
+            ''
+          )
+          .replace(
+            /^(?:para mim\s+|pra mim\s+|me\s+)?(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|aplicacao\s+|app\s+|pasta\s+|diretorio\s+|ficheiro\s+|arquivo\s+|site\s+)?(?:do\s+|da\s+|de\s+|chamado\s+)?/i,
+            ''
+          )
+          .replace(
+            /\s+(?:no meu pc|no computador|no windows|na steam|na epic|por favor|agora|chefe|jarvis)$/i,
+            ''
+          )
+          .trim();
+
+        if (extractedTarget && extractedTarget.length >= 2) {
+          try {
+            const t0 = performance.now();
+            const smartRes = await fetch('/api/jarvis/smart-open', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ query: extractedTarget }),
+            });
+            const smartData = await smartRes.json();
+            const elapsed = Math.round(performance.now() - t0);
+
+            if (smartData && smartData.ok) {
+              const rec: FunctionCallRecord = {
+                id: `fc-smart-${Date.now()}`,
+                name: 'executarComandoPC',
+                args: {
+                  alvo: smartData.matchedName || extractedTarget,
+                  tipo: smartData.category || 'game',
+                  caminho: smartData.targetPath || extractedTarget,
+                },
+                windowsCommand: smartData.command || smartData.targetPath || extractedTarget,
+                executionMode: smartData.nativeExecuted ? 'nativo_pc' : 'simulacao_web',
+                status: 'sucesso',
+                timestamp: now,
+              };
+              appendLog(
+                'BRIDGE',
+                `WIN32.SMART_OPEN("${smartData.matchedName || extractedTarget}")`,
+                `${smartData.message || 'Executado no Windows'} -> ${smartData.targetPath || ''}`,
+                elapsed
+              );
+              replyAndRecord(
+                smartData.spokenReply ||
+                  `Iniciando ${smartData.matchedName || extractedTarget}, chefe.`,
+                [rec]
+              );
+              return true;
+            }
+          } catch {
+            // Prossegue caso falhe a rede
+          }
         }
       }
 

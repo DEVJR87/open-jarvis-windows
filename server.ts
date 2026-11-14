@@ -43,7 +43,9 @@ function getGenClient(): GoogleGenAI {
   return cachedGenClient;
 }
 
-// Cálculo real de diferencial de CPU entre amostras (sem loops pesados)
+// ============================================================================
+// 1. TELEMETRIA REAL DE CPU
+// ============================================================================
 let lastCpuIdle = 0;
 let lastCpuTotal = 0;
 
@@ -68,13 +70,433 @@ function getCpuDeltaPct(): number {
   return Math.max(2, Math.min(99, busyPct));
 }
 
-// Monta o comando nativo do Windows garantindo que o Microsoft Edge e URLs abram perfeitamente
+// ============================================================================
+// 2. SCANNER UNIVERSAL DO WINDOWS (STEAM, ATALHOS .LNK/.URL, MENU INICIAR, PASTAS)
+// ============================================================================
+interface DiscoveredPcItem {
+  name: string;
+  normName: string;
+  category: 'game' | 'app' | 'folder';
+  targetPath: string;
+}
+
+let cachedPcItems: DiscoveredPcItem[] = [];
+let lastScanTimestamp = 0;
+
+function normalizeText(str: string): string {
+  return str
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+// Dicionário de jogos populares (Steam AppIDs & Protocolos) — Inclui ARC Raiders!
+const KNOWN_GAMES_DB: Array<{
+  keywords: string[];
+  name: string;
+  targetPath: string;
+}> = [
+  {
+    keywords: ['arc raiders', 'arc raider', 'ark raiders', 'raiders'],
+    name: 'ARC Raiders',
+    targetPath: 'steam://rungameid/1808500',
+  },
+  {
+    keywords: ['counter strike', 'cs2', 'cs 2', 'counter-strike'],
+    name: 'Counter-Strike 2',
+    targetPath: 'steam://rungameid/730',
+  },
+  {
+    keywords: ['cyberpunk', 'cyberpunk 2077'],
+    name: 'Cyberpunk 2077',
+    targetPath: 'steam://rungameid/1091500',
+  },
+  {
+    keywords: ['dota', 'dota 2'],
+    name: 'Dota 2',
+    targetPath: 'steam://rungameid/570',
+  },
+  {
+    keywords: ['pubg', 'battlegrounds'],
+    name: 'PUBG: BATTLEGROUNDS',
+    targetPath: 'steam://rungameid/578080',
+  },
+  {
+    keywords: ['apex', 'apex legends'],
+    name: 'Apex Legends',
+    targetPath: 'steam://rungameid/1172470',
+  },
+  {
+    keywords: ['gta', 'gta v', 'gta 5', 'grand theft auto'],
+    name: 'Grand Theft Auto V',
+    targetPath: 'steam://rungameid/271590',
+  },
+  {
+    keywords: ['red dead', 'rdr2', 'red dead redemption'],
+    name: 'Red Dead Redemption 2',
+    targetPath: 'steam://rungameid/1174180',
+  },
+  {
+    keywords: ['elden ring'],
+    name: 'Elden Ring',
+    targetPath: 'steam://rungameid/1245620',
+  },
+  {
+    keywords: ['helldivers', 'helldivers 2'],
+    name: 'HELLDIVERS 2',
+    targetPath: 'steam://rungameid/553850',
+  },
+  {
+    keywords: ['marvel rivals', 'rivals'],
+    name: 'Marvel Rivals',
+    targetPath: 'steam://rungameid/2767030',
+  },
+  {
+    keywords: ['rust'],
+    name: 'Rust',
+    targetPath: 'steam://rungameid/252490',
+  },
+  {
+    keywords: ['warzone', 'call of duty', 'cod'],
+    name: 'Call of Duty',
+    targetPath: 'steam://rungameid/1938090',
+  },
+  {
+    keywords: ['baldur', 'baldurs gate'],
+    name: "Baldur's Gate 3",
+    targetPath: 'steam://rungameid/1086940',
+  },
+  {
+    keywords: ['delta force'],
+    name: 'Delta Force',
+    targetPath: 'steam://rungameid/2507950',
+  },
+  {
+    keywords: ['path of exile 2', 'poe 2', 'poe2'],
+    name: 'Path of Exile 2',
+    targetPath: 'steam://rungameid/2694490',
+  },
+  {
+    keywords: ['deadlock'],
+    name: 'Deadlock',
+    targetPath: 'steam://rungameid/1422450',
+  },
+  {
+    keywords: ['ea fc', 'fc 25', 'fc 24', 'fifa'],
+    name: 'EA SPORTS FC',
+    targetPath: 'steam://rungameid/2669320',
+  },
+  {
+    keywords: ['fortnite'],
+    name: 'Fortnite',
+    targetPath:
+      'com.epicgames.launcher://apps/fn%3A4fe75bbc5a674f4f9b356b5c90567da5%3AFortnite?action=launch&silent=true',
+  },
+];
+
+function walkShortcutsRecursive(
+  dirPath: string,
+  results: DiscoveredPcItem[],
+  depth = 0
+) {
+  if (depth > 3 || !fs.existsSync(dirPath)) return;
+  try {
+    const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    for (const entry of entries) {
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        // Ignora pastas de desinstaladores ou manuais
+        if (!/uninstall|desinstalar|sdk|documentation/i.test(entry.name)) {
+          walkShortcutsRecursive(fullPath, results, depth + 1);
+        }
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (ext === '.lnk' || ext === '.url') {
+          const baseName = path.basename(entry.name, ext);
+          if (
+            /uninstall|desinstalar|readme|leia-me|help|ajuda|website/i.test(
+              baseName
+            )
+          ) {
+            continue;
+          }
+          let target = fullPath;
+          let cat: 'game' | 'app' = 'app';
+
+          // Se for .url (muito usado pela Steam e Epic na Área de Trabalho), lê a URL interna
+          if (ext === '.url') {
+            try {
+              const content = fs.readFileSync(fullPath, 'utf-8');
+              const urlMatch = content.match(/^URL=(.+)$/m);
+              if (urlMatch && urlMatch[1]) {
+                const rawUrl = urlMatch[1].trim();
+                if (
+                  rawUrl.startsWith('steam://') ||
+                  rawUrl.includes('epicgames')
+                ) {
+                  target = rawUrl;
+                  cat = 'game';
+                }
+              }
+            } catch {
+              // mantém o arquivo .url
+            }
+          }
+
+          results.push({
+            name: baseName,
+            normName: normalizeText(baseName),
+            category: cat,
+            targetPath: target,
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore permission errors
+  }
+}
+
+function scanSteamManifests(results: DiscoveredPcItem[]) {
+  const candidateSteamAppsDirs = new Set<string>([
+    'C:\\Program Files (x86)\\Steam\\steamapps',
+    'C:\\Program Files\\Steam\\steamapps',
+    'D:\\SteamLibrary\\steamapps',
+    'D:\\Steam\\steamapps',
+    'E:\\SteamLibrary\\steamapps',
+    'E:\\Steam\\steamapps',
+    'F:\\SteamLibrary\\steamapps',
+    'G:\\SteamLibrary\\steamapps',
+  ]);
+
+  // Lê libraryfolders.vdf caso a Steam tenha bibliotecas em outros discos
+  for (const baseDir of Array.from(candidateSteamAppsDirs)) {
+    const vdfPath = path.join(baseDir, 'libraryfolders.vdf');
+    if (fs.existsSync(vdfPath)) {
+      try {
+        const vdfContent = fs.readFileSync(vdfPath, 'utf-8');
+        const pathMatches = vdfContent.matchAll(/"path"\s+"([^"]+)"/g);
+        for (const m of pathMatches) {
+          if (m[1]) {
+            const cleanLib = m[1].replace(/\\\\/g, '\\');
+            candidateSteamAppsDirs.add(path.join(cleanLib, 'steamapps'));
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  for (const steamAppsDir of candidateSteamAppsDirs) {
+    if (!fs.existsSync(steamAppsDir)) continue;
+    try {
+      const files = fs.readdirSync(steamAppsDir);
+      for (const file of files) {
+        if (file.startsWith('appmanifest_') && file.endsWith('.acf')) {
+          const acfPath = path.join(steamAppsDir, file);
+          const content = fs.readFileSync(acfPath, 'utf-8');
+          const idMatch = content.match(/"appid"\s+"(\d+)"/);
+          const nameMatch = content.match(/"name"\s+"([^"]+)"/);
+          if (idMatch && nameMatch) {
+            const appId = idMatch[1];
+            const gameName = nameMatch[1];
+            if (!/Steamworks Common Redistributables|Proton|Steam Linux/i.test(gameName)) {
+              results.push({
+                name: gameName,
+                normName: normalizeText(gameName),
+                category: 'game',
+                targetPath: `steam://rungameid/${appId}`,
+              });
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function scanUserFolders(results: DiscoveredPcItem[]) {
+  const home = os.homedir();
+  const baseFolders: Array<{ aliases: string[]; label: string; dir: string }> = [
+    {
+      aliases: ['downloads', 'download', 'transferencias', 'baixados'],
+      label: 'Pasta Downloads',
+      dir: path.join(home, 'Downloads'),
+    },
+    {
+      aliases: ['documentos', 'documents', 'meus documentos'],
+      label: 'Pasta Documentos',
+      dir: path.join(home, 'Documents'),
+    },
+    {
+      aliases: [
+        'area de trabalho',
+        'ambiente de trabalho',
+        'desktop',
+        'ecra principal',
+      ],
+      label: 'Área de Trabalho',
+      dir: path.join(home, 'Desktop'),
+    },
+    {
+      aliases: ['videos', 'meus videos', 'gravacoes', 'clips'],
+      label: 'Pasta Vídeos',
+      dir: path.join(home, 'Videos'),
+    },
+    {
+      aliases: ['imagens', 'pictures', 'fotos', 'prints', 'capturas'],
+      label: 'Pasta Imagens',
+      dir: path.join(home, 'Pictures'),
+    },
+    {
+      aliases: ['musicas', 'music', 'audios'],
+      label: 'Pasta Músicas',
+      dir: path.join(home, 'Music'),
+    },
+    {
+      aliases: ['disco c', 'drive c', 'unidade c'],
+      label: 'Disco Local (C:)',
+      dir: 'C:\\',
+    },
+    {
+      aliases: ['disco d', 'drive d', 'unidade d'],
+      label: 'Disco Local (D:)',
+      dir: 'D:\\',
+    },
+  ];
+
+  for (const bf of baseFolders) {
+    if (fs.existsSync(bf.dir)) {
+      for (const alias of bf.aliases) {
+        results.push({
+          name: bf.label,
+          normName: normalizeText(alias),
+          category: 'folder',
+          targetPath: bf.dir,
+        });
+      }
+      // Também indexa as subpastas diretas dentro de Desktop, Documents, Downloads e Videos
+      try {
+        const subEntries = fs.readdirSync(bf.dir, { withFileTypes: true });
+        for (const sub of subEntries) {
+          if (sub.isDirectory() && !sub.name.startsWith('.')) {
+            results.push({
+              name: `Pasta ${sub.name}`,
+              normName: normalizeText(sub.name),
+              category: 'folder',
+              targetPath: path.join(bf.dir, sub.name),
+            });
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    cachedPcItems.length > 0 &&
+    now - lastScanTimestamp < 45000
+  ) {
+    return cachedPcItems;
+  }
+
+  const results: DiscoveredPcItem[] = [];
+  if (process.platform === 'win32') {
+    const home = os.homedir();
+    const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
+    const shortcutDirs = [
+      path.join(home, 'Desktop'),
+      path.join(home, 'OneDrive', 'Desktop'),
+      path.join(home, 'OneDrive', 'Ambiente de Trabalho'),
+      path.join(home, 'OneDrive', 'Área de Trabalho'),
+      'C:\\Users\\Public\\Desktop',
+      path.join(appData, 'Microsoft\\Windows\\Start Menu\\Programs'),
+      'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs',
+    ];
+
+    // 1. Escaneia manifestos da Steam em todos os discos
+    scanSteamManifests(results);
+
+    // 2. Escaneia atalhos da Área de Trabalho e Menu Iniciar
+    for (const d of shortcutDirs) {
+      walkShortcutsRecursive(d, results, 0);
+    }
+
+    // 3. Escaneia pastas do usuário e subpastas
+    scanUserFolders(results);
+  }
+
+  // 4. Adiciona o banco de jogos conhecidos (incluindo ARC Raiders)
+  for (const game of KNOWN_GAMES_DB) {
+    for (const kw of game.keywords) {
+      results.push({
+        name: game.name,
+        normName: normalizeText(kw),
+        category: 'game',
+        targetPath: game.targetPath,
+      });
+    }
+  }
+
+  cachedPcItems = results;
+  lastScanTimestamp = now;
+  return results;
+}
+
+// ============================================================================
+// 3. CONTROLE NATIVO DE TECLAS DE HARDWARE (NVIDIA OVERLAY ALT+R / ALT+Z / ETC.)
+// ============================================================================
+function buildNvidiaHardwareHotkeyCommand(
+  action: 'nvidia_fps' | 'nvidia_overlay' | 'nvidia_record' | 'nvidia_replay' | 'nvidia_screenshot'
+): { psCommand: string; description: string } {
+  // Códigos Virtual-Key e ScanCode para user32.dll keybd_event (reconhecido pelo driver NVIDIA)
+  // VK_MENU (Alt) = 0x12 (18), ScanCode = 0x38
+  let vkKey = 0x52; // 'R' (Alt + R = Mostrar/Esconder FPS da NVIDIA)
+  let scanCode = 0x13;
+  let description = 'Overlay de FPS da NVIDIA (Alt + R)';
+
+  if (action === 'nvidia_overlay') {
+    vkKey = 0x5a; // 'Z' (Alt + Z = Menu Principal da NVIDIA)
+    scanCode = 0x2c;
+    description = 'Painel Principal da Overlay NVIDIA (Alt + Z)';
+  } else if (action === 'nvidia_record') {
+    vkKey = 0x78; // F9 (Alt + F9 = Gravar Vídeo NVIDIA)
+    scanCode = 0x43;
+    description = 'Gravação de Vídeo da NVIDIA (Alt + F9)';
+  } else if (action === 'nvidia_replay') {
+    vkKey = 0x79; // F10 (Alt + F10 = Salvar Replay Instantâneo NVIDIA)
+    scanCode = 0x44;
+    description = 'Replay Instantâneo da NVIDIA (Alt + F10)';
+  } else if (action === 'nvidia_screenshot') {
+    vkKey = 0x70; // F1 (Alt + F1 = Captura de Tela NVIDIA)
+    scanCode = 0x3b;
+    description = 'Captura de Tela da NVIDIA (Alt + F1)';
+  }
+
+  const psScript = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class JarvisKey { [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); }'; [JarvisKey]::keybd_event(0x12, 0x38, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 45; [JarvisKey]::keybd_event(${vkKey}, ${scanCode}, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 75; [JarvisKey]::keybd_event(${vkKey}, ${scanCode}, 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 45; [JarvisKey]::keybd_event(0x12, 0x38, 2, [UIntPtr]::Zero);`;
+
+  return {
+    psCommand: `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`,
+    description,
+  };
+}
+
 function buildWindowsNativeCommand(category: string, targetPath: string): string {
   const clean = String(targetPath).trim().replace(/"/g, '');
   if (category === 'folder') {
     return `explorer.exe "${clean}"`;
   }
-  // Tratamento dedicado para Microsoft Edge com ou sem URL
   if (/^microsoft-edge:/i.test(clean)) {
     const urlPart = clean.replace(/^microsoft-edge:/i, '').trim();
     const finalUrl = urlPart || 'https://www.google.com';
@@ -90,11 +512,13 @@ function buildWindowsNativeCommand(category: string, targetPath: string): string
   return `start "" "${clean}"`;
 }
 
-// 1. executarComandoPC
+// ============================================================================
+// 4. DECLARAÇÕES DE FERRAMENTAS GEMINI
+// ============================================================================
 const executarComandoPCDeclaration: FunctionDeclaration = {
   name: 'executarComandoPC',
   description:
-    'Abre jogos (steam://rungameid/... ou .exe), aplicativos (OBS Studio, Discord, VS Code, Microsoft Edge em sites ou páginas web) ou pastas do Windows Explorer.',
+    'Abre qualquer jogo (ARC Raiders, CS2, Cyberpunk, etc.), aplicativo, página web no Microsoft Edge ou pasta do Windows Explorer.',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -104,8 +528,7 @@ const executarComandoPCDeclaration: FunctionDeclaration = {
       },
       alvo: {
         type: Type.STRING,
-        description:
-          'Nome amigável do jogo, programa, site ou pasta (ex: Microsoft Edge no Google, Counter-Strike 2, OBS Studio, Vídeos do Canal).',
+        description: 'Nome do jogo, programa, site ou pasta.',
       },
       tipo: {
         type: Type.STRING,
@@ -114,18 +537,17 @@ const executarComandoPCDeclaration: FunctionDeclaration = {
       caminho: {
         type: Type.STRING,
         description:
-          'Caminho executável (.exe), URL web (ex: https://www.google.com) ou diretório do Windows.',
+          'Caminho executável, URL web, protocolo steam://rungameid/... ou nome do recurso.',
       },
     },
     required: ['acao', 'alvo', 'tipo', 'caminho'],
   },
 };
 
-// 2. executarRotinaPC
 const executarRotinaPCDeclaration: FunctionDeclaration = {
   name: 'executarRotinaPC',
   description:
-    'Dispara uma rotina composta abrindo múltiplos programas, jogos e pastas simultaneamente (ex: "Modo Live / Gravação", "Modo Trabalho & Dev", "Modo Gameplay Competitivo").',
+    'Dispara uma rotina composta abrindo múltiplos programas, jogos e pastas simultaneamente.',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -138,23 +560,22 @@ const executarRotinaPCDeclaration: FunctionDeclaration = {
   },
 };
 
-// 3. controlarSistemaWindows
 const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   name: 'controlarSistemaWindows',
   description:
-    'Executa controles avançados no Windows: controlar volume de áudio, fechar programas abertos (taskkill) ou criar arquivos de texto/roteiros/código direto na Área de Trabalho (Desktop).',
+    'Executa controles avançados no Windows: ativar/mostrar Overlay de FPS da NVIDIA (Alt+R), abrir painel da NVIDIA (Alt+Z), controlar volume de áudio, fechar programas (taskkill) ou criar arquivos na Área de Trabalho.',
   parameters: {
     type: Type.OBJECT,
     properties: {
       operacao: {
         type: Type.STRING,
         description:
-          'Operação: "aumentar_volume", "diminuir_volume", "mutar_volume", "fechar_programa" ou "criar_arquivo_desktop".',
+          'Operação: "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "mutar_volume", "fechar_programa" ou "criar_arquivo_desktop".',
       },
       parametro: {
         type: Type.STRING,
         description:
-          'Nome do processo para fechar (ex: "obs64.exe", "notepad.exe") ou nome do arquivo a criar na Área de Trabalho (ex: "roteiro-live.txt").',
+          'Descrição do parâmetro, nome do processo para fechar ou nome do arquivo a criar.',
       },
       conteudoArquivo: {
         type: Type.STRING,
@@ -166,7 +587,6 @@ const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   },
 };
 
-// 4. abrirPainelHolografico
 const abrirPainelHolograficoDeclaration: FunctionDeclaration = {
   name: 'abrirPainelHolografico',
   description:
@@ -196,7 +616,6 @@ const abrirPainelHolograficoDeclaration: FunctionDeclaration = {
   },
 };
 
-// 5. gerenciarTarefasETimers
 const gerenciarTarefasETimersDeclaration: FunctionDeclaration = {
   name: 'gerenciarTarefasETimers',
   description:
@@ -214,15 +633,13 @@ const gerenciarTarefasETimersDeclaration: FunctionDeclaration = {
       },
       tempoSegundos: {
         type: Type.NUMBER,
-        description:
-          'Duração em segundos quando acao="criar_timer" (ex: 120 para 2 minutos, 300 para 5 minutos).',
+        description: 'Duração em segundos quando acao="criar_timer".',
       },
     },
     required: ['acao', 'descricao'],
   },
 };
 
-// 6. salvarMemoriaEvolutiva
 const salvarMemoriaEvolutivaDeclaration: FunctionDeclaration = {
   name: 'salvarMemoriaEvolutiva',
   description:
@@ -238,18 +655,17 @@ const salvarMemoriaEvolutivaDeclaration: FunctionDeclaration = {
       fatoOuRegra: {
         type: Type.STRING,
         description:
-          'Descrição clara do fato, preferência ou regra aprendida para lembrar nas próximas conversas.',
+          'Descrição clara do fato, preferência ou regra aprendida.',
       },
     },
     required: ['categoria', 'fatoOuRegra'],
   },
 };
 
-// 7. controlarInterfaceHUD
 const controlarInterfaceHUDDeclaration: FunctionDeclaration = {
   name: 'controlarInterfaceHUD',
   description:
-    'Controla a visibilidade do HUD Holográfico: alterna entre o Modo Furtivo (apenas a esfera central limpa) e o Modo Tático (todos os painéis visíveis), ou abre/fecha um painel específico sob demanda.',
+    'Controla a visibilidade do HUD Holográfico: alterna entre o Modo Furtivo e o Modo Tático, ou abre/fecha um painel específico.',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -263,48 +679,9 @@ const controlarInterfaceHUDDeclaration: FunctionDeclaration = {
   },
 };
 
-// Fallback inteligente caso a cota gratuita da API Gemini retorne 429 ou falhe
 function buildOfflineFallbackResponse(userMessage: string) {
   const clean = userMessage.trim();
   const lower = clean.toLowerCase();
-
-  // Se o usuário pediu para abrir o Edge, página web ou site
-  if (
-    lower.includes('edge') ||
-    lower.includes('página') ||
-    lower.includes('pagina') ||
-    lower.includes('site') ||
-    lower.includes('navegador') ||
-    lower.includes('google') ||
-    lower.includes('youtube')
-  ) {
-    let targetUrl = 'https://www.google.com';
-    let targetLabel = 'Microsoft Edge (Página Web)';
-    if (lower.includes('youtube')) {
-      targetUrl = 'https://www.youtube.com';
-      targetLabel = 'Microsoft Edge (YouTube)';
-    } else if (lower.includes('github')) {
-      targetUrl = 'https://github.com';
-      targetLabel = 'Microsoft Edge (GitHub)';
-    }
-    return {
-      reply: `Abrindo ${targetLabel} agora mesmo no seu computador, chefe.`,
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [
-        {
-          id: `fc-fallback-edge-${Date.now()}`,
-          name: 'executarComandoPC',
-          args: {
-            acao: 'abrir',
-            alvo: targetLabel,
-            tipo: 'app',
-            caminho: targetUrl,
-          },
-        },
-      ],
-    };
-  }
 
   if (
     lower.includes('roteiro') ||
@@ -356,44 +733,14 @@ function buildOfflineFallbackResponse(userMessage: string) {
     };
   }
 
-  if (
-    lower.includes('código') ||
-    lower.includes('codigo') ||
-    lower.includes('função') ||
-    lower.includes('python') ||
-    lower.includes('javascript') ||
-    lower.includes('typescript')
-  ) {
-    return {
-      reply:
-        'Gerei a estrutura de código solicitada e projetei no visor holográfico lateral, chefe.',
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [
-        {
-          id: `fc-fallback-${Date.now()}`,
-          name: 'abrirPainelHolografico',
-          args: {
-            modulo: 'codigo',
-            titulo: 'SNIPPET TÉCNICO // STARK DEV',
-            conteudo: `// Pedido: ${clean}\n// Gerado pelo Núcleo Local J.A.R.V.I.S.\n\nexport async function executarProtocoloStark(input: string) {\n  const inicio = performance.now();\n  console.log('[STARK OS] Iniciando processamento:', input);\n  return {\n    status: 'OPERACIONAL',\n    latenciaMs: Math.round(performance.now() - inicio),\n    timestamp: new Date().toISOString(),\n  };\n}`,
-            linguagem: 'typescript',
-          },
-        },
-      ],
-    };
-  }
-
   return {
-    reply: `Às suas ordens, chefe. Diga qual página web, programa, jogo ou rotina deseja que eu execute.`,
+    reply: `Às suas ordens, chefe. Diga qual página web, programa, jogo ou comando da NVIDIA deseja que eu execute.`,
     searchSources: [],
     quotaFallback: true,
     functionCalls: [],
   };
 }
 
-// Executa generateContent tentando primeiro o alias do AI Studio e fazendo fallback automático
-// para gemini-2.5-flash quando rodando localmente no PC Windows do usuário via .bat!
 async function generateWithModelFallback(
   ai: GoogleGenAI,
   params: {
@@ -415,26 +762,16 @@ async function generateWithModelFallback(
           : undefined,
       },
     });
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    // Quando rodando no PC local via .bat, a API pública usa 'gemini-2.5-flash'
-    if (
-      msg.includes('404') ||
-      msg.includes('not found') ||
-      msg.includes('NOT_FOUND') ||
-      msg.includes('gemini-4-hydrogen') ||
-      msg.includes('ThinkingLevel')
-    ) {
-      return await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: params.contents as never,
-        config: {
-          systemInstruction: params.systemInstruction,
-          tools: params.tools as never,
-        },
-      });
-    }
-    throw err;
+  } catch {
+    // Fallback universal para API pública do Gemini quando rodando no PC do usuário via .bat
+    return await ai.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: params.contents as never,
+      config: {
+        systemInstruction: params.systemInstruction,
+        tools: params.tools as never,
+      },
+    });
   }
 }
 
@@ -443,6 +780,11 @@ async function startServer() {
   const PORT = 3000;
 
   app.use(express.json({ limit: '6mb' }));
+
+  // Pré-carrega o índice de jogos, atalhos e pastas do Windows ao iniciar
+  setTimeout(() => {
+    getScannedPcItems(true);
+  }, 500);
 
   app.get('/api/jarvis/telemetry', (_req, res) => {
     const totalMem = os.totalmem();
@@ -490,6 +832,113 @@ async function startServer() {
     }
   });
 
+  // ==========================================================================
+  // ROTA DE BUSCA E ABERTURA UNIVERSAL DO WINDOWS (/api/jarvis/smart-open)
+  // Vasculha Steam, Área de Trabalho, Menu Iniciar, Pastas e Shell AppsFolder
+  // ==========================================================================
+  app.post('/api/jarvis/smart-open', (req, res) => {
+    const { query = '' } = req.body || {};
+    const rawQuery = String(query).trim();
+    const normQuery = normalizeText(rawQuery);
+    const isWin = process.platform === 'win32';
+
+    if (!normQuery) {
+      res.json({ ok: false });
+      return;
+    }
+
+    const discovered = getScannedPcItems(false);
+
+    // 1. Procura correspondência exata ou parcial forte nos itens escaneados (Steam, Desktop, Start Menu, Pastas)
+    let bestMatch: DiscoveredPcItem | null = null;
+    let bestScore = 0;
+    const queryWords = normQuery.split(' ').filter((w) => w.length >= 2);
+
+    for (const item of discovered) {
+      if (!item.normName) continue;
+      let score = 0;
+      if (item.normName === normQuery) {
+        score = 100;
+      } else if (
+        item.normName.includes(normQuery) ||
+        normQuery.includes(item.normName)
+      ) {
+        score = 75 + Math.min(20, item.normName.length);
+      } else if (queryWords.length > 0) {
+        const matchedWords = queryWords.filter((w) =>
+          item.normName.includes(w)
+        );
+        if (matchedWords.length === queryWords.length) {
+          score = 65;
+        } else if (
+          matchedWords.length >= 1 &&
+          matchedWords.some((w) => w.length >= 4)
+        ) {
+          score = 45 * (matchedWords.length / queryWords.length);
+        }
+      }
+
+      if (score > bestScore) {
+        bestScore = score;
+        bestMatch = item;
+      }
+    }
+
+    if (bestMatch && bestScore >= 40) {
+      const winCmd = buildWindowsNativeCommand(
+        bestMatch.category,
+        bestMatch.targetPath
+      );
+      const spokenReply =
+        bestMatch.category === 'folder'
+          ? `Abrindo ${bestMatch.name} no Windows Explorer, chefe.`
+          : bestMatch.category === 'game'
+          ? `Iniciando o jogo ${bestMatch.name} agora mesmo, chefe.`
+          : `Abrindo ${bestMatch.name} imediatamente, chefe.`;
+
+      if (isWin) {
+        exec(winCmd, { windowsHide: false }, () => {});
+      }
+      res.json({
+        ok: true,
+        nativeExecuted: isWin,
+        matchedName: bestMatch.name,
+        category: bestMatch.category,
+        targetPath: bestMatch.targetPath,
+        command: winCmd,
+        spokenReply,
+      });
+      return;
+    }
+
+    // 2. Se estiver no Windows e não achou nos atalhos, consulta o registro de Apps do Windows (Get-StartApps)
+    // Isso encontra jogos da Epic, Xbox Game Pass, Riot, Battle.net, EA App e aplicativos da Microsoft Store!
+    if (isWin) {
+      const safeTerm = normQuery.replace(/[^a-z0-9\s]/g, '').trim();
+      const psFindApp = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$app = Get-StartApps | Where-Object { $_.Name -match '${safeTerm}' } | Select-Object -First 1; if ($app) { Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\\' + $app.AppID); Write-Output $app.Name }"`;
+
+      exec(psFindApp, { windowsHide: true }, (_err, stdout) => {
+        const foundName = (stdout || '').trim();
+        if (foundName) {
+          res.json({
+            ok: true,
+            nativeExecuted: true,
+            matchedName: foundName,
+            category: 'app',
+            targetPath: `shell:AppsFolder\\${foundName}`,
+            command: `explorer.exe shell:AppsFolder\\${foundName}`,
+            spokenReply: `Iniciando ${foundName} no seu Windows, chefe.`,
+          });
+        } else {
+          res.json({ ok: false });
+        }
+      });
+      return;
+    }
+
+    res.json({ ok: false });
+  });
+
   app.post('/api/jarvis/execute-native', (req, res) => {
     const {
       category = 'app',
@@ -501,6 +950,34 @@ async function startServer() {
     const isWin = process.platform === 'win32';
 
     if (operation) {
+      // Controle de Hardware da Overlay NVIDIA (Alt+R, Alt+Z, Alt+F9, Alt+F10, Alt+F1)
+      if (
+        operation === 'nvidia_fps' ||
+        operation === 'nvidia_overlay' ||
+        operation === 'nvidia_record' ||
+        operation === 'nvidia_replay' ||
+        operation === 'nvidia_screenshot'
+      ) {
+        const { psCommand, description } =
+          buildNvidiaHardwareHotkeyCommand(operation);
+        if (isWin) {
+          exec(psCommand, { windowsHide: true }, () => {
+            res.json({
+              ok: true,
+              nativeExecuted: true,
+              command: description,
+            });
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          nativeExecuted: false,
+          command: description,
+        });
+        return;
+      }
+
       if (operation === 'criar_arquivo_desktop') {
         try {
           const safeFile = path.basename(String(param || 'nota-jarvis.txt'));
@@ -693,19 +1170,22 @@ ${tasksContext}
 
 DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
 1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
-2. Abrir Jogo, Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`:
-   - Sempre que o usuário pedir para abrir uma página web, site ou o navegador Edge (ex: "abre uma página web no Edge", "abre o Google", "abre o YouTube"), chame \`executarComandoPC\` com \`tipo: "app"\` e \`caminho: "https://www.google.com"\` (ou a URL do site pedido).
-3. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
-4. Controle do Windows (volume, mudo, fechar programa com taskkill, ou criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
-5. Aprendizado Contínuo (sempre que o usuário ensinar um gosto, horário, preferência ou regra nova): Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
-6. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas ou Notas: Chame OBRIGATORIAMENTE \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\` com o texto rico completo.
-7. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.
-8. Sempre retorne também uma confirmação verbal curta (1 a 2 frases) natural para ser lida em voz alta.`;
+2. Abrir Jogo (ex: ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
+3. Overlay de FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
+4. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
+5. Controle do Windows (volume, mudo, fechar programa com taskkill, ou criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
+6. Aprendizado Contínuo: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
+7. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas ou Notas: Chame OBRIGATORIAMENTE \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
+8. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.
+9. Sempre retorne também uma confirmação verbal curta (1 a 2 frases) natural para ser lida em voz alta.`;
 
       const needsWebSearch =
         /\b(not[ií]cia|hoje|agora|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|atual|2025|2026|quem ganhou|resultado do jogo)\b/i.test(
           userMessage
-        ) && !/\b(abrir|abre|abra|edge|navegador|pagina|p[aá]gina|site)\b/i.test(userMessage);
+        ) &&
+        !/\b(abrir|abre|abra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia)\b/i.test(
+          userMessage
+        );
 
       const toolsConfig: Array<Record<string, unknown>> = [
         {
@@ -752,7 +1232,7 @@ DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
           if (fc.name === 'executarComandoPC') return `abrindo ${args.alvo}`;
           if (fc.name === 'executarRotinaPC') return `iniciando ${args.nomeRotina}`;
           if (fc.name === 'controlarSistemaWindows')
-            return `executando ${args.operacao} (${args.parametro})`;
+            return `acionando ${args.operacao}`;
           if (fc.name === 'salvarMemoriaEvolutiva')
             return `gravando essa diretriz na minha memória evolutiva permanente`;
           if (fc.name === 'abrirPainelHolografico')
