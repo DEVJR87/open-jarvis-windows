@@ -12,12 +12,27 @@ interface StarkAudioReactorCanvasProps {
   onClickCore: () => void;
 }
 
+interface SphereNode3D {
+  bx: number;
+  by: number;
+  bz: number;
+  bandIdx: number;
+  pulsePhase: number;
+}
+
 interface OrbitalParticle {
   angle: number;
   radius: number;
   speed: number;
   size: number;
   alpha: number;
+  tilt: number;
+}
+
+interface ShockwaveRing {
+  radius: number;
+  alpha: number;
+  speed: number;
 }
 
 export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = ({
@@ -55,14 +70,14 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
     let tick = 0;
     let lastFrameTime = 0;
     let lastReportedAmp = -1;
+    let smoothedEnergy = 0.06;
 
-    // Cache de dimensões via ResizeObserver (evita getBoundingClientRect a cada frame / Reflow)
-    let cssWidth = canvas.clientWidth || 460;
-    let cssHeight = canvas.clientHeight || 460;
+    let cssWidth = canvas.clientWidth || 500;
+    let cssHeight = canvas.clientHeight || 500;
     const updateCanvasSize = () => {
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-      cssWidth = canvas.clientWidth || 460;
-      cssHeight = canvas.clientHeight || 460;
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
+      cssWidth = canvas.clientWidth || 500;
+      cssHeight = canvas.clientHeight || 500;
       canvas.width = Math.floor(cssWidth * dpr);
       canvas.height = Math.floor(cssHeight * dpr);
     };
@@ -73,21 +88,95 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
     });
     resizeObserver.observe(canvas);
 
-    const particles: OrbitalParticle[] = Array.from({ length: 28 }, (_, i) => ({
-      angle: (i / 28) * Math.PI * 2,
-      radius: 75 + (i % 4) * 32,
-      speed: (i % 2 === 0 ? 1 : -1) * (0.004 + (i % 3) * 0.002),
-      size: 1.4 + (i % 2) * 0.9,
-      alpha: 0.42 + (i % 4) * 0.12,
+    // 1. Esfera Neural 3D (Distribuição de Fibonacci na superfície esférica)
+    const numSphereNodes = 96;
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    const sphereNodes: SphereNode3D[] = Array.from(
+      { length: numSphereNodes },
+      (_, i) => {
+        const y = 1 - (i / (numSphereNodes - 1)) * 2;
+        const r = Math.sqrt(Math.max(0, 1 - y * y));
+        const theta = goldenAngle * i;
+        return {
+          bx: Math.cos(theta) * r,
+          by: y,
+          bz: Math.sin(theta) * r,
+          bandIdx: i % 48,
+          pulsePhase: i * 0.27,
+        };
+      }
+    );
+
+    // 2. Partículas Quânticas em Órbitas 3D
+    const particles: OrbitalParticle[] = Array.from({ length: 42 }, (_, i) => ({
+      angle: (i / 42) * Math.PI * 2,
+      radius: 82 + (i % 5) * 31,
+      speed: (i % 2 === 0 ? 1 : -1) * (0.0045 + (i % 4) * 0.0022),
+      size: 1.3 + (i % 3) * 0.85,
+      alpha: 0.35 + (i % 4) * 0.15,
+      tilt: ((i % 5) - 2) * 0.24,
     }));
+
+    // 3. Ondas de Choque Holográficas quando o J.A.R.V.I.S. fala
+    const shockwaves: ShockwaveRing[] = [];
 
     const freqBuffer = new Uint8Array(128);
     const timeBuffer = new Uint8Array(128);
 
+    // Projeção de um anel 3D inclinado no espaço
+    const drawTilted3DRing = (
+      cx: number,
+      cy: number,
+      radius: number,
+      tiltX: number,
+      tiltY: number,
+      rotZ: number,
+      color: string,
+      lineWidth: number,
+      dashSegments?: number[],
+      arcOnly?: [number, number][]
+    ) => {
+      const cosX = Math.cos(tiltX);
+      const sinX = Math.sin(tiltX);
+      const cosY = Math.cos(tiltY);
+      const sinY = Math.sin(tiltY);
+
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      if (dashSegments) ctx.setLineDash(dashSegments);
+
+      const ranges: [number, number][] = arcOnly || [[0, Math.PI * 2]];
+      for (const [startA, endA] of ranges) {
+        ctx.beginPath();
+        const steps = 64;
+        for (let s = 0; s <= steps; s++) {
+          const a = startA + (s / steps) * (endA - startA) + rotZ;
+          const x0 = Math.cos(a) * radius;
+          const y0 = Math.sin(a) * radius;
+
+          // Rotação 3D (X depois Y)
+          const y1 = y0 * cosX;
+          const z1 = y0 * sinX;
+          const x2 = x0 * cosY + z1 * sinY;
+          const z2 = -x0 * sinY + z1 * cosY;
+
+          const fov = 520;
+          const scale = fov / (fov + z2);
+          const px = cx + x2 * scale;
+          const py = cy + y1 * scale;
+
+          if (s === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+      ctx.restore();
+    };
+
     const render = (nowMs: number) => {
       animationFrameId = requestAnimationFrame(render);
 
-      // Pausa total de GPU/CPU quando a janela está minimizada ou em segundo plano
       if (document.hidden) {
         return;
       }
@@ -96,12 +185,9 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       const isEco = ecoModeRef.current;
       const isRealTts = realTtsAudioActiveRef.current;
 
-      // Em 60fps sempre que o J.A.R.V.I.S. estiver falando (ElevenLabs real) ou ouvindo
       const targetIntervalMs =
-        state === 'speaking' || isRealTts || (state === 'listening' && !isEco)
+        state === 'speaking' || isRealTts || state === 'listening' || !isEco
           ? 16
-          : isEco
-          ? 50
           : 33;
 
       if (nowMs - lastFrameTime < targetIntervalMs) {
@@ -110,7 +196,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       lastFrameTime = nowMs;
       tick += 1;
 
-      const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+      const dpr = Math.min(window.devicePixelRatio || 1, 1.75);
       ctx.save();
       ctx.scale(dpr, dpr);
 
@@ -118,16 +204,14 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       const height = cssHeight;
       const cx = width / 2;
       const cy = height / 2;
-      const baseScale = Math.min(width, height) / 480;
+      const baseScale = Math.min(width, height) / 500;
 
       ctx.clearRect(0, 0, width, height);
 
       const analyser = analyserRef.current;
-      let avgEnergy = 0;
+      let rawEnergy = 0;
 
-      // 1. Leitura REAL do AnalyserNode:
-      // Funciona tanto quando a voz real da ElevenLabs está tocando (isRealTts === true)
-      // quanto quando o microfone do usuário está ativo!
+      // 1. Leitura de Áudio Real (ElevenLabs ou Microfone)
       if (
         analyser &&
         (isRealTts || (micActiveRef.current && state !== 'speaking'))
@@ -138,9 +222,8 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         for (let i = 0; i < 64; i++) {
           sum += freqBuffer[i];
         }
-        avgEnergy = sum / (64 * 255);
+        rawEnergy = sum / (64 * 255);
       } else if (state === 'speaking') {
-        // Fallback harmônico apenas quando usando window.speechSynthesis (sem chave ElevenLabs)
         for (let i = 0; i < 64; i++) {
           const wave1 = Math.sin(tick * 0.22 + i * 0.35) * 0.5 + 0.5;
           const wave2 = Math.cos(tick * 0.14 - i * 0.22) * 0.5 + 0.5;
@@ -153,22 +236,25 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
             128 + Math.sin(tick * 0.28 + i * 0.25) * 48 * envelope
           );
         }
-        avgEnergy = 0.45 + Math.sin(tick * 0.21) * 0.24;
+        rawEnergy = 0.46 + Math.sin(tick * 0.21) * 0.24;
       } else if (state === 'processing' || state === 'critical') {
         for (let i = 0; i < 64; i++) {
-          freqBuffer[i] = Math.floor(80 + Math.sin(tick * 0.26 + i * 0.4) * 70);
+          freqBuffer[i] = Math.floor(90 + Math.sin(tick * 0.28 + i * 0.4) * 75);
           timeBuffer[i] = Math.floor(
-            128 + Math.cos(tick * 0.24 + i * 0.3) * 28
+            128 + Math.cos(tick * 0.25 + i * 0.3) * 30
           );
         }
-        avgEnergy = 0.34;
+        rawEnergy = 0.36;
       } else {
         for (let i = 0; i < 64; i++) {
-          freqBuffer[i] = Math.floor(18 + Math.sin(tick * 0.06 + i * 0.2) * 12);
-          timeBuffer[i] = 128 + Math.sin(tick * 0.07 + i * 0.15) * 5;
+          freqBuffer[i] = Math.floor(20 + Math.sin(tick * 0.05 + i * 0.2) * 14);
+          timeBuffer[i] = 128 + Math.sin(tick * 0.06 + i * 0.15) * 5;
         }
-        avgEnergy = 0.06;
+        rawEnergy = 0.06 + Math.sin(tick * 0.04) * 0.02;
       }
+
+      smoothedEnergy += (rawEnergy - smoothedEnergy) * 0.28;
+      const avgEnergy = smoothedEnergy;
 
       if (onVolumeChangeRef.current && tick % 6 === 0) {
         const roundedAmp = Math.round(avgEnergy * 100);
@@ -178,6 +264,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         }
       }
 
+      // Paleta Cinematográfica Stark OS (Ouro Holográfico quando fala / Ciano Elétrico quando escuta)
       const isStarkGold =
         state === 'speaking' || state === 'critical' || state === 'processing';
       const primaryHex = isStarkGold
@@ -186,50 +273,90 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         ? '#00f3ff'
         : '#00d9ff';
       const secondaryHex = isStarkGold
-        ? '#ffdd55'
+        ? '#ffe066'
         : state === 'listening'
-        ? '#00ffaa'
+        ? '#55ffcc'
         : '#0077ff';
+      const coreHex = isStarkGold ? '#fff2cc' : '#e0faff';
       const glowRgba = isStarkGold
         ? 'rgba(255, 153, 0, '
         : 'rgba(0, 243, 255, ';
+      const secondaryRgba = isStarkGold
+        ? 'rgba(255, 224, 102, '
+        : 'rgba(0, 140, 255, ';
 
-      const pulseRadiusOffset = avgEnergy * 42 * baseScale;
+      const pulseRadiusOffset = avgEnergy * 48 * baseScale;
 
-      // 1. Halo Radial Profundo Reativo
+      // Dispara ondas de choque sutis quando a voz do J.A.R.V.I.S. atinge picos
+      if (
+        (state === 'speaking' || avgEnergy > 0.28) &&
+        tick % 14 === 0 &&
+        shockwaves.length < 4
+      ) {
+        shockwaves.push({
+          radius: 75 * baseScale,
+          alpha: 0.45 + avgEnergy * 0.3,
+          speed: (2.2 + avgEnergy * 2.5) * baseScale,
+        });
+      }
+
+      // 1. Halo Volumétrico Profundo (Multi-Stop Bloom)
       const radialGrad = ctx.createRadialGradient(
         cx,
         cy,
-        15 * baseScale,
+        8 * baseScale,
         cx,
         cy,
-        215 * baseScale + pulseRadiusOffset
+        235 * baseScale + pulseRadiusOffset
       );
-      radialGrad.addColorStop(0, `${glowRgba}${0.25 + avgEnergy * 0.35})`);
-      radialGrad.addColorStop(0.55, `${glowRgba}${0.07 + avgEnergy * 0.14})`);
+      radialGrad.addColorStop(0, `${glowRgba}${0.38 + avgEnergy * 0.38})`);
+      radialGrad.addColorStop(0.28, `${glowRgba}${0.16 + avgEnergy * 0.22})`);
+      radialGrad.addColorStop(0.62, `${secondaryRgba}${0.06 + avgEnergy * 0.1})`);
       radialGrad.addColorStop(1, 'rgba(2, 6, 13, 0)');
       ctx.fillStyle = radialGrad;
       ctx.beginPath();
-      ctx.arc(cx, cy, 220 * baseScale + pulseRadiusOffset, 0, Math.PI * 2);
+      ctx.arc(cx, cy, 240 * baseScale + pulseRadiusOffset, 0, Math.PI * 2);
       ctx.fill();
 
-      // 2. Anel Externo de Calibração (360 graus)
-      const outerR = 196 * baseScale + pulseRadiusOffset * 0.25;
+      // 2. Ondas de Choque Sonoras em Expansão
+      for (let i = shockwaves.length - 1; i >= 0; i--) {
+        const sw = shockwaves[i];
+        sw.radius += sw.speed;
+        sw.alpha *= 0.955;
+        if (sw.alpha < 0.02 || sw.radius > 235 * baseScale) {
+          shockwaves.splice(i, 1);
+          continue;
+        }
+        ctx.strokeStyle = `${glowRgba}${sw.alpha})`;
+        ctx.lineWidth = 1.5 * baseScale;
+        ctx.beginPath();
+        ctx.arc(cx, cy, sw.radius, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // 3. Anel Azimutal Externo de Precisão (360° + Marcadores Cardinais)
+      const outerR = 210 * baseScale + pulseRadiusOffset * 0.22;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(tick * 0.004);
-      ctx.strokeStyle = `${glowRgba}0.3)`;
+      ctx.rotate(tick * 0.003);
+      ctx.strokeStyle = `${glowRgba}0.24)`;
       ctx.lineWidth = 1;
       ctx.beginPath();
       ctx.arc(0, 0, outerR, 0, Math.PI * 2);
       ctx.stroke();
 
-      for (let deg = 0; deg < 360; deg += 10) {
+      for (let deg = 0; deg < 360; deg += 6) {
         const rad = (deg * Math.PI) / 180;
+        const isCardinal = deg % 90 === 0;
         const isMajor = deg % 30 === 0;
-        const innerTick = outerR - (isMajor ? 11 : 4.5) * baseScale;
-        ctx.strokeStyle = isMajor ? primaryHex : `${glowRgba}0.35)`;
-        ctx.lineWidth = isMajor ? 1.6 : 0.8;
+        const tickLen = isCardinal ? 14 : isMajor ? 9 : 3.5;
+        const innerTick = outerR - tickLen * baseScale;
+        ctx.strokeStyle = isCardinal
+          ? secondaryHex
+          : isMajor
+          ? primaryHex
+          : `${glowRgba}0.32)`;
+        ctx.lineWidth = isCardinal ? 2 : isMajor ? 1.4 : 0.75;
         ctx.beginPath();
         ctx.moveTo(Math.cos(rad) * innerTick, Math.sin(rad) * innerTick);
         ctx.lineTo(Math.cos(rad) * outerR, Math.sin(rad) * outerR);
@@ -237,79 +364,188 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       }
       ctx.restore();
 
-      // 3. Segundo Anel Segmentado (Anti-horário, acelera com a energia da voz)
-      const ring2R = 170 * baseScale + pulseRadiusOffset * 0.45;
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(-tick * (0.01 + avgEnergy * 0.025));
-      ctx.strokeStyle = primaryHex;
-      ctx.lineWidth = 3.2 * baseScale;
-      const segments = [
-        [0, 0.85],
-        [1.1, 1.9],
-        [2.25, 3.1],
-        [3.4, 4.25],
-        [4.6, 5.8],
-      ];
-      segments.forEach(([start, end]) => {
-        ctx.beginPath();
-        ctx.arc(0, 0, ring2R, start, end);
-        ctx.stroke();
-      });
-      ctx.restore();
+      // 4. Anéis Giroscópicos 3D Inclinados (Efeito Homem de Ferro / Stark Hologram)
+      const gyroSpeed = 1 + avgEnergy * 2.2;
+      drawTilted3DRing(
+        cx,
+        cy,
+        186 * baseScale + pulseRadiusOffset * 0.35,
+        Math.sin(tick * 0.011) * 0.65,
+        Math.cos(tick * 0.009) * 0.55,
+        tick * 0.012 * gyroSpeed,
+        primaryHex,
+        2.6 * baseScale,
+        undefined,
+        [
+          [0, 1.15],
+          [1.55, 2.75],
+          [3.15, 4.35],
+          [4.75, 5.9],
+        ]
+      );
 
-      // 4. Terceiro Anel Tracejado (Horário)
-      const ring3R = 148 * baseScale + pulseRadiusOffset * 0.6;
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(tick * (0.014 + avgEnergy * 0.028));
-      ctx.strokeStyle = secondaryHex;
-      ctx.lineWidth = 2 * baseScale;
-      ctx.setLineDash([
-        14 * baseScale,
-        8 * baseScale,
-        4 * baseScale,
-        8 * baseScale,
-      ]);
-      ctx.beginPath();
-      ctx.arc(0, 0, ring3R, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.restore();
+      drawTilted3DRing(
+        cx,
+        cy,
+        166 * baseScale + pulseRadiusOffset * 0.45,
+        Math.cos(tick * 0.013) * 0.72,
+        -Math.sin(tick * 0.01) * 0.62,
+        -tick * 0.015 * gyroSpeed,
+        secondaryHex,
+        1.8 * baseScale,
+        [10 * baseScale, 6 * baseScale, 3 * baseScale, 6 * baseScale]
+      );
 
-      // 5. Espectro de Ondas Circular FFT (48 Barras de Frequência Reativas à Voz Real)
-      const fftBaseR = 102 * baseScale + pulseRadiusOffset * 0.45;
-      const numBars = 48;
+      drawTilted3DRing(
+        cx,
+        cy,
+        146 * baseScale + pulseRadiusOffset * 0.5,
+        0.48 + Math.sin(tick * 0.008) * 0.3,
+        -0.52 + Math.cos(tick * 0.012) * 0.3,
+        tick * 0.018 * gyroSpeed,
+        `${glowRgba}0.65)`,
+        1.4 * baseScale,
+        undefined,
+        [
+          [0.2, 2.2],
+          [3.3, 5.4],
+        ]
+      );
+
+      // 5. Espectro de Frequência Radial Duplo (64 Canais Reativos à Voz da ElevenLabs)
+      const fftBaseR = 114 * baseScale + pulseRadiusOffset * 0.4;
+      const numBars = 64;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(-Math.PI / 2);
+      ctx.rotate(-Math.PI / 2 + tick * 0.002);
       for (let i = 0; i < numBars; i++) {
         const angle = (i / numBars) * Math.PI * 2;
         const val = freqBuffer[i] / 255;
-        const barLen = (6 + val * 48) * baseScale;
+        const barLen = (4 + Math.pow(val, 1.15) * 52) * baseScale;
+        const innerLen = (2 + val * 14) * baseScale;
 
-        const x1 = Math.cos(angle) * fftBaseR;
-        const y1 = Math.sin(angle) * fftBaseR;
-        const x2 = Math.cos(angle) * (fftBaseR + barLen);
-        const y2 = Math.sin(angle) * (fftBaseR + barLen);
+        const cosA = Math.cos(angle);
+        const sinA = Math.sin(angle);
 
+        // Barra externa
         ctx.strokeStyle = i % 2 === 0 ? primaryHex : secondaryHex;
-        ctx.lineWidth = 2.6 * baseScale;
+        ctx.lineWidth = 2.2 * baseScale;
         ctx.beginPath();
-        ctx.moveTo(x1, y1);
-        ctx.lineTo(x2, y2);
+        ctx.moveTo(cosA * fftBaseR, sinA * fftBaseR);
+        ctx.lineTo(cosA * (fftBaseR + barLen), sinA * (fftBaseR + barLen));
+        ctx.stroke();
+
+        // Reflexo interno
+        ctx.strokeStyle = `${glowRgba}${0.25 + val * 0.45})`;
+        ctx.lineWidth = 1.4 * baseScale;
+        ctx.beginPath();
+        ctx.moveTo(cosA * (fftBaseR - 3 * baseScale), sinA * (fftBaseR - 3 * baseScale));
+        ctx.lineTo(
+          cosA * (fftBaseR - 3 * baseScale - innerLen),
+          sinA * (fftBaseR - 3 * baseScale - innerLen)
+        );
         ctx.stroke();
       }
       ctx.restore();
 
-      // 6. Onda Osciloscópica Circular Interna (Time-Domain Real da Voz)
-      const waveBaseR = 66 * baseScale;
+      // 6. ESFERA NEURAL 3D CENTRAL (96 Nós Sinápticos + Malha Volumétrica 3D)
+      const sphereBaseR = 82 * baseScale + pulseRadiusOffset * 0.55;
+      const rotY = tick * (0.014 + avgEnergy * 0.025);
+      const rotX = Math.sin(tick * 0.009) * 0.45;
+      const cosRY = Math.cos(rotY);
+      const sinRY = Math.sin(rotY);
+      const cosRX = Math.cos(rotX);
+      const sinRX = Math.sin(rotX);
+
+      const projectedNodes: Array<{
+        px: number;
+        py: number;
+        pz: number;
+        scale: number;
+        energyVal: number;
+      }> = [];
+
+      for (let i = 0; i < sphereNodes.length; i++) {
+        const n = sphereNodes[i];
+        const bandVal = freqBuffer[n.bandIdx] / 255;
+        // Cada nó da esfera 3D expande fisicamente com a frequência real da voz!
+        const rNode =
+          sphereBaseR *
+          (1 +
+            bandVal * 0.34 +
+            Math.sin(tick * 0.12 + n.pulsePhase) * 0.035);
+
+        const x0 = n.bx * rNode;
+        const y0 = n.by * rNode;
+        const z0 = n.bz * rNode;
+
+        // Rotação 3D da esfera
+        const x1 = x0 * cosRY + z0 * sinRY;
+        const z1 = -x0 * sinRY + z0 * cosRY;
+        const y2 = y0 * cosRX - z1 * sinRX;
+        const z2 = y0 * sinRX + z1 * cosRX;
+
+        const fov = 420;
+        const scale = fov / (fov + z2);
+        projectedNodes.push({
+          px: cx + x1 * scale,
+          py: cy + y2 * scale,
+          pz: z2,
+          scale,
+          energyVal: bandVal,
+        });
+      }
+
+      // Conexões sinápticas entre nós próximos na frente da esfera 3D
+      const maxDistSq = Math.pow(36 * baseScale, 2);
+      ctx.lineWidth = 0.85 * baseScale;
+      for (let i = 0; i < projectedNodes.length; i++) {
+        const a = projectedNodes[i];
+        if (a.pz > 35 * baseScale) continue; // otimiza desenhando mais forte na metade frontal
+        let links = 0;
+        for (let j = i + 1; j < projectedNodes.length; j++) {
+          const b = projectedNodes[j];
+          const dx = a.px - b.px;
+          const dy = a.py - b.py;
+          const dSq = dx * dx + dy * dy;
+          if (dSq < maxDistSq) {
+            const alpha =
+              (1 - dSq / maxDistSq) * (0.22 + (a.energyVal + b.energyVal) * 0.25);
+            ctx.strokeStyle = `${glowRgba}${alpha})`;
+            ctx.beginPath();
+            ctx.moveTo(a.px, a.py);
+            ctx.lineTo(b.px, b.py);
+            ctx.stroke();
+            links++;
+            if (links >= 3) break;
+          }
+        }
+      }
+
+      // Desenha os nós 3D da esfera
+      for (let i = 0; i < projectedNodes.length; i++) {
+        const p = projectedNodes[i];
+        const depthAlpha = Math.max(
+          0.18,
+          Math.min(0.95, 0.58 - p.pz / (220 * baseScale) + p.energyVal * 0.35)
+        );
+        const nodeRadius =
+          (1.3 + p.energyVal * 2.2) * baseScale * Math.max(0.75, p.scale);
+        ctx.fillStyle =
+          p.energyVal > 0.55 ? coreHex : `${glowRgba}${depthAlpha})`;
+        ctx.beginPath();
+        ctx.arc(p.px, p.py, nodeRadius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // 7. Núcleo de Plasma Osciloscópico Central
+      const waveBaseR = 54 * baseScale;
       ctx.save();
       ctx.translate(cx, cy);
       ctx.beginPath();
       for (let i = 0; i < 48; i++) {
         const angle = (i / 48) * Math.PI * 2;
-        const deviation = ((timeBuffer[i] - 128) / 128) * 22 * baseScale;
+        const deviation = ((timeBuffer[i] - 128) / 128) * 18 * baseScale;
         const r = waveBaseR + deviation;
         const x = Math.cos(angle) * r;
         const y = Math.sin(angle) * r;
@@ -317,55 +553,47 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         else ctx.lineTo(x, y);
       }
       ctx.closePath();
-      ctx.strokeStyle = primaryHex;
-      ctx.lineWidth = 2.2 * baseScale;
+      ctx.strokeStyle = coreHex;
+      ctx.lineWidth = 1.8 * baseScale;
       ctx.stroke();
-      ctx.fillStyle = `${glowRgba}${0.14 + avgEnergy * 0.28})`;
+
+      const coreGrad = ctx.createRadialGradient(
+        0,
+        0,
+        2 * baseScale,
+        0,
+        0,
+        waveBaseR + 14 * baseScale
+      );
+      coreGrad.addColorStop(0, `${glowRgba}${0.42 + avgEnergy * 0.4})`);
+      coreGrad.addColorStop(0.7, `${glowRgba}${0.14 + avgEnergy * 0.2})`);
+      coreGrad.addColorStop(1, 'rgba(2, 6, 13, 0.15)');
+      ctx.fillStyle = coreGrad;
       ctx.fill();
       ctx.restore();
 
-      // 7. Partículas Orbitais Leves
+      // 8. Partículas Quânticas Orbitais
       particles.forEach((p) => {
-        p.angle += p.speed * (1 + avgEnergy * 2.5);
-        const pr = p.radius * baseScale + pulseRadiusOffset * 0.25;
+        p.angle += p.speed * (1 + avgEnergy * 2.8);
+        const pr = p.radius * baseScale + pulseRadiusOffset * 0.28;
         const px = cx + Math.cos(p.angle) * pr;
-        const py = cy + Math.sin(p.angle) * pr;
+        const py = cy + Math.sin(p.angle) * pr * Math.cos(p.tilt);
         ctx.fillStyle = `${glowRgba}${p.alpha})`;
         ctx.beginPath();
         ctx.arc(px, py, p.size * baseScale, 0, Math.PI * 2);
         ctx.fill();
       });
 
-      // 8. Tipografia Tática Central
-      ctx.fillStyle = primaryHex;
-      ctx.font = `700 ${Math.round(15 * baseScale)}px Orbitron, sans-serif`;
+      // 9. Nome Exclusivo Centralizado: Apenas "J.A.R.V.I.S." perfeitamente dentro do círculo
+      ctx.save();
+      ctx.shadowColor = primaryHex;
+      ctx.shadowBlur = 14 * baseScale;
+      ctx.fillStyle = coreHex;
+      ctx.font = `800 ${Math.round(13.5 * baseScale)}px Orbitron, sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('J.A.R.V.I.S.', cx, cy - 8 * baseScale);
-
-      ctx.fillStyle = '#e0faff';
-      ctx.font = `500 ${Math.round(9.5 * baseScale)}px "JetBrains Mono", monospace`;
-      const statusText =
-        state === 'listening'
-          ? 'ESCUTA ATIVA [PT-BR]'
-          : state === 'speaking'
-          ? isRealTts
-            ? 'VOZ NEURAL ELEVENLABS'
-            : 'MODULAÇÃO VOCAL'
-          : state === 'processing'
-          ? 'SINAPSE EM CURSO'
-          : 'TOQUE PARA VOZ';
-      ctx.fillText(statusText, cx, cy + 11 * baseScale);
-
-      ctx.fillStyle = `${glowRgba}0.75)`;
-      ctx.font = `400 ${Math.round(8 * baseScale)}px "JetBrains Mono", monospace`;
-      ctx.fillText(
-        state === 'listening'
-          ? 'DIGA "MOSTRAR HUD" OU DÊ SUA ORDEM'
-          : 'STARK OS // NÚCLEO REATIVO',
-        cx,
-        cy + 25 * baseScale
-      );
+      ctx.fillText('J.A.R.V.I.S.', cx, cy);
+      ctx.restore();
 
       ctx.restore();
     };
@@ -384,10 +612,10 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         onClick={onClickCore}
         className={`cursor-pointer transition-all duration-500 ease-out ${
           stealthMode
-            ? 'w-[340px] h-[340px] sm:w-[460px] sm:h-[460px] xl:w-[530px] xl:h-[530px]'
-            : 'w-[280px] h-[280px] sm:w-[340px] sm:h-[340px] xl:w-[390px] xl:h-[390px]'
+            ? 'w-[360px] h-[360px] sm:w-[490px] sm:h-[490px] xl:w-[580px] xl:h-[580px]'
+            : 'w-[290px] h-[290px] sm:w-[360px] sm:h-[360px] xl:w-[420px] xl:h-[420px]'
         }`}
-        title="Clique na Esfera Central para ativar/alternar o microfone"
+        title="Clique no Núcleo Holográfico para ativar/pausar o microfone"
       />
     </div>
   );

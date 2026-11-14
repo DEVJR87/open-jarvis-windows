@@ -10,7 +10,7 @@
 
   body {
     font-family: var(--font-sans);
-    background-color: #02060d;
+    background-color: #010409;
     color: #e0faff;
     overflow: hidden;
     width: 100vw;
@@ -31,20 +31,30 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Grade tática holográfica ultra-leve (Zero GPU Blur) */
-.stark-grid-bg {
-  background-color: #02060d;
+/* Fundo Espacial Stark OS Modo Furtivo */
+.stark-stealth-bg {
+  background-color: #010409;
   background-image:
-    radial-gradient(circle at 50% 50%, rgba(0, 243, 255, 0.07) 0%, rgba(2, 6, 13, 0.98) 65%),
-    linear-gradient(rgba(0, 243, 255, 0.035) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(0, 243, 255, 0.035) 1px, transparent 1px);
-  background-size: 100% 100%, 44px 44px, 44px 44px;
+    radial-gradient(circle at 50% 48%, rgba(0, 243, 255, 0.085) 0%, rgba(0, 110, 255, 0.025) 38%, rgba(1, 4, 9, 1) 75%);
 }
 
-/* Painel Holográfico Otimizado (Sem backdrop-filter pesado na GPU) */
+/* Grade tática holográfica cinematográfica */
+.stark-grid-bg {
+  background-color: #010409;
+  background-image:
+    radial-gradient(circle at 50% 50%, rgba(0, 243, 255, 0.09) 0%, rgba(1, 4, 9, 0.98) 68%),
+    linear-gradient(rgba(0, 243, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(0, 243, 255, 0.04) 1px, transparent 1px);
+  background-size: 100% 100%, 42px 42px, 42px 42px;
+}
+
+/* Painel Holográfico com Brilho de Borda Stark */
 .hud-panel {
-  background-color: rgba(4, 13, 26, 0.92);
-  border: 1px solid rgba(0, 243, 255, 0.32);
+  background: linear-gradient(165deg, rgba(5, 16, 32, 0.92) 0%, rgba(2, 8, 18, 0.95) 100%);
+  border: 1px solid rgba(0, 243, 255, 0.35);
+  box-shadow:
+    0 0 24px rgba(0, 243, 255, 0.07),
+    inset 0 1px 0 rgba(0, 243, 255, 0.2);
 }
 
 /* Inclinação sutil de visor nas asas laterais (desativada automaticamente no Modo Eco) */

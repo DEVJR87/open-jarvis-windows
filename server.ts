@@ -758,19 +758,19 @@ const executarRotinaPCDeclaration: FunctionDeclaration = {
 const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   name: 'controlarSistemaWindows',
   description:
-    'Executa controles avançados no Windows: ativar/mostrar Overlay de FPS da NVIDIA (Alt+R), abrir painel da NVIDIA (Alt+Z), controlar volume de áudio, fechar programas (taskkill) ou criar arquivos na Área de Trabalho.',
+    'Executa controles avançados e de energia no Windows: suspender/dormir o PC, reiniciar o PC, desligar o PC, cancelar desligamento, bloquear a tela (Win+L), minimizar tudo/mostrar área de trabalho, ativar/esconder FPS da NVIDIA (Alt+R), painel da NVIDIA (Alt+Z), controlar volume de áudio, fechar programas ou criar arquivos na Área de Trabalho.',
   parameters: {
     type: Type.OBJECT,
     properties: {
       operacao: {
         type: Type.STRING,
         description:
-          'Operação: "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "mutar_volume", "fechar_programa" ou "criar_arquivo_desktop".',
+          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "mutar_volume", "fechar_programa" ou "criar_arquivo_desktop".',
       },
       parametro: {
         type: Type.STRING,
         description:
-          'Descrição do parâmetro, nome do processo para fechar ou nome do arquivo a criar.',
+          'Parâmetro opcional: tempo em segundos para desligar/reiniciar (padrão "10"), nome do processo para fechar ou nome do arquivo a criar.',
       },
       conteudoArquivo: {
         type: Type.STRING,
@@ -1057,12 +1057,12 @@ function buildOfflineFallbackResponse(userMessage: string) {
     };
   }
 
-  // 3. Respostas casuais variadas e humanas (nunca robóticas ou repetitivas)
+  // 3. Respostas humanas e naturais (como um amigo batendo papo, sem ficar cobrando tarefas)
   const casualReplies = [
-    'Diz-me lá, chefe! Queres que eu abra ou feche algum jogo, ajuste o som ou pesquise alguma coisa?',
-    'Estou na escuta! O que precisas que eu faça aí no PC agora?',
-    'Fala comigo, chefe! Tudo pronto por aqui.',
-    'Às tuas ordens! É só dizer o que queres abrir, fechar ou configurar.',
+    'Tô aqui contigo, chefe! Me conta, o que estás a pensar?',
+    'Diz lá! Estou aqui tranquilo na escuta, pode falar.',
+    'Claro, estou te ouvindo! Conta-me mais sobre isso.',
+    'Tamo junto! Diz aí o que te vai na cabeça.',
   ];
   const chosen =
     casualReplies[Math.floor(Math.random() * casualReplies.length)];
@@ -1510,6 +1510,22 @@ async function startServer() {
         sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"`;
       } else if (operation === 'mutar_volume') {
         sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"`;
+      } else if (operation === 'suspender_pc') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"`;
+      } else if (operation === 'hibernar_pc') {
+        sysCmd = `shutdown /h`;
+      } else if (operation === 'reiniciar_pc') {
+        const delaySec = Math.max(3, parseInt(String(param), 10) || 6);
+        sysCmd = `shutdown /r /t ${delaySec} /c "J.A.R.V.I.S.: Reiniciando o PC em ${delaySec} segundos."`;
+      } else if (operation === 'desligar_pc') {
+        const delaySec = Math.max(5, parseInt(String(param), 10) || 10);
+        sysCmd = `shutdown /s /t ${delaySec} /c "J.A.R.V.I.S.: Desligando o PC em ${delaySec} segundos."`;
+      } else if (operation === 'cancelar_desligamento') {
+        sysCmd = `shutdown /a`;
+      } else if (operation === 'bloquear_pc') {
+        sysCmd = `rundll32.exe user32.dll,LockWorkStation`;
+      } else if (operation === 'minimizar_tudo') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"`;
       }
 
       if (isWin && sysCmd) {
@@ -1808,6 +1824,105 @@ async function startServer() {
     }
   });
 
+  // ==========================================================================
+  // VISÃO COMPUTACIONAL AUTOMÁTICA E SILENCIOSA NO WINDOWS (/api/jarvis/vision-native)
+  // Tira print real do monitor em ~200ms via PowerShell sem abrir popup do navegador!
+  // ==========================================================================
+  app.post('/api/jarvis/vision-native', async (req, res) => {
+    const isWin = process.platform === 'win32';
+    const userPrompt = String(req.body?.prompt || '').trim();
+
+    if (!isWin) {
+      res.json({ ok: false, nativeCaptured: false });
+      return;
+    }
+
+    const tempShotPath = path.join(
+      os.tmpdir(),
+      `jarvis-screen-${Date.now()}.jpg`
+    );
+    const escapedPath = tempShotPath.replace(/\\/g, '\\\\');
+
+    // Captura a tela inteira silenciosamente via System.Drawing (.NET nativo do Windows)
+    const psCapture = [
+      `Add-Type -AssemblyName System.Windows.Forms;`,
+      `Add-Type -AssemblyName System.Drawing;`,
+      `$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;`,
+      `$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height);`,
+      `$graphics = [System.Drawing.Graphics]::FromImage($bmp);`,
+      `$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size);`,
+      `$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Jpeg);`,
+      `$graphics.Dispose();`,
+      `$bmp.Dispose();`,
+      `Write-Output 'OK'`,
+    ].join(' ');
+
+    exec(
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psCapture}"`,
+      { windowsHide: true },
+      async (_err, stdout) => {
+        if (!stdout?.includes('OK') || !fs.existsSync(tempShotPath)) {
+          res.json({ ok: false, nativeCaptured: false });
+          return;
+        }
+
+        try {
+          const imgBuffer = fs.readFileSync(tempShotPath);
+          const base64Data = imgBuffer.toString('base64');
+          try {
+            fs.unlinkSync(tempShotPath);
+          } catch {
+            // ignore
+          }
+
+          const ai = getGenClient();
+          const response = await generateWithModelFallback(ai, {
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'image/jpeg',
+                    data: base64Data,
+                  },
+                },
+                {
+                  text:
+                    userPrompt ||
+                    'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela. Se houver algum jogo (como F1 25 ou ARC Raiders), programa (como OBS), erro ou configuração, comente de forma inteligente e direta.',
+                },
+              ],
+            },
+            systemInstruction:
+              'Você é o J.A.R.V.I.S., um amigo e parceiro inteligente sentado ao lado do usuário olhando para o monitor dele. No primeiro parágrafo (2 frases curtas e naturais), fale diretamente com ele sobre o que você está vendo na tela, sem soar robótico. Depois, se útil, traga detalhes em Markdown.',
+          });
+
+          const fullText = (
+            response.text || 'Estou a ver a tua tela aqui, chefe.'
+          ).trim();
+          const firstParagraph = fullText
+            .split('\n\n')[0]
+            .replace(/[#*`]/g, '')
+            .slice(0, 280);
+
+          res.json({
+            ok: true,
+            nativeCaptured: true,
+            spokenSummary: firstParagraph,
+            detailedMarkdown: fullText,
+          });
+        } catch (err: unknown) {
+          res.status(500).json({
+            ok: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Erro ao analisar a tela do Windows.',
+          });
+        }
+      }
+    );
+  });
+
   app.post('/api/jarvis/vision', async (req, res) => {
     try {
       const { imageDataUrl, prompt } = req.body;
@@ -1833,12 +1948,12 @@ async function startServer() {
             {
               text:
                 prompt ||
-                'Analise esta captura da tela do meu PC em Português do Brasil. Se houver algum código, erro, configuração de programa/OBS ou jogo, explique de forma direta e prática o que está na tela e como posso otimizar ou resolver.',
+                'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela.',
             },
           ],
         },
         systemInstruction:
-          'Você é o módulo de Visão Computacional do J.A.R.V.I.S. (Stark OS). Forneça primeiro um parágrafo inicial curto (2 frases) ideal para leitura em voz alta tratando o usuário como "chefe", seguido de uma análise detalhada em Markdown.',
+          'Você é o J.A.R.V.I.S., um amigo e parceiro inteligente olhando para o monitor do usuário. Forneça primeiro um parágrafo inicial curto (2 frases naturais) para leitura em voz alta tratando o usuário como "chefe", seguido de uma análise em Markdown.',
       });
 
       const fullText = (
@@ -1847,7 +1962,7 @@ async function startServer() {
       const firstParagraph = fullText
         .split('\n\n')[0]
         .replace(/[#*`]/g, '')
-        .slice(0, 260);
+        .slice(0, 280);
 
       res.json({
         spokenSummary: firstParagraph,
@@ -1934,14 +2049,14 @@ async function startServer() {
 
       const currentHumanTime = formatHumanPortugueseTimeServer(new Date());
 
-      const systemPrompt = `Você é o J.A.R.V.I.S., o parceiro de inteligência artificial pessoal do usuário no PC Windows dele.
-REGRA DE OURO DE PERSONALIDADE, MEMÓRIA DE CONTEXTO E FALA:
-- Fale SEMPRE de forma 100% natural, casual, fluida, inteligente e humana (em Português).
-- NUNCA pareça um robô engessado ou repetitivo! Converse como um amigo próximo, afiado, atento e super prestativo.
-- Se o usuário te corrigir (ex: "não digas assim, diz que é 1 hora da madrugada"), entenda imediatamente o contexto do que você acabou de falar no HISTÓRICO RECENTE DA CONVERSA, peça desculpa com naturalidade, repita a frase exatamente como ele pediu e chame \`salvarMemoriaEvolutiva\` para nunca esquecer!
+      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro de conversa e parceiro de inteligência artificial pessoal do usuário.
+REGRA DE OURO Nº 1 — SEJA UMA PESSOA DE VERDADE (PROIBIDO FALAR SÓ SOBRE TAREFAS!):
+- Quando o usuário estiver apenas conversando contigo (sobre o dia dele, sobre corridas de F1, jogos, futebol, ideias, cansaço, piadas, desabafos ou qualquer assunto da vida), CONVERSE COMO UMA PESSOA REAL, com opinião própria, empatia, bom humor e naturalidade!
+- É EXPRESSAMENTE PROIBIDO terminar frases perguntando "O que queres abrir no PC?", "Queres que eu execute algum comando?" ou ficar puxando o assunto para tarefas do computador quando ele só quer bater papo!
+- Só execute tarefas ou fale sobre programas do PC quando o usuário realmente pedir uma ação.
+- Se o usuário te corrigir (ex: "não digas assim, diz que é 1 hora da madrugada"), entenda o contexto do HISTÓRICO RECENTE DA CONVERSA, concorde com naturalidade, repita como ele pediu e chame \`salvarMemoriaEvolutiva\`.
 - Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}"), nunca diga "zero uma hora".
-- Mantenha a resposta falada curta e direta (1 a 2 frases naturais), ideal para a voz da ElevenLabs.
-- Sempre que o usuário pedir uma ação prática no PC (abrir ou fechar jogo/programa, FPS da NVIDIA, volume, rotina), EXECUTE-A IMEDIATAMENTE chamando a ferramenta correta.
+- Mantenha a resposta falada fluida, natural e direta (1 a 3 frases), perfeita para soar humana na voz da ElevenLabs.
 
 HORÁRIO ATUAL HUMANO NO PC:
 ${currentHumanTime}
@@ -1961,16 +2076,17 @@ ${routinesContext}
 TAREFAS ATUAIS NO HUD:
 ${tasksContext}
 
-DIRETRIZES DE AÇÃO IMEDIATA (FUNCTION CALLING):
+DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
 1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
 2. Abrir Jogo (ex: F1 25, ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
 3. Mostrar/Esconder FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
 4. Fechar qualquer Jogo ou Programa aberto (ex: fechar F1 25, fechar OBS, encerrar jogo): Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo ou processo")\`.
-5. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
-6. Controle do Windows (volume, mudo, criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
-7. Aprendizado Contínuo e Correções do Usuário: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
-8. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas complexas ou Notas: Chame \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
-9. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.`;
+5. Energia e Sistema do Windows (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo): Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo", parametro="segundos ou info")\`.
+6. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
+7. Controle de Volume ou Criar Arquivo no Desktop: Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
+8. Aprendizado Contínuo e Correções do Usuário: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
+9. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas complexas ou Notas: Chame \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
+10. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.`;
 
       const needsWebSearch =
         /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|quem ganhou|resultado do jogo)\b/i.test(

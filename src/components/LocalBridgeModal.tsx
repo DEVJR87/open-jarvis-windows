@@ -108,9 +108,9 @@ if not exist ".env" (
 echo [2/3] Iniciando Motor Neural e Ponte Nativa do Windows na porta 3000...
 start "JARVIS_CORE_ENGINE" /min cmd /c "npm run dev"
 
-echo [3/3] Abrindo Janela de Aplicativo Dedicado J.A.R.V.I.S...
+echo [3/3] Abrindo Aplicativo Dedicado J.A.R.V.I.S. em Tela Cheia (sem abas)...
 timeout /t 3 /nobreak >nul
-start "" msedge --app=http://localhost:3000 --window-size=1440,860
+start "" msedge --app=http://localhost:3000 --start-fullscreen --start-maximized
 exit
 `;
 

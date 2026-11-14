@@ -59,8 +59,8 @@ if %errorlevel% neq 0 (
     goto WAIT_LOOP
 )
 
-REM Abre o J.A.R.V.I.S. em modo Janela de Aplicativo Dedicado (sem barra de navegador)
-start "" msedge --app=http://localhost:3000 --window-size=1440,860
+REM Abre o J.A.R.V.I.S. em modo Aplicativo Dedicado em TELA CHEIA (sem abas e sem barra de endereco)
+start "" msedge --app=http://localhost:3000 --start-fullscreen --start-maximized
 
 echo.
 echo ===============================================================================

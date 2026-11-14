@@ -14,6 +14,8 @@ import {
   Filter,
   LayoutGrid,
   Sparkles,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 import {
   INITIAL_QUICK_LAUNCH_ITEMS,
@@ -93,6 +95,24 @@ export default function App() {
 
   const [ecoMode, setEcoMode] = useState<boolean>(true);
   const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(true);
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
+
+  const handleToggleFullscreen = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
 
   const [items, setItems] = useState<QuickLaunchItem[]>(() => {
     try {
@@ -909,6 +929,21 @@ export default function App() {
         return true;
       }
 
+      // 1.9 TELA CHEIA / ECRÃ INTEIRO POR VOZ ("tela cheia", "modo tela cheia", "sair da tela cheia")
+      if (
+        /\b(tela cheia|ecra inteiro|modo tela cheia|maximizar tela|sair da tela cheia)\b/.test(
+          norm
+        )
+      ) {
+        handleToggleFullscreen();
+        replyAndRecord(
+          norm.includes('sair')
+            ? 'Pronto, chefe! Saí do modo de ecrã inteiro.'
+            : 'Modo de ecrã inteiro ativado, chefe!'
+        );
+        return true;
+      }
+
       // 2. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
       if (
         /\b(mostrar|mostra|abrir|abre|abra|ativar|ativa|ligar|liga|exibir|exibe)\s+(o\s+|a\s+)?(hud|interface|tudo|painel completo|visor)\b/.test(
@@ -1142,9 +1177,9 @@ export default function App() {
       ) {
         replyAndRecord(
           pickCasual([
-            'Tudo impecável por aqui, chefe! Estou te ouvindo alto e claro. O que manda agora?',
-            'Fala comigo! Estou cem por cento ligado e pronto pra te ajudar. O que vamos jogar ou fazer?',
-            'Tudo tranquilo por aqui! Diz-me lá, o que precisas que eu faça no PC?',
+            'Tudo impecável por aqui, chefe! E contigo, como estão a correr as coisas?',
+            'Fala comigo! Tudo ótimo por aqui. Conta-me lá, como está a ser o teu dia?',
+            'Estou aqui contigo, alto e claro! Tudo tranquilo desse lado?',
           ])
         );
         return true;
@@ -1340,6 +1375,179 @@ export default function App() {
         }).catch(() => {});
         replyAndRecord('Pronto, alternei o som do Windows.');
         return true;
+      }
+
+      // 7.5 CONTROLO DE ENERGIA E SISTEMA DO WINDOWS (SUSPENDER, REINICIAR, DESLIGAR, BLOQUEAR, MINIMIZAR TUDO)
+      if (
+        /\b(suspender|suspende|adormecer|colocar para dormir|por para dormir|modo suspensao)\b/.test(
+          norm
+        ) &&
+        /\b(pc|computador|sistema|windows|maquina)\b/.test(norm)
+      ) {
+        replyAndRecord(
+          'Deixa comigo, chefe. Vou colocar o teu PC em modo de suspensão agora. Até já!'
+        );
+        window.setTimeout(() => {
+          fetch('/api/jarvis/execute-native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ operation: 'suspender_pc', param: 'sleep' }),
+          }).catch(() => {});
+        }, 1800);
+        return true;
+      }
+
+      if (/\b(hibernar|hiberna)\b/.test(norm)) {
+        replyAndRecord('Combinado, chefe! A hibernar o PC agora. Até mais!');
+        window.setTimeout(() => {
+          fetch('/api/jarvis/execute-native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ operation: 'hibernar_pc', param: 'hibernate' }),
+          }).catch(() => {});
+        }, 1800);
+        return true;
+      }
+
+      if (
+        /\b(cancelar|cancela|abortar|aborta|parar|para)\s+(o\s+)?(desligamento|reinicio|reinicializacao)\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'cancelar_desligamento',
+            param: 'abort',
+          }),
+        }).catch(() => {});
+        replyAndRecord(
+          'A tempo, chefe! Já cancelei o desligamento do computador.'
+        );
+        return true;
+      }
+
+      if (
+        /\b(reiniciar|reinicia|reboot|dar reboot)\b/.test(norm) &&
+        /\b(pc|computador|sistema|windows|maquina)\b/.test(norm)
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'reiniciar_pc', param: '8' }),
+        }).catch(() => {});
+        replyAndRecord(
+          'Entendido, chefe! Vou reiniciar o teu computador daqui a 8 segundos. Se quiseres cancelar, é só dizer cancelar desligamento.'
+        );
+        return true;
+      }
+
+      if (
+        /\b(desligar|desliga|encerrar o sistema|desligar o computador|desligar o pc)\b/.test(
+          norm
+        ) &&
+        /\b(pc|computador|sistema|windows|maquina)\b/.test(norm)
+      ) {
+        const minMatch = norm.match(/(\d+)\s*(minuto|minutos)/);
+        const secMatch = norm.match(/(\d+)\s*(segundo|segundos)/);
+        const delaySeconds = minMatch
+          ? parseInt(minMatch[1], 10) * 60
+          : secMatch
+          ? parseInt(secMatch[1], 10)
+          : 12;
+
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'desligar_pc',
+            param: String(delaySeconds),
+          }),
+        }).catch(() => {});
+        replyAndRecord(
+          minMatch
+            ? `Combinado, chefe! Agendei o desligamento do PC para daqui a ${minMatch[1]} minutos.`
+            : `Tudo certo, chefe! O computador vai desligar em ${delaySeconds} segundos. Bom descanso!`
+        );
+        return true;
+      }
+
+      if (
+        /\b(bloquear|bloqueia|trancar|tranca)\s+(o\s+|a\s+)?(pc|computador|tela|ecra|windows)\b/.test(
+          norm
+        )
+      ) {
+        replyAndRecord('Pronto, chefe! A bloquear o teu ecrã agora.');
+        window.setTimeout(() => {
+          fetch('/api/jarvis/execute-native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ operation: 'bloquear_pc', param: 'lock' }),
+          }).catch(() => {});
+        }, 900);
+        return true;
+      }
+
+      if (
+        /\b(minimizar tudo|minimiza tudo|mostrar area de trabalho|ir para area de trabalho|mostrar o desktop)\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'minimizar_tudo',
+            param: 'desktop',
+          }),
+        }).catch(() => {});
+        replyAndRecord('Feito! Minimizei todas as janelas para ti.');
+        return true;
+      }
+
+      // 7.8 VISÃO COMPUTACIONAL AUTOMÁTICA POR VOZ ("analisa a minha tela", "o que estás a ver na tela", "olha o meu ecrã")
+      if (
+        /\b(analisa|analisar|ve|ver|olha|olhar|le|ler)\s+(a\s+|o\s+)?(minha\s+|meu\s+)?(tela|ecra|monitor)\b/.test(
+          norm
+        ) ||
+        /\b(o que estas a ver|o que voce esta vendo|o que tem na minha tela|o que aparece na tela|o que achas disto na tela)\b/.test(
+          norm
+        )
+      ) {
+        setVoiceState('processing');
+        triggerSubtitleBriefly(8000);
+        appendLog(
+          'TOOL',
+          'VISION.NATIVE_WINDOWS_CAPTURE()',
+          'Capturando ecrã do Windows silenciosamente para o J.A.R.V.I.S...'
+        );
+        try {
+          const visRes = await fetch('/api/jarvis/vision-native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ prompt: rawText }),
+          });
+          const visData = await visRes.json();
+          if (visData && visData.ok && visData.nativeCaptured) {
+            const visionPanel: HolographicPanelData = {
+              id: `holo-vis-${Date.now()}`,
+              modulo: 'visao',
+              titulo: 'VISÃO EM TEMPO REAL // MONITOR DO CHEFE',
+              conteudo: visData.detailedMarkdown,
+              timestamp: now.slice(0, 5),
+            };
+            setActivePanel(visionPanel);
+            setPanelHistory((prev) => [visionPanel, ...prev.slice(0, 7)]);
+            if (!hudVisibleRef.current) {
+              setOnDemandWing('right');
+            }
+            replyAndRecord(visData.spokenSummary);
+            return true;
+          }
+        } catch {
+          // fallback abaixo caso não esteja no Windows
+        }
       }
 
       // 8. ABRIR QUALQUER JOGO, APP, PÁGINA WEB NO EDGE, SITE OU PASTA DO PC (SCANNER REAL DO WINDOWS EM 1º LUGAR!)
@@ -1655,6 +1863,8 @@ export default function App() {
       executeOnWindows,
       appendLog,
       speakWithJarvis,
+      triggerSubtitleBriefly,
+      handleToggleFullscreen,
     ]
   );
 
@@ -2062,6 +2272,52 @@ export default function App() {
   };
 
   const handleCaptureScreenVision = async () => {
+    setVoiceState('processing');
+    triggerSubtitleBriefly(8000);
+    const now = new Date().toTimeString().slice(0, 8);
+
+    // 1º: No Windows, captura a tela silenciosamente em ~200ms sem abrir popup de permissão do navegador!
+    try {
+      const nativeRes = await fetch('/api/jarvis/vision-native', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const nativeData = await nativeRes.json();
+      if (nativeData && nativeData.ok && nativeData.nativeCaptured) {
+        appendLog(
+          'TOOL',
+          'VISION.NATIVE_WINDOWS_CAPTURE()',
+          'Tela capturada diretamente pelo Windows sem popup.'
+        );
+        const visionPanel: HolographicPanelData = {
+          id: `holo-vis-${Date.now()}`,
+          modulo: 'visao',
+          titulo: 'ANÁLISE VISUAL DA TELA // STARK VISION',
+          conteudo: nativeData.detailedMarkdown,
+          timestamp: now.slice(0, 5),
+        };
+        setActivePanel(visionPanel);
+        setPanelHistory((prev) => [visionPanel, ...prev.slice(0, 7)]);
+        if (!hudVisibleRef.current) {
+          setOnDemandWing('right');
+        }
+        setMessages((prev) => [
+          {
+            id: `vis-${Date.now()}`,
+            sender: 'jarvis',
+            text: nativeData.spokenSummary,
+            timestamp: now,
+          },
+          ...prev,
+        ]);
+        speakWithJarvis(nativeData.spokenSummary);
+        return;
+      }
+    } catch {
+      // Fallback para getDisplayMedia se estiver no preview web (Linux)
+    }
+
     if (navigator.mediaDevices?.getDisplayMedia) {
       try {
         const stream = await navigator.mediaDevices.getDisplayMedia({
@@ -2433,7 +2689,7 @@ export default function App() {
   return (
     <div
       className={`relative w-screen h-screen overflow-hidden flex flex-col justify-between select-none transition-colors duration-500 ${
-        hudVisible ? 'stark-grid-bg p-3 sm:p-4' : 'bg-[#02060d] p-4'
+        hudVisible ? 'stark-grid-bg p-3 sm:p-4' : 'stark-stealth-bg p-4'
       } ${ecoMode ? 'eco-flat' : ''}`}
     >
       <input
@@ -2450,7 +2706,7 @@ export default function App() {
 
       {/* =================================================================== */}
       {/* 1. MODO PURO J.A.R.V.I.S. (FURTIVO: hudVisible === false)           */}
-      {/* Apenas a Esfera Reativa Central + Legenda Sutil Temporária         */}
+      {/* Esfera Holográfica 3D + Retículas Stark + Legenda Translúcida       */}
       {/* =================================================================== */}
       {!hudVisible && (
         <div className="relative w-full h-full flex flex-col items-center justify-center">
@@ -2466,9 +2722,9 @@ export default function App() {
               onClickCore={handleToggleCoreListening}
             />
 
-            {/* Legenda Holográfica Sutil */}
+            {/* Legenda Holográfica Translúcida */}
             <div
-              className={`mt-4 max-w-xl px-6 py-2.5 text-center transition-all duration-500 ${
+              className={`mt-3 max-w-2xl px-6 py-3 rounded-2xl border border-[#00f3ff]/20 bg-[#030b17]/75 text-center transition-all duration-500 ${
                 showActiveSubtitle && (liveTranscript || lastSpokenText)
                   ? 'opacity-100 translate-y-0'
                   : 'opacity-0 translate-y-2 pointer-events-none'
@@ -2617,6 +2873,23 @@ export default function App() {
 
             <button
               type="button"
+              onClick={handleToggleFullscreen}
+              className="p-2.5 rounded-full bg-[#040d1a]/90 border border-[#00f3ff]/40 text-[#00f3ff] hover:bg-[#00f3ff] hover:text-[#02060d] transition-colors"
+              title={
+                isFullscreen
+                  ? 'Sair da Tela Cheia (ou diga "Jarvis, sair da tela cheia")'
+                  : 'Ativar Tela Cheia Sem Abas (ou diga "Jarvis, tela cheia")'
+              }
+            >
+              {isFullscreen ? (
+                <Minimize2 className="w-4 h-4" />
+              ) : (
+                <Maximize2 className="w-4 h-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 setHudVisible(true);
                 setOnDemandWing('none');
@@ -2718,6 +2991,20 @@ export default function App() {
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>ANALISAR TELA</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#040d1a] hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/40 flex items-center gap-1.5 transition-colors"
+                title="Alternar Modo Tela Cheia (Sem Abas)"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-3.5 h-3.5" />
+                ) : (
+                  <Maximize2 className="w-3.5 h-3.5" />
+                )}
+                <span>{isFullscreen ? 'SAIR TELA CHEIA' : 'TELA CHEIA'}</span>
               </button>
             </div>
 
