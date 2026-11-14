@@ -94,7 +94,7 @@ export default function App() {
   });
 
   const [ecoMode, setEcoMode] = useState<boolean>(true);
-  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(true);
+  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const handleToggleFullscreen = useCallback(() => {
@@ -211,15 +211,16 @@ export default function App() {
   const speakingSafetyTimerRef = useRef<number | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
-  // Janela de conversa ativa de 15 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis" a cada frase)
+  // Janela de conversa ativa de 60 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis")
   const activeConversationUntilRef = useRef<number>(0);
+  const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
 
   const hasWakeWordPhonetic = useCallback((text: string): boolean => {
     const norm = text
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
-    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)\b/.test(
+    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|chaves|jarbas|ja vi)\b/.test(
       norm
     );
   }, []);
@@ -576,9 +577,9 @@ export default function App() {
         }
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
-        // Abre uma janela de 12 segundos de conversa contínua após o J.A.R.V.I.S. responder,
+        // Abre uma janela de 60 segundos de conversa contínua após o J.A.R.V.I.S. responder,
         // para que o usuário possa responder ou corrigir sem repetir "Jarvis" imediatamente!
-        activeConversationUntilRef.current = Date.now() + 12000;
+        activeConversationUntilRef.current = Date.now() + 60000;
         triggerSubtitleBriefly(4000);
         if (alwaysListeningRef.current && recognitionRef.current) {
           if (restartTimeoutRef.current) {
@@ -884,14 +885,14 @@ export default function App() {
         return;
       }
 
-      // Se o usuário falou com o J.A.R.V.I.S. (dizendo "Jarvis" ou na janela ativa), renova por mais 12s
-      activeConversationUntilRef.current = Date.now() + 12000;
+      // Se o usuário falou com o J.A.R.V.I.S., renova a janela de conversa ativa por 60s
+      activeConversationUntilRef.current = Date.now() + 60000;
 
       const nowMs = Date.now();
       if (
         lastCommandMetaRef.current.text.toLowerCase() ===
           cleanCmd.toLowerCase() &&
-        nowMs - lastCommandMetaRef.current.time < 2500
+        nowMs - lastCommandMetaRef.current.time < 2200
       ) {
         return;
       }
@@ -899,6 +900,27 @@ export default function App() {
 
       const now = new Date().toTimeString().slice(0, 8);
       triggerSubtitleBriefly(6500);
+
+      // Única exceção local permitida: "mostrar hud", "ocultar hud", "limpar tela"
+      if (tryLocalHudVisibilityOnly(cleanCmd)) {
+        setMessages((prev) => [
+          {
+            id: `u-${Date.now()}`,
+            sender: 'user',
+            text: cleanCmd,
+            timestamp: now,
+            viaVoice,
+          },
+          ...prev,
+        ]);
+        return;
+      }
+
+      // Se uma requisição anterior ainda estiver em andamento, enfileira a nova fala para NUNCA ignorar o usuário!
+      if (isProcessingCommandRef.current) {
+        queuedVoiceCommandRef.current = { text: cleanCmd, viaVoice };
+        return;
+      }
 
       // Snapshot do histórico ANTES de adicionar a mensagem atual para envio limpo ao Gemini
       const previousHistory = messagesRef.current.slice(0, 10);
@@ -914,14 +936,6 @@ export default function App() {
         ...prev,
       ]);
 
-      // Única exceção local permitida: "mostrar hud", "ocultar hud", "limpar tela"
-      if (tryLocalHudVisibilityOnly(cleanCmd)) {
-        return;
-      }
-
-      if (isProcessingCommandRef.current) {
-        return;
-      }
       isProcessingCommandRef.current = true;
       setVoiceState('processing');
       const t0 = performance.now();
@@ -953,6 +967,22 @@ export default function App() {
           ? data.functionCalls
           : [];
         let overrideSpokenReply = '';
+
+        // Verifica se alguma tool precisa sobrescrever a fala depois de inspecionar o Windows
+        const needsDeferredSpeech = rawCalls.some(
+          (fc: { name?: string; args?: Record<string, unknown> }) =>
+            fc.name === 'analisarTelaWindows' ||
+            (fc.name === 'controlarSistemaWindows' &&
+              fc.args?.operacao === 'fechar_programa')
+        );
+
+        const initialReply =
+          data.reply || 'Comando processado com sucesso, chefe.';
+        let hasAlreadySpoken = false;
+        if (!needsDeferredSpeech) {
+          hasAlreadySpoken = true;
+          speakWithJarvis(initialReply);
+        }
 
         for (const fc of rawCalls) {
           const args = (fc.args || {}) as Record<string, unknown>;
@@ -1407,7 +1437,9 @@ export default function App() {
           ...prev,
         ]);
 
-        speakWithJarvis(reply);
+        if (!hasAlreadySpoken) {
+          speakWithJarvis(reply);
+        }
       } catch (err: unknown) {
         const realDiagnostic =
           err instanceof Error && err.message
@@ -1435,6 +1467,13 @@ export default function App() {
         speakWithJarvis(realDiagnostic);
       } finally {
         isProcessingCommandRef.current = false;
+        if (queuedVoiceCommandRef.current) {
+          const nextCmd = queuedVoiceCommandRef.current;
+          queuedVoiceCommandRef.current = null;
+          window.setTimeout(() => {
+            processUserCommand(nextCmd.text, nextCmd.viaVoice);
+          }, 80);
+        }
       }
     },
     [
@@ -1691,20 +1730,13 @@ export default function App() {
 
       if (!fullDraft) return;
 
-      // Se a frase contém "Jarvis", já abre a janela ativa de escuta para não perder o resto da frase após uma pausa!
+      // Se a frase contém "Jarvis", já abre a janela ativa de escuta por 60s para não perder o resto da frase após uma pausa!
       if (hasWakeWordPhonetic(fullDraft)) {
-        activeConversationUntilRef.current = Date.now() + 18000;
+        activeConversationUntilRef.current = Date.now() + 60000;
       }
 
-      // Se o modo Wake-Word ("JARVIS") estiver ativo e o usuário estiver falando com outra pessoa
-      // (sem dizer "Jarvis" e fora da janela ativa), descarta silenciosamente!
-      if (!isWakeWordOrFollowUpActive(fullDraft)) {
-        accumulatedFinalRef.current = '';
-        pendingInterimRef.current = '';
-        setLiveTranscript('');
-        return;
-      }
-
+      // Sempre exibe na legenda o que está a ser captado para o usuário ver que o microfone está vivo
+      // e NUNCA apaga o texto acumulado no meio da fala (pois o usuário pode dizer "Jarvis" no meio ou no fim da frase!)
       setLiveTranscript(fullDraft);
       triggerSubtitleBriefly(5500);
 
@@ -1714,15 +1746,22 @@ export default function App() {
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .replace(
-          /\b(ei|oi|ola|fala|ok|jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)\b/gi,
+          /\b(ei|oi|ola|fala|ok|jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|chaves|jarbas)\b/gi,
           ''
         )
         .replace(/[^a-z0-9]/g, '')
         .trim();
 
-      // Se só disse "Jarvis...", espera 3.2s para ele continuar a frase sem o interromper!
-      // Se já está a falar a frase/pergunta, espera 1.8s de silêncio real após a última palavra antes de responder!
-      const silenceWaitMs = wordsBeyondWakeWord.length === 0 ? 3200 : 1800;
+      // Proteção Anti-Corte + Resposta Rápida:
+      // - Se só disse "Jarvis...", espera 3.2s para ele pensar e continuar sem o cortar.
+      // - Se ainda há palavras em pronúncia (interim ativo), espera 2.0s para nunca cortar no meio de uma frase ou respiração.
+      // - Quando a frase já estabilizou (isFinal concluído), espera 1.45s de silêncio limpo e envia!
+      const silenceWaitMs =
+        wordsBeyondWakeWord.length === 0
+          ? 3200
+          : pendingInterimRef.current.length > 0
+          ? 2000
+          : 1450;
 
       interimCommitTimerRef.current = window.setTimeout(() => {
         const completeSentence = [

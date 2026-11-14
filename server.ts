@@ -8,6 +8,7 @@ import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
   GoogleGenAI,
+  ThinkingLevel,
   Type,
   FunctionDeclaration,
 } from '@google/genai';
@@ -22,10 +23,33 @@ const MEMORY_FILE_PATH = path.join(__dirname, 'jarvis-memory.json');
 let cachedGenClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
 
+function readKeyFromLocalEnvFiles(): string {
+  for (const filename of ['.env', '.env.txt']) {
+    try {
+      const filePath = path.join(__dirname, filename);
+      if (fs.existsSync(filePath)) {
+        const content = fs.readFileSync(filePath, 'utf-8');
+        const match = content.match(/^\s*(?:VITE_)?GEMINI_API_KEY\s*=\s*([^\r\n#]+)/m);
+        if (match && match[1]) {
+          const cleaned = match[1].replace(/["'\s\r\n\t]/g, '').trim();
+          if (cleaned && cleaned !== 'MY_GEMINI_API_KEY') {
+            return cleaned;
+          }
+        }
+      }
+    } catch {
+      // ignore read errors
+    }
+  }
+  return '';
+}
+
 function getGenClient(overrideKey?: unknown): GoogleGenAI {
   const customStr = typeof overrideKey === 'string' ? overrideKey.trim() : '';
+  const diskKey = readKeyFromLocalEnvFiles();
   const rawKey =
     customStr ||
+    diskKey ||
     process.env.GEMINI_API_KEY ||
     process.env.VITE_GEMINI_API_KEY ||
     '';
@@ -36,19 +60,14 @@ function getGenClient(overrideKey?: unknown): GoogleGenAI {
     );
   }
   if (!cachedGenClient || cachedApiKey !== apiKey) {
-    const isWinLocal = process.platform === 'win32';
-    cachedGenClient = new GoogleGenAI(
-      isWinLocal
-        ? { apiKey }
-        : {
-            apiKey,
-            httpOptions: {
-              headers: {
-                'User-Agent': 'aistudio-build',
-              },
-            },
-          }
-    );
+    cachedGenClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
     cachedApiKey = apiKey;
   }
   return cachedGenClient;
@@ -1020,16 +1039,41 @@ function formatGeminiErrorDiagnostic(err: unknown): string {
 }
 
 // ============================================================================
-// CADEIA OFICIAL DE MODELOS GEMINI (@google/genai):
-// 1. Primário: gemini-2.5-flash
-// 2. 1º Fallback: gemini-2.5-flash-lite
-// 3. 2º Fallback: gemini-3-flash-preview
+// CADEIA OFICIAL DE MODELOS GEMINI (@google/genai) COM CACHE DE MODELO ATIVO
+// E THINKING LEVEL LOW PARA RESPOSTA DE VOZ INSTANTÂNEA (~400ms)
 // ============================================================================
 const OFFICIAL_GEMINI_MODEL_CHAIN = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-4-hydrogen',
+  'gemini-3.1-flash-lite',
   'gemini-2.5-flash',
   'gemini-2.5-flash-lite',
-  'gemini-3-flash-preview',
 ] as const;
+
+let stickyWorkingModel: string | null = null;
+const unavailableModelsCache = new Set<string>();
+
+function buildOrderedModelList(): string[] {
+  const base = OFFICIAL_GEMINI_MODEL_CHAIN.filter(
+    (m) => !unavailableModelsCache.has(m)
+  );
+  const candidates = base.length > 0 ? base : [...OFFICIAL_GEMINI_MODEL_CHAIN];
+  if (stickyWorkingModel && candidates.includes(stickyWorkingModel as never)) {
+    return [
+      stickyWorkingModel,
+      ...candidates.filter((m) => m !== stickyWorkingModel),
+    ];
+  }
+  return candidates;
+}
+
+function supportsThinkingConfig(modelName: string): boolean {
+  return (
+    modelName.startsWith('gemini-3') ||
+    modelName.startsWith('gemini-4')
+  );
+}
 
 async function generateWithModelFallback(
   ai: GoogleGenAI,
@@ -1040,11 +1084,40 @@ async function generateWithModelFallback(
   }
 ) {
   let lastErr: unknown;
+  const modelsToTry = buildOrderedModelList();
 
-  // 1ª Passada: Com Tools (Function Calling ou Google Search) na cadeia oficial
-  for (const modelName of OFFICIAL_GEMINI_MODEL_CHAIN) {
+  // 1ª Passada: Com Tools + ThinkingLevel.LOW (resposta instantânea sem atraso de raciocínio longo)
+  for (const modelName of modelsToTry) {
     try {
-      return await ai.models.generateContent({
+      const result = await ai.models.generateContent({
+        model: modelName,
+        contents: params.contents as never,
+        config: {
+          systemInstruction: params.systemInstruction,
+          ...(supportsThinkingConfig(modelName)
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          ...(params.tools && params.tools.length > 0
+            ? { tools: params.tools as never }
+            : {}),
+        },
+      });
+      stickyWorkingModel = modelName;
+      return result;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/404|NOT_FOUND|no longer available/i.test(msg)) {
+        unavailableModelsCache.add(modelName);
+      }
+      console.warn(`[STARK OS] Modelo ${modelName} falhou, tentando fallback:`, msg);
+      lastErr = err;
+    }
+  }
+
+  // 2ª Passada de Segurança: Caso o erro tenha sido específico de config/tools
+  for (const modelName of buildOrderedModelList()) {
+    try {
+      const result = await ai.models.generateContent({
         model: modelName,
         contents: params.contents as never,
         config: {
@@ -1054,26 +1127,10 @@ async function generateWithModelFallback(
             : {}),
         },
       });
+      stickyWorkingModel = modelName;
+      return result;
     } catch (err) {
-      console.warn(`[STARK OS] Modelo ${modelName} falhou, tentando fallback:`, err instanceof Error ? err.message : err);
       lastErr = err;
-    }
-  }
-
-  // 2ª Passada de Segurança: Caso o erro tenha sido específico de schema de tools num modelo, tenta sem tools na cadeia oficial
-  if (params.tools && params.tools.length > 0) {
-    for (const modelName of OFFICIAL_GEMINI_MODEL_CHAIN) {
-      try {
-        return await ai.models.generateContent({
-          model: modelName,
-          contents: params.contents as never,
-          config: {
-            systemInstruction: params.systemInstruction,
-          },
-        });
-      } catch (err) {
-        lastErr = err;
-      }
     }
   }
 
@@ -2623,24 +2680,40 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
       for (const msg of orderedHistory) {
         const role: 'user' | 'model' =
           msg.sender === 'jarvis' ? 'model' : 'user';
+        const cleanPart = String(msg.text).trim();
+        if (!cleanPart) continue;
         // Evita duplicar a própria mensagem atual caso já esteja no topo do array do frontend
         if (
           role === 'user' &&
-          msg.text.trim().toLowerCase() === userMessage.trim().toLowerCase() &&
+          cleanPart.toLowerCase() === userMessage.trim().toLowerCase() &&
           msg === orderedHistory[orderedHistory.length - 1]
         ) {
           continue;
         }
-        multiTurnContents.push({
-          role,
-          parts: [{ text: String(msg.text).trim() }],
-        });
+        // Garante que o primeiro turno seja 'user' e que papéis consecutivos sejam fundidos
+        if (multiTurnContents.length === 0 && role === 'model') {
+          continue;
+        }
+        const prevTurn = multiTurnContents[multiTurnContents.length - 1];
+        if (prevTurn && prevTurn.role === role) {
+          prevTurn.parts[0].text += `\n${cleanPart}`;
+        } else {
+          multiTurnContents.push({
+            role,
+            parts: [{ text: cleanPart }],
+          });
+        }
       }
 
-      multiTurnContents.push({
-        role: 'user',
-        parts: [{ text: userMessage.trim() }],
-      });
+      const lastTurn = multiTurnContents[multiTurnContents.length - 1];
+      if (lastTurn && lastTurn.role === 'user') {
+        lastTurn.parts[0].text += `\n${userMessage.trim()}`;
+      } else {
+        multiTurnContents.push({
+          role: 'user',
+          parts: [{ text: userMessage.trim() }],
+        });
+      }
 
       const currentHumanTime = formatHumanPortugueseTimeServer(new Date());
 
