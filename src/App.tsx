@@ -162,6 +162,9 @@ export default function App() {
   hudVisibleRef.current = hudVisible;
   const elevenLabsConfigRef = useRef<ElevenLabsVoiceConfig>(elevenLabsConfig);
   elevenLabsConfigRef.current = elevenLabsConfig;
+  const interimCommitTimerRef = useRef<number | null>(null);
+  const pendingInterimRef = useRef<string>('');
+  const speakingSafetyTimerRef = useRef<number | null>(null);
 
   const handleSaveElevenLabsConfig = useCallback(
     (next: ElevenLabsVoiceConfig) => {
@@ -479,7 +482,30 @@ export default function App() {
         window.speechSynthesis.cancel();
       }
 
+      // Watchdog de segurança para o microfone nunca ficar preso bloqueado
+      if (speakingSafetyTimerRef.current) {
+        window.clearTimeout(speakingSafetyTimerRef.current);
+      }
+      speakingSafetyTimerRef.current = window.setTimeout(() => {
+        if (isJarvisSpeakingRef.current) {
+          isJarvisSpeakingRef.current = false;
+          setRealTtsAudioActive(false);
+          if (alwaysListeningRef.current && recognitionRef.current) {
+            try {
+              recognitionRef.current.start();
+              setVoiceState('listening');
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, 9000);
+
       const resumeListeningAfterSpeech = () => {
+        if (speakingSafetyTimerRef.current) {
+          window.clearTimeout(speakingSafetyTimerRef.current);
+          speakingSafetyTimerRef.current = null;
+        }
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
         triggerSubtitleBriefly(4000);
@@ -494,7 +520,7 @@ export default function App() {
             } catch {
               setVoiceState('idle');
             }
-          }, 220);
+          }, 75);
         } else {
           setVoiceState('idle');
         }
@@ -608,7 +634,7 @@ export default function App() {
         const nativeRes = await fetch('/api/jarvis/execute-native', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ category, targetPath }),
+          body: JSON.stringify({ name, category, targetPath }),
         });
         if (nativeRes.ok) {
           const nativeData = await nativeRes.json();
@@ -622,7 +648,11 @@ export default function App() {
             return {
               id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               name: 'executarComandoPC',
-              args: { alvo: name, tipo: category, caminho: targetPath },
+              args: {
+                alvo: name,
+                tipo: category,
+                caminho: nativeData.resolvedPath || targetPath,
+              },
               windowsCommand: nativeData.command,
               executionMode: 'nativo_pc',
               status: 'sucesso',
@@ -698,12 +728,22 @@ export default function App() {
   const tryLocalVoiceAndSystemRouter = useCallback(
     async (rawText: string): Promise<boolean> => {
       const now = new Date().toTimeString().slice(0, 8);
+
+      // Normalizador Fonético (PT-PT e PT-BR) para entender de primeira qualquer pronúncia!
       const norm = rawText
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .replace(/^jarvis[,.\s!]*/i, '')
+        .replace(/\bf[\s.]*p[\s.]*s\b/g, 'fps')
+        .replace(/\b(efps|efe pe esse|efepeesse|frames|frame rate|taxa de quadros|contador da nvidia|contador de quadros)\b/g, 'fps')
+        .replace(/\b(ark raiders|arque raiders|arc riders|ark riders|arque riders|arc raider|ark raider)\b/g, 'arc raiders')
+        .replace(/[?!.,;:]+/g, ' ')
+        .replace(/\s+/g, ' ')
         .trim();
+
+      const pickCasual = (options: string[]): string =>
+        options[Math.floor(Math.random() * options.length)];
 
       const replyAndRecord = (
         reply: string,
@@ -730,12 +770,117 @@ export default function App() {
       ) {
         setIsVoiceModalOpen(true);
         replyAndRecord(
-          'Abrindo o painel de calibragem de voz neural da ElevenLabs, chefe.'
+          'Claro! Já abri aqui o painel da ElevenLabs para ajustares a minha voz.'
         );
         return true;
       }
 
-      // 1. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
+      // 1. OVERLAY DE FPS E PAINEL DA NVIDIA (PRIORIDADE MÁXIMA - REAGE NA 1ª TENTATIVA)
+      if (
+        /\b(fps|mostrar fps|esconder fps|esconde o fps|esconde fps|ocultar fps|tirar fps|tira o fps|tira fps|desligar fps|desliga o fps|ligar fps|liga o fps|mete o fps|poe o fps|por fps|contador de fps|desempenho da nvidia|telemetria da nvidia|overlay de fps|alt r)\b/.test(
+          norm
+        )
+      ) {
+        const t0 = performance.now();
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_fps', param: 'Alt+R' }),
+        }).catch(() => {});
+        const elapsed = Math.round(performance.now() - t0);
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+R)',
+          'Overlay de FPS / Desempenho NVIDIA alternado via hardware ScanCode',
+          elapsed
+        );
+        const isHiding = /\b(esconder|esconde|ocultar|oculta|tirar|tira|desligar|desliga|fechar|fecha)\b/.test(
+          norm
+        );
+        replyAndRecord(
+          isHiding
+            ? pickCasual([
+                'Pronto, já tirei o contador de FPS da tua tela.',
+                'Feito! Contador de FPS escondido.',
+                'Deixa comigo, já ocultei o FPS da NVIDIA.',
+              ])
+            : pickCasual([
+                'Pronto! Já ativei o contador de FPS da NVIDIA na tela.',
+                'Feito, chefe! Contador de FPS na tela.',
+                'Na hora! Já alternei o medidor de FPS pra ti.',
+              ])
+        );
+        return true;
+      }
+
+      if (
+        /\b(overlay da nvidia|painel da nvidia|nvidia app|geforce experience|abrir overlay nvidia|abrir nvidia|alt z)\b/.test(
+          norm
+        )
+      ) {
+        const t0 = performance.now();
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_overlay', param: 'Alt+Z' }),
+        }).catch(() => {});
+        const elapsed = Math.round(performance.now() - t0);
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+Z)',
+          'Painel principal NVIDIA Overlay alternado via hardware ScanCode',
+          elapsed
+        );
+        replyAndRecord(
+          pickCasual([
+            'Pronto, já abri o painel principal da NVIDIA.',
+            'Deixa comigo! Overlay da NVIDIA aberto na tela.',
+          ])
+        );
+        return true;
+      }
+
+      if (
+        /\b(gravar tela|iniciar gravacao|parar gravacao|gravar jogo|gravar pela nvidia|alt f9)\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_record', param: 'Alt+F9' }),
+        }).catch(() => {});
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+F9)',
+          'Gravação de vídeo NVIDIA ShadowPlay alternada',
+          12
+        );
+        replyAndRecord('Feito! Já alternei a gravação de vídeo da NVIDIA.');
+        return true;
+      }
+
+      if (
+        /\b(salvar replay|salvar clipe|replay instantaneo|gravar ultimos minutos|alt f10)\b/.test(
+          norm
+        )
+      ) {
+        await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ operation: 'nvidia_replay', param: 'Alt+F10' }),
+        }).catch(() => {});
+        appendLog(
+          'BRIDGE',
+          'WIN32.USER32_KEYBD_EVENT(ALT+F10)',
+          'Replay Instantâneo NVIDIA salvo',
+          12
+        );
+        replyAndRecord('Boa jogada! Já salvei o clipe do replay da NVIDIA.');
+        return true;
+      }
+
+      // 2. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
       if (
         /\b(mostrar|mostra|abrir|abre|abra|ativar|ativa|ligar|liga|exibir|exibe)\s+(o\s+|a\s+)?(hud|interface|tudo|painel completo|visor)\b/.test(
           norm
@@ -750,13 +895,18 @@ export default function App() {
           'Interface tática completa ativada em 0ms.',
           1
         );
-        replyAndRecord('Interface tática ativada, chefe.');
+        replyAndRecord(
+          pickCasual([
+            'Pronto, já coloquei todos os painéis aqui na tela.',
+            'Feito! Interface completa aberta pra ti.',
+          ])
+        );
         return true;
       }
 
-      // 2. OCULTAR HUD / MODO FURTIVO ("ocultar HUD", "esconder HUD", "limpar tela", "modo furtivo")
+      // 3. OCULTAR HUD / MODO FURTIVO ("ocultar HUD", "esconder HUD", "limpar tela", "modo furtivo")
       if (
-        /\b(ocultar|oculta|esconder|esconde|fechar|fecha|desativar|desativa|recolher|recolhe)\s+(o\s+|a\s+)?(hud|interface|tudo|visor)\b/.test(
+        /\b(ocultar|oculta|esconder|esconde|fechar|fecha|desativar|desativa|recolher|recolhe|tirar|tira)\s+(o\s+|a\s+)?(hud|interface|tudo|visor)\b/.test(
           norm
         ) ||
         /\b(limpar tela|limpa a tela|modo furtivo|modo minimalista|apenas a esfera|so a esfera)\b/.test(
@@ -771,22 +921,27 @@ export default function App() {
           'Modo Furtivo ativado (apenas esfera central).',
           1
         );
-        replyAndRecord('Modo furtivo ativado. Tela limpa, chefe.');
+        replyAndRecord(
+          pickCasual([
+            'Tela limpa! Fiquei só aqui no centro.',
+            'Pronto, já recolhi tudo para não atrapalhar a tua visão.',
+          ])
+        );
         return true;
       }
 
-      // 3. FECHAR PAINEL FLUTUANTE SOB DEMANDA ("fechar painel", "ocultar painel")
+      // 4. FECHAR PAINEL FLUTUANTE SOB DEMANDA ("fechar painel", "ocultar painel")
       if (
         /\b(fechar|fecha|ocultar|oculta|esconder|esconde|recolher|recolhe)\s+(o\s+)?(painel|janela|aba)\b/.test(
           norm
         )
       ) {
         setOnDemandWing('none');
-        replyAndRecord('Painel recolhido, chefe.');
+        replyAndRecord('Pronto, painel fechado.');
         return true;
       }
 
-      // 4. ABERTURA INTELIGENTE SOB DEMANDA (Painel Específico mantendo o resto oculto)
+      // 5. ABERTURA INTELIGENTE SOB DEMANDA (Painel Específico mantendo o resto oculto)
       if (
         /\b(mostra|mostrar|exibir|ver|abrir|abre)\s+(as\s+|os\s+|minhas\s+|meus\s+)?(rotinas|jogos|games|apps|aplicativos|programas|pastas|diretorios|memorias|memoria|tarefas|timers|cronometros)\b/.test(
           norm
@@ -815,9 +970,7 @@ export default function App() {
         if (!hudVisibleRef.current) {
           setOnDemandWing('left');
         }
-        replyAndRecord(
-          `Projetando o painel de ${label}, chefe. Diga "fechar painel" quando quiser recolhê-lo.`
-        );
+        replyAndRecord(`Aqui tens a tua lista de ${label}, chefe.`);
         return true;
       }
 
@@ -829,18 +982,62 @@ export default function App() {
         if (!hudVisibleRef.current) {
           setOnDemandWing('right');
         }
-        replyAndRecord('Projetando o visor de resultados, chefe.');
+        replyAndRecord('Claro, já abri o painel lateral.');
         return true;
       }
 
-      // 5. QUE HORAS SÃO / DATA / STATUS DO SISTEMA (0ms)
+      // 6. CONVERSA CASUAL E NATURAL + HORAS / DATA / HARDWARE (0ms)
       if (
-        /\b(que horas sao|qual o horario|me diz as horas|hora atual|horas)\b/.test(
+        /^(ola|oi|boas|bom dia|boa tarde|boa noite|e ai|fala jarvis|ei jarvis| tudo bem|como estas|como vai|tudo tranquilo|tudo fixe|estas ai|ta ai)$/.test(
+          norm
+        ) ||
+        /\b(tudo bem contigo|como estas hoje|como voce esta|estas a ouvir|me ouve|consegue me ouvir)\b/.test(
+          norm
+        )
+      ) {
+        replyAndRecord(
+          pickCasual([
+            'Tudo ótimo por aqui, chefe! Estou te ouvindo perfeitamente. O que manda hoje?',
+            'Fala comigo! Estou 100% ligado e pronto pra te ajudar. O que vamos jogar ou fazer agora?',
+            'Tudo tranquilo por aqui! Diz-me lá, o que precisas que eu faça no PC?',
+          ])
+        );
+        return true;
+      }
+
+      if (
+        /\b(obrigado|valeu|muito obrigado|agradecido|boa jarvis|muito bem|excelente|perfeito)\b/.test(
+          norm
+        ) &&
+        norm.split(' ').length <= 5
+      ) {
+        replyAndRecord(
+          pickCasual([
+            'Tamo junto, chefe! Sempre às ordens.',
+            'De nada! Qualquer coisa é só chamar.',
+            'É pra isso que eu estou aqui! Se precisar de mais alguma coisa é só falar.',
+          ])
+        );
+        return true;
+      }
+
+      if (/\b(conta uma piada|me faz rir|diz uma piada)\b/.test(norm)) {
+        replyAndRecord(
+          pickCasual([
+            'Sabes por que o computador foi ao médico? Porque estava com um vírus, mas felizmente o meu antivírus está em dia!',
+            'Eu até contaria uma piada sobre UDP, mas não sei se tu ias receber!',
+          ])
+        );
+        return true;
+      }
+
+      if (
+        /\b(que horas sao|qual o horario|me diz as horas|hora atual|diz me as horas)\b/.test(
           norm
         )
       ) {
         const currentHm = new Date().toTimeString().slice(0, 5);
-        replyAndRecord(`Agora são exatamente ${currentHm}, chefe.`);
+        replyAndRecord(`Agora são ${currentHm}, chefe.`);
         return true;
       }
 
@@ -851,7 +1048,7 @@ export default function App() {
           month: 'long',
           year: 'numeric',
         });
-        replyAndRecord(`Hoje é ${fullDate}, chefe.`);
+        replyAndRecord(`Hoje é ${fullDate}.`);
         return true;
       }
 
@@ -861,12 +1058,12 @@ export default function App() {
         )
       ) {
         replyAndRecord(
-          `Sistemas operando em perfeita estabilidade, chefe. CPU em ${telemetry.cpu}% e memória RAM em ${telemetry.ram}%.`
+          `O teu PC está super tranquilo agora: processador a ${telemetry.cpu}% e memória RAM em ${telemetry.ram}%.`
         );
         return true;
       }
 
-      // 6. ACIONAR ROTINAS COMPOSTAS POR VOZ
+      // 7. ACIONAR ROTINAS COMPOSTAS POR VOZ
       const matchedRoutine = routines.find((rt) => {
         const rName = rt.name
           .toLowerCase()
@@ -907,96 +1104,9 @@ export default function App() {
           }
         }
         replyAndRecord(
-          `Protocolo "${matchedRoutine.name}" acionado instantaneamente, chefe.`,
+          `Deixa comigo! Já estou a preparar tudo para o "${matchedRoutine.name}".`,
           recs
         );
-        return true;
-      }
-
-      // 7. CONTROLE DE VOLUME DO WINDOWS E OVERLAY DA NVIDIA (0ms)
-      if (
-        /\b(fps|mostrar fps|esconder fps|ocultar fps|contador de fps|desempenho da nvidia|telemetria da nvidia|overlay de fps|alt r)\b/.test(
-          norm
-        )
-      ) {
-        const t0 = performance.now();
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_fps', param: 'Alt+R' }),
-        }).catch(() => {});
-        const elapsed = Math.round(performance.now() - t0);
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+R)',
-          'Overlay de FPS / Desempenho NVIDIA alternado via hardware ScanCode',
-          elapsed
-        );
-        replyAndRecord(
-          'Overlay de telemetria e FPS da NVIDIA alternado na sua tela, chefe.'
-        );
-        return true;
-      }
-
-      if (
-        /\b(overlay da nvidia|painel da nvidia|nvidia app|geforce experience|abrir overlay nvidia|alt z)\b/.test(
-          norm
-        )
-      ) {
-        const t0 = performance.now();
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_overlay', param: 'Alt+Z' }),
-        }).catch(() => {});
-        const elapsed = Math.round(performance.now() - t0);
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+Z)',
-          'Painel principal NVIDIA Overlay alternado via hardware ScanCode',
-          elapsed
-        );
-        replyAndRecord('Painel principal da NVIDIA acionado, chefe.');
-        return true;
-      }
-
-      if (
-        /\b(gravar tela|iniciar gravacao|parar gravacao|gravar jogo|gravar pela nvidia|alt f9)\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_record', param: 'Alt+F9' }),
-        }).catch(() => {});
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+F9)',
-          'Gravação de vídeo NVIDIA ShadowPlay alternada',
-          12
-        );
-        replyAndRecord('Gravação de vídeo da NVIDIA alternada, chefe.');
-        return true;
-      }
-
-      if (
-        /\b(salvar replay|salvar clipe|replay instantaneo|gravar ultimos minutos|alt f10)\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_replay', param: 'Alt+F10' }),
-        }).catch(() => {});
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+F10)',
-          'Replay Instantâneo NVIDIA salvo',
-          12
-        );
-        replyAndRecord('Replay instantâneo da NVIDIA salvo com sucesso, chefe.');
         return true;
       }
 
@@ -1006,7 +1116,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ operation: 'aumentar_volume', param: 'vol+' }),
         }).catch(() => {});
-        replyAndRecord('Volume do sistema aumentado, chefe.');
+        replyAndRecord('Pronto, já subi o som.');
         return true;
       }
 
@@ -1020,7 +1130,7 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ operation: 'diminuir_volume', param: 'vol-' }),
         }).catch(() => {});
-        replyAndRecord('Volume reduzido, chefe.');
+        replyAndRecord('Feito, baixei um pouco o volume.');
         return true;
       }
 
@@ -1030,50 +1140,18 @@ export default function App() {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ operation: 'mutar_volume', param: 'mute' }),
         }).catch(() => {});
-        replyAndRecord('Áudio do Windows alternado, chefe.');
+        replyAndRecord('Pronto, alternei o som do Windows.');
         return true;
       }
 
-      // 8. ABRIR QUALQUER JOGO, APP, PÁGINA WEB NO EDGE, SITE OU PASTA DO PC (SCANNER UNIVERSAL)
+      // 8. ABRIR QUALQUER JOGO, APP, PÁGINA WEB NO EDGE, SITE OU PASTA DO PC (SCANNER REAL DO WINDOWS EM 1º LUGAR!)
       if (
-        /\b(abrir|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|vai|ir|pesquisar|pesquisa|procurar|procura)\b/.test(
+        /\b(abrir|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|vai|ir|pesquisar|pesquisa|procurar|procura|ligar|liga|meter|mete|por|poe)\b/.test(
           norm
         ) ||
         /\b(pagina web|no edge|abrir site|abre o site)\b/.test(norm)
       ) {
-        // 8.1 Verifica primeiro se está no catálogo customizado do usuário
-        const matchedCatalogItem = items.find((item) => {
-          const itemNorm = item.name
-            .toLowerCase()
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '');
-          if (norm.includes(itemNorm)) return true;
-          return (item.voiceAliases || []).some((alias) => {
-            const aliasNorm = alias
-              .toLowerCase()
-              .normalize('NFD')
-              .replace(/[\u0300-\u036f]/g, '');
-            return aliasNorm.length >= 2 && norm.includes(aliasNorm);
-          });
-        });
-
-        if (matchedCatalogItem) {
-          const rec = await executeOnWindows(
-            matchedCatalogItem.name,
-            matchedCatalogItem.category,
-            matchedCatalogItem.targetPath,
-            matchedCatalogItem.id
-          );
-          replyAndRecord(
-            matchedCatalogItem.category === 'folder'
-              ? `Abrindo a pasta ${matchedCatalogItem.name}, chefe.`
-              : `Iniciando ${matchedCatalogItem.name} imediatamente, chefe.`,
-            [rec]
-          );
-          return true;
-        }
-
-        // 8.2 Se o usuário pediu para pesquisar algo na web / no Edge
+        // 8.1 Se o usuário pediu para pesquisar algo na web / no Edge
         const searchWebMatch = rawText.match(
           /(?:pesquisar|pesquisa|procurar|procura|buscar|busca)\s+(.+?)(?:\s+no\s+edge|\s+na\s+web|\s+no\s+google|\s+na\s+internet)?$/i
         );
@@ -1088,13 +1166,13 @@ export default function App() {
             searchUrl
           );
           replyAndRecord(
-            `Abrindo pesquisa para "${searchQuery}" no Microsoft Edge, chefe.`,
+            `Deixa comigo! Já abri a pesquisa para "${searchQuery}" no Microsoft Edge.`,
             [rec]
           );
           return true;
         }
 
-        // 8.3 Sites e Utilitários Diretos Rápidos
+        // 8.2 Sites Web e Utilitários Nativos do Windows
         const directTargets: Array<{
           keywords: string[];
           name: string;
@@ -1196,11 +1274,11 @@ export default function App() {
             matchedDirect.category,
             matchedDirect.path
           );
-          replyAndRecord(`Abrindo ${matchedDirect.name}, chefe.`, [rec]);
+          replyAndRecord(`Pronto! Já abri o ${matchedDirect.name}.`, [rec]);
           return true;
         }
 
-        // 8.4 Se pediu genericamente "abrir uma página web no edge" / "abrir navegador"
+        // 8.3 Se pediu genericamente "abrir uma página web no edge" / "abrir navegador"
         if (
           /\b(uma pagina web|pagina web|pagina na web|abrir o edge|abre o edge|navegador)\b/.test(
             norm
@@ -1211,19 +1289,19 @@ export default function App() {
             'app',
             'https://www.google.com'
           );
-          replyAndRecord('Abrindo página web no Microsoft Edge, chefe.', [rec]);
+          replyAndRecord('Pronto, já abri o Microsoft Edge para ti.', [rec]);
           return true;
         }
 
-        // 8.5 SCANNER UNIVERSAL DO WINDOWS (/api/jarvis/smart-open):
-        // Extrai o nome do jogo, programa ou pasta falado pelo usuário (ex: "abrir o jogo arc raiders" -> "arc raiders")
+        // 8.4 SCANNER UNIVERSAL REAL DO PC (/api/jarvis/smart-open) EM PRIMEIRO LUGAR!
+        // Procura nos atalhos reais da Área de Trabalho, Menu Iniciar, Discos C:-G:, Steam e Apps do Windows
         const extractedTarget = norm
           .replace(
             /^(?:jarvis|ei jarvis|ola jarvis|ok jarvis|por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
             ''
           )
           .replace(
-            /^(?:abrir|abre-me|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar)\s+/i,
+            /^(?:abrir|abre me|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|ligar|liga|meter|mete|por|poe)\s+/i,
             ''
           )
           .replace(
@@ -1256,8 +1334,11 @@ export default function App() {
                   tipo: smartData.category || 'game',
                   caminho: smartData.targetPath || extractedTarget,
                 },
-                windowsCommand: smartData.command || smartData.targetPath || extractedTarget,
-                executionMode: smartData.nativeExecuted ? 'nativo_pc' : 'simulacao_web',
+                windowsCommand:
+                  smartData.command || smartData.targetPath || extractedTarget,
+                executionMode: smartData.nativeExecuted
+                  ? 'nativo_pc'
+                  : 'simulacao_web',
                 status: 'sucesso',
                 timestamp: now,
               };
@@ -1269,7 +1350,7 @@ export default function App() {
               );
               replyAndRecord(
                 smartData.spokenReply ||
-                  `Iniciando ${smartData.matchedName || extractedTarget}, chefe.`,
+                  `Bora lá! Já estou a abrir o ${smartData.matchedName || extractedTarget}.`,
                 [rec]
               );
               return true;
@@ -1277,6 +1358,38 @@ export default function App() {
           } catch {
             // Prossegue caso falhe a rede
           }
+        }
+
+        // 8.5 Apenas se não encontrou no scanner real do PC, verifica se o usuário adicionou um atalho manual no catálogo
+        const matchedCatalogItem = items.find((item) => {
+          const itemNorm = item.name
+            .toLowerCase()
+            .normalize('NFD')
+            .replace(/[\u0300-\u036f]/g, '');
+          if (norm.includes(itemNorm)) return true;
+          return (item.voiceAliases || []).some((alias) => {
+            const aliasNorm = alias
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '');
+            return aliasNorm.length >= 2 && norm.includes(aliasNorm);
+          });
+        });
+
+        if (matchedCatalogItem) {
+          const rec = await executeOnWindows(
+            matchedCatalogItem.name,
+            matchedCatalogItem.category,
+            matchedCatalogItem.targetPath,
+            matchedCatalogItem.id
+          );
+          replyAndRecord(
+            matchedCatalogItem.category === 'folder'
+              ? `Deixa comigo! Já abri a ${matchedCatalogItem.name}.`
+              : `Pronto! Já estou a abrir o ${matchedCatalogItem.name}.`,
+            [rec]
+          );
+          return true;
         }
       }
 
@@ -1863,13 +1976,34 @@ export default function App() {
         }
       }
 
-      if (interim) {
-        setLiveTranscript(interim);
-        triggerSubtitleBriefly(4000);
+      if (interimCommitTimerRef.current) {
+        window.clearTimeout(interimCommitTimerRef.current);
+        interimCommitTimerRef.current = null;
       }
+
       if (finalChunk.trim()) {
+        pendingInterimRef.current = '';
         setLiveTranscript('');
         processUserCommand(finalChunk.trim(), true);
+        return;
+      }
+
+      const cleanInterim = interim.trim();
+      if (cleanInterim) {
+        pendingInterimRef.current = cleanInterim;
+        setLiveTranscript(cleanInterim);
+        triggerSubtitleBriefly(4000);
+
+        // GATILHO RÁPIDO DE 1ª TENTATIVA (550ms após parar de falar):
+        // Não espera o motor do Edge demorar 3s para marcar isFinal!
+        interimCommitTimerRef.current = window.setTimeout(() => {
+          const toRun = pendingInterimRef.current.trim();
+          if (toRun && !isJarvisSpeakingRef.current) {
+            pendingInterimRef.current = '';
+            setLiveTranscript('');
+            processUserCommand(toRun, true);
+          }
+        }, 550);
       }
     };
 
@@ -1891,6 +2025,18 @@ export default function App() {
     };
 
     recognition.onend = () => {
+      // Se o Edge fechou o ciclo de escuta antes de marcar isFinal, executa o que você acabou de falar!
+      if (pendingInterimRef.current.trim() && !isJarvisSpeakingRef.current) {
+        const leftover = pendingInterimRef.current.trim();
+        pendingInterimRef.current = '';
+        if (interimCommitTimerRef.current) {
+          window.clearTimeout(interimCommitTimerRef.current);
+          interimCommitTimerRef.current = null;
+        }
+        setLiveTranscript('');
+        processUserCommand(leftover, true);
+      }
+
       if (isJarvisSpeakingRef.current) return;
       if (alwaysListeningRef.current) {
         if (restartTimeoutRef.current) {
@@ -1904,7 +2050,7 @@ export default function App() {
           } catch {
             setVoiceState('idle');
           }
-        }, 250);
+        }, 120);
       } else {
         setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
       }

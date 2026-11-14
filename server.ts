@@ -23,21 +23,27 @@ let cachedGenClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
 
 function getGenClient(): GoogleGenAI {
-  const apiKey = process.env.GEMINI_API_KEY;
+  const rawKey = process.env.GEMINI_API_KEY || '';
+  const apiKey = rawKey.replace(/["'\s\r\n\t]/g, '').trim();
   if (!apiKey) {
     throw new Error(
       'Chave GEMINI_API_KEY ausente. Verifique o arquivo .env local ou o painel Settings > Secrets.'
     );
   }
   if (!cachedGenClient || cachedApiKey !== apiKey) {
-    cachedGenClient = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
-        },
-      },
-    });
+    const isWinLocal = process.platform === 'win32';
+    cachedGenClient = new GoogleGenAI(
+      isWinLocal
+        ? { apiKey }
+        : {
+            apiKey,
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              },
+            },
+          }
+    );
     cachedApiKey = apiKey;
   }
   return cachedGenClient;
@@ -401,6 +407,109 @@ function scanUserFolders(results: DiscoveredPcItem[]) {
   }
 }
 
+function expandWindowsEnvVars(rawPath: string): string {
+  return rawPath.replace(/%([^%]+)%/g, (_, varName) => {
+    return process.env[varName] || process.env[varName.toUpperCase()] || '';
+  });
+}
+
+function scanRealWindowsPrograms(results: DiscoveredPcItem[]) {
+  const home = os.homedir();
+  const localAppData =
+    process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+  const drives = ['C:', 'D:', 'E:', 'F:', 'G:'];
+
+  // Procura executáveis reais instalados em qualquer disco do usuário (sem caminhos inventados!)
+  for (const drv of drives) {
+    if (!fs.existsSync(`${drv}\\`)) continue;
+
+    const candidates: Array<{
+      name: string;
+      aliases: string[];
+      cat: 'app' | 'game';
+      relPaths: string[];
+    }> = [
+      {
+        name: 'OBS Studio',
+        aliases: ['obs', 'obs studio', 'obs64', 'gravador obs'],
+        cat: 'app',
+        relPaths: [
+          `${drv}\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe`,
+          `${drv}\\Program Files (x86)\\obs-studio\\bin\\64bit\\obs64.exe`,
+          `${drv}\\Program Files (x86)\\Steam\\steamapps\\common\\OBS Studio\\bin\\64bit\\obs64.exe`,
+          `${drv}\\SteamLibrary\\steamapps\\common\\OBS Studio\\bin\\64bit\\obs64.exe`,
+        ],
+      },
+      {
+        name: 'Discord',
+        aliases: ['discord', 'chat discord'],
+        cat: 'app',
+        relPaths: [path.join(localAppData, 'Discord', 'Update.exe')],
+      },
+      {
+        name: 'Visual Studio Code',
+        aliases: ['vscode', 'vs code', 'visual studio code', 'codigo'],
+        cat: 'app',
+        relPaths: [
+          path.join(localAppData, 'Programs', 'Microsoft VS Code', 'Code.exe'),
+          `${drv}\\Program Files\\Microsoft VS Code\\Code.exe`,
+        ],
+      },
+      {
+        name: 'Spotify',
+        aliases: ['spotify', 'musica spotify'],
+        cat: 'app',
+        relPaths: [
+          path.join(
+            process.env.APPDATA || path.join(home, 'AppData', 'Roaming'),
+            'Spotify',
+            'Spotify.exe'
+          ),
+          path.join(localAppData, 'Microsoft', 'WindowsApps', 'Spotify.exe'),
+        ],
+      },
+      {
+        name: 'Steam',
+        aliases: ['steam', 'loja steam'],
+        cat: 'app',
+        relPaths: [
+          `${drv}\\Program Files (x86)\\Steam\\steam.exe`,
+          `${drv}\\Program Files\\Steam\\steam.exe`,
+        ],
+      },
+      {
+        name: 'Epic Games Launcher',
+        aliases: ['epic', 'epic games'],
+        cat: 'app',
+        relPaths: [
+          `${drv}\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win64\\EpicGamesLauncher.exe`,
+          `${drv}\\Program Files (x86)\\Epic Games\\Launcher\\Portal\\Binaries\\Win32\\EpicGamesLauncher.exe`,
+        ],
+      },
+    ];
+
+    for (const cand of candidates) {
+      for (const fullP of cand.relPaths) {
+        if (fs.existsSync(fullP)) {
+          const finalTarget =
+            cand.name === 'Discord' && fullP.toLowerCase().endsWith('update.exe')
+              ? `"${fullP}" --processStart Discord.exe`
+              : fullP;
+          for (const al of cand.aliases) {
+            results.push({
+              name: cand.name,
+              normName: normalizeText(al),
+              category: cand.cat,
+              targetPath: finalTarget,
+            });
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+
 function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
   const now = Date.now();
   if (
@@ -417,6 +526,8 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
     const appData = process.env.APPDATA || path.join(home, 'AppData', 'Roaming');
     const shortcutDirs = [
       path.join(home, 'Desktop'),
+      path.join(home, 'Ambiente de Trabalho'),
+      path.join(home, 'Área de Trabalho'),
       path.join(home, 'OneDrive', 'Desktop'),
       path.join(home, 'OneDrive', 'Ambiente de Trabalho'),
       path.join(home, 'OneDrive', 'Área de Trabalho'),
@@ -425,19 +536,22 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
       'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs',
     ];
 
-    // 1. Escaneia manifestos da Steam em todos os discos
-    scanSteamManifests(results);
-
-    // 2. Escaneia atalhos da Área de Trabalho e Menu Iniciar
+    // 1. Escaneia atalhos reais da Área de Trabalho e Menu Iniciar (.lnk e .url)
     for (const d of shortcutDirs) {
       walkShortcutsRecursive(d, results, 0);
     }
 
-    // 3. Escaneia pastas do usuário e subpastas
+    // 2. Escaneia programas instalados reais nos discos C:, D:, E:, F:, G: (OBS, Discord, Steam, etc.)
+    scanRealWindowsPrograms(results);
+
+    // 3. Escaneia manifestos da Steam em todos os discos
+    scanSteamManifests(results);
+
+    // 4. Escaneia pastas reais do usuário e subpastas
     scanUserFolders(results);
   }
 
-  // 4. Adiciona o banco de jogos conhecidos (incluindo ARC Raiders)
+  // 5. Adiciona o banco de jogos conhecidos (incluindo ARC Raiders)
   for (const game of KNOWN_GAMES_DB) {
     for (const kw of game.keywords) {
       results.push({
@@ -454,14 +568,52 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
   return results;
 }
 
+function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
+  const normQuery = normalizeText(rawQuery);
+  if (!normQuery) return null;
+
+  const discovered = getScannedPcItems(false);
+  let bestMatch: DiscoveredPcItem | null = null;
+  let bestScore = 0;
+  const queryWords = normQuery.split(' ').filter((w) => w.length >= 2);
+
+  for (const item of discovered) {
+    if (!item.normName) continue;
+    let score = 0;
+    if (item.normName === normQuery) {
+      score = 100;
+    } else if (
+      item.normName.includes(normQuery) ||
+      normQuery.includes(item.normName)
+    ) {
+      score = 75 + Math.min(20, item.normName.length);
+    } else if (queryWords.length > 0) {
+      const matchedWords = queryWords.filter((w) => item.normName.includes(w));
+      if (matchedWords.length === queryWords.length) {
+        score = 65;
+      } else if (
+        matchedWords.length >= 1 &&
+        matchedWords.some((w) => w.length >= 3)
+      ) {
+        score = 45 * (matchedWords.length / queryWords.length);
+      }
+    }
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestMatch = item;
+    }
+  }
+
+  return bestScore >= 40 ? bestMatch : null;
+}
+
 // ============================================================================
 // 3. CONTROLE NATIVO DE TECLAS DE HARDWARE (NVIDIA OVERLAY ALT+R / ALT+Z / ETC.)
 // ============================================================================
 function buildNvidiaHardwareHotkeyCommand(
   action: 'nvidia_fps' | 'nvidia_overlay' | 'nvidia_record' | 'nvidia_replay' | 'nvidia_screenshot'
 ): { psCommand: string; description: string } {
-  // Códigos Virtual-Key e ScanCode para user32.dll keybd_event (reconhecido pelo driver NVIDIA)
-  // VK_MENU (Alt) = 0x12 (18), ScanCode = 0x38
   let vkKey = 0x52; // 'R' (Alt + R = Mostrar/Esconder FPS da NVIDIA)
   let scanCode = 0x13;
   let description = 'Overlay de FPS da NVIDIA (Alt + R)';
@@ -493,7 +645,9 @@ function buildNvidiaHardwareHotkeyCommand(
 }
 
 function buildWindowsNativeCommand(category: string, targetPath: string): string {
-  const clean = String(targetPath).trim().replace(/"/g, '');
+  const expanded = expandWindowsEnvVars(String(targetPath).trim());
+  const clean = expanded.replace(/"/g, '');
+
   if (category === 'folder') {
     return `explorer.exe "${clean}"`;
   }
@@ -508,6 +662,16 @@ function buildWindowsNativeCommand(category: string, targetPath: string): string
   if (/^(msedge|chrome|firefox)\s+https?:\/\//i.test(clean)) {
     const parts = clean.split(/\s+/);
     return `start "" ${parts[0]} "${parts.slice(1).join(' ')}"`;
+  }
+  // Se tiver argumentos (ex: Update.exe --processStart Discord.exe)
+  if (expanded.includes('--processStart')) {
+    return `start "" ${expanded}`;
+  }
+  // IMPORTANTE PARA OBS STUDIO E JOGOS: Se for um executável .exe com caminho completo,
+  // define obrigatoriamente a pasta de trabalho (/D "pasta_do_exe") para não dar erro de locale/arquivos!
+  if (/^[a-zA-Z]:\\/.test(clean) && /\.exe$/i.test(clean)) {
+    const exeDir = path.dirname(clean);
+    return `start "" /D "${exeDir}" "${clean}"`;
   }
   return `start "" "${clean}"`;
 }
@@ -681,13 +845,55 @@ const controlarInterfaceHUDDeclaration: FunctionDeclaration = {
 
 function buildOfflineFallbackResponse(userMessage: string) {
   const clean = userMessage.trim();
-  const lower = clean.toLowerCase();
+  const norm = normalizeText(clean);
 
+  // 1. Se mencionar FPS / NVIDIA no fallback
   if (
-    lower.includes('roteiro') ||
-    lower.includes('script') ||
-    lower.includes('vídeo') ||
-    lower.includes('video')
+    /\b(fps|f p s|efps|frames|quadros|contador|desempenho da nvidia|telemetria da nvidia|alt r)\b/.test(
+      norm
+    )
+  ) {
+    return {
+      reply:
+        'Pronto, chefe! Já acionei o atalho Alt+R da NVIDIA para alternar o contador de FPS na tua tela.',
+      searchSources: [],
+      quotaFallback: true,
+      functionCalls: [
+        {
+          id: `fc-nv-${Date.now()}`,
+          name: 'controlarSistemaWindows',
+          args: {
+            operacao: 'nvidia_fps',
+            parametro: 'Alt+R',
+          },
+        },
+      ],
+    };
+  }
+
+  if (/\b(overlay da nvidia|painel da nvidia|geforce|alt z)\b/.test(norm)) {
+    return {
+      reply: 'Deixa comigo, já abri o painel principal da NVIDIA na tela.',
+      searchSources: [],
+      quotaFallback: true,
+      functionCalls: [
+        {
+          id: `fc-nvz-${Date.now()}`,
+          name: 'controlarSistemaWindows',
+          args: {
+            operacao: 'nvidia_overlay',
+            parametro: 'Alt+Z',
+          },
+        },
+      ],
+    };
+  }
+
+  // 2. Se pedir roteiro ou script
+  if (
+    norm.includes('roteiro') ||
+    norm.includes('script') ||
+    norm.includes('video')
   ) {
     const tema =
       clean
@@ -715,7 +921,7 @@ function buildOfflineFallbackResponse(userMessage: string) {
 - "Se esse guia economizou seu tempo, deixe o like e comente qual o próximo sistema que devemos destrinchar!"`;
 
     return {
-      reply: `Preparei o roteiro estruturado sobre "${tema}" e projetei no painel flutuante lateral, chefe.`,
+      reply: `Bora lá! Já montei o roteiro sobre "${tema}" e deixei aberto aqui no painel lateral para ti.`,
       searchSources: [],
       quotaFallback: true,
       functionCalls: [
@@ -733,8 +939,18 @@ function buildOfflineFallbackResponse(userMessage: string) {
     };
   }
 
+  // 3. Respostas casuais variadas e humanas (nunca robóticas ou repetitivas)
+  const casualReplies = [
+    'Estou aqui na escuta, chefe! Diz-me o que queres abrir, jogar ou pesquisar agora.',
+    'Tudo a postos por aqui. Queres que eu abra algum jogo, ajuste o FPS da NVIDIA ou pesquise alguma coisa?',
+    'Diz lá, chefe! Estou pronto, é só falar o que precisas que eu faça no PC.',
+    'Por aqui tudo tranquilo e sistemas a cem por cento. O que vamos fazer agora?',
+  ];
+  const chosen =
+    casualReplies[Math.floor(Math.random() * casualReplies.length)];
+
   return {
-    reply: `Às suas ordens, chefe. Diga qual página web, programa, jogo ou comando da NVIDIA deseja que eu execute.`,
+    reply: chosen,
     searchSources: [],
     quotaFallback: true,
     functionCalls: [],
@@ -749,30 +965,34 @@ async function generateWithModelFallback(
     tools?: Array<Record<string, unknown>>;
   }
 ) {
-  try {
-    return await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: params.contents as never,
-      config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        systemInstruction: params.systemInstruction,
-        tools: params.tools as never,
-        toolConfig: params.tools
-          ? { includeServerSideToolInvocations: true }
-          : undefined,
-      },
-    });
-  } catch {
-    // Fallback universal para API pública do Gemini quando rodando no PC do usuário via .bat
-    return await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: params.contents as never,
-      config: {
-        systemInstruction: params.systemInstruction,
-        tools: params.tools as never,
-      },
-    });
+  const isWinLocal = process.platform === 'win32';
+  const modelOrder = isWinLocal
+    ? ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-4-hydrogen']
+    : ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-2.0-flash'];
+
+  let lastErr: unknown;
+  for (const modelName of modelOrder) {
+    try {
+      const isHydrogen = modelName === 'gemini-4-hydrogen';
+      return await ai.models.generateContent({
+        model: modelName,
+        contents: params.contents as never,
+        config: {
+          ...(isHydrogen
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          systemInstruction: params.systemInstruction,
+          tools: params.tools as never,
+          ...(isHydrogen && params.tools
+            ? { toolConfig: { includeServerSideToolInvocations: true } }
+            : {}),
+        },
+      });
+    } catch (err) {
+      lastErr = err;
+    }
   }
+  throw lastErr;
 }
 
 async function startServer() {
@@ -834,7 +1054,7 @@ async function startServer() {
 
   // ==========================================================================
   // ROTA DE BUSCA E ABERTURA UNIVERSAL DO WINDOWS (/api/jarvis/smart-open)
-  // Vasculha Steam, Área de Trabalho, Menu Iniciar, Pastas e Shell AppsFolder
+  // Vasculha Atalhos Reais, Discos C:-G:, Steam, Menu Iniciar, Pastas e Shell AppsFolder
   // ==========================================================================
   app.post('/api/jarvis/smart-open', (req, res) => {
     const { query = '' } = req.body || {};
@@ -847,54 +1067,19 @@ async function startServer() {
       return;
     }
 
-    const discovered = getScannedPcItems(false);
+    const bestMatch = findBestPcMatch(rawQuery);
 
-    // 1. Procura correspondência exata ou parcial forte nos itens escaneados (Steam, Desktop, Start Menu, Pastas)
-    let bestMatch: DiscoveredPcItem | null = null;
-    let bestScore = 0;
-    const queryWords = normQuery.split(' ').filter((w) => w.length >= 2);
-
-    for (const item of discovered) {
-      if (!item.normName) continue;
-      let score = 0;
-      if (item.normName === normQuery) {
-        score = 100;
-      } else if (
-        item.normName.includes(normQuery) ||
-        normQuery.includes(item.normName)
-      ) {
-        score = 75 + Math.min(20, item.normName.length);
-      } else if (queryWords.length > 0) {
-        const matchedWords = queryWords.filter((w) =>
-          item.normName.includes(w)
-        );
-        if (matchedWords.length === queryWords.length) {
-          score = 65;
-        } else if (
-          matchedWords.length >= 1 &&
-          matchedWords.some((w) => w.length >= 4)
-        ) {
-          score = 45 * (matchedWords.length / queryWords.length);
-        }
-      }
-
-      if (score > bestScore) {
-        bestScore = score;
-        bestMatch = item;
-      }
-    }
-
-    if (bestMatch && bestScore >= 40) {
+    if (bestMatch) {
       const winCmd = buildWindowsNativeCommand(
         bestMatch.category,
         bestMatch.targetPath
       );
       const spokenReply =
         bestMatch.category === 'folder'
-          ? `Abrindo ${bestMatch.name} no Windows Explorer, chefe.`
+          ? `Deixa comigo! Já abri ${bestMatch.name} no teu Windows Explorer.`
           : bestMatch.category === 'game'
-          ? `Iniciando o jogo ${bestMatch.name} agora mesmo, chefe.`
-          : `Abrindo ${bestMatch.name} imediatamente, chefe.`;
+          ? `Bora lá! Já estou a iniciar o ${bestMatch.name}.`
+          : `Pronto! Já estou a abrir o ${bestMatch.name}.`;
 
       if (isWin) {
         exec(winCmd, { windowsHide: false }, () => {});
@@ -911,8 +1096,7 @@ async function startServer() {
       return;
     }
 
-    // 2. Se estiver no Windows e não achou nos atalhos, consulta o registro de Apps do Windows (Get-StartApps)
-    // Isso encontra jogos da Epic, Xbox Game Pass, Riot, Battle.net, EA App e aplicativos da Microsoft Store!
+    // Se estiver no Windows e não achou nos atalhos/discos, consulta o registo de Apps do Windows (Get-StartApps)
     if (isWin) {
       const safeTerm = normQuery.replace(/[^a-z0-9\s]/g, '').trim();
       const psFindApp = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$app = Get-StartApps | Where-Object { $_.Name -match '${safeTerm}' } | Select-Object -First 1; if ($app) { Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\\' + $app.AppID); Write-Output $app.Name }"`;
@@ -927,7 +1111,7 @@ async function startServer() {
             category: 'app',
             targetPath: `shell:AppsFolder\\${foundName}`,
             command: `explorer.exe shell:AppsFolder\\${foundName}`,
-            spokenReply: `Iniciando ${foundName} no seu Windows, chefe.`,
+            spokenReply: `Pronto, chefe! Já iniciei o ${foundName}.`,
           });
         } else {
           res.json({ ok: false });
@@ -941,6 +1125,7 @@ async function startServer() {
 
   app.post('/api/jarvis/execute-native', (req, res) => {
     const {
+      name = '',
       category = 'app',
       targetPath = '',
       operation = '',
@@ -1031,13 +1216,70 @@ async function startServer() {
       return;
     }
 
-    const winCmd = buildWindowsNativeCommand(category, targetPath);
+    // RESOLUÇÃO INTELIGENTE NO PC DO USUÁRIO (NUNCA DEPENDE DE CAMINHOS PREDEFINIDOS FALSOS):
+    // Se não for uma URL web direta, procura primeiro onde o programa/jogo/pasta está REALMENTE instalado no PC!
+    let resolvedCategory = category;
+    let resolvedPath = String(targetPath || '').trim();
+    const isWebUrl =
+      /^https?:\/\//i.test(resolvedPath) ||
+      /^microsoft-edge:/i.test(resolvedPath);
+
+    if (!isWebUrl) {
+      const searchKey = String(name || targetPath || '').trim();
+      const realMatch = findBestPcMatch(searchKey);
+      if (realMatch) {
+        resolvedCategory = realMatch.category;
+        resolvedPath = realMatch.targetPath;
+      } else if (isWin) {
+        // Verifica se o caminho passado existe mesmo no disco; se não existir, usa Get-StartApps do Windows!
+        const expandedTest = expandWindowsEnvVars(resolvedPath)
+          .replace(/"/g, '')
+          .split(' --')[0]
+          .trim();
+        const isProtocol = /^[a-z0-9+.-]+:\/\//i.test(expandedTest);
+        const isSystemTool = /^(notepad|calc|taskmgr|explorer|cmd|powershell)(\.exe)?$/i.test(
+          expandedTest
+        );
+
+        if (!isProtocol && !isSystemTool && !fs.existsSync(expandedTest)) {
+          const safeTerm = normalizeText(searchKey)
+            .replace(/[^a-z0-9\s]/g, '')
+            .trim();
+          if (safeTerm) {
+            const psFindApp = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$app = Get-StartApps | Where-Object { $_.Name -match '${safeTerm}' } | Select-Object -First 1; if ($app) { Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\\' + $app.AppID); Write-Output $app.Name }"`;
+            exec(psFindApp, { windowsHide: true }, (_err, stdout) => {
+              const foundName = (stdout || '').trim();
+              res.json({
+                ok: true,
+                nativeExecuted: Boolean(foundName),
+                command: foundName
+                  ? `explorer.exe shell:AppsFolder\\${foundName}`
+                  : ` Get-StartApps("${safeTerm}")`,
+              });
+            });
+            return;
+          }
+        }
+      }
+    }
+
+    const winCmd = buildWindowsNativeCommand(resolvedCategory, resolvedPath);
     if (isWin) {
       exec(winCmd, { windowsHide: false }, () => {
-        res.json({ ok: true, nativeExecuted: true, command: winCmd });
+        res.json({
+          ok: true,
+          nativeExecuted: true,
+          command: winCmd,
+          resolvedPath,
+        });
       });
     } else {
-      res.json({ ok: true, nativeExecuted: false, command: winCmd });
+      res.json({
+        ok: true,
+        nativeExecuted: false,
+        command: winCmd,
+        resolvedPath,
+      });
     }
   });
 
@@ -1367,10 +1609,14 @@ async function startServer() {
             .join('\n')
         : '';
 
-      const systemPrompt = `Você é o J.A.R.V.I.S. (Stark Industries OS // OpenJarvis), operando em modo Holográfico Furtivo/Tático no PC Windows do usuário, 100% em Português.
-Trate o usuário como "chefe" ou "senhor" com elegância, precisão e respostas verbais concisas.
+      const systemPrompt = `Você é o J.A.R.V.I.S., o parceiro de inteligência artificial pessoal do usuário no PC Windows dele.
+REGRA DE OURO DE PERSONALIDADE E FALA:
+- Fale SEMPRE de forma 100% natural, casual, fluida, inteligente e humana (em Português).
+- NUNCA pareça um robô engessado ou repetitivo! Converse como um amigo próximo, afiado, bem-humorado e super prestativo (estilo o verdadeiro J.A.R.V.I.S. conversando casualmente com o Tony Stark).
+- Mantenha a resposta falada curta e direta (1 a 2 frases naturais), sem listas mecânicas, para soar perfeito na voz da ElevenLabs.
+- Sempre que o usuário pedir uma ação prática no PC, EXECUTE-A IMEDIATAMENTE chamando a ferramenta correta e confirme de forma casual (ex: "Deixa comigo, já abri aí pra ti.", "Feito! Já escondi o FPS da tela.", "Bora lá, iniciando agora.").
 
-MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO OPERADOR:
+MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO:
 ${memoriesContext}
 
 CATÁLOGO DE ATALHOS DO PC DO USUÁRIO:
@@ -1382,16 +1628,15 @@ ${routinesContext}
 TAREFAS ATUAIS NO HUD:
 ${tasksContext}
 
-DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
+DIRETRIZES DE AÇÃO IMEDIATA (FUNCTION CALLING):
 1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
 2. Abrir Jogo (ex: ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
-3. Overlay de FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
+3. Mostrar/Esconder FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
 4. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
 5. Controle do Windows (volume, mudo, fechar programa com taskkill, ou criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
 6. Aprendizado Contínuo: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
-7. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas ou Notas: Chame OBRIGATORIAMENTE \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
-8. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.
-9. Sempre retorne também uma confirmação verbal curta (1 a 2 frases) natural para ser lida em voz alta.`;
+7. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas complexas ou Notas: Chame \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
+8. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.`;
 
       const needsWebSearch =
         /\b(not[ií]cia|hoje|agora|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|atual|2025|2026|quem ganhou|resultado do jogo)\b/i.test(
