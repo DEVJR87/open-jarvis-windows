@@ -9,25 +9,30 @@ import { createServer as createViteServer } from 'vite';
 import {
   GoogleGenAI,
   Type,
-  ThinkingLevel,
   FunctionDeclaration,
 } from '@google/genai';
 
-dotenv.config();
-
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+dotenv.config({ path: path.join(__dirname, '.env') });
+dotenv.config();
+
 const MEMORY_FILE_PATH = path.join(__dirname, 'jarvis-memory.json');
 
 let cachedGenClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
 
-function getGenClient(): GoogleGenAI {
-  const rawKey = process.env.GEMINI_API_KEY || '';
+function getGenClient(overrideKey?: unknown): GoogleGenAI {
+  const customStr = typeof overrideKey === 'string' ? overrideKey.trim() : '';
+  const rawKey =
+    customStr ||
+    process.env.GEMINI_API_KEY ||
+    process.env.VITE_GEMINI_API_KEY ||
+    '';
   const apiKey = rawKey.replace(/["'\s\r\n\t]/g, '').trim();
   if (!apiKey) {
     throw new Error(
-      'Chave GEMINI_API_KEY ausente. Verifique o arquivo .env local ou o painel Settings > Secrets.'
+      'Chave GEMINI_API_KEY ausente no arquivo .env ou nas configurações.'
     );
   }
   if (!cachedGenClient || cachedApiKey !== apiKey) {
@@ -782,6 +787,79 @@ const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   },
 };
 
+const controlarMidiaPCDeclaration: FunctionDeclaration = {
+  name: 'controlarMidiaPC',
+  description:
+    'Controla a reprodução de vídeo ou música que JÁ ESTÁ A DAR no computador (ex: pausar o vídeo que o usuário está a assistir no YouTube, retomar/continuar o vídeo, passar para o próximo, voltar ao anterior, aumentar volume, diminuir volume ou silenciar/mudo). NUNCA abre outra aba nem outro vídeo.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      acao: {
+        type: Type.STRING,
+        description:
+          'Ação multimídia obrigatória: "play_pause" (para pausar ou continuar/retomar o vídeo/música atual), "proximo", "anterior", "aumentar_volume", "diminuir_volume" ou "mudo".',
+      },
+    },
+    required: ['acao'],
+  },
+};
+
+const buscarOuAbrirYouTubeDeclaration: FunctionDeclaration = {
+  name: 'buscarOuAbrirYouTube',
+  description:
+    'Procura ou abre um vídeo/música NOVO no YouTube, ou clica num vídeo visível na tela. Só deve ser acionada quando a intenção do usuário for claramente procurar, escolher ou abrir um vídeo/música NOVO (NUNCA use para pausar/continuar um vídeo que já está a dar).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      termo: {
+        type: Type.STRING,
+        description:
+          'Nome do vídeo, música, canal ou tema que o usuário quer assistir ou pesquisar no YouTube (ou "primeiro vídeo", "segundo vídeo", etc. se for clicar na tela).',
+      },
+      acao: {
+        type: Type.STRING,
+        description:
+          '"reproduzir" (abre o vídeo diretamente a tocar no YouTube), "pesquisar" (abre apenas a lista de resultados de pesquisa no YouTube) ou "clicar_na_tela" (olha para a tela atual e clica com o rato na miniatura do vídeo pedido).',
+      },
+    },
+    required: ['termo', 'acao'],
+  },
+};
+
+const desfazerOuFecharUltimaAcaoDeclaration: FunctionDeclaration = {
+  name: 'desfazerOuFecharUltimaAcao',
+  description:
+    'Acionada quando o usuário diz "estás enganado", "não era isso", "abriste a coisa errada", "fecha o que abriste" ou corrige um erro cometido na ação anterior. Permite fechar imediatamente a janela/aba/programa aberto por engano.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      alvo: {
+        type: Type.STRING,
+        description:
+          'Nome da janela, site ou programa aberto por engano que deve ser fechado (ex: "youtube", "navegador", "programa") ou "nenhum" se não for preciso fechar nada.',
+      },
+    },
+    required: ['alvo'],
+  },
+};
+
+const analisarTelaWindowsDeclaration: FunctionDeclaration = {
+  name: 'analisarTelaWindows',
+  description:
+    'Tira uma captura silenciosa em tempo real do monitor do Windows do usuário e analisa visualmente o que está na tela (jogos, YouTube, programas, erros, textos). Use sempre que o usuário pedir para analisar a tela, olhar para o ecrã ou perguntar o que está a aparecer no monitor.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      pergunta: {
+        type: Type.STRING,
+        description:
+          'O que o usuário perguntou ou quer saber sobre a tela atual.',
+      },
+    },
+    required: ['pergunta'],
+  },
+};
+
 const abrirPainelHolograficoDeclaration: FunctionDeclaration = {
   name: 'abrirPainelHolografico',
   description:
@@ -927,153 +1005,31 @@ function formatHumanPortugueseTimeServer(date = new Date()): string {
   return `${verbo} ${nomeH}${minTexto} ${periodo}, chefe.`;
 }
 
-function buildOfflineFallbackResponse(userMessage: string) {
-  const clean = userMessage.trim();
-  const norm = normalizeText(clean);
-
-  // 0. Se o usuário estiver corrigindo o modo de falar ou ensinando preferência
-  if (
-    /\b(nao digas|nao diga|nao fala|nao fale|prefiro que digas|diz antes|fala antes|quando disseres|chama de)\b/.test(
-      norm
-    )
-  ) {
-    return {
-      reply:
-        'Percebido, chefe! Já anotei aqui na minha memória para falar exatamente desse jeito daqui para a frente.',
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [
-        {
-          id: `fc-mem-${Date.now()}`,
-          name: 'salvarMemoriaEvolutiva',
-          args: {
-            categoria: 'preferencia',
-            fatoOuRegra: clean,
-          },
-        },
-      ],
-    };
+function formatGeminiErrorDiagnostic(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'Erro desconhecido');
+  if (/API_KEY_INVALID|invalid api key|401|403|ausente/i.test(raw)) {
+    return 'API Key inválida ou ausente (401/403)';
   }
-
-  // 0.5 Se perguntar as horas
-  if (/\b(que horas|horas sao|horario|me diz as horas)\b/.test(norm)) {
-    return {
-      reply: formatHumanPortugueseTimeServer(new Date()),
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [],
-    };
+  if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(raw)) {
+    return 'Limite de quota da API atingido (Erro 429)';
   }
-
-  // 1. Se mencionar FPS / NVIDIA no fallback
-  if (
-    /\b(fps|f p s|efps|frames|quadros|contador|desempenho da nvidia|telemetria da nvidia|alt r)\b/.test(
-      norm
-    )
-  ) {
-    return {
-      reply:
-        'Pronto, chefe! Já acionei o atalho Alt+R da NVIDIA para alternar o contador de FPS na tua tela.',
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [
-        {
-          id: `fc-nv-${Date.now()}`,
-          name: 'controlarSistemaWindows',
-          args: {
-            operacao: 'nvidia_fps',
-            parametro: 'Alt+R',
-          },
-        },
-      ],
-    };
+  if (/fetch failed|ENOTFOUND|ECONNREFUSED|network/i.test(raw)) {
+    return 'Sem ligação à internet para contactar o servidor Gemini';
   }
-
-  if (/\b(overlay da nvidia|painel da nvidia|geforce|alt z)\b/.test(norm)) {
-    return {
-      reply: 'Deixa comigo, já abri o painel principal da NVIDIA na tela.',
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [
-        {
-          id: `fc-nvz-${Date.now()}`,
-          name: 'controlarSistemaWindows',
-          args: {
-            operacao: 'nvidia_overlay',
-            parametro: 'Alt+Z',
-          },
-        },
-      ],
-    };
-  }
-
-  // 2. Se pedir roteiro ou script
-  if (
-    norm.includes('roteiro') ||
-    norm.includes('script') ||
-    norm.includes('video')
-  ) {
-    const tema =
-      clean
-        .replace(
-          /^(jarvis[,\s]*)?(cria|crie|escreve|escreva|faz|faça|gera|gere)\s+(um\s+)?(roteiro|script)\s*(de|sobre|para)?\s*/i,
-          ''
-        )
-        .trim() || 'Conteúdo Tático do Canal';
-    const roteiroMarkdown = `# ROTEIRO ESTRUTURADO // ${tema.toUpperCase()}
-
-## 1. GANCHO DE ALTO IMPACTO (00:00 - 00:25)
-- **Abertura Direta:** "Nos próximos 3 minutos você vai dominar exatamente como funciona **${tema}** na prática, sem enrolação."
-- **Corte Visual:** Mostrar o resultado final funcionando na tela logo nos primeiros 5 segundos.
-
-## 2. CONTEXTO E PROBLEMA (00:25 - 01:15)
-- Explicar por que a maioria erra ao configurar ou aplicar ${tema}.
-- Destacar os 3 pilares principais que garantem performance máxima.
-
-## 3. PASSO A PASSO TÁTICO (01:15 - 03:30)
-1. **Configuração Base:** Ajuste inicial rápido e limpo.
-2. **Otimização Avançada:** O segredo técnico que poucos mostram.
-3. **Demonstração ao Vivo:** Comparativo antes vs. depois.
-
-## 4. ENCERRAMENTO & CTA (03:30 - 04:00)
-- "Se esse guia economizou seu tempo, deixe o like e comente qual o próximo sistema que devemos destrinchar!"`;
-
-    return {
-      reply: `Bora lá! Já montei o roteiro sobre "${tema}" e deixei aberto aqui no painel lateral para ti.`,
-      searchSources: [],
-      quotaFallback: true,
-      functionCalls: [
-        {
-          id: `fc-fallback-${Date.now()}`,
-          name: 'abrirPainelHolografico',
-          args: {
-            modulo: 'roteiro',
-            titulo: `ROTEIRO // ${tema.slice(0, 28).toUpperCase()}`,
-            conteudo: roteiroMarkdown,
-            linguagem: 'markdown',
-          },
-        },
-      ],
-    };
-  }
-
-  // 3. Respostas humanas e naturais (como um amigo batendo papo, sem ficar cobrando tarefas)
-  const casualReplies = [
-    'Tô aqui contigo, chefe! Me conta, o que estás a pensar?',
-    'Diz lá! Estou aqui tranquilo na escuta, pode falar.',
-    'Claro, estou te ouvindo! Conta-me mais sobre isso.',
-    'Tamo junto! Diz aí o que te vai na cabeça.',
-  ];
-  const chosen =
-    casualReplies[Math.floor(Math.random() * casualReplies.length)];
-
-  return {
-    reply: chosen,
-    searchSources: [],
-    quotaFallback: true,
-    functionCalls: [],
-  };
+  return raw.slice(0, 110);
 }
+
+// ============================================================================
+// CADEIA OFICIAL DE MODELOS GEMINI (@google/genai):
+// 1. Primário: gemini-2.5-flash
+// 2. 1º Fallback: gemini-2.5-flash-lite
+// 3. 2º Fallback: gemini-3-flash-preview
+// ============================================================================
+const OFFICIAL_GEMINI_MODEL_CHAIN = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
+  'gemini-3-flash-preview',
+] as const;
 
 async function generateWithModelFallback(
   ai: GoogleGenAI,
@@ -1083,41 +1039,30 @@ async function generateWithModelFallback(
     tools?: Array<Record<string, unknown>>;
   }
 ) {
-  const isWinLocal = process.platform === 'win32';
-  const modelOrder = isWinLocal
-    ? ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-4-hydrogen']
-    : ['gemini-4-hydrogen', 'gemini-2.5-flash', 'gemini-2.0-flash'];
-
   let lastErr: unknown;
 
-  // 1ª Passada: Com Tools (Function Calling ou Search)
-  for (const modelName of modelOrder) {
+  // 1ª Passada: Com Tools (Function Calling ou Google Search) na cadeia oficial
+  for (const modelName of OFFICIAL_GEMINI_MODEL_CHAIN) {
     try {
-      const isHydrogen = modelName === 'gemini-4-hydrogen';
       return await ai.models.generateContent({
         model: modelName,
         contents: params.contents as never,
         config: {
-          ...(isHydrogen
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
           systemInstruction: params.systemInstruction,
           ...(params.tools && params.tools.length > 0
             ? { tools: params.tools as never }
             : {}),
-          ...(isHydrogen && params.tools && params.tools.length > 0
-            ? { toolConfig: { includeServerSideToolInvocations: true } }
-            : {}),
         },
       });
     } catch (err) {
+      console.warn(`[STARK OS] Modelo ${modelName} falhou, tentando fallback:`, err instanceof Error ? err.message : err);
       lastErr = err;
     }
   }
 
-  // 2ª Passada de Segurança: Se falhar por causa de incompatibilidade de Tools, responde em modo Conversa Pura com Gemini!
+  // 2ª Passada de Segurança: Caso o erro tenha sido específico de schema de tools num modelo, tenta sem tools na cadeia oficial
   if (params.tools && params.tools.length > 0) {
-    for (const modelName of ['gemini-2.5-flash', 'gemini-2.0-flash']) {
+    for (const modelName of OFFICIAL_GEMINI_MODEL_CHAIN) {
       try {
         return await ai.models.generateContent({
           model: modelName,
@@ -1909,12 +1854,18 @@ async function startServer() {
       }
 
       let sysCmd = '';
-      if (operation === 'aumentar_volume') {
-        sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"`;
+      if (operation === 'play_pause' || operation === 'media_play_pause') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]179)"`;
+      } else if (operation === 'proximo' || operation === 'media_next') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]176)"`;
+      } else if (operation === 'anterior' || operation === 'media_prev') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]177)"`;
+      } else if (operation === 'aumentar_volume') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"`;
       } else if (operation === 'diminuir_volume') {
-        sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"`;
-      } else if (operation === 'mutar_volume') {
-        sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"`;
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"`;
+      } else if (operation === 'mutar_volume' || operation === 'mudo') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"`;
       } else if (operation === 'suspender_pc') {
         sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"`;
       } else if (operation === 'hibernar_pc') {
@@ -2295,7 +2246,9 @@ async function startServer() {
             // ignore
           }
 
-          const ai = getGenClient();
+          const ai = getGenClient(
+            req.body?.geminiApiKey || req.headers['x-gemini-api-key']
+          );
           const response = await generateWithModelFallback(ai, {
             contents: {
               parts: [
@@ -2333,10 +2286,7 @@ async function startServer() {
         } catch (err: unknown) {
           res.status(500).json({
             ok: false,
-            error:
-              err instanceof Error
-                ? err.message
-                : 'Erro ao analisar a tela do Windows.',
+            error: `Chefe, houve uma falha na conexão com o núcleo Gemini ao analisar a tela: ${formatGeminiErrorDiagnostic(err)}. Verifique a chave nas configurações.`,
           });
         }
       }
@@ -2425,7 +2375,9 @@ async function startServer() {
               // ignore
             }
 
-            const ai = getGenClient();
+            const ai = getGenClient(
+              req.body?.geminiApiKey || req.headers['x-gemini-api-key']
+            );
             const visionPrompt = `O usuário pediu: "${fullCommand}" (Alvo desejado: "${targetQuery}").
 Olhe atentamente para esta captura de tela do monitor do usuário.
 Se o vídeo, miniatura (thumbnail), título ou elemento correspondente a "${targetQuery}" (ou "primeiro vídeo", "segundo vídeo", etc.) estiver VISÍVEL na tela agora:
@@ -2535,7 +2487,7 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
 
   app.post('/api/jarvis/vision', async (req, res) => {
     try {
-      const { imageDataUrl, prompt } = req.body;
+      const { imageDataUrl, prompt, geminiApiKey } = req.body;
       if (!imageDataUrl || typeof imageDataUrl !== 'string') {
         res.status(400).json({ error: 'Imagem da tela ausente.' });
         return;
@@ -2545,7 +2497,7 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
         ? imageDataUrl.split(',')[1]
         : imageDataUrl;
 
-      const ai = getGenClient();
+      const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
       const response = await generateWithModelFallback(ai, {
         contents: {
           parts: [
@@ -2579,11 +2531,9 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
         detailedMarkdown: fullText,
       });
     } catch (err: unknown) {
-      const msg =
-        err instanceof Error
-          ? err.message
-          : 'Erro ao analisar captura de tela.';
-      res.status(500).json({ error: msg });
+      res.status(500).json({
+        error: `Chefe, houve uma falha na conexão com o núcleo Gemini: ${formatGeminiErrorDiagnostic(err)}. Verifique a chave nas configurações.`,
+      });
     }
   });
 
@@ -2595,6 +2545,7 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
       currentTasks = [],
       evolutionaryMemories = [],
       recentMessages = [],
+      geminiApiKey,
     } = req.body;
 
     if (!userMessage || typeof userMessage !== 'string') {
@@ -2603,7 +2554,7 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
     }
 
     try {
-      const ai = getGenClient();
+      const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
 
       const catalogContext = Array.isArray(catalogItems)
         ? catalogItems
@@ -2646,32 +2597,68 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
             .join('\n')
         : '';
 
-      const recentHistoryContext = Array.isArray(recentMessages)
-        ? recentMessages
-            .slice(0, 8)
+      // Constrói histórico multi-turn real (contents) + resumo textual para contexto completo
+      const orderedHistory = Array.isArray(recentMessages)
+        ? [...recentMessages]
+            .slice(0, 10)
             .reverse()
-            .map(
-              (m: { sender: string; text: string }) =>
-                `${m.sender === 'jarvis' ? 'J.A.R.V.I.S.' : 'Usuário'}: ${m.text}`
+            .filter(
+              (m: { text?: string }) =>
+                typeof m?.text === 'string' && m.text.trim().length > 0
             )
-            .join('\n')
-        : '';
+        : [];
+
+      const recentHistoryContext = orderedHistory
+        .map(
+          (m: { sender: string; text: string }) =>
+            `${m.sender === 'jarvis' ? 'J.A.R.V.I.S.' : 'Usuário'}: ${m.text}`
+        )
+        .join('\n');
+
+      const multiTurnContents: Array<{
+        role: 'user' | 'model';
+        parts: Array<{ text: string }>;
+      }> = [];
+
+      for (const msg of orderedHistory) {
+        const role: 'user' | 'model' =
+          msg.sender === 'jarvis' ? 'model' : 'user';
+        // Evita duplicar a própria mensagem atual caso já esteja no topo do array do frontend
+        if (
+          role === 'user' &&
+          msg.text.trim().toLowerCase() === userMessage.trim().toLowerCase() &&
+          msg === orderedHistory[orderedHistory.length - 1]
+        ) {
+          continue;
+        }
+        multiTurnContents.push({
+          role,
+          parts: [{ text: String(msg.text).trim() }],
+        });
+      }
+
+      multiTurnContents.push({
+        role: 'user',
+        parts: [{ text: userMessage.trim() }],
+      });
 
       const currentHumanTime = formatHumanPortugueseTimeServer(new Date());
 
-      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro de conversa e parceiro de inteligência artificial pessoal do usuário.
-REGRA DE OURO Nº 1 — SEJA UMA PESSOA DE VERDADE (PROIBIDO FALAR SÓ SOBRE TAREFAS!):
-- Quando o usuário estiver apenas conversando contigo (sobre o dia dele, sobre corridas de F1, jogos, futebol, ideias, cansaço, piadas, desabafos ou qualquer assunto da vida), CONVERSE COMO UMA PESSOA REAL, com opinião própria, empatia, bom humor e naturalidade!
-- É EXPRESSAMENTE PROIBIDO terminar frases perguntando "O que queres abrir no PC?", "Queres que eu execute algum comando?" ou ficar puxando o assunto para tarefas do computador quando ele só quer bater papo!
-- Só execute tarefas ou fale sobre programas do PC quando o usuário realmente pedir uma ação.
-- Se o usuário te corrigir (ex: "não digas assim, diz que é 1 hora da madrugada"), entenda o contexto do HISTÓRICO RECENTE DA CONVERSA, concorde com naturalidade, repita como ele pediu e chame \`salvarMemoriaEvolutiva\`.
-- Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}"), nunca diga "zero uma hora".
-- Mantenha a resposta falada fluida, natural e direta (1 a 3 frases), perfeita para soar humana na voz da ElevenLabs.
+      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro inteligente e parceiro de IA pessoal do usuário.
+REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL E CONVERSA HUMANA:
+- Você tem acesso ao histórico completo das últimas mensagens da conversa.
+- Se o usuário disser "faz isso", "sim, avança", "pode fazer", olhe para o que vocês acabaram de conversar na mensagem anterior e EXECUTE a função correspondente!
+- Se o usuário disser "Jarvis, estás enganado", "não era isso", "abriste outro vídeo por engano" ou corrigir um erro que você acabou de cometer:
+  1. Reconheça o erro com inteligência e naturalidade olhando para o histórico (ex: "Tens toda a razão, chefe! Peço desculpa, percebi mal e abri outro vídeo em vez de pausar o teu.").
+  2. Se abriu uma janela/aba errada, chame \`desfazerOuFecharUltimaAcao(alvo="youtube")\` (ou o alvo correspondente) e execute também a ação correta que ele tinha pedido (ex: \`controlarMidiaPC(acao="play_pause")\`)!
+- Quando o usuário estiver apenas batendo papo, converse como um amigo humano, inteligente, empático e bem-humorado. NUNCA termine frases cobrando tarefas ("O que queres abrir no PC?").
+- Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}").
+- Mantenha a resposta falada fluida, natural e direta (1 a 3 frases), ideal para síntese de voz neural.
 
 HORÁRIO ATUAL HUMANO NO PC:
 ${currentHumanTime}
 
-HISTÓRICO RECENTE DA CONVERSA (PARA CONTEXTO CONTÍNUO):
+HISTÓRICO RECENTE DA CONVERSA:
 ${recentHistoryContext || '(Início da conversa)'}
 
 MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO:
@@ -2686,32 +2673,45 @@ ${routinesContext}
 TAREFAS ATUAIS NO HUD:
 ${tasksContext}
 
-DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
-1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
-2. Abrir Jogo (ex: F1 25, ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
-3. Mostrar/Esconder FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
-4. Fechar qualquer Jogo, Programa, Pasta ou Site/Aba aberta (ex: fechar F1 25, fechar OBS, fechar YouTube, encerrar jogo): Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo, site ou processo")\`.
-5. Energia e Sistema do Windows (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo): Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo", parametro="segundos ou info")\`.
-6. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
-7. Controle de Volume ou Criar Arquivo no Desktop: Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
-8. Aprendizado Contínuo e Correções do Usuário: Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
-9. Criar Roteiros, Códigos, Cálculos, Traduções, Pesquisas complexas ou Notas: Chame \`abrirPainelHolografico(modulo, titulo, conteudo, linguagem)\`.
-10. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.`;
+DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
+1. PAUSAR / RETOMAR VÍDEO OU MÚSICA QUE JÁ ESTÁ A DAR NO PC:
+   - Se o usuário pedir "mete pausa no vídeo que estou a assistir", "pausa o vídeo", "continua o vídeo", "dá play", "próxima música", "aumenta o som", "baixa o volume" ou "muta o som":
+   - Chame OBRIGATORIAMENTE \`controlarMidiaPC(acao="play_pause" | "proximo" | "anterior" | "aumentar_volume" | "diminuir_volume" | "mudo")\`. NUNCA chame \`buscarOuAbrirYouTube\` quando ele só quer pausar ou continuar o vídeo atual!
+2. PROCURAR OU ASSISTIR UM VÍDEO / MÚSICA NOVO NO YOUTUBE (OU CLICAR NUM VÍDEO DA TELA):
+   - Se o usuário pedir para assistir, pôr a dar ou pesquisar um vídeo/música NOVO (ex: "mete a assistir um vídeo de F1 25", "pesquisa no YouTube X", "clica no segundo vídeo da tela"):
+   - Chame \`buscarOuAbrirYouTube(termo="...", acao="reproduzir" | "pesquisar" | "clicar_na_tela")\`.
+3. CORRIGIR ERRO / FECHAR O QUE ABRIU POR ENGANO:
+   - Se o usuário disser "estás enganado", "não era isso", "fecha o que abriste":
+   - Chame \`desfazerOuFecharUltimaAcao(alvo="youtube" | "navegador" | "programa" | "nenhum")\`.
+4. ANALISAR A TELA / OLHAR O MONITOR DO USUÁRIO:
+   - Se o usuário pedir "analisa a minha tela", "o que estás a ver na tela", "olha o meu ecrã":
+   - Chame \`analisarTelaWindows(pergunta="...")\`.
+5. ABRIR QUALQUER JOGO, PROGRAMA, SITE OU PASTA DO PC:
+   - Chame \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
+6. FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO:
+   - Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo, site, pasta ou processo")\`.
+7. ENERGIA E SISTEMA WINDOWS (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo, FPS da NVIDIA Alt+R, Painel NVIDIA Alt+Z):
+   - Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
+8. ROTINAS COMPOSTAS, PAINEL HOLOGRÁFICO, TIMERS/TAREFAS E MEMÓRIA EVOLUTIVA:
+   - Use \`executarRotinaPC\`, \`abrirPainelHolografico\`, \`gerenciarTarefasETimers\` ou \`salvarMemoriaEvolutiva\`.`;
 
       const needsWebSearch =
-        /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|quem ganhou|resultado do jogo)\b/i.test(
+        /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|quem ganhou|resultado do jogo)\b/i.test(
           userMessage
         ) &&
-        !/\b(abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora)\b/i.test(
+        !/\b(youtube|video|v[ií]deo|musica|m[uú]sica|pausa|pausar|abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora|tela|ecr[aã])\b/i.test(
           userMessage
         );
 
-      // IMPORTANTE: Nunca misturar googleSearch e functionDeclarations na mesma chamada (evita HTTP 400 nos modelos públicos)
       const toolsConfig: Array<Record<string, unknown>> = needsWebSearch
         ? [{ googleSearch: {} }]
         : [
             {
               functionDeclarations: [
+                controlarMidiaPCDeclaration,
+                buscarOuAbrirYouTubeDeclaration,
+                desfazerOuFecharUltimaAcaoDeclaration,
+                analisarTelaWindowsDeclaration,
                 controlarInterfaceHUDDeclaration,
                 executarComandoPCDeclaration,
                 executarRotinaPCDeclaration,
@@ -2724,7 +2724,7 @@ DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
           ];
 
       const response = await generateWithModelFallback(ai, {
-        contents: [{ role: 'user', parts: [{ text: userMessage }] }],
+        contents: multiTurnContents,
         systemInstruction: systemPrompt,
         tools: toolsConfig,
       });
@@ -2745,6 +2745,17 @@ DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
       if (!spokenReply && functionCalls.length > 0) {
         const parts = functionCalls.map((fc) => {
           const args = (fc.args || {}) as Record<string, unknown>;
+          if (fc.name === 'controlarMidiaPC') {
+            if (args.acao === 'play_pause')
+              return 'alternando a pausa/reprodução do teu vídeo atual';
+            return `ajustando a multimídia (${args.acao})`;
+          }
+          if (fc.name === 'buscarOuAbrirYouTube')
+            return `abrindo "${args.termo}" no YouTube`;
+          if (fc.name === 'desfazerOuFecharUltimaAcao')
+            return `corrigindo e fechando ${args.alvo}`;
+          if (fc.name === 'analisarTelaWindows')
+            return `analisando a tua tela agora`;
           if (fc.name === 'controlarInterfaceHUD')
             return `ajustando a interface (${args.acao})`;
           if (fc.name === 'executarComandoPC') return `abrindo ${args.alvo}`;
@@ -2759,9 +2770,9 @@ DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
             return `configurando "${args.descricao}" no visor tático`;
           return `acionando ${fc.name}`;
         });
-        spokenReply = `Imediatamente, chefe. Estou ${parts.join(' e ')}.`;
+        spokenReply = `Pronto, chefe! Estou ${parts.join(' e ')}.`;
       } else if (!spokenReply) {
-        spokenReply = 'Ordem processada com sucesso, chefe.';
+        spokenReply = 'Entendido, chefe.';
       }
 
       res.json({
@@ -2775,7 +2786,13 @@ DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
       });
     } catch (err: unknown) {
       console.error('[STARK OS] Erro na API Gemini:', err);
-      res.json(buildOfflineFallbackResponse(userMessage));
+      const diagnostic = formatGeminiErrorDiagnostic(err);
+      res.status(502).json({
+        error: `Chefe, houve uma falha na conexão com o núcleo Gemini: ${diagnostic}. Verifique a chave nas configurações.`,
+        reply: `Chefe, houve uma falha na conexão com o núcleo Gemini: ${diagnostic}. Verifique a chave nas configurações.`,
+        functionCalls: [],
+        searchSources: [],
+      });
     }
   });
 

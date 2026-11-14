@@ -794,212 +794,68 @@ export default function App() {
   );
 
   // ============================================================================
-  // ROTEADOR LOCAL INTELIGENTE (0ms DE LATÊNCIA / ZERO CONSUMO DE COTA GEMINI)
+  // INTERCEPTADOR ESTRITO DE INTERFACE VISUAL (ÚNICA EXCEÇÃO LOCAL PERMITIDA)
+  // Apenas "mostrar hud", "ocultar hud" e "limpar tela" são tratados localmente.
+  // Todo o resto vai obrigatoriamente para o cérebro do Gemini com Histórico e Tools!
   // ============================================================================
-  const tryLocalVoiceAndSystemRouter = useCallback(
-    async (rawText: string): Promise<boolean> => {
+  const tryLocalHudVisibilityOnly = useCallback(
+    (rawText: string): boolean => {
       const now = new Date().toTimeString().slice(0, 8);
-
-      // Normalizador Fonético (PT-PT e PT-BR) para entender de primeira qualquer pronúncia!
       const norm = rawText
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
-        .replace(/^(?:ei\s+|oi\s+|ola\s+|fala\s+|ok\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)[,.\s!]*/i, '')
-        .replace(/\b(jarvis|jarves|javes|javis|jarvi|djarvis)\b/gi, '')
-        .replace(/\bf[\s.]*p[\s.]*s\b/g, 'fps')
-        .replace(/\b(efps|efe pe esse|efepeesse|frames|frame rate|taxa de quadros|contador da nvidia|contador de quadros)\b/g, 'fps')
-        .replace(/\b(ark raiders|arque raiders|arc riders|ark riders|arque riders|arc raider|ark raider)\b/g, 'arc raiders')
-        .replace(/\b(f\s*1\s*25|f125|formula\s*1\s*25|f1\s*2025)\b/g, 'f1 25')
+        .replace(
+          /^(?:ei\s+|oi\s+|ola\s+|fala\s+|ok\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)[,.\s!]*/i,
+          ''
+        )
         .replace(/[?!.,;:]+/g, ' ')
         .replace(/\s+/g, ' ')
         .trim();
 
-      const pickCasual = (options: string[]): string =>
-        options[Math.floor(Math.random() * options.length)];
-
-      const replyAndRecord = (
-        reply: string,
-        calls: FunctionCallRecord[] = []
-      ) => {
+      const replyAndRecord = (reply: string) => {
         setMessages((prev) => [
           {
-            id: `j-loc-${Date.now()}`,
+            id: `j-hud-${Date.now()}`,
             sender: 'jarvis',
             text: reply,
             timestamp: now,
-            functionCalls: calls,
+            functionCalls: [],
           },
           ...prev,
         ]);
         speakWithJarvis(reply);
       };
 
-      // 0. CONFIGURAR VOZ ELEVENLABS POR COMANDO DE VOZ
+      // 1. Mostrar HUD estrito ("mostrar hud", "abrir hud", "modo tático")
       if (
-        /\b(configurar voz|configuracao de voz|mudar voz|trocar voz|voz da elevenlabs|elevenlabs)\b/.test(
-          norm
-        )
-      ) {
-        setIsVoiceModalOpen(true);
-        replyAndRecord(
-          'Claro! Já abri aqui o painel da ElevenLabs para ajustares a minha voz.'
-        );
-        return true;
-      }
-
-      // 1. OVERLAY DE FPS E PAINEL DA NVIDIA (PRIORIDADE MÁXIMA - REAGE NA 1ª TENTATIVA)
-      if (
-        /\b(fps|mostrar fps|esconder fps|esconde o fps|esconde fps|ocultar fps|tirar fps|tira o fps|tira fps|desligar fps|desliga o fps|ligar fps|liga o fps|mete o fps|poe o fps|por fps|contador de fps|desempenho da nvidia|telemetria da nvidia|overlay de fps|alt r)\b/.test(
-          norm
-        )
-      ) {
-        const t0 = performance.now();
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_fps', param: 'Alt+R' }),
-        }).catch(() => {});
-        const elapsed = Math.round(performance.now() - t0);
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+R)',
-          'Overlay de FPS / Desempenho NVIDIA alternado via hardware ScanCode',
-          elapsed
-        );
-        const isHiding = /\b(esconder|esconde|ocultar|oculta|tirar|tira|desligar|desliga|fechar|fecha)\b/.test(
-          norm
-        );
-        replyAndRecord(
-          isHiding
-            ? pickCasual([
-                'Pronto, já tirei o contador de FPS da tua tela.',
-                'Feito! Contador de FPS escondido.',
-                'Deixa comigo, já ocultei o FPS da NVIDIA.',
-              ])
-            : pickCasual([
-                'Pronto! Já ativei o contador de FPS da NVIDIA na tela.',
-                'Feito, chefe! Contador de FPS na tela.',
-                'Na hora! Já alternei o medidor de FPS pra ti.',
-              ])
-        );
-        return true;
-      }
-
-      if (
-        /\b(overlay da nvidia|painel da nvidia|nvidia app|geforce experience|abrir overlay nvidia|abrir nvidia|alt z)\b/.test(
-          norm
-        )
-      ) {
-        const t0 = performance.now();
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_overlay', param: 'Alt+Z' }),
-        }).catch(() => {});
-        const elapsed = Math.round(performance.now() - t0);
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+Z)',
-          'Painel principal NVIDIA Overlay alternado via hardware ScanCode',
-          elapsed
-        );
-        replyAndRecord(
-          pickCasual([
-            'Pronto, já abri o painel principal da NVIDIA.',
-            'Deixa comigo! Overlay da NVIDIA aberto na tela.',
-          ])
-        );
-        return true;
-      }
-
-      if (
-        /\b(gravar tela|iniciar gravacao|parar gravacao|gravar jogo|gravar pela nvidia|alt f9)\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_record', param: 'Alt+F9' }),
-        }).catch(() => {});
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+F9)',
-          'Gravação de vídeo NVIDIA ShadowPlay alternada',
-          12
-        );
-        replyAndRecord('Feito! Já alternei a gravação de vídeo da NVIDIA.');
-        return true;
-      }
-
-      if (
-        /\b(salvar replay|salvar clipe|replay instantaneo|gravar ultimos minutos|alt f10)\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'nvidia_replay', param: 'Alt+F10' }),
-        }).catch(() => {});
-        appendLog(
-          'BRIDGE',
-          'WIN32.USER32_KEYBD_EVENT(ALT+F10)',
-          'Replay Instantâneo NVIDIA salvo',
-          12
-        );
-        replyAndRecord('Boa jogada! Já salvei o clipe do replay da NVIDIA.');
-        return true;
-      }
-
-      // 1.9 TELA CHEIA / ECRÃ INTEIRO POR VOZ ("tela cheia", "modo tela cheia", "sair da tela cheia")
-      if (
-        /\b(tela cheia|ecra inteiro|modo tela cheia|maximizar tela|sair da tela cheia)\b/.test(
-          norm
-        )
-      ) {
-        handleToggleFullscreen();
-        replyAndRecord(
-          norm.includes('sair')
-            ? 'Pronto, chefe! Saí do modo de ecrã inteiro.'
-            : 'Modo de ecrã inteiro ativado, chefe!'
-        );
-        return true;
-      }
-
-      // 2. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
-      if (
-        /\b(mostrar|mostra|abrir|abre|abra|ativar|ativa|ligar|liga|exibir|exibe)\s+(o\s+|a\s+)?(hud|interface|tudo|painel completo|visor)\b/.test(
+        /^(mostrar|mostra|abrir|abre|exibir|exibe)\s+(o\s+)?(hud|painel completo|modo tatico)$/.test(
           norm
         ) ||
-        /\b(modo tatico|interface tatica|hud completo)\b/.test(norm)
+        norm === 'mostrar hud' ||
+        norm === 'modo tatico'
       ) {
         setHudVisible(true);
         setOnDemandWing('none');
         appendLog(
           'INFO',
           'HUD.SET_MODE("TACTICAL_FULL")',
-          'Interface tática completa ativada em 0ms.',
+          'Interface tática completa ativada.',
           1
         );
-        replyAndRecord(
-          pickCasual([
-            'Pronto, já coloquei todos os painéis aqui na tela.',
-            'Feito! Interface completa aberta pra ti.',
-          ])
-        );
+        replyAndRecord('Pronto, chefe! Já coloquei o HUD completo na tela.');
         return true;
       }
 
-      // 3. OCULTAR HUD / MODO FURTIVO ("ocultar HUD", "esconder HUD", "limpar tela", "modo furtivo")
+      // 2. Ocultar HUD / Limpar tela estrito ("ocultar hud", "esconder hud", "limpar tela")
       if (
-        /\b(ocultar|oculta|esconder|esconde|fechar|fecha|desativar|desativa|recolher|recolhe|tirar|tira)\s+(o\s+|a\s+)?(hud|interface|tudo|visor)\b/.test(
+        /^(ocultar|oculta|esconder|esconde|fechar|fecha)\s+(o\s+)?hud$/.test(
           norm
         ) ||
-        /\b(limpar tela|limpa a tela|modo furtivo|modo minimalista|apenas a esfera|so a esfera)\b/.test(
-          norm
-        )
+        norm === 'ocultar hud' ||
+        norm === 'limpar tela' ||
+        norm === 'limpa a tela' ||
+        norm === 'modo furtivo'
       ) {
         setHudVisible(false);
         setOnDemandWing('none');
@@ -1009,1068 +865,16 @@ export default function App() {
           'Modo Furtivo ativado (apenas esfera central).',
           1
         );
-        replyAndRecord(
-          pickCasual([
-            'Tela limpa! Fiquei só aqui no centro.',
-            'Pronto, já recolhi tudo para não atrapalhar a tua visão.',
-          ])
-        );
-        return true;
-      }
-
-      // 4. FECHAR PAINEL FLUTUANTE SOB DEMANDA ("fechar painel", "ocultar painel")
-      if (
-        /\b(fechar|fecha|ocultar|oculta|esconder|esconde|recolher|recolhe)\s+(o\s+)?(painel|janela|aba)\b/.test(
-          norm
-        )
-      ) {
-        setOnDemandWing('none');
-        replyAndRecord('Pronto, painel fechado.');
-        return true;
-      }
-
-      // 5. ABERTURA INTELIGENTE SOB DEMANDA (Painel Específico mantendo o resto oculto)
-      if (
-        /\b(mostra|mostrar|exibir|ver|abrir|abre)\s+(as\s+|os\s+|minhas\s+|meus\s+)?(rotinas|jogos|games|apps|aplicativos|programas|pastas|diretorios|memorias|memoria|tarefas|timers|cronometros)\b/.test(
-          norm
-        )
-      ) {
-        let targetTab: LeftWingTab = 'routines';
-        let label = 'rotinas';
-        if (norm.includes('jogo') || norm.includes('game')) {
-          targetTab = 'game';
-          label = 'jogos';
-        } else if (
-          norm.includes('app') ||
-          norm.includes('aplicativo') ||
-          norm.includes('programa')
-        ) {
-          targetTab = 'app';
-          label = 'aplicativos';
-        } else if (norm.includes('pasta') || norm.includes('diretorio')) {
-          targetTab = 'folder';
-          label = 'pastas';
-        } else if (norm.includes('memoria')) {
-          targetTab = 'memory';
-          label = 'memória evolutiva';
-        }
-        setLeftTabOverride(targetTab);
-        if (!hudVisibleRef.current) {
-          setOnDemandWing('left');
-        }
-        replyAndRecord(`Aqui tens a tua lista de ${label}, chefe.`);
-        return true;
-      }
-
-      if (
-        /\b(mostra|mostrar|abrir|abre|ver)\s+(o\s+)?(roteiro|codigo|resultado|painel lateral|projecao)\b/.test(
-          norm
-        )
-      ) {
-        if (!hudVisibleRef.current) {
-          setOnDemandWing('right');
-        }
-        replyAndRecord('Claro, já abri o painel lateral.');
-        return true;
-      }
-
-      // 5.5 FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO NO WINDOWS ("fechar F1 25", "fechar YouTube", "fechar OBS", "encerrar programa")
-      if (
-        /\b(fechar|fecha|feche|encerrar|encerra|encerre|sair|sai|desligar|desliga|terminar|termina|matar|mata)\b/.test(
-          norm
-        ) &&
-        !/\b(hud|interface|painel|fps|overlay|gravacao|som|volume|pc|computador|sistema|windows|maquina)\b/.test(
-          norm
-        )
-      ) {
-        const closeTarget = norm
-          .replace(
-            /^(?:por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
-            ''
-          )
-          .replace(
-            /^(?:fechar|fecha me|fecha|feche|encerrar|encerra|encerre|sair|sai|desligar|desliga|terminar|termina|matar|mata)\s+/i,
-            ''
-          )
-          .replace(
-            /^(?:para mim\s+|pra mim\s+|me\s+)?(?:do\s+|da\s+|de\s+|o\s+|a\s+|os\s+|as\s+|este\s+|esta\s+|esse\s+|essa\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|aplicacao\s+|app\s+|janela\s+|aba\s+)?(?:do\s+|da\s+|de\s+|chamado\s+)?/i,
-            ''
-          )
-          .replace(
-            /\s+(?:no meu pc|no computador|no windows|por favor|agora|chefe)$/i,
-            ''
-          )
-          .trim();
-
-        const queryToSend =
-          closeTarget && closeTarget.length >= 2
-            ? closeTarget
-            : /\b(jogo|game)\b/.test(norm)
-            ? 'jogo'
-            : 'programa';
-
-        if (queryToSend) {
-          try {
-            const t0 = performance.now();
-            const closeRes = await fetch('/api/jarvis/smart-close', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ query: queryToSend }),
-            });
-            const closeData = await closeRes.json();
-            const elapsed = Math.round(performance.now() - t0);
-
-            if (closeData && closeData.ok) {
-              const rec: FunctionCallRecord = {
-                id: `fc-close-${Date.now()}`,
-                name: 'controlarSistemaWindows',
-                args: {
-                  operacao: 'fechar_programa',
-                  parametro: closeData.closedName || queryToSend,
-                },
-                windowsCommand:
-                  closeData.command || `taskkill /F /IM "${queryToSend}" /T`,
-                executionMode: closeData.nativeExecuted
-                  ? 'nativo_pc'
-                  : 'simulacao_web',
-                status: 'sucesso',
-                timestamp: now,
-              };
-              appendLog(
-                'BRIDGE',
-                `WIN32.SMART_CLOSE("${closeData.closedName || queryToSend}")`,
-                `Encerrar no Windows: ${closeData.command || queryToSend}`,
-                elapsed
-              );
-              replyAndRecord(
-                closeData.spokenReply ||
-                  `Feito, chefe! Já encerrei o ${closeData.closedName || queryToSend}.`,
-                [rec]
-              );
-              return true;
-            }
-          } catch {
-            // Prossegue caso falhe a rede
-          }
-        }
-      }
-
-      // 6. CORREÇÃO HUMANA E APRENDIZADO IMEDIATO ("não digas assim, diz que é 1 hora da madrugada")
-      if (
-        /\b(nao digas|nao diga|nao fala|nao fale|prefiro que digas|prefiro que fales|diz antes|fala antes)\b/.test(
-          norm
-        )
-      ) {
-        const afterDizMatch = rawText.match(
-          /(?:diz\s+que\s+[eé]|diz\s+assim|diz\s+antes|diz|diga|fala\s+que\s+[eé]|fala)\s+(.+)$/i
-        );
-        const preferredPhrase = afterDizMatch?.[1]?.trim() || '';
-        const newMem: EvolutionaryMemoryItem = {
-          id: `mem-corr-${Date.now()}`,
-          categoria: 'preferencia',
-          fatoOuRegra: `Preferência de fala do chefe: ${rawText.trim()}`,
-          learnedAt: now.slice(0, 5),
-        };
-        setMemories((prev) => [newMem, ...prev]);
-        appendLog(
-          'MEMORY',
-          'MEMORY.LEARN_CORRECTION()',
-          `Correção aprendida em 0ms: ${rawText.trim()}`,
-          2
-        );
-        if (preferredPhrase) {
-          replyAndRecord(
-            `Tens toda a razão, chefe! Desculpa lá: ${preferredPhrase}. Já guardei aqui para falar sempre assim contigo.`
-          );
-        } else {
-          replyAndRecord(
-            'Tens razão, chefe! Já anotei aqui na minha memória para falar exatamente como preferes daqui para a frente.'
-          );
-        }
-        return true;
-      }
-
-      // 6.1 CONVERSA CASUAL E NATURAL + HORAS HUMANAS / DATA / HARDWARE (0ms)
-      if (
-        /^(ola|oi|boas|bom dia|boa tarde|boa noite|e ai|fala|ei|tudo bem|como estas|como vai|tudo tranquilo|tudo fixe|estas ai|ta ai)$/.test(
-          norm
-        ) ||
-        /\b(tudo bem contigo|como estas hoje|como voce esta|estas a ouvir|me ouve|consegue me ouvir)\b/.test(
-          norm
-        )
-      ) {
-        replyAndRecord(
-          pickCasual([
-            'Tudo impecável por aqui, chefe! E contigo, como estão a correr as coisas?',
-            'Fala comigo! Tudo ótimo por aqui. Conta-me lá, como está a ser o teu dia?',
-            'Estou aqui contigo, alto e claro! Tudo tranquilo desse lado?',
-          ])
-        );
-        return true;
-      }
-
-      if (
-        /\b(obrigado|valeu|muito obrigado|agradecido|boa|muito bem|excelente|perfeito|ate ja|descansa)\b/.test(
-          norm
-        ) &&
-        norm.split(' ').length <= 5
-      ) {
-        // Fecha a janela ativa de 12s após o agradecimento para não captar conversas paralelas depois
-        activeConversationUntilRef.current = 0;
-        replyAndRecord(
-          pickCasual([
-            'Tamo junto, chefe! Qualquer coisa é só chamar pelo meu nome.',
-            'De nada! Estou aqui em silêncio na escuta, se precisar é só dizer Jarvis.',
-            'É pra isso que eu estou aqui! Quando precisar de novo, é só chamar Jarvis.',
-          ])
-        );
-        return true;
-      }
-
-      if (/\b(conta uma piada|me faz rir|diz uma piada)\b/.test(norm)) {
-        replyAndRecord(
-          pickCasual([
-            'Sabes por que o computador foi ao médico? Porque estava com um vírus, mas felizmente o meu antivírus está em dia!',
-            'Eu até contaria uma piada sobre UDP, mas não sei se tu ias receber!',
-          ])
-        );
-        return true;
-      }
-
-      if (
-        /\b(que horas sao|que horas|qual o horario|me diz as horas|hora atual|diz me as horas|tem horas)\b/.test(
-          norm
-        )
-      ) {
-        const d = new Date();
-        const h = d.getHours();
-        const m = d.getMinutes();
-        let periodo = 'da manhã';
-        if (h >= 0 && h < 6) periodo = 'da madrugada';
-        else if (h >= 12 && h < 19) periodo = 'da tarde';
-        else if (h >= 19) periodo = 'da noite';
-
-        const hora12 = h % 12 === 0 ? 12 : h % 12;
-        const nomesHora: Record<number, string> = {
-          1: 'uma',
-          2: 'duas',
-          3: 'três',
-          4: 'quatro',
-          5: 'cinco',
-          6: 'seis',
-          7: 'sete',
-          8: 'oito',
-          9: 'nove',
-          10: 'dez',
-          11: 'onze',
-          12: 'doze',
-        };
-
-        let humanTimeStr = '';
-        if (h === 0 && m === 0) {
-          humanTimeStr = 'Agora é meia-noite em ponto, chefe.';
-        } else if (h === 12 && m === 0) {
-          humanTimeStr = 'Agora é meio-dia em ponto, chefe.';
-        } else {
-          const verbo = hora12 === 1 || h === 0 || h === 12 ? 'é' : 'são';
-          const nomeH =
-            h === 0
-              ? 'meia-noite'
-              : h === 12
-              ? 'meio-dia'
-              : m === 0
-              ? `${nomesHora[hora12]} ${hora12 === 1 ? 'hora' : 'horas'}`
-              : nomesHora[hora12];
-          const minTexto =
-            m === 0
-              ? ''
-              : m === 30
-              ? ' e meia'
-              : m === 15
-              ? ' e quinze'
-              : ` e ${m}`;
-          humanTimeStr =
-            h === 0 || h === 12
-              ? `Agora ${verbo} ${nomeH}${minTexto}, chefe.`
-              : `Agora ${verbo} ${nomeH}${minTexto} ${periodo}, chefe.`;
-        }
-        replyAndRecord(humanTimeStr);
-        return true;
-      }
-
-      if (/\b(que dia e hoje|qual a data|data de hoje)\b/.test(norm)) {
-        const fullDate = new Date().toLocaleDateString('pt-BR', {
-          weekday: 'long',
-          day: 'numeric',
-          month: 'long',
-          year: 'numeric',
-        });
-        replyAndRecord(`Hoje é ${fullDate}.`);
-        return true;
-      }
-
-      if (
-        /\b(status do sistema|relatorio do sistema|uso de cpu|como esta o pc|telemetria)\b/.test(
-          norm
-        )
-      ) {
-        replyAndRecord(
-          `O teu PC está super tranquilo agora: processador a ${telemetry.cpu}% e memória RAM em ${telemetry.ram}%.`
-        );
-        return true;
-      }
-
-      // 7. ACIONAR ROTINAS COMPOSTAS POR VOZ
-      const matchedRoutine = routines.find((rt) => {
-        const rName = rt.name
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '');
-        const rTrig = rt.triggerPhrase
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '');
-        return (
-          norm.includes(rName) ||
-          norm.includes(rTrig) ||
-          (norm.includes('live') && rName.includes('live')) ||
-          (norm.includes('gravacao') && rName.includes('gravacao')) ||
-          (norm.includes('trabalho') && rName.includes('trabalho')) ||
-          (norm.includes('gameplay') && rName.includes('gameplay')) ||
-          (norm.includes('competitivo') && rName.includes('competitivo'))
-        );
-      });
-
-      if (
-        matchedRoutine &&
-        /\b(modo|rotina|prepara|preparar|iniciar|inicia|ativar|ativa|ligar)\b/.test(
-          norm
-        )
-      ) {
-        const recs: FunctionCallRecord[] = [];
-        for (const itemId of matchedRoutine.itemIds) {
-          const found = items.find((i) => i.id === itemId);
-          if (found) {
-            const r = await executeOnWindows(
-              found.name,
-              found.category,
-              found.targetPath,
-              found.id
-            );
-            recs.push(r);
-          }
-        }
-        replyAndRecord(
-          `Deixa comigo! Já estou a preparar tudo para o "${matchedRoutine.name}".`,
-          recs
-        );
-        return true;
-      }
-
-      if (/\b(aumentar|aumenta|subir|sobe|mais)\s+(o\s+)?volume\b/.test(norm)) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'aumentar_volume', param: 'vol+' }),
-        }).catch(() => {});
-        replyAndRecord('Pronto, já subi o som.');
-        return true;
-      }
-
-      if (
-        /\b(diminuir|diminui|baixar|baixa|abaixar|menos)\s+(o\s+)?volume\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'diminuir_volume', param: 'vol-' }),
-        }).catch(() => {});
-        replyAndRecord('Feito, baixei um pouco o volume.');
-        return true;
-      }
-
-      if (/\b(mutar|mudo|tirar o som|silenciar o pc)\b/.test(norm)) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'mutar_volume', param: 'mute' }),
-        }).catch(() => {});
-        replyAndRecord('Pronto, alternei o som do Windows.');
-        return true;
-      }
-
-      // 7.5 CONTROLO DE ENERGIA E SISTEMA DO WINDOWS (SUSPENDER, REINICIAR, DESLIGAR, BLOQUEAR, MINIMIZAR TUDO)
-      if (
-        /\b(suspender|suspende|adormecer|colocar para dormir|por para dormir|modo suspensao)\b/.test(
-          norm
-        ) &&
-        /\b(pc|computador|sistema|windows|maquina)\b/.test(norm)
-      ) {
-        replyAndRecord(
-          'Deixa comigo, chefe. Vou colocar o teu PC em modo de suspensão agora. Até já!'
-        );
-        window.setTimeout(() => {
-          fetch('/api/jarvis/execute-native', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operation: 'suspender_pc', param: 'sleep' }),
-          }).catch(() => {});
-        }, 1800);
-        return true;
-      }
-
-      if (/\b(hibernar|hiberna)\b/.test(norm)) {
-        replyAndRecord('Combinado, chefe! A hibernar o PC agora. Até mais!');
-        window.setTimeout(() => {
-          fetch('/api/jarvis/execute-native', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operation: 'hibernar_pc', param: 'hibernate' }),
-          }).catch(() => {});
-        }, 1800);
-        return true;
-      }
-
-      if (
-        /\b(cancelar|cancela|abortar|aborta|parar|para)\s+(o\s+)?(desligamento|reinicio|reinicializacao)\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            operation: 'cancelar_desligamento',
-            param: 'abort',
-          }),
-        }).catch(() => {});
-        replyAndRecord(
-          'A tempo, chefe! Já cancelei o desligamento do computador.'
-        );
-        return true;
-      }
-
-      if (
-        /\b(reiniciar|reinicia|reboot|dar reboot)\b/.test(norm) &&
-        /\b(pc|computador|sistema|windows|maquina)\b/.test(norm)
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ operation: 'reiniciar_pc', param: '8' }),
-        }).catch(() => {});
-        replyAndRecord(
-          'Entendido, chefe! Vou reiniciar o teu computador daqui a 8 segundos. Se quiseres cancelar, é só dizer cancelar desligamento.'
-        );
-        return true;
-      }
-
-      if (
-        /\b(desligar|desliga|encerrar o sistema|desligar o computador|desligar o pc)\b/.test(
-          norm
-        ) &&
-        /\b(pc|computador|sistema|windows|maquina)\b/.test(norm)
-      ) {
-        const minMatch = norm.match(/(\d+)\s*(minuto|minutos)/);
-        const secMatch = norm.match(/(\d+)\s*(segundo|segundos)/);
-        const delaySeconds = minMatch
-          ? parseInt(minMatch[1], 10) * 60
-          : secMatch
-          ? parseInt(secMatch[1], 10)
-          : 12;
-
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            operation: 'desligar_pc',
-            param: String(delaySeconds),
-          }),
-        }).catch(() => {});
-        replyAndRecord(
-          minMatch
-            ? `Combinado, chefe! Agendei o desligamento do PC para daqui a ${minMatch[1]} minutos.`
-            : `Tudo certo, chefe! O computador vai desligar em ${delaySeconds} segundos. Bom descanso!`
-        );
-        return true;
-      }
-
-      if (
-        /\b(bloquear|bloqueia|trancar|tranca)\s+(o\s+|a\s+)?(pc|computador|tela|ecra|windows)\b/.test(
-          norm
-        )
-      ) {
-        replyAndRecord('Pronto, chefe! A bloquear o teu ecrã agora.');
-        window.setTimeout(() => {
-          fetch('/api/jarvis/execute-native', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ operation: 'bloquear_pc', param: 'lock' }),
-          }).catch(() => {});
-        }, 900);
-        return true;
-      }
-
-      if (
-        /\b(minimizar tudo|minimiza tudo|mostrar area de trabalho|ir para area de trabalho|mostrar o desktop)\b/.test(
-          norm
-        )
-      ) {
-        await fetch('/api/jarvis/execute-native', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            operation: 'minimizar_tudo',
-            param: 'desktop',
-          }),
-        }).catch(() => {});
-        replyAndRecord('Feito! Minimizei todas as janelas para ti.');
-        return true;
-      }
-
-      // 7.7 VISÃO INTERATIVA + CLIQUE REAL EM VÍDEO DA TELA ("analisa a tela e mete a assistir X", "clica no vídeo X", "mete a dar aquele vídeo da tela")
-      const isScreenClickOrSelectVideo =
-        (/\b(tela|ecra|monitor)\b/.test(norm) &&
-          /\b(mete|meter|poe|por|coloca|colocar|assistir|ver|dar|tocar|reproduzir|clica|clicar|escolhe|escolher|abre|abrir)\b/.test(
-            norm
-          )) ||
-        /\b(clica|clicar|carrega|carregar|seleciona|selecionar)\s+(no\s+|na\s+|nesse\s+|naquele\s+|o\s+)?(primeiro|segundo|terceiro|quarto|video|filme|musica)\b/.test(
-          norm
-        ) ||
-        /\b(mete|meter|poe|por|coloca|colocar)\s+(a\s+)?(assistir|dar|tocar|rodar)\s+(esse|este|aquele|o\s+primeiro|o\s+segundo|o\s+terceiro)\s+(video)?\b/.test(
-          norm
-        );
-
-      if (isScreenClickOrSelectVideo) {
-        const videoTarget = norm
-          .replace(
-            /^.*?\b(?:mete|meter|poe|por|coloca|colocar|clica|clicar|escolhe|escolher|assistir|ver|dar|tocar)\b\s*/i,
-            ''
-          )
-          .replace(
-            /^(?:a\s+|para\s+|pra\s+)?(?:assistir|dar|tocar|ver|reproduzir|no|na|o|a)?\s*/i,
-            ''
-          )
-          .replace(/\b(?:na\s+tela|no\s+ecra|no\s+monitor|por\s+favor|chefe|agora)\b/gi, '')
-          .trim();
-
-        setVoiceState('processing');
-        triggerSubtitleBriefly(8000);
-        appendLog(
-          'TOOL',
-          `VISION.CLICK_TARGET("${videoTarget || rawText}")`,
-          'Analisando ecrã do Windows para localizar e clicar no vídeo pedido...'
-        );
-        try {
-          const t0 = performance.now();
-          const clickRes = await fetch('/api/jarvis/vision-click', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              query: videoTarget || rawText,
-              fullCommand: rawText,
-            }),
-          });
-          const clickData = await clickRes.json();
-          const elapsed = Math.round(performance.now() - t0);
-          if (clickData && clickData.ok) {
-            const rec: FunctionCallRecord = {
-              id: `fc-vclick-${Date.now()}`,
-              name: 'executarComandoPC',
-              args: {
-                alvo: clickData.videoTitle || videoTarget || 'Vídeo na Tela',
-                tipo: 'app',
-                caminho: clickData.command || clickData.url || ' screen-click',
-              },
-              windowsCommand:
-                clickData.command || `Win32.MouseClick("${videoTarget}")`,
-              executionMode: clickData.nativeExecuted
-                ? 'nativo_pc'
-                : 'simulacao_web',
-              status: 'sucesso',
-              timestamp: now,
-            };
-            appendLog(
-              'BRIDGE',
-              clickData.command || 'WIN32.VISION_CLICK()',
-              `Vídeo selecionado e iniciado: ${clickData.videoTitle || videoTarget}`,
-              elapsed
-            );
-            replyAndRecord(
-              clickData.spokenReply ||
-                `Bora lá, chefe! Já coloquei o vídeo a dar para ti.`,
-              [rec]
-            );
-            return true;
-          }
-        } catch {
-          // prossegue caso falhe
-        }
-      }
-
-      // 7.8 VISÃO COMPUTACIONAL AUTOMÁTICA POR VOZ ("analisa a minha tela", "o que estás a ver na tela", "olha o meu ecrã")
-      if (
-        /\b(analisa|analisar|ve|ver|olha|olhar|le|ler)\s+(a\s+|o\s+)?(minha\s+|meu\s+)?(tela|ecra|monitor)\b/.test(
-          norm
-        ) ||
-        /\b(o que estas a ver|o que voce esta vendo|o que tem na minha tela|o que aparece na tela|o que achas disto na tela)\b/.test(
-          norm
-        )
-      ) {
-        setVoiceState('processing');
-        triggerSubtitleBriefly(8000);
-        appendLog(
-          'TOOL',
-          'VISION.NATIVE_WINDOWS_CAPTURE()',
-          'Capturando ecrã do Windows silenciosamente para o J.A.R.V.I.S...'
-        );
-        try {
-          const visRes = await fetch('/api/jarvis/vision-native', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ prompt: rawText }),
-          });
-          const visData = await visRes.json();
-          if (visData && visData.ok && visData.nativeCaptured) {
-            const visionPanel: HolographicPanelData = {
-              id: `holo-vis-${Date.now()}`,
-              modulo: 'visao',
-              titulo: 'VISÃO EM TEMPO REAL // MONITOR DO CHEFE',
-              conteudo: visData.detailedMarkdown,
-              timestamp: now.slice(0, 5),
-            };
-            setActivePanel(visionPanel);
-            setPanelHistory((prev) => [visionPanel, ...prev.slice(0, 7)]);
-            if (!hudVisibleRef.current) {
-              setOnDemandWing('right');
-            }
-            replyAndRecord(visData.spokenSummary);
-            return true;
-          }
-        } catch {
-          // fallback abaixo caso não esteja no Windows
-        }
-      }
-
-      // 7.9 YOUTUBE INTELIGENTE: PESQUISAR OU METER A ASSISTIR QUALQUER VÍDEO / MÚSICA DIRETO NO YOUTUBE
-      // Ex: "mete assistir X", "mete a dar o vídeo X", "pesquisa no YouTube X", "abre o YouTube e mete X"
-      const isDirectWatchVideo =
-        /\b(mete|meter|poe|por|coloca|colocar)\s+(a\s+|para\s+|pra\s+)?(assistir|dar|tocar|reproduzir)\b/.test(
-          norm
-        ) ||
-        /\b(quero\s+assistir|quero\s+ver\s+um\s+video|quero\s+ver\s+o\s+video|assistir\s+video|assistir\s+um\s+video|ver\s+video\s+de|toca\s+a\s+musica|mete\s+a\s+musica)\b/.test(
-          norm
-        ) ||
-        (/\byoutube\b/.test(norm) &&
-          /\b(pesquisa|pesquisar|procura|procurar|busca|buscar|mete|meter|poe|por|coloca|colocar|assistir|ver|tocar|toca|dar|video|musica)\b/.test(
-            norm
-          ));
-
-      if (isDirectWatchVideo) {
-        const isSearchOnly =
-          /\b(pesquisa|pesquisar|procura|procurar|busca|buscar)\b/.test(norm) &&
-          !/\b(mete|meter|poe|por|coloca|colocar|assistir|dar|tocar|reproduzir)\b/.test(
-            norm
-          );
-
-        const ytQuery = norm
-          .replace(
-            /^(?:por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
-            ''
-          )
-          .replace(
-            /^(?:abre\s+o\s+youtube\s+e\s+|vai\s+ao\s+youtube\s+e\s+|entra\s+no\s+youtube\s+e\s+|no\s+youtube\s+)?/i,
-            ''
-          )
-          .replace(
-            /^(?:mete|meter|poe|por|coloca|colocar|quero|abrir|abre|pesquisa|pesquisar|procura|procurar|busca|buscar|toca|tocar)\s+/i,
-            ''
-          )
-          .replace(
-            /^(?:me\s+|para\s+mim\s+|pra\s+mim\s+)?(?:a\s+|para\s+|pra\s+)?(?:assistir|dar|tocar|ver|reproduzir|pesquisar|procurar)?\s*/i,
-            ''
-          )
-          .replace(
-            /^(?:um\s+video\s+de|um\s+video\s+sobre|um\s+video\s+do|um\s+video\s+da|o\s+video\s+de|o\s+video\s+do|o\s+video\s+da|o\s+video|video\s+de|video\s+sobre|video|uma\s+musica\s+de|a\s+musica|musica\s+de|musica)\s+/i,
-            ''
-          )
-          .replace(
-            /\s+(?:no\s+youtube|na\s+tela|no\s+edge|por\s+favor|chefe|agora)$/i,
-            ''
-          )
-          .replace(/^youtube\s*/i, '')
-          .trim();
-
-        if (ytQuery && ytQuery.length >= 2) {
-          try {
-            const t0 = performance.now();
-            const ytRes = await fetch('/api/jarvis/youtube-play', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                query: ytQuery,
-                mode: isSearchOnly ? 'search' : 'play',
-              }),
-            });
-            const ytData = await ytRes.json();
-            const elapsed = Math.round(performance.now() - t0);
-            if (ytData && ytData.ok) {
-              const rec: FunctionCallRecord = {
-                id: `fc-yt-${Date.now()}`,
-                name: 'executarComandoPC',
-                args: {
-                  alvo: `YouTube (${ytData.videoTitle || ytQuery})`,
-                  tipo: 'app',
-                  caminho: ytData.url || `https://www.youtube.com`,
-                },
-                windowsCommand:
-                  ytData.command || `start "" msedge "${ytData.url}"`,
-                executionMode: ytData.nativeExecuted
-                  ? 'nativo_pc'
-                  : 'simulacao_web',
-                status: 'sucesso',
-                timestamp: now,
-              };
-              appendLog(
-                'BRIDGE',
-                ytData.command || `YOUTUBE.PLAY("${ytQuery}")`,
-                `YouTube acionado: ${ytData.videoTitle || ytQuery}`,
-                elapsed
-              );
-              replyAndRecord(
-                ytData.spokenReply ||
-                  `Bora lá, chefe! Já coloquei "${ytData.videoTitle || ytQuery}" a dar no YouTube.`,
-                [rec]
-              );
-              return true;
-            }
-          } catch {
-            // prossegue caso falhe
-          }
-        }
-      }
-
-      // 8. ABRIR QUALQUER JOGO, APP, PÁGINA WEB NO EDGE, SITE OU PASTA DO PC (SCANNER REAL DO WINDOWS EM 1º LUGAR!)
-      if (
-        /\b(abrir|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|vai|ir|pesquisar|pesquisa|procurar|procura|ligar|liga|meter|mete|por|poe)\b/.test(
-          norm
-        ) ||
-        /\b(pagina web|no edge|abrir site|abre o site)\b/.test(norm)
-      ) {
-        // 8.1 Se o usuário pediu para pesquisar algo na web / no Edge
-        const searchWebMatch = rawText.match(
-          /(?:pesquisar|pesquisa|procurar|procura|buscar|busca)\s+(.+?)(?:\s+no\s+edge|\s+na\s+web|\s+no\s+google|\s+na\s+internet)?$/i
-        );
-        if (searchWebMatch && searchWebMatch[1]) {
-          const searchQuery = searchWebMatch[1].trim();
-          const searchUrl = `https://www.google.com/search?q=${encodeURIComponent(
-            searchQuery
-          )}`;
-          const rec = await executeOnWindows(
-            `Pesquisa Edge (${searchQuery})`,
-            'app',
-            searchUrl
-          );
-          replyAndRecord(
-            `Deixa comigo! Já abri a pesquisa para "${searchQuery}" no Microsoft Edge.`,
-            [rec]
-          );
-          return true;
-        }
-
-        // 8.2 Sites Web e Utilitários Nativos do Windows
-        const directTargets: Array<{
-          keywords: string[];
-          name: string;
-          category: 'app' | 'folder' | 'game';
-          path: string;
-        }> = [
-          {
-            keywords: ['youtube'],
-            name: 'Microsoft Edge (YouTube)',
-            category: 'app',
-            path: 'https://www.youtube.com',
-          },
-          {
-            keywords: ['google'],
-            name: 'Microsoft Edge (Google)',
-            category: 'app',
-            path: 'https://www.google.com',
-          },
-          {
-            keywords: ['github'],
-            name: 'Microsoft Edge (GitHub)',
-            category: 'app',
-            path: 'https://github.com',
-          },
-          {
-            keywords: ['twitch'],
-            name: 'Microsoft Edge (Twitch)',
-            category: 'app',
-            path: 'https://www.twitch.tv',
-          },
-          {
-            keywords: ['whatsapp'],
-            name: 'Microsoft Edge (WhatsApp Web)',
-            category: 'app',
-            path: 'https://web.whatsapp.com',
-          },
-          {
-            keywords: ['chatgpt'],
-            name: 'Microsoft Edge (ChatGPT)',
-            category: 'app',
-            path: 'https://chatgpt.com',
-          },
-          {
-            keywords: ['facebook'],
-            name: 'Microsoft Edge (Facebook)',
-            category: 'app',
-            path: 'https://www.facebook.com',
-          },
-          {
-            keywords: ['instagram'],
-            name: 'Microsoft Edge (Instagram)',
-            category: 'app',
-            path: 'https://www.instagram.com',
-          },
-          {
-            keywords: ['netflix'],
-            name: 'Microsoft Edge (Netflix)',
-            category: 'app',
-            path: 'https://www.netflix.com',
-          },
-          {
-            keywords: ['gmail', 'email', 'e-mail'],
-            name: 'Microsoft Edge (Gmail)',
-            category: 'app',
-            path: 'https://mail.google.com',
-          },
-          {
-            keywords: ['bloco de notas', 'notepad'],
-            name: 'Bloco de Notas',
-            category: 'app',
-            path: 'notepad.exe',
-          },
-          {
-            keywords: ['calculadora', 'calc'],
-            name: 'Calculadora do Windows',
-            category: 'app',
-            path: 'calc.exe',
-          },
-          {
-            keywords: ['gerenciador de tarefas', 'gestor de tarefas', 'taskmgr'],
-            name: 'Gerenciador de Tarefas',
-            category: 'app',
-            path: 'taskmgr.exe',
-          },
-          {
-            keywords: ['explorador de arquivos', 'explorer', 'meu computador'],
-            name: 'Windows Explorer',
-            category: 'folder',
-            path: 'C:\\',
-          },
-        ];
-
-        const matchedDirect = directTargets.find((dt) =>
-          dt.keywords.some((kw) => norm.includes(kw))
-        );
-        if (matchedDirect) {
-          const rec = await executeOnWindows(
-            matchedDirect.name,
-            matchedDirect.category,
-            matchedDirect.path
-          );
-          replyAndRecord(`Pronto! Já abri o ${matchedDirect.name}.`, [rec]);
-          return true;
-        }
-
-        // 8.3 Se pediu genericamente "abrir uma página web no edge" / "abrir navegador"
-        if (
-          /\b(uma pagina web|pagina web|pagina na web|abrir o edge|abre o edge|navegador)\b/.test(
-            norm
-          )
-        ) {
-          const rec = await executeOnWindows(
-            'Microsoft Edge (Página Web)',
-            'app',
-            'https://www.google.com'
-          );
-          replyAndRecord('Pronto, já abri o Microsoft Edge para ti.', [rec]);
-          return true;
-        }
-
-        // 8.4 SCANNER UNIVERSAL REAL DO PC (/api/jarvis/smart-open) EM PRIMEIRO LUGAR!
-        // Procura nos atalhos reais da Área de Trabalho, Menu Iniciar, Discos C:-G:, Steam e Apps do Windows
-        const extractedTarget = norm
-          .replace(
-            /^(?:jarvis|ei jarvis|ola jarvis|ok jarvis|por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
-            ''
-          )
-          .replace(
-            /^(?:abrir|abre me|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|ligar|liga|meter|mete|por|poe)\s+/i,
-            ''
-          )
-          .replace(
-            /^(?:para mim\s+|pra mim\s+|me\s+)?(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|aplicacao\s+|app\s+|pasta\s+|diretorio\s+|ficheiro\s+|arquivo\s+|site\s+)?(?:do\s+|da\s+|de\s+|chamado\s+)?/i,
-            ''
-          )
-          .replace(
-            /\s+(?:no meu pc|no computador|no windows|na steam|na epic|por favor|agora|chefe|jarvis)$/i,
-            ''
-          )
-          .trim();
-
-        if (extractedTarget && extractedTarget.length >= 2) {
-          try {
-            const t0 = performance.now();
-            const smartRes = await fetch('/api/jarvis/smart-open', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ query: extractedTarget }),
-            });
-            const smartData = await smartRes.json();
-            const elapsed = Math.round(performance.now() - t0);
-
-            if (smartData && smartData.ok) {
-              const rec: FunctionCallRecord = {
-                id: `fc-smart-${Date.now()}`,
-                name: 'executarComandoPC',
-                args: {
-                  alvo: smartData.matchedName || extractedTarget,
-                  tipo: smartData.category || 'game',
-                  caminho: smartData.targetPath || extractedTarget,
-                },
-                windowsCommand:
-                  smartData.command || smartData.targetPath || extractedTarget,
-                executionMode: smartData.nativeExecuted
-                  ? 'nativo_pc'
-                  : 'simulacao_web',
-                status: 'sucesso',
-                timestamp: now,
-              };
-              appendLog(
-                'BRIDGE',
-                `WIN32.SMART_OPEN("${smartData.matchedName || extractedTarget}")`,
-                `${smartData.message || 'Executado no Windows'} -> ${smartData.targetPath || ''}`,
-                elapsed
-              );
-              replyAndRecord(
-                smartData.spokenReply ||
-                  `Bora lá! Já estou a abrir o ${smartData.matchedName || extractedTarget}.`,
-                [rec]
-              );
-              return true;
-            }
-          } catch {
-            // Prossegue caso falhe a rede
-          }
-        }
-
-        // 8.5 Apenas se não encontrou no scanner real do PC, verifica se o usuário adicionou um atalho manual no catálogo
-        const matchedCatalogItem = items.find((item) => {
-          const itemNorm = item.name
-            .toLowerCase()
-            .normalize('NFD')
-            .replace(/[\u0300-\u036f]/g, '');
-          if (norm.includes(itemNorm)) return true;
-          return (item.voiceAliases || []).some((alias) => {
-            const aliasNorm = alias
-              .toLowerCase()
-              .normalize('NFD')
-              .replace(/[\u0300-\u036f]/g, '');
-            return aliasNorm.length >= 2 && norm.includes(aliasNorm);
-          });
-        });
-
-        if (matchedCatalogItem) {
-          const rec = await executeOnWindows(
-            matchedCatalogItem.name,
-            matchedCatalogItem.category,
-            matchedCatalogItem.targetPath,
-            matchedCatalogItem.id
-          );
-          replyAndRecord(
-            matchedCatalogItem.category === 'folder'
-              ? `Deixa comigo! Já abri a ${matchedCatalogItem.name}.`
-              : `Pronto! Já estou a abrir o ${matchedCatalogItem.name}.`,
-            [rec]
-          );
-          return true;
-        }
-      }
-
-      // 9. CRIAR TIMER RÁPIDO POR VOZ
-      const timerMatch = norm.match(
-        /\b(?:timer|cronometro|alarme)\s+(?:de\s+)?(\d+)\s*(minuto|minutos|segundo|segundos|hora|horas)\b/
-      );
-      if (timerMatch) {
-        const val = parseInt(timerMatch[1], 10);
-        const unit = timerMatch[2];
-        const totalSecs = unit.startsWith('hora')
-          ? val * 3600
-          : unit.startsWith('minuto')
-          ? val * 60
-          : val;
-        setTimers((prev) => [
-          {
-            id: `tm-${Date.now()}`,
-            label: `TIMER DE ${val} ${unit.toUpperCase()}`,
-            totalSeconds: totalSecs,
-            remainingSeconds: totalSecs,
-            running: true,
-            completed: false,
-          },
-          ...prev,
-        ]);
-        replyAndRecord(
-          `Cronômetro de ${val} ${unit} iniciado, chefe. Avisarei com sinal sonoro.`
-        );
-        return true;
-      }
-
-      // 10. SALVAR MEMÓRIA EVOLUTIVA DIRETA
-      const memMatch = rawText.match(
-        /^(?:jarvis[,.\s!]*)?(?:lembra|lembre|memoriza|memorize|guarda na mem[oó]ria)\s+que\s+(.+)$/i
-      );
-      if (memMatch && memMatch[1]) {
-        const fato = memMatch[1].trim();
-        const newMem: EvolutionaryMemoryItem = {
-          id: `mem-${Date.now()}`,
-          categoria: 'preferencia',
-          fatoOuRegra: fato,
-          learnedAt: now.slice(0, 5),
-        };
-        setMemories((prev) => [newMem, ...prev]);
-        appendLog(
-          'MEMORY',
-          'MEMORY.LOCAL_COMMIT()',
-          `Diretriz gravada em 0ms: ${fato}`,
-          2
-        );
-        replyAndRecord(
-          `Registrado na minha memória evolutiva permanente, chefe: "${fato}".`
-        );
+        replyAndRecord('Tela limpa, chefe! Fiquei só aqui no centro.');
         return true;
       }
 
       return false;
     },
-    [
-      items,
-      routines,
-      telemetry.cpu,
-      telemetry.ram,
-      executeOnWindows,
-      appendLog,
-      speakWithJarvis,
-      triggerSubtitleBriefly,
-      handleToggleFullscreen,
-    ]
+    [appendLog, speakWithJarvis]
   );
 
-  // Processa ordens de voz e texto (1º Roteador Local 0ms -> 2º Gemini API com Lock Anti-429)
+  // Processa todas as conversas e ordens através do Cérebro Real do Gemini com Histórico e Function Calling
   const processUserCommand = useCallback(
     async (rawCommand: string, viaVoice = false) => {
       const cleanCmd = rawCommand.trim();
@@ -2096,6 +900,9 @@ export default function App() {
       const now = new Date().toTimeString().slice(0, 8);
       triggerSubtitleBriefly(6500);
 
+      // Snapshot do histórico ANTES de adicionar a mensagem atual para envio limpo ao Gemini
+      const previousHistory = messagesRef.current.slice(0, 10);
+
       setMessages((prev) => [
         {
           id: `u-${Date.now()}`,
@@ -2107,8 +914,8 @@ export default function App() {
         ...prev,
       ]);
 
-      const handledLocally = await tryLocalVoiceAndSystemRouter(cleanCmd);
-      if (handledLocally) {
+      // Única exceção local permitida: "mostrar hud", "ocultar hud", "limpar tela"
+      if (tryLocalHudVisibilityOnly(cleanCmd)) {
         return;
       }
 
@@ -2129,14 +936,15 @@ export default function App() {
             routines,
             currentTasks: tasks,
             evolutionaryMemories: memories,
-            recentMessages: messagesRef.current.slice(0, 8),
+            recentMessages: previousHistory,
           }),
         });
 
         const data = await res.json();
         if (!res.ok || data.error) {
           throw new Error(
-            data.error || 'Falha na comunicação com o núcleo Gemini.'
+            data.error ||
+              `Chefe, houve uma falha na conexão com o núcleo Gemini (HTTP ${res.status}). Verifique a chave nas configurações.`
           );
         }
 
@@ -2144,11 +952,184 @@ export default function App() {
         const rawCalls = Array.isArray(data.functionCalls)
           ? data.functionCalls
           : [];
+        let overrideSpokenReply = '';
 
         for (const fc of rawCalls) {
           const args = (fc.args || {}) as Record<string, unknown>;
 
           switch (fc.name) {
+            case 'controlarMidiaPC': {
+              const acao = String(args.acao || 'play_pause');
+              const mediaRes = await fetch('/api/jarvis/execute-native', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  operation: acao,
+                  param: acao,
+                }),
+              });
+              const mediaData = await mediaRes.json();
+              appendLog(
+                'BRIDGE',
+                mediaData.command || `WINDOWS.MEDIA("${acao}")`,
+                `Tecla multimídia acionada no Windows: ${acao}`,
+                Math.round(performance.now() - t0)
+              );
+              executedCalls.push({
+                id: `fc-media-${Date.now()}`,
+                name: 'controlarMidiaPC',
+                args,
+                windowsCommand:
+                  mediaData.command || `VK_MEDIA_${acao.toUpperCase()}`,
+                executionMode: mediaData.nativeExecuted
+                  ? 'nativo_pc'
+                  : 'simulacao_web',
+                status: 'sucesso',
+                timestamp: now,
+              });
+              break;
+            }
+
+            case 'buscarOuAbrirYouTube': {
+              const termo = String(args.termo || '').trim();
+              const acao = String(args.acao || 'reproduzir').toLowerCase();
+
+              if (acao === 'clicar_na_tela') {
+                const clickRes = await fetch('/api/jarvis/vision-click', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    query: termo || cleanCmd,
+                    fullCommand: cleanCmd,
+                  }),
+                });
+                const clickData = await clickRes.json();
+                appendLog(
+                  'BRIDGE',
+                  clickData.command || `VISION.CLICK("${termo}")`,
+                  `Clique visual no vídeo da tela: ${clickData.videoTitle || termo}`,
+                  Math.round(performance.now() - t0)
+                );
+                executedCalls.push({
+                  id: `fc-ytclick-${Date.now()}`,
+                  name: 'buscarOuAbrirYouTube',
+                  args,
+                  windowsCommand:
+                    clickData.command || `Win32.MouseClick("${termo}")`,
+                  executionMode: clickData.nativeExecuted
+                    ? 'nativo_pc'
+                    : 'simulacao_web',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              } else {
+                const ytRes = await fetch('/api/jarvis/youtube-play', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    query: termo,
+                    mode: acao === 'pesquisar' ? 'search' : 'play',
+                  }),
+                });
+                const ytData = await ytRes.json();
+                appendLog(
+                  'BRIDGE',
+                  ytData.command || `YOUTUBE.${acao.toUpperCase()}("${termo}")`,
+                  `YouTube acionado: ${ytData.videoTitle || termo}`,
+                  Math.round(performance.now() - t0)
+                );
+                executedCalls.push({
+                  id: `fc-yt-${Date.now()}`,
+                  name: 'buscarOuAbrirYouTube',
+                  args,
+                  windowsCommand:
+                    ytData.command || `start "" msedge "${ytData.url || ''}"`,
+                  executionMode: ytData.nativeExecuted
+                    ? 'nativo_pc'
+                    : 'simulacao_web',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              }
+              break;
+            }
+
+            case 'desfazerOuFecharUltimaAcao': {
+              const alvo = String(args.alvo || 'nenhum').trim();
+              if (alvo && alvo.toLowerCase() !== 'nenhum') {
+                const closeRes = await fetch('/api/jarvis/smart-close', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ query: alvo }),
+                });
+                const closeData = await closeRes.json();
+                appendLog(
+                  'BRIDGE',
+                  closeData.command || `WIN32.UNDO_CLOSE("${alvo}")`,
+                  `Ação desfeita / janela encerrada: ${closeData.closedName || alvo}`,
+                  Math.round(performance.now() - t0)
+                );
+                executedCalls.push({
+                  id: `fc-undo-${Date.now()}`,
+                  name: 'desfazerOuFecharUltimaAcao',
+                  args,
+                  windowsCommand:
+                    closeData.command || `CloseWindow("${alvo}")`,
+                  executionMode: closeData.nativeExecuted
+                    ? 'nativo_pc'
+                    : 'simulacao_web',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              } else {
+                executedCalls.push({
+                  id: `fc-undo-${Date.now()}`,
+                  name: 'desfazerOuFecharUltimaAcao',
+                  args,
+                  windowsCommand: 'CONTEXT.ACKNOWLEDGE_CORRECTION()',
+                  executionMode: 'hud_interno',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              }
+              break;
+            }
+
+            case 'analisarTelaWindows': {
+              const pergunta = String(args.pergunta || cleanCmd);
+              const visRes = await fetch('/api/jarvis/vision-native', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ prompt: pergunta }),
+              });
+              const visData = await visRes.json();
+              if (visData && visData.ok && visData.nativeCaptured) {
+                const visionPanel: HolographicPanelData = {
+                  id: `holo-vis-${Date.now()}`,
+                  modulo: 'visao',
+                  titulo: 'VISÃO EM TEMPO REAL // MONITOR DO CHEFE',
+                  conteudo: visData.detailedMarkdown,
+                  timestamp: now.slice(0, 5),
+                };
+                setActivePanel(visionPanel);
+                setPanelHistory((prev) => [visionPanel, ...prev.slice(0, 7)]);
+                if (!hudVisibleRef.current) {
+                  setOnDemandWing('right');
+                }
+                overrideSpokenReply = visData.spokenSummary || '';
+                executedCalls.push({
+                  id: `fc-vis-${Date.now()}`,
+                  name: 'analisarTelaWindows',
+                  args,
+                  windowsCommand: 'VISION.NATIVE_WINDOWS_CAPTURE()',
+                  executionMode: 'nativo_pc',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              }
+              break;
+            }
+
             case 'controlarInterfaceHUD': {
               const acao = String(args.acao || 'mostrar_hud');
               if (acao === 'mostrar_hud') {
@@ -2216,28 +1197,52 @@ export default function App() {
               const parametro = String(args.parametro || '');
               const conteudoArquivo = String(args.conteudoArquivo || '');
 
-              const sysRes = await fetch('/api/jarvis/execute-native', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  operation: operacao,
-                  param: parametro,
-                  fileContent: conteudoArquivo,
-                }),
-              });
-              const sysData = await sysRes.json();
-              executedCalls.push({
-                id: `fc-sys-${Date.now()}`,
-                name: 'controlarSistemaWindows',
-                args,
-                windowsCommand:
-                  sysData.command || `WINDOWS.${operacao}(${parametro})`,
-                executionMode: sysData.nativeExecuted
-                  ? 'nativo_pc'
-                  : 'simulacao_web',
-                status: 'sucesso',
-                timestamp: now,
-              });
+              if (operacao === 'fechar_programa') {
+                const closeRes = await fetch('/api/jarvis/smart-close', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ query: parametro || 'programa' }),
+                });
+                const closeData = await closeRes.json();
+                if (closeData?.spokenReply && !closeData.actuallyClosed) {
+                  overrideSpokenReply = closeData.spokenReply;
+                }
+                executedCalls.push({
+                  id: `fc-close-${Date.now()}`,
+                  name: 'controlarSistemaWindows',
+                  args,
+                  windowsCommand:
+                    closeData.command || `taskkill /F /IM "${parametro}" /T`,
+                  executionMode: closeData.nativeExecuted
+                    ? 'nativo_pc'
+                    : 'simulacao_web',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              } else {
+                const sysRes = await fetch('/api/jarvis/execute-native', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    operation: operacao,
+                    param: parametro,
+                    fileContent: conteudoArquivo,
+                  }),
+                });
+                const sysData = await sysRes.json();
+                executedCalls.push({
+                  id: `fc-sys-${Date.now()}`,
+                  name: 'controlarSistemaWindows',
+                  args,
+                  windowsCommand:
+                    sysData.command || `WINDOWS.${operacao}(${parametro})`,
+                  executionMode: sysData.nativeExecuted
+                    ? 'nativo_pc'
+                    : 'simulacao_web',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              }
               break;
             }
 
@@ -2358,7 +1363,9 @@ export default function App() {
         }
 
         const reply =
-          data.reply || 'Protocolo executado conforme suas instruções, chefe.';
+          overrideSpokenReply ||
+          data.reply ||
+          'Entendido, chefe.';
 
         if (
           Array.isArray(data.searchSources) &&
@@ -2401,10 +1408,31 @@ export default function App() {
         ]);
 
         speakWithJarvis(reply);
-      } catch {
-        const fallbackMsg =
-          'Sistemas locais prontos, chefe. Diga o programa ou comando que deseja acionar.';
-        speakWithJarvis(fallbackMsg);
+      } catch (err: unknown) {
+        const realDiagnostic =
+          err instanceof Error && err.message
+            ? err.message
+            : 'Chefe, houve uma falha na conexão com o núcleo Gemini. Verifique a chave nas configurações.';
+
+        appendLog(
+          'WARN',
+          'GEMINI.CONNECTION_ERROR()',
+          realDiagnostic,
+          Math.round(performance.now() - t0)
+        );
+
+        setMessages((prev) => [
+          {
+            id: `j-err-${Date.now()}`,
+            sender: 'jarvis',
+            text: realDiagnostic,
+            timestamp: new Date().toTimeString().slice(0, 8),
+            functionCalls: [],
+          },
+          ...prev,
+        ]);
+
+        speakWithJarvis(realDiagnostic);
       } finally {
         isProcessingCommandRef.current = false;
       }
@@ -2415,7 +1443,7 @@ export default function App() {
       tasks,
       memories,
       isWakeWordOrFollowUpActive,
-      tryLocalVoiceAndSystemRouter,
+      tryLocalHudVisibilityOnly,
       executeOnWindows,
       appendLog,
       speakWithJarvis,
