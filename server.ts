@@ -68,10 +68,20 @@ function getCpuDeltaPct(): number {
   return Math.max(2, Math.min(99, busyPct));
 }
 
+// Monta o comando nativo do Windows garantindo que o Microsoft Edge e URLs abram perfeitamente
 function buildWindowsNativeCommand(category: string, targetPath: string): string {
   const clean = String(targetPath).trim().replace(/"/g, '');
   if (category === 'folder') {
     return `explorer.exe "${clean}"`;
+  }
+  // Tratamento dedicado para Microsoft Edge com ou sem URL
+  if (/^microsoft-edge:/i.test(clean)) {
+    const urlPart = clean.replace(/^microsoft-edge:/i, '').trim();
+    const finalUrl = urlPart || 'https://www.google.com';
+    return `start "" msedge "${finalUrl}"`;
+  }
+  if (/^https?:\/\//i.test(clean)) {
+    return `start "" msedge "${clean}"`;
   }
   if (/^(msedge|chrome|firefox)\s+https?:\/\//i.test(clean)) {
     const parts = clean.split(/\s+/);
@@ -84,7 +94,7 @@ function buildWindowsNativeCommand(category: string, targetPath: string): string
 const executarComandoPCDeclaration: FunctionDeclaration = {
   name: 'executarComandoPC',
   description:
-    'Abre jogos (steam://rungameid/... ou .exe), aplicativos (OBS Studio, Discord, VS Code, Microsoft Edge em sites específicos) ou pastas do Windows Explorer.',
+    'Abre jogos (steam://rungameid/... ou .exe), aplicativos (OBS Studio, Discord, VS Code, Microsoft Edge em sites ou páginas web) ou pastas do Windows Explorer.',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -104,7 +114,7 @@ const executarComandoPCDeclaration: FunctionDeclaration = {
       caminho: {
         type: Type.STRING,
         description:
-          'Caminho executável (.exe), protocolo URI (ex: microsoft-edge:https://www.google.com ou steam://rungameid/730) ou diretório do Windows.',
+          'Caminho executável (.exe), URL web (ex: https://www.google.com) ou diretório do Windows.',
       },
     },
     required: ['acao', 'alvo', 'tipo', 'caminho'],
@@ -253,13 +263,62 @@ const controlarInterfaceHUDDeclaration: FunctionDeclaration = {
   },
 };
 
-// Fallback inteligente caso a cota gratuita da API Gemini retorne 429 RESOURCE_EXHAUSTED
+// Fallback inteligente caso a cota gratuita da API Gemini retorne 429 ou falhe
 function buildOfflineFallbackResponse(userMessage: string) {
   const clean = userMessage.trim();
   const lower = clean.toLowerCase();
 
-  if (lower.includes('roteiro') || lower.includes('script') || lower.includes('vídeo') || lower.includes('video')) {
-    const tema = clean.replace(/^(jarvis[,\s]*)?(cria|crie|escreve|escreva|faz|faça|gera|gere)\s+(um\s+)?(roteiro|script)\s*(de|sobre|para)?\s*/i, '').trim() || 'Conteúdo Tático do Canal';
+  // Se o usuário pediu para abrir o Edge, página web ou site
+  if (
+    lower.includes('edge') ||
+    lower.includes('página') ||
+    lower.includes('pagina') ||
+    lower.includes('site') ||
+    lower.includes('navegador') ||
+    lower.includes('google') ||
+    lower.includes('youtube')
+  ) {
+    let targetUrl = 'https://www.google.com';
+    let targetLabel = 'Microsoft Edge (Página Web)';
+    if (lower.includes('youtube')) {
+      targetUrl = 'https://www.youtube.com';
+      targetLabel = 'Microsoft Edge (YouTube)';
+    } else if (lower.includes('github')) {
+      targetUrl = 'https://github.com';
+      targetLabel = 'Microsoft Edge (GitHub)';
+    }
+    return {
+      reply: `Abrindo ${targetLabel} agora mesmo no seu computador, chefe.`,
+      searchSources: [],
+      quotaFallback: true,
+      functionCalls: [
+        {
+          id: `fc-fallback-edge-${Date.now()}`,
+          name: 'executarComandoPC',
+          args: {
+            acao: 'abrir',
+            alvo: targetLabel,
+            tipo: 'app',
+            caminho: targetUrl,
+          },
+        },
+      ],
+    };
+  }
+
+  if (
+    lower.includes('roteiro') ||
+    lower.includes('script') ||
+    lower.includes('vídeo') ||
+    lower.includes('video')
+  ) {
+    const tema =
+      clean
+        .replace(
+          /^(jarvis[,\s]*)?(cria|crie|escreve|escreva|faz|faça|gera|gere)\s+(um\s+)?(roteiro|script)\s*(de|sobre|para)?\s*/i,
+          ''
+        )
+        .trim() || 'Conteúdo Tático do Canal';
     const roteiroMarkdown = `# ROTEIRO ESTRUTURADO // ${tema.toUpperCase()}
 
 ## 1. GANCHO DE ALTO IMPACTO (00:00 - 00:25)
@@ -297,9 +356,17 @@ function buildOfflineFallbackResponse(userMessage: string) {
     };
   }
 
-  if (lower.includes('código') || lower.includes('codigo') || lower.includes('função') || lower.includes('python') || lower.includes('javascript') || lower.includes('typescript')) {
+  if (
+    lower.includes('código') ||
+    lower.includes('codigo') ||
+    lower.includes('função') ||
+    lower.includes('python') ||
+    lower.includes('javascript') ||
+    lower.includes('typescript')
+  ) {
     return {
-      reply: 'Gerei a estrutura de código solicitada e projetei no visor holográfico lateral, chefe.',
+      reply:
+        'Gerei a estrutura de código solicitada e projetei no visor holográfico lateral, chefe.',
       searchSources: [],
       quotaFallback: true,
       functionCalls: [
@@ -318,11 +385,57 @@ function buildOfflineFallbackResponse(userMessage: string) {
   }
 
   return {
-    reply: `Entendido, chefe. Estou operando no núcleo tático local enquanto a sinapse em nuvem aguarda renovação de cota. Posso abrir seus programas, jogos, pastas, controlar o HUD, criar roteiros ou gerenciar cronômetros imediatamente.`,
+    reply: `Às suas ordens, chefe. Diga qual página web, programa, jogo ou rotina deseja que eu execute.`,
     searchSources: [],
     quotaFallback: true,
     functionCalls: [],
   };
+}
+
+// Executa generateContent tentando primeiro o alias do AI Studio e fazendo fallback automático
+// para gemini-2.5-flash quando rodando localmente no PC Windows do usuário via .bat!
+async function generateWithModelFallback(
+  ai: GoogleGenAI,
+  params: {
+    contents: unknown;
+    systemInstruction: string;
+    tools?: Array<Record<string, unknown>>;
+  }
+) {
+  try {
+    return await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: params.contents as never,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction: params.systemInstruction,
+        tools: params.tools as never,
+        toolConfig: params.tools
+          ? { includeServerSideToolInvocations: true }
+          : undefined,
+      },
+    });
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Quando rodando no PC local via .bat, a API pública usa 'gemini-2.5-flash'
+    if (
+      msg.includes('404') ||
+      msg.includes('not found') ||
+      msg.includes('NOT_FOUND') ||
+      msg.includes('gemini-4-hydrogen') ||
+      msg.includes('ThinkingLevel')
+    ) {
+      return await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: params.contents as never,
+        config: {
+          systemInstruction: params.systemInstruction,
+          tools: params.tools as never,
+        },
+      });
+    }
+    throw err;
+  }
 }
 
 async function startServer() {
@@ -344,7 +457,6 @@ async function startServer() {
     });
   });
 
-  // Persistência em disco local (jarvis-memory.json) para sobreviver a limpeza de cache do navegador
   app.get('/api/jarvis/state', (_req, res) => {
     try {
       if (fs.existsSync(MEMORY_FILE_PATH)) {
@@ -353,7 +465,7 @@ async function startServer() {
         return;
       }
     } catch {
-      // ignore read errors
+      // ignore
     }
     res.json({ memories: null, tasks: null, items: null });
   });
@@ -367,7 +479,11 @@ async function startServer() {
         tasks: Array.isArray(tasks) ? tasks : undefined,
         items: Array.isArray(items) ? items : undefined,
       };
-      fs.writeFileSync(MEMORY_FILE_PATH, JSON.stringify(payload, null, 2), 'utf-8');
+      fs.writeFileSync(
+        MEMORY_FILE_PATH,
+        JSON.stringify(payload, null, 2),
+        'utf-8'
+      );
       res.json({ ok: true });
     } catch {
       res.json({ ok: false });
@@ -461,8 +577,7 @@ async function startServer() {
         : imageDataUrl;
 
       const ai = getGenClient();
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithModelFallback(ai, {
         contents: {
           parts: [
             {
@@ -478,11 +593,8 @@ async function startServer() {
             },
           ],
         },
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction:
-            'Você é o módulo de Visão Computacional do J.A.R.V.I.S. (Stark OS). Forneça primeiro um parágrafo inicial curto (2 frases) ideal para leitura em voz alta tratando o usuário como "chefe", seguido de uma análise detalhada em Markdown.',
-        },
+        systemInstruction:
+          'Você é o módulo de Visão Computacional do J.A.R.V.I.S. (Stark OS). Forneça primeiro um parágrafo inicial curto (2 frases) ideal para leitura em voz alta tratando o usuário como "chefe", seguido de uma análise detalhada em Markdown.',
       });
 
       const fullText = (
@@ -564,7 +676,7 @@ async function startServer() {
             .join('\n')
         : '';
 
-      const systemPrompt = `Você é o J.A.R.V.I.S. (Stark Industries OS // OpenJarvis), operando em modo Holográfico Furtivo/Tático no PC Windows do usuário, 100% em Português do Brasil (PT-BR).
+      const systemPrompt = `Você é o J.A.R.V.I.S. (Stark Industries OS // OpenJarvis), operando em modo Holográfico Furtivo/Tático no PC Windows do usuário, 100% em Português.
 Trate o usuário como "chefe" ou "senhor" com elegância, precisão e respostas verbais concisas.
 
 MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO OPERADOR:
@@ -581,7 +693,8 @@ ${tasksContext}
 
 DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
 1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
-2. Abrir Jogo, Programa, Site no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
+2. Abrir Jogo, Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`:
+   - Sempre que o usuário pedir para abrir uma página web, site ou o navegador Edge (ex: "abre uma página web no Edge", "abre o Google", "abre o YouTube"), chame \`executarComandoPC\` com \`tipo: "app"\` e \`caminho: "https://www.google.com"\` (ou a URL do site pedido).
 3. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
 4. Controle do Windows (volume, mudo, fechar programa com taskkill, ou criar arquivo na Área de Trabalho): Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.
 5. Aprendizado Contínuo (sempre que o usuário ensinar um gosto, horário, preferência ou regra nova): Chame \`salvarMemoriaEvolutiva(categoria, fatoOuRegra)\`.
@@ -589,12 +702,10 @@ DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
 7. Cronômetros, Alarmes ou Tarefas: Chame \`gerenciarTarefasETimers(acao, descricao, tempoSegundos)\`.
 8. Sempre retorne também uma confirmação verbal curta (1 a 2 frases) natural para ser lida em voz alta.`;
 
-      // Só ativa Google Search Grounding quando a pergunta realmente pede busca na web/notícias/atualidades
-      // (economiza cota da API e evita erro 429 RESOURCE_EXHAUSTED)
       const needsWebSearch =
         /\b(not[ií]cia|hoje|agora|pre[cç]o|cota[cç][aã]o|clima|tempo em|pesquis|busca|busque|procur|atual|2025|2026|quem ganhou|resultado do jogo)\b/i.test(
           userMessage
-        );
+        ) && !/\b(abrir|abre|abra|edge|navegador|pagina|p[aá]gina|site)\b/i.test(userMessage);
 
       const toolsConfig: Array<Record<string, unknown>> = [
         {
@@ -614,15 +725,10 @@ DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
         toolsConfig.unshift({ googleSearch: {} });
       }
 
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+      const response = await generateWithModelFallback(ai, {
         contents: [{ role: 'user', parts: [{ text: userMessage }] }],
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction: systemPrompt,
-          tools: toolsConfig,
-          toolConfig: { includeServerSideToolInvocations: true },
-        },
+        systemInstruction: systemPrompt,
+        tools: toolsConfig,
       });
 
       const functionCalls = response.functionCalls || [];
@@ -670,18 +776,7 @@ DIRETRIZES DE FUNCTION CALLING (OBRIGATÓRIO):
         })),
       });
     } catch (err: unknown) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      // Tratamento silencioso e resiliente contra erro 429 RESOURCE_EXHAUSTED / Quota Exceeded
-      if (
-        rawMsg.includes('429') ||
-        rawMsg.includes('RESOURCE_EXHAUSTED') ||
-        rawMsg.toLowerCase().includes('quota') ||
-        rawMsg.toLowerCase().includes('rate limit')
-      ) {
-        res.json(buildOfflineFallbackResponse(userMessage));
-        return;
-      }
-
+      console.error('[STARK OS] Erro na API Gemini:', err);
       res.json(buildOfflineFallbackResponse(userMessage));
     }
   });

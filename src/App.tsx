@@ -593,7 +593,7 @@ export default function App() {
     [ttsEnabled, getOrCreateAnalyser, appendLog, triggerSubtitleBriefly]
   );
 
-  // Executa comandos no Windows (com timeout rápido de 900ms na porta 3001)
+  // Executa comandos no Windows (sempre tenta primeiro o servidor local /api/jarvis/execute-native)
   const executeOnWindows = useCallback(
     async (
       name: string,
@@ -604,36 +604,34 @@ export default function App() {
       const now = new Date().toTimeString().slice(0, 8);
       const t0 = performance.now();
 
-      if (isNativeWindowsRef.current) {
-        try {
-          const nativeRes = await fetch('/api/jarvis/execute-native', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ category, targetPath }),
-          });
-          if (nativeRes.ok) {
-            const nativeData = await nativeRes.json();
-            if (nativeData.nativeExecuted) {
-              appendLog(
-                'BRIDGE',
-                nativeData.command,
-                `Aberto nativamente pelo Servidor Windows: ${name}`,
-                Math.round(performance.now() - t0)
-              );
-              return {
-                id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-                name: 'executarComandoPC',
-                args: { alvo: name, tipo: category, caminho: targetPath },
-                windowsCommand: nativeData.command,
-                executionMode: 'nativo_pc',
-                status: 'sucesso',
-                timestamp: now,
-              };
-            }
+      try {
+        const nativeRes = await fetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ category, targetPath }),
+        });
+        if (nativeRes.ok) {
+          const nativeData = await nativeRes.json();
+          if (nativeData.nativeExecuted) {
+            appendLog(
+              'BRIDGE',
+              nativeData.command,
+              `Aberto nativamente pelo Servidor Windows: ${name}`,
+              Math.round(performance.now() - t0)
+            );
+            return {
+              id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+              name: 'executarComandoPC',
+              args: { alvo: name, tipo: category, caminho: targetPath },
+              windowsCommand: nativeData.command,
+              executionMode: 'nativo_pc',
+              status: 'sucesso',
+              timestamp: now,
+            };
           }
-        } catch {
-          // fallback para ponte 3001
         }
+      } catch {
+        // fallback para ponte 3001
       }
 
       const winCmd =
@@ -739,7 +737,7 @@ export default function App() {
 
       // 1. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
       if (
-        /\b(mostrar|mostra|abrir|abre|ativar|ativa|ligar|liga|exibir|exibe)\s+(o\s+|a\s+)?(hud|interface|tudo|painel completo|visor)\b/.test(
+        /\b(mostrar|mostra|abrir|abre|abra|ativar|ativa|ligar|liga|exibir|exibe)\s+(o\s+|a\s+)?(hud|interface|tudo|painel completo|visor)\b/.test(
           norm
         ) ||
         /\b(modo tatico|interface tatica|hud completo)\b/.test(norm)
@@ -950,11 +948,12 @@ export default function App() {
         return true;
       }
 
-      // 8. ABRIR JOGOS, APPS, SITES OU PASTAS DIRETAMENTE (0ms)
+      // 8. ABRIR JOGOS, APPS, PÁGINAS WEB NO EDGE, SITES OU PASTAS DIRETAMENTE (0ms)
       if (
-        /\b(abrir|abre|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar)\b/.test(
+        /\b(abrir|abre|abra|iniciar|inicia|executar|executa|rodar|roda|jogar|explorar|aceder|acessar|entrar|vai|ir)\b/.test(
           norm
-        )
+        ) ||
+        /\b(pagina web|no edge|abrir site|abre o site)\b/.test(norm)
       ) {
         const matchedCatalogItem = items.find((item) => {
           const itemNorm = item.name
@@ -997,31 +996,75 @@ export default function App() {
             keywords: ['youtube'],
             name: 'Microsoft Edge (YouTube)',
             category: 'app',
-            path: 'microsoft-edge:https://www.youtube.com',
+            path: 'https://www.youtube.com',
           },
           {
             keywords: ['google'],
             name: 'Microsoft Edge (Google)',
             category: 'app',
-            path: 'microsoft-edge:https://www.google.com',
+            path: 'https://www.google.com',
           },
           {
             keywords: ['github'],
             name: 'Microsoft Edge (GitHub)',
             category: 'app',
-            path: 'microsoft-edge:https://github.com',
+            path: 'https://github.com',
           },
           {
             keywords: ['twitch'],
             name: 'Microsoft Edge (Twitch)',
             category: 'app',
-            path: 'microsoft-edge:https://www.twitch.tv',
+            path: 'https://www.twitch.tv',
           },
           {
-            keywords: ['edge', 'navegador'],
-            name: 'Microsoft Edge',
+            keywords: ['whatsapp'],
+            name: 'Microsoft Edge (WhatsApp Web)',
             category: 'app',
-            path: 'microsoft-edge:',
+            path: 'https://web.whatsapp.com',
+          },
+          {
+            keywords: ['chatgpt'],
+            name: 'Microsoft Edge (ChatGPT)',
+            category: 'app',
+            path: 'https://chatgpt.com',
+          },
+          {
+            keywords: ['facebook'],
+            name: 'Microsoft Edge (Facebook)',
+            category: 'app',
+            path: 'https://www.facebook.com',
+          },
+          {
+            keywords: ['instagram'],
+            name: 'Microsoft Edge (Instagram)',
+            category: 'app',
+            path: 'https://www.instagram.com',
+          },
+          {
+            keywords: ['netflix'],
+            name: 'Microsoft Edge (Netflix)',
+            category: 'app',
+            path: 'https://www.netflix.com',
+          },
+          {
+            keywords: ['gmail', 'email', 'e-mail'],
+            name: 'Microsoft Edge (Gmail)',
+            category: 'app',
+            path: 'https://mail.google.com',
+          },
+          {
+            keywords: [
+              'edge',
+              'navegador',
+              'pagina web',
+              'pagina na web',
+              'internet',
+              'site',
+              'browser',
+            ],
+            name: 'Microsoft Edge (Página Web)',
+            category: 'app',
+            path: 'https://www.google.com',
           },
           {
             keywords: ['bloco de notas', 'notepad'],
@@ -1036,7 +1079,7 @@ export default function App() {
             path: 'calc.exe',
           },
           {
-            keywords: ['gerenciador de tarefas', 'taskmgr'],
+            keywords: ['gerenciador de tarefas', 'gestor de tarefas', 'taskmgr'],
             name: 'Gerenciador de Tarefas',
             category: 'app',
             path: 'taskmgr.exe',

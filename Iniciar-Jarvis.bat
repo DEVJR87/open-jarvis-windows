@@ -1,11 +1,12 @@
 @echo off
 chcp 65001 >nul
+cd /d "%~dp0"
 title STARK INDUSTRIES OS // J.A.R.V.I.S. LAUNCHER (PT-BR)
 color 0B
 
 echo ===============================================================================
 echo    STARK INDUSTRIES OS // J.A.R.V.I.S. - INICIADOR DE APLICATIVO WINDOWS
-echo    Modo Ultra-Leve (Otimizado para Gameplay e Lives no OBS Studio)
+echo    Pasta do Projeto: %CD%
 echo ===============================================================================
 echo.
 
@@ -14,15 +15,20 @@ where node >nul 2>nul
 if %errorlevel% neq 0 (
     color 0C
     echo [ERRO] O Node.js nao foi encontrado no seu Windows!
-    echo Baixe e instale gratuitamente em: https://nodejs.org
+    echo Baixe e instale gratuitamente a versao LTS em: https://nodejs.org
     pause
     exit /b 1
 )
 
 REM 2. Instala os pacotes automaticamente na primeira execucao
-if not exist "node_modules\" (
+if not exist "node_modules\express" (
     echo [1/3] Primeira execucao detectada! Instalando componentes do J.A.R.V.I.S...
-    call npm install
+    call npm install --legacy-peer-deps
+    if %errorlevel% neq 0 (
+        echo.
+        echo [AVISO] Tentando instalacao compativel com registro publico NPM...
+        call npm install express dotenv cors tsx vite @vitejs/plugin-react @tailwindcss/vite tailwindcss lucide-react motion react react-dom @google/genai --legacy-peer-deps
+    )
     echo.
 )
 
@@ -41,19 +47,24 @@ if not exist ".env" (
     echo.
 )
 
-echo [2/3] Iniciando Motor Neural e Ponte Nativa do Windows na porta 3000...
-start "JARVIS_CORE_ENGINE" /min cmd /c "npm run dev"
+echo [2/3] Iniciando Motor Neural do J.A.R.V.I.S. na porta 3000...
+start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
 
-echo [3/3] Aguardando 3 segundos para abrir a Janela Holografica dedicada...
-timeout /t 3 /nobreak >nul
+echo [3/3] Aguardando o servidor ligar na porta 3000...
+:WAIT_LOOP
+timeout /t 2 /nobreak >nul
+powershell -Command "try { $r = Invoke-WebRequest -Uri 'http://localhost:3000/api/jarvis/telemetry' -UseBasicParsing -TimeoutSec 1; exit 0 } catch { exit 1 }" >nul 2>nul
+if %errorlevel% neq 0 (
+    echo    ... carregando nucleo J.A.R.V.I.S., aguarde ...
+    goto WAIT_LOOP
+)
 
 REM Abre o J.A.R.V.I.S. em modo Janela de Aplicativo Dedicado (sem barra de navegador)
 start "" msedge --app=http://localhost:3000 --window-size=1440,860
 
 echo.
 echo ===============================================================================
-echo [ONLINE] J.A.R.V.I.S. iniciado com sucesso!
-echo O servidor esta rodando minimizado na barra de tarefas.
+echo [ONLINE] J.A.R.V.I.S. conectado e pronto!
 echo ===============================================================================
 timeout /t 2 >nul
 exit
