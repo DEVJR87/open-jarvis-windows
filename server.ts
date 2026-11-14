@@ -1264,172 +1264,569 @@ async function startServer() {
   });
 
   // ==========================================================================
-  // ROTA INTELIGENTE PARA FECHAR QUALQUER JOGO OU PROGRAMA (/api/jarvis/smart-close)
-  // Descobre o processo real no Windows (ex: F1_25.exe, PioneerGame.exe, obs64.exe) e encerra
+  // MOTOR AUXILIAR DE BUSCA DIRETA DE VÍDEOS NO YOUTUBE (REPRODUÇÃO AUTOMÁTICA)
   // ==========================================================================
-  app.post('/api/jarvis/smart-close', (req, res) => {
-    const { query = '' } = req.body || {};
-    const rawQuery = String(query).trim();
-    const normQuery = normalizeText(rawQuery);
-    const isWin = process.platform === 'win32';
+  async function searchFirstYouTubeVideo(query: string): Promise<{
+    videoId: string | null;
+    title: string | null;
+    watchUrl: string;
+    searchUrl: string;
+  }> {
+    const cleanQuery = query.trim();
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+      cleanQuery
+    )}`;
+    try {
+      const response = await fetch(searchUrl, {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Accept-Language': 'pt-PT,pt;q=0.9,pt-BR;q=0.8,en;q=0.7',
+        },
+      });
+      if (response.ok) {
+        const html = await response.text();
+        // Procura o primeiro videoRenderer real no ytInitialData (ignora anúncios)
+        const rendererRegex =
+          /"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})".*?"title":\{"runs":\[\{"text":"([^"]+)"\}/g;
+        const match = rendererRegex.exec(html);
+        if (match && match[1]) {
+          const videoId = match[1];
+          const rawTitle = match[2]
+            ? match[2].replace(/\\u0026/g, '&').replace(/\\"/g, '"')
+            : cleanQuery;
+          return {
+            videoId,
+            title: rawTitle,
+            watchUrl: `https://www.youtube.com/watch?v=${videoId}`,
+            searchUrl,
+          };
+        }
+        // Fallback simples para videoId
+        const idOnlyMatch = html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+        if (idOnlyMatch && idOnlyMatch[1]) {
+          return {
+            videoId: idOnlyMatch[1],
+            title: cleanQuery,
+            watchUrl: `https://www.youtube.com/watch?v=${idOnlyMatch[1]}`,
+            searchUrl,
+          };
+        }
+      }
+    } catch {
+      // Se falhar a extração HTML, abre a página de pesquisa do YouTube
+    }
+    return {
+      videoId: null,
+      title: null,
+      watchUrl: searchUrl,
+      searchUrl,
+    };
+  }
 
-    if (!normQuery) {
-      res.json({ ok: false });
+  // ==========================================================================
+  // ROTA DE PESQUISA E REPRODUÇÃO AUTOMÁTICA NO YOUTUBE (/api/jarvis/youtube-play)
+  // ==========================================================================
+  app.post('/api/jarvis/youtube-play', async (req, res) => {
+    const { query = '', mode = 'play' } = req.body || {};
+    const cleanQuery = String(query)
+      .replace(
+        /^(?:no\s+youtube|youtube|um\s+video\s+de|um\s+video\s+sobre|o\s+video\s+de|o\s+video|video\s+de|video\s+sobre|video|musica\s+de|musica)\s+/i,
+        ''
+      )
+      .replace(/\s+(?:no\s+youtube|por\s+favor|chefe|agora)$/i, '')
+      .trim();
+
+    const isWin = process.platform === 'win32';
+    if (!cleanQuery) {
+      const ytHome = 'https://www.youtube.com';
+      const cmd = `start "" msedge "${ytHome}"`;
+      if (isWin) exec(cmd, { windowsHide: false }, () => {});
+      res.json({
+        ok: true,
+        nativeExecuted: isWin,
+        videoTitle: 'YouTube',
+        url: ytHome,
+        command: cmd,
+        spokenReply: 'Pronto, chefe! Já abri o YouTube para ti.',
+      });
       return;
     }
 
-    // Mapeamento de executáveis reais de jogos e programas conhecidos no Windows
-    const KNOWN_PROCESS_PATTERNS: Array<{
-      keywords: string[];
-      displayName: string;
-      processPatterns: string[];
-    }> = [
-      {
-        keywords: ['f1 25', 'f125', 'formula 1 25', 'f1 24', 'f124', 'f1', 'formula 1'],
-        displayName: 'F1 25',
-        processPatterns: ['F1_25*', 'F1_24*', 'F1*25*', 'F1*24*', 'EAAntiCheat*'],
-      },
-      {
-        keywords: ['arc raiders', 'arc raider', 'ark raiders', 'raiders'],
-        displayName: 'ARC Raiders',
-        processPatterns: ['PioneerGame*', 'ArcRaiders*', 'Discovery*'],
-      },
-      {
-        keywords: ['cs2', 'cs 2', 'counter strike', 'counter-strike'],
-        displayName: 'Counter-Strike 2',
-        processPatterns: ['cs2'],
-      },
-      {
-        keywords: ['obs', 'obs studio'],
-        displayName: 'OBS Studio',
-        processPatterns: ['obs64', 'obs32', 'obs'],
-      },
-      {
-        keywords: ['discord'],
-        displayName: 'Discord',
-        processPatterns: ['Discord'],
-      },
-      {
-        keywords: ['spotify'],
-        displayName: 'Spotify',
-        processPatterns: ['Spotify'],
-      },
-      {
-        keywords: ['steam'],
-        displayName: 'Steam',
-        processPatterns: ['steam'],
-      },
-      {
-        keywords: ['cyberpunk', 'cyberpunk 2077'],
-        displayName: 'Cyberpunk 2077',
-        processPatterns: ['Cyberpunk2077'],
-      },
-      {
-        keywords: ['gta', 'gta v', 'gta 5'],
-        displayName: 'GTA V',
-        processPatterns: ['GTA5', 'PlayGTAV'],
-      },
-      {
-        keywords: ['valorant'],
-        displayName: 'Valorant',
-        processPatterns: ['VALORANT*', 'RiotClientServices'],
-      },
-      {
-        keywords: ['cod', 'warzone', 'call of duty'],
-        displayName: 'Call of Duty',
-        processPatterns: ['cod'],
-      },
-      {
-        keywords: ['marvel rivals', 'rivals'],
-        displayName: 'Marvel Rivals',
-        processPatterns: ['Marvel*'],
-      },
-      {
-        keywords: ['bloco de notas', 'notepad'],
-        displayName: 'Bloco de Notas',
-        processPatterns: ['notepad'],
-      },
-      {
-        keywords: ['calculadora', 'calc'],
-        displayName: 'Calculadora',
-        processPatterns: ['CalculatorApp', 'calc'],
-      },
-    ];
+    if (mode === 'search') {
+      const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(
+        cleanQuery
+      )}`;
+      const cmd = `start "" msedge "${searchUrl}"`;
+      if (isWin) exec(cmd, { windowsHide: false }, () => {});
+      res.json({
+        ok: true,
+        nativeExecuted: isWin,
+        videoTitle: cleanQuery,
+        url: searchUrl,
+        command: cmd,
+        spokenReply: `Deixa comigo! Já pesquisei "${cleanQuery}" no YouTube e deixei os vídeos na tela para escolheres.`,
+      });
+      return;
+    }
+
+    const ytResult = await searchFirstYouTubeVideo(cleanQuery);
+    const targetUrl = ytResult.watchUrl;
+    const cmd = `start "" msedge "${targetUrl}"`;
+
+    if (isWin) {
+      exec(cmd, { windowsHide: false }, () => {});
+    }
+
+    const displayTitle = ytResult.title || cleanQuery;
+    res.json({
+      ok: true,
+      nativeExecuted: isWin,
+      videoId: ytResult.videoId,
+      videoTitle: displayTitle,
+      url: targetUrl,
+      command: cmd,
+      spokenReply: ytResult.videoId
+        ? `Bora lá, chefe! Já coloquei a dar no YouTube: "${displayTitle}".`
+        : `Pronto, chefe! Já abri os vídeos de "${cleanQuery}" no YouTube.`,
+    });
+  });
+
+  // ==========================================================================
+  // FUNÇÃO UNIFICADA E GARANTIDA PARA FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU ABA/JANELA WEB
+  // ==========================================================================
+  const KNOWN_PROCESS_PATTERNS: Array<{
+    keywords: string[];
+    displayName: string;
+    processPatterns: string[];
+  }> = [
+    {
+      keywords: ['f1 25', 'f125', 'formula 1 25', 'f1 24', 'f124', 'f1', 'formula 1'],
+      displayName: 'F1 25',
+      processPatterns: ['F1_25*', 'F1_24*', 'F1*25*', 'F1*24*', 'EAAntiCheat*'],
+    },
+    {
+      keywords: ['arc raiders', 'arc raider', 'ark raiders', 'raiders'],
+      displayName: 'ARC Raiders',
+      processPatterns: ['PioneerGame*', 'ArcRaiders*', 'Discovery*'],
+    },
+    {
+      keywords: ['cs2', 'cs 2', 'counter strike', 'counter-strike'],
+      displayName: 'Counter-Strike 2',
+      processPatterns: ['cs2'],
+    },
+    {
+      keywords: ['obs', 'obs studio', 'gravador'],
+      displayName: 'OBS Studio',
+      processPatterns: ['obs64', 'obs32', 'obs'],
+    },
+    {
+      keywords: ['discord'],
+      displayName: 'Discord',
+      processPatterns: ['Discord'],
+    },
+    {
+      keywords: ['spotify'],
+      displayName: 'Spotify',
+      processPatterns: ['Spotify'],
+    },
+    {
+      keywords: ['steam'],
+      displayName: 'Steam',
+      processPatterns: ['steam', 'steamwebhelper'],
+    },
+    {
+      keywords: ['epic', 'epic games'],
+      displayName: 'Epic Games Launcher',
+      processPatterns: ['EpicGamesLauncher*'],
+    },
+    {
+      keywords: ['ea app', 'ea desktop', 'origin'],
+      displayName: 'EA App',
+      processPatterns: ['EADesktop*', 'EALauncher*'],
+    },
+    {
+      keywords: ['cyberpunk', 'cyberpunk 2077'],
+      displayName: 'Cyberpunk 2077',
+      processPatterns: ['Cyberpunk2077'],
+    },
+    {
+      keywords: ['gta', 'gta v', 'gta 5', 'grand theft auto'],
+      displayName: 'GTA V',
+      processPatterns: ['GTA5', 'PlayGTAV'],
+    },
+    {
+      keywords: ['valorant'],
+      displayName: 'Valorant',
+      processPatterns: ['VALORANT*', 'RiotClientServices'],
+    },
+    {
+      keywords: ['cod', 'warzone', 'call of duty'],
+      displayName: 'Call of Duty',
+      processPatterns: ['cod'],
+    },
+    {
+      keywords: ['marvel rivals', 'rivals'],
+      displayName: 'Marvel Rivals',
+      processPatterns: ['Marvel*'],
+    },
+    {
+      keywords: ['fortnite'],
+      displayName: 'Fortnite',
+      processPatterns: ['FortniteClient*'],
+    },
+    {
+      keywords: ['elden ring'],
+      displayName: 'Elden Ring',
+      processPatterns: ['eldenring'],
+    },
+    {
+      keywords: ['helldivers', 'helldivers 2'],
+      displayName: 'HELLDIVERS 2',
+      processPatterns: ['helldivers2'],
+    },
+    {
+      keywords: ['bloco de notas', 'notepad', 'notas'],
+      displayName: 'Bloco de Notas',
+      processPatterns: ['notepad', 'Notepad'],
+    },
+    {
+      keywords: ['calculadora', 'calc'],
+      displayName: 'Calculadora',
+      processPatterns: ['CalculatorApp', 'calc', 'win32calc'],
+    },
+    {
+      keywords: ['gestor de tarefas', 'gerenciador de tarefas', 'taskmgr', 'task manager'],
+      displayName: 'Gestor de Tarefas',
+      processPatterns: ['Taskmgr'],
+    },
+    {
+      keywords: ['definicoes', 'configuracoes', 'settings'],
+      displayName: 'Definições do Windows',
+      processPatterns: ['SystemSettings'],
+    },
+    {
+      keywords: ['fotos', 'galeria', 'photos'],
+      displayName: 'Fotos',
+      processPatterns: ['Photos', 'Microsoft.Photos*'],
+    },
+    {
+      keywords: ['media player', 'reprodutor', 'vlc', 'filmes'],
+      displayName: 'Reprodutor Multimédia',
+      processPatterns: ['Video.UI', 'MediaPlayer', 'wmplayer', 'vlc'],
+    },
+    {
+      keywords: ['paint'],
+      displayName: 'Paint',
+      processPatterns: ['mspaint'],
+    },
+    {
+      keywords: ['vscode', 'vs code', 'visual studio code'],
+      displayName: 'VS Code',
+      processPatterns: ['Code'],
+    },
+    {
+      keywords: ['chrome', 'google chrome'],
+      displayName: 'Google Chrome',
+      processPatterns: ['chrome'],
+    },
+    {
+      keywords: ['firefox'],
+      displayName: 'Mozilla Firefox',
+      processPatterns: ['firefox'],
+    },
+    {
+      keywords: ['brave'],
+      displayName: 'Brave',
+      processPatterns: ['brave'],
+    },
+    {
+      keywords: ['opera'],
+      displayName: 'Opera',
+      processPatterns: ['opera'],
+    },
+  ];
+
+  function executeSmartCloseOnWindows(
+    rawQuery: string,
+    callback: (result: {
+      ok: boolean;
+      nativeExecuted: boolean;
+      actuallyClosed: boolean;
+      closedName: string;
+      command: string;
+      spokenReply: string;
+    }) => void
+  ) {
+    const cleanRaw = String(rawQuery).trim();
+    const normQuery = normalizeText(cleanRaw);
+    const isWin = process.platform === 'win32';
+
+    if (!normQuery) {
+      callback({
+        ok: false,
+        nativeExecuted: false,
+        actuallyClosed: false,
+        closedName: '',
+        command: '',
+        spokenReply: 'Qual programa queres que eu feche, chefe?',
+      });
+      return;
+    }
 
     const matchedKnown = KNOWN_PROCESS_PATTERNS.find((kp) =>
-      kp.keywords.some((kw) => normQuery.includes(kw))
+      kp.keywords.some((kw) => normQuery === kw || normQuery.includes(kw))
     );
 
     if (!isWin) {
-      const targetLabel = matchedKnown ? matchedKnown.displayName : rawQuery;
-      res.json({
+      const targetLabel = matchedKnown ? matchedKnown.displayName : cleanRaw;
+      callback({
         ok: true,
         nativeExecuted: false,
+        actuallyClosed: true,
         closedName: targetLabel,
-        command: `Stop-Process -Name "${targetLabel}" -Force`,
+        command: `taskkill /F /IM "${targetLabel}" /T`,
         spokenReply: `Pronto, chefe! Já encerrei o ${targetLabel}.`,
       });
       return;
     }
 
+    // CASO 1: Fechar pastas / janelas do Windows Explorer (sem matar a barra de tarefas explorer.exe!)
+    if (
+      /\b(pasta|pastas|explorador|explorer|arquivos|ficheiros|diretorio)\b/.test(
+        normQuery
+      )
+    ) {
+      const psCloseFolders = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$shell = New-Object -ComObject Shell.Application; $wins = @($shell.Windows()); $count = 0; foreach ($w in $wins) { try { $w.Quit(); $count++ } catch {} }; Write-Output $count"`;
+      exec(psCloseFolders, { windowsHide: true }, (_err, stdout) => {
+        const closedCount = parseInt((stdout || '0').trim(), 10) || 0;
+        callback({
+          ok: true,
+          nativeExecuted: true,
+          actuallyClosed: closedCount > 0,
+          closedName: 'Windows Explorer (Pastas)',
+          command: 'Shell.Application.Windows().Quit()',
+          spokenReply:
+            closedCount > 0
+              ? `Feito, chefe! Já fechei as pastas abertas no teu Windows Explorer.`
+              : `Chefe, verifiquei aqui e não há nenhuma janela de pasta aberta neste momento.`,
+        });
+      });
+      return;
+    }
+
+    // CASO 2: Fechar sites/abas/janelas web abertas (YouTube, Twitch, Google, Netflix, WhatsApp, Navegador, Edge)
+    // Fecha APENAS a janela/aba com esse título, protegendo 100% a janela do J.A.R.V.I.S.!
+    if (
+      /\b(youtube|twitch|netflix|whatsapp|google|facebook|instagram|chatgpt|github|gmail|site|pagina|aba|navegador|edge|video)\b/.test(
+        normQuery
+      )
+    ) {
+      const siteKeyword = normQuery
+        .replace(
+          /\b(o|a|os|as|site|pagina|aba|janela|do|da|no|na|meu|minha)\b/g,
+          ' '
+        )
+        .trim();
+      const targetTitleTerm =
+        siteKeyword && !['navegador', 'edge', 'video'].includes(siteKeyword)
+          ? siteKeyword
+          : 'YouTube|Google|Twitch|Netflix|WhatsApp|Facebook|Instagram|GitHub';
+
+      const psCloseBrowserWin = [
+        `$code = 'using System; using System.Text; using System.Runtime.InteropServices; public class JarvisWinCloser { public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); }';`,
+        `Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue;`,
+        `$closedTitles = New-Object System.Collections.Generic.List[string];`,
+        `$callback = [JarvisWinCloser+EnumWindowsProc]{ param($hWnd, $lParam)`,
+        `  if ([JarvisWinCloser]::IsWindowVisible($hWnd)) {`,
+        `    $sb = New-Object System.Text.StringBuilder 512;`,
+        `    [void][JarvisWinCloser]::GetWindowText($hWnd, $sb, 512);`,
+        `    $title = $sb.ToString();`,
+        `    if ($title -and $title -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
+        `      if ($title -match '${targetTitleTerm.replace(/'/g, '')}' -or ($title -match 'Edge|Chrome|Brave|Firefox|YouTube' -and '${siteKeyword}' -match 'navegador|edge|youtube|video|site|pagina|aba')) {`,
+        `        [void][JarvisWinCloser]::PostMessage($hWnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero);`,
+        `        $closedTitles.Add($title);`,
+        `      }`,
+        `    }`,
+        `  }`,
+        `  return $true`,
+        `};`,
+        `[void][JarvisWinCloser]::EnumWindows($callback, [IntPtr]::Zero);`,
+        `Write-Output ($closedTitles -join ' | ')`,
+      ].join(' ');
+
+      exec(
+        `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psCloseBrowserWin.replace(/"/g, '\\"')}"`,
+        { windowsHide: true },
+        (_err, stdout) => {
+          const closedStr = (stdout || '').trim();
+          callback({
+            ok: true,
+            nativeExecuted: true,
+            actuallyClosed: Boolean(closedStr),
+            closedName: closedStr || cleanRaw,
+            command: `Win32.PostMessage(WM_CLOSE, "${targetTitleTerm}")`,
+            spokenReply: closedStr
+              ? `Pronto, chefe! Já fechei a janela de ${cleanRaw}.`
+              : `Chefe, procurei nas janelas abertas mas não encontrei nenhuma janela de ${cleanRaw} aberta além do nosso sistema.`,
+          });
+        }
+      );
+      return;
+    }
+
+    // CASO 3: Jogo ou Programa Conhecido (usa Stop-Process + taskkill /F /T + fecho de janela por título)
     if (matchedKnown) {
       const patternsOr = matchedKnown.processPatterns
         .map((p) => `$_.ProcessName -like '${p}'`)
         .join(' -or ');
-      const titleTokens = normQuery
-        .split(' ')
-        .filter((w) => w.length >= 2)
+      const titleTokens = matchedKnown.keywords
+        .map((k) => k.replace(/[^a-zA-Z0-9\s]/g, ''))
+        .filter((k) => k.length >= 2)
         .join('|');
-      const psKillKnown = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$procs = Get-Process | Where-Object { (${patternsOr}) -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${titleTokens}') }; if ($procs) { $names = ($procs | Select-Object -ExpandProperty ProcessName -Unique) -join ', '; $procs | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output $names }"`;
 
-      exec(psKillKnown, { windowsHide: true }, (_err, stdout) => {
-        const killed = (stdout || '').trim();
-        res.json({
-          ok: true,
-          nativeExecuted: true,
-          closedName: matchedKnown.displayName,
-          command: `Stop-Process (${killed || matchedKnown.processPatterns.join(', ')}) -Force`,
-          spokenReply: `Feito, chefe! Já fechei o ${matchedKnown.displayName} para ti.`,
-        });
-      });
+      const psKillKnown = [
+        `$procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { (${patternsOr}) -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${titleTokens}') });`,
+        `$killedNames = @();`,
+        `foreach ($p in $procs) {`,
+        `  try {`,
+        `    $killedNames += $p.ProcessName;`,
+        `    [void]$p.CloseMainWindow();`,
+        `    Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue;`,
+        `    Start-Process -FilePath 'taskkill.exe' -ArgumentList ('/F /PID ' + $p.Id + ' /T') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue;`,
+        `  } catch {}`,
+        `}`,
+        `Write-Output (($killedNames | Select-Object -Unique) -join ', ')`,
+      ].join(' ');
+
+      exec(
+        `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psKillKnown.replace(/"/g, '\\"')}"`,
+        { windowsHide: true },
+        (_err, stdout) => {
+          const killed = (stdout || '').trim();
+          callback({
+            ok: true,
+            nativeExecuted: true,
+            actuallyClosed: Boolean(killed),
+            closedName: matchedKnown.displayName,
+            command: `taskkill /F /T (${killed || matchedKnown.processPatterns.join(', ')})`,
+            spokenReply: killed
+              ? `Feito, chefe! Já encerrei o ${matchedKnown.displayName}.`
+              : `Chefe, verifiquei aqui nos processos do Windows e o ${matchedKnown.displayName} já está fechado.`,
+          });
+        }
+      );
       return;
     }
 
-    // Se o usuário pediu genericamente "fechar o jogo" / "sair do jogo", fecha o processo pesado em janela ativa (excluindo msedge/explorer/node)
-    if (/^(jogo|game|o jogo|jogo atual)$/.test(normQuery)) {
-      const psKillActiveGame = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$game = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.ProcessName -notmatch '^(msedge|explorer|node|cmd|powershell|conhost|TextInputHost|ApplicationFrameHost|SearchHost|ShellExperienceHost|Taskmgr)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1; if ($game) { $n = $game.ProcessName; Stop-Process -Id $game.Id -Force -ErrorAction SilentlyContinue; Write-Output $n }"`;
-      exec(psKillActiveGame, { windowsHide: true }, (_err, stdout) => {
-        const killedName = (stdout || '').trim() || 'Jogo em execução';
-        res.json({
-          ok: true,
-          nativeExecuted: true,
-          closedName: killedName,
-          command: `Stop-Process -Name "${killedName}" -Force`,
-          spokenReply: `Pronto, chefe! Já fechei o ${killedName}.`,
-        });
-      });
+    // CASO 4: "Fechar o jogo" / "Fechar este programa" / "Fechar a janela atual"
+    if (
+      /^(jogo|game|o jogo|jogo atual|programa|o programa|este programa|janela|a janela|aplicativo)$/.test(
+        normQuery
+      )
+    ) {
+      const psKillActive = [
+        `$target = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and $_.ProcessName -notmatch '^(explorer|node|cmd|powershell|conhost|TextInputHost|ShellExperienceHost|SearchHost)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
+        `if ($target) {`,
+        `  $n = if ($target.MainWindowTitle) { $target.MainWindowTitle } else { $target.ProcessName };`,
+        `  [void]$target.CloseMainWindow();`,
+        `  Stop-Process -Id $target.Id -Force -ErrorAction SilentlyContinue;`,
+        `  Start-Process -FilePath 'taskkill.exe' -ArgumentList ('/F /PID ' + $target.Id + ' /T') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue;`,
+        `  Write-Output $n`,
+        `}`,
+      ].join(' ');
+
+      exec(
+        `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psKillActive.replace(/"/g, '\\"')}"`,
+        { windowsHide: true },
+        (_err, stdout) => {
+          const killedName = (stdout || '').trim();
+          callback({
+            ok: true,
+            nativeExecuted: true,
+            actuallyClosed: Boolean(killedName),
+            closedName: killedName || 'Programa ativo',
+            command: `taskkill /F /T "${killedName || 'ActiveWindow'}"`,
+            spokenReply: killedName
+              ? `Pronto, chefe! Já encerrei o ${killedName}.`
+              : `Chefe, não encontrei nenhum outro jogo ou programa aberto em primeiro plano para fechar.`,
+          });
+        }
+      );
       return;
     }
 
-    // Busca genérica por nome do processo ou título da janela aberta no Windows
+    // CASO 5: Busca universal por Nome do Processo OU Título de Qualquer Janela Visível no Windows (EnumWindows + GetWindowThreadProcessId + WM_CLOSE + taskkill)
     const safeWords = normQuery
       .split(' ')
-      .filter((w) => w.length >= 2 && !['jogo', 'programa', 'aplicativo', 'app'].includes(w));
-    const regexPattern = safeWords.length > 0 ? safeWords.join('.*') : normQuery;
+      .filter(
+        (w) =>
+          w.length >= 2 &&
+          !['jogo', 'programa', 'aplicativo', 'app', 'janela', 'aba'].includes(w)
+      );
+    const regexPattern =
+      safeWords.length > 0
+        ? safeWords.join('|')
+        : normQuery.replace(/[^a-z0-9]/g, '');
 
-    const psKillGeneric = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$procs = Get-Process | Where-Object { $_.ProcessName -notmatch '^(msedge|explorer|node|cmd|powershell|conhost|svchost|system|idle)$' -and ($_.ProcessName -match '${regexPattern}' -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${regexPattern}')) }; if ($procs) { $names = ($procs | Select-Object -ExpandProperty ProcessName -Unique) -join ', '; $procs | Stop-Process -Force -ErrorAction SilentlyContinue; Write-Output $names }"`;
+    const psKillUniversal = [
+      `$code = 'using System; using System.Text; using System.Runtime.InteropServices; public class JarvisUniversalCloser { public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam); [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount); [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam); [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId); }';`,
+      `Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue;`,
+      `$killedList = New-Object System.Collections.Generic.List[string];`,
+      `$procs = @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -notmatch '^(explorer|node|cmd|powershell|conhost|svchost|system|idle)$' -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and ($_.ProcessName -match '${regexPattern}' -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${regexPattern}')) });`,
+      `foreach ($p in $procs) {`,
+      `  if ($p.ProcessName -eq 'msedge' -and $p.MainWindowTitle -notmatch '${regexPattern}') { continue }`,
+      `  try {`,
+      `    $killedList.Add($p.ProcessName);`,
+      `    [void]$p.CloseMainWindow();`,
+      `    if ($p.ProcessName -ne 'msedge') {`,
+      `      Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue;`,
+      `      Start-Process -FilePath 'taskkill.exe' -ArgumentList ('/F /PID ' + $p.Id + ' /T') -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue;`,
+      `    }`,
+      `  } catch {}`,
+      `}`,
+      `$cb = [JarvisUniversalCloser+EnumWindowsProc]{ param($hWnd, $lParam)`,
+      `  if ([JarvisUniversalCloser]::IsWindowVisible($hWnd)) {`,
+      `    $sb = New-Object System.Text.StringBuilder 512;`,
+      `    [void][JarvisUniversalCloser]::GetWindowText($hWnd, $sb, 512);`,
+      `    $t = $sb.ToString();`,
+      `    if ($t -and $t -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and $t -match '${regexPattern}') {`,
+      `      [void][JarvisUniversalCloser]::PostMessage($hWnd, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero);`,
+      `      $killedList.Add($t);`,
+      `    }`,
+      `  }`,
+      `  return $true`,
+      `};`,
+      `[void][JarvisUniversalCloser]::EnumWindows($cb, [IntPtr]::Zero);`,
+      `Write-Output (($killedList | Select-Object -Unique) -join ', ')`,
+    ].join(' ');
 
-    exec(psKillGeneric, { windowsHide: true }, (_err, stdout) => {
-      const killed = (stdout || '').trim();
-      res.json({
-        ok: true,
-        nativeExecuted: true,
-        closedName: killed || rawQuery,
-        command: `Stop-Process -Match "${regexPattern}" -Force`,
-        spokenReply: killed
-          ? `Pronto, chefe! Já encerrei o ${rawQuery} (${killed}).`
-          : `Deixa comigo, chefe! Já enviei o comando para encerrar o ${rawQuery}.`,
-      });
+    exec(
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psKillUniversal.replace(/"/g, '\\"')}"`,
+      { windowsHide: true },
+      (_err, stdout) => {
+        const killed = (stdout || '').trim();
+        callback({
+          ok: true,
+          nativeExecuted: true,
+          actuallyClosed: Boolean(killed),
+          closedName: killed || cleanRaw,
+          command: `taskkill /F /T /Match "${regexPattern}"`,
+          spokenReply: killed
+            ? `Pronto, chefe! Já encerrei o ${cleanRaw}.`
+            : `Chefe, procurei aqui nos programas abertos mas não encontrei "${cleanRaw}" em execução neste momento.`,
+        });
+      }
+    );
+  }
+
+  // ==========================================================================
+  // ROTA INTELIGENTE PARA FECHAR QUALQUER JOGO OU PROGRAMA (/api/jarvis/smart-close)
+  // ==========================================================================
+  app.post('/api/jarvis/smart-close', (req, res) => {
+    const { query = '' } = req.body || {};
+    executeSmartCloseOnWindows(String(query), (result) => {
+      res.json(result);
     });
   });
 
@@ -1445,6 +1842,21 @@ async function startServer() {
     const isWin = process.platform === 'win32';
 
     if (operation) {
+      // Se a operação for fechar_programa, usa o motor unificado executeSmartCloseOnWindows!
+      if (operation === 'fechar_programa') {
+        executeSmartCloseOnWindows(String(param || name), (result) => {
+          res.json({
+            ok: result.ok,
+            nativeExecuted: result.nativeExecuted,
+            actuallyClosed: result.actuallyClosed,
+            closedName: result.closedName,
+            command: result.command,
+            spokenReply: result.spokenReply,
+          });
+        });
+        return;
+      }
+
       // Controle de Hardware da Overlay NVIDIA (Alt+R, Alt+Z, Alt+F9, Alt+F10, Alt+F1)
       if (
         operation === 'nvidia_fps' ||
@@ -1497,14 +1909,7 @@ async function startServer() {
       }
 
       let sysCmd = '';
-      if (operation === 'fechar_programa') {
-        const cleanProc = normalizeText(String(param).replace(/\.exe$/i, ''))
-          .split(' ')
-          .filter((w) => w.length >= 2 && !['jogo', 'programa', 'app'].includes(w))
-          .join('.*');
-        const safePattern = cleanProc || String(param).replace(/["']/g, '').trim();
-        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-Process | Where-Object { $_.ProcessName -notmatch '^(msedge|explorer|node|cmd|powershell)$' -and ($_.ProcessName -match '${safePattern}' -or ($_.MainWindowTitle -and $_.MainWindowTitle -match '${safePattern}')) } | Stop-Process -Force -ErrorAction SilentlyContinue"`;
-      } else if (operation === 'aumentar_volume') {
+      if (operation === 'aumentar_volume') {
         sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"`;
       } else if (operation === 'diminuir_volume') {
         sysCmd = `powershell -c "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"`;
@@ -1827,6 +2232,7 @@ async function startServer() {
   // ==========================================================================
   // VISÃO COMPUTACIONAL AUTOMÁTICA E SILENCIOSA NO WINDOWS (/api/jarvis/vision-native)
   // Tira print real do monitor em ~200ms via PowerShell sem abrir popup do navegador!
+  // Se o J.A.R.V.I.S. estiver em tela cheia tapando o YouTube/Jogo, foca a janela de trás antes do print!
   // ==========================================================================
   app.post('/api/jarvis/vision-native', async (req, res) => {
     const isWin = process.platform === 'win32';
@@ -1843,10 +2249,24 @@ async function startServer() {
     );
     const escapedPath = tempShotPath.replace(/\\/g, '\\\\');
 
-    // Captura a tela inteira silenciosamente via System.Drawing (.NET nativo do Windows)
+    // Se a janela em primeiro plano for o próprio J.A.R.V.I.S., traz temporariamente a janela do YouTube/Jogo/App para a frente para enxergar o que o usuário está fazendo!
     const psCapture = [
+      `$code = 'using System; using System.Text; using System.Runtime.InteropServices; public class JarvisVisionWin { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); }';`,
+      `Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue;`,
       `Add-Type -AssemblyName System.Windows.Forms;`,
       `Add-Type -AssemblyName System.Drawing;`,
+      `$fg = [JarvisVisionWin]::GetForegroundWindow();`,
+      `$sb = New-Object System.Text.StringBuilder 512;`,
+      `[void][JarvisVisionWin]::GetWindowText($fg, $sb, 512);`,
+      `$fgTitle = $sb.ToString();`,
+      `if ($fgTitle -match 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
+      `  $otherWin = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowHandle -ne $fg -and $_.MainWindowTitle -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and $_.ProcessName -notmatch '^(TextInputHost|ShellExperienceHost|SearchHost|cmd|powershell|conhost)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
+      `  if ($otherWin) {`,
+      `    [void][JarvisVisionWin]::ShowWindow($fg, 6);`,
+      `    [void][JarvisVisionWin]::SetForegroundWindow($otherWin.MainWindowHandle);`,
+      `    Start-Sleep -Milliseconds 280;`,
+      `  }`,
+      `}`,
       `$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;`,
       `$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height);`,
       `$graphics = [System.Drawing.Graphics]::FromImage($bmp);`,
@@ -1854,11 +2274,11 @@ async function startServer() {
       `$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Jpeg);`,
       `$graphics.Dispose();`,
       `$bmp.Dispose();`,
-      `Write-Output 'OK'`,
+      `Write-Output ('OK|' + $bounds.Width + '|' + $bounds.Height)`,
     ].join(' ');
 
     exec(
-      `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psCapture}"`,
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psCapture.replace(/"/g, '\\"')}"`,
       { windowsHide: true },
       async (_err, stdout) => {
         if (!stdout?.includes('OK') || !fs.existsSync(tempShotPath)) {
@@ -1888,7 +2308,7 @@ async function startServer() {
                 {
                   text:
                     userPrompt ||
-                    'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela. Se houver algum jogo (como F1 25 ou ARC Raiders), programa (como OBS), erro ou configuração, comente de forma inteligente e direta.',
+                    'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela. Se for o YouTube, diga quais vídeos estão aparecendo e pergunte qual quero assistir; se for um jogo (F1 25, ARC Raiders) ou programa, comente de forma inteligente e direta.',
                 },
               ],
             },
@@ -1919,6 +2339,196 @@ async function startServer() {
                 : 'Erro ao analisar a tela do Windows.',
           });
         }
+      }
+    );
+  });
+
+  // ==========================================================================
+  // VISÃO INTERATIVA + CLIQUE REAL DO RATO NO WINDOWS (/api/jarvis/vision-click)
+  // Analisa a tela (ex: YouTube aberto), localiza o vídeo que o usuário pediu e CLICA NELE!
+  // Se o vídeo não estiver visível na tela, pesquisa e abre o vídeo diretamente no YouTube!
+  // ==========================================================================
+  app.post('/api/jarvis/vision-click', async (req, res) => {
+    const isWin = process.platform === 'win32';
+    const targetQuery = String(req.body?.query || '').trim();
+    const fullCommand = String(req.body?.fullCommand || targetQuery).trim();
+
+    if (!isWin) {
+      const ytFallback = await searchFirstYouTubeVideo(targetQuery || fullCommand);
+      res.json({
+        ok: true,
+        nativeExecuted: false,
+        clickedOnScreen: false,
+        url: ytFallback.watchUrl,
+        command: `start "" msedge "${ytFallback.watchUrl}"`,
+        spokenReply: `Bora lá, chefe! Já coloquei a dar "${ytFallback.title || targetQuery}" no YouTube.`,
+      });
+      return;
+    }
+
+    const tempShotPath = path.join(
+      os.tmpdir(),
+      `jarvis-click-${Date.now()}.jpg`
+    );
+    const escapedPath = tempShotPath.replace(/\\/g, '\\\\');
+
+    // Foca a janela do YouTube/Navegador (se o J.A.R.V.I.S. estiver na frente) e captura o monitor
+    const psFocusAndCapture = [
+      `$code = 'using System; using System.Text; using System.Runtime.InteropServices; public class JarvisClickCap { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count); [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd); [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow); }';`,
+      `Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue;`,
+      `Add-Type -AssemblyName System.Windows.Forms;`,
+      `Add-Type -AssemblyName System.Drawing;`,
+      `$fg = [JarvisClickCap]::GetForegroundWindow();`,
+      `$sb = New-Object System.Text.StringBuilder 512;`,
+      `[void][JarvisClickCap]::GetWindowText($fg, $sb, 512);`,
+      `$fgTitle = $sb.ToString();`,
+      `$ytWin = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -match 'YouTube|Edge|Chrome|Brave|Firefox' -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' } | Select-Object -First 1;`,
+      `if ($ytWin) {`,
+      `  if ($fgTitle -match 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') { [void][JarvisClickCap]::ShowWindow($fg, 6); }`,
+      `  [void][JarvisClickCap]::ShowWindow($ytWin.MainWindowHandle, 9);`,
+      `  [void][JarvisClickCap]::SetForegroundWindow($ytWin.MainWindowHandle);`,
+      `  Start-Sleep -Milliseconds 300;`,
+      `} elseif ($fgTitle -match 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
+      `  $anyWin = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowHandle -ne $fg -and $_.MainWindowTitle -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
+      `  if ($anyWin) {`,
+      `    [void][JarvisClickCap]::ShowWindow($fg, 6);`,
+      `    [void][JarvisClickCap]::SetForegroundWindow($anyWin.MainWindowHandle);`,
+      `    Start-Sleep -Milliseconds 280;`,
+      `  }`,
+      `}`,
+      `$bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds;`,
+      `$bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height);`,
+      `$graphics = [System.Drawing.Graphics]::FromImage($bmp);`,
+      `$graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size);`,
+      `$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Jpeg);`,
+      `$graphics.Dispose();`,
+      `$bmp.Dispose();`,
+      `Write-Output ('OK|' + $bounds.Width + '|' + $bounds.Height)`,
+    ].join(' ');
+
+    exec(
+      `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psFocusAndCapture.replace(/"/g, '\\"')}"`,
+      { windowsHide: true },
+      async (_err, stdout) => {
+        const outStr = (stdout || '').trim();
+        const parts = outStr.split('|');
+        const screenW = parseInt(parts[1] || '1920', 10) || 1920;
+        const screenH = parseInt(parts[2] || '1080', 10) || 1080;
+
+        if (parts[0]?.includes('OK') && fs.existsSync(tempShotPath)) {
+          try {
+            const imgBuffer = fs.readFileSync(tempShotPath);
+            const base64Data = imgBuffer.toString('base64');
+            try {
+              fs.unlinkSync(tempShotPath);
+            } catch {
+              // ignore
+            }
+
+            const ai = getGenClient();
+            const visionPrompt = `O usuário pediu: "${fullCommand}" (Alvo desejado: "${targetQuery}").
+Olhe atentamente para esta captura de tela do monitor do usuário.
+Se o vídeo, miniatura (thumbnail), título ou elemento correspondente a "${targetQuery}" (ou "primeiro vídeo", "segundo vídeo", etc.) estiver VISÍVEL na tela agora:
+Retorne APENAS um objeto JSON válido (sem blocos markdown) no formato:
+{"foundOnScreen": true, "x_norm": 500, "y_norm": 450, "matchedTitle": "Título do vídeo encontrado na tela", "spokenReply": "Bora lá, chefe! Vi o vídeo aqui na tua tela e já cliquei nele para começar a dar."}
+Onde:
+- "x_norm" é a coordenada horizontal de 0 a 1000 (0 = borda esquerda, 1000 = borda direita) bem no CENTRO da miniatura ou título clicável do vídeo.
+- "y_norm" é a coordenada vertical de 0 a 1000 (0 = topo da tela, 1000 = base da tela) bem no CENTRO da miniatura ou título clicável do vídeo.
+Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver mostrando esse vídeo), retorne:
+{"foundOnScreen": false, "x_norm": 0, "y_norm": 0, "matchedTitle": "", "spokenReply": ""}`;
+
+            const response = await generateWithModelFallback(ai, {
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'image/jpeg',
+                      data: base64Data,
+                    },
+                  },
+                  {
+                    text: visionPrompt,
+                  },
+                ],
+              },
+              systemInstruction:
+                'Você é um sistema de visão computacional de precisão. Responda estritamente com um único JSON válido contendo foundOnScreen, x_norm (0-1000), y_norm (0-1000), matchedTitle e spokenReply.',
+            });
+
+            const rawText = (response.text || '').trim();
+            const jsonMatch = rawText.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+              const parsed = JSON.parse(jsonMatch[0]);
+              const xNorm = Number(parsed.x_norm);
+              const yNorm = Number(parsed.y_norm);
+
+              if (
+                parsed.foundOnScreen &&
+                Number.isFinite(xNorm) &&
+                Number.isFinite(yNorm) &&
+                xNorm > 10 &&
+                xNorm < 990 &&
+                yNorm > 10 &&
+                yNorm < 990
+              ) {
+                const pixelX = Math.round((screenW * xNorm) / 1000);
+                const pixelY = Math.round((screenH * yNorm) / 1000);
+
+                // Move o cursor real do rato no Windows até (pixelX, pixelY) e dá clique esquerdo!
+                const psMouseClick = [
+                  `$mCode = 'using System; using System.Runtime.InteropServices; public class JarvisMouse { [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y); [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo); }';`,
+                  `Add-Type -TypeDefinition $mCode -ErrorAction SilentlyContinue;`,
+                  `[void][JarvisMouse]::SetCursorPos(${pixelX}, ${pixelY});`,
+                  `Start-Sleep -Milliseconds 90;`,
+                  `[JarvisMouse]::mouse_event(0x0002, 0, 0, 0, [UIntPtr]::Zero);`,
+                  `Start-Sleep -Milliseconds 65;`,
+                  `[JarvisMouse]::mouse_event(0x0004, 0, 0, 0, [UIntPtr]::Zero);`,
+                ].join(' ');
+
+                exec(
+                  `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psMouseClick.replace(/"/g, '\\"')}"`,
+                  { windowsHide: true },
+                  () => {
+                    res.json({
+                      ok: true,
+                      nativeExecuted: true,
+                      clickedOnScreen: true,
+                      pixelX,
+                      pixelY,
+                      videoTitle: parsed.matchedTitle || targetQuery,
+                      command: `Win32.MouseClick(X=${pixelX}, Y=${pixelY}) -> "${parsed.matchedTitle || targetQuery}"`,
+                      spokenReply:
+                        parsed.spokenReply ||
+                        `Bora lá, chefe! Localizei "${parsed.matchedTitle || targetQuery}" na tua tela e já cliquei nele para começar a dar.`,
+                    });
+                  }
+                );
+                return;
+              }
+            }
+          } catch {
+            // Prossegue para o fallback de busca direta no YouTube caso o parse falhe
+          }
+        }
+
+        // FALLBACK AUTOMÁTICO: Se o vídeo não estava visível na tela (ou o YouTube ainda não estava aberto),
+        // procura o vídeo no YouTube e abre-o diretamente a reproduzir!
+        const ytResult = await searchFirstYouTubeVideo(targetQuery || fullCommand);
+        const cmd = `start "" msedge "${ytResult.watchUrl}"`;
+        exec(cmd, { windowsHide: false }, () => {});
+
+        res.json({
+          ok: true,
+          nativeExecuted: true,
+          clickedOnScreen: false,
+          videoId: ytResult.videoId,
+          videoTitle: ytResult.title || targetQuery,
+          url: ytResult.watchUrl,
+          command: cmd,
+          spokenReply: ytResult.videoId
+            ? `Bora lá, chefe! Já pesquisei e coloquei a dar no YouTube: "${ytResult.title || targetQuery}".`
+            : `Pronto, chefe! Já abri a pesquisa no YouTube para "${targetQuery}".`,
+        });
       }
     );
   });
@@ -2080,7 +2690,7 @@ DIRETRIZES DE AÇÃO NO PC (CHAME APENAS QUANDO O USUÁRIO PEDIR UMA AÇÃO):
 1. Mostrar ou Ocultar HUD / Painéis: Chame \`controlarInterfaceHUD(acao)\`.
 2. Abrir Jogo (ex: F1 25, ARC Raiders, CS2), Programa, Página Web no Edge ou Pasta: Chame \`executarComandoPC(acao, alvo, tipo, caminho)\`.
 3. Mostrar/Esconder FPS da NVIDIA (Alt+R) ou Painel da NVIDIA (Alt+Z): Chame \`controlarSistemaWindows(operacao="nvidia_fps" ou "nvidia_overlay", parametro="NVIDIA")\`.
-4. Fechar qualquer Jogo ou Programa aberto (ex: fechar F1 25, fechar OBS, encerrar jogo): Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo ou processo")\`.
+4. Fechar qualquer Jogo, Programa, Pasta ou Site/Aba aberta (ex: fechar F1 25, fechar OBS, fechar YouTube, encerrar jogo): Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo, site ou processo")\`.
 5. Energia e Sistema do Windows (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo): Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo", parametro="segundos ou info")\`.
 6. Preparar o PC com múltiplos apps: Chame \`executarRotinaPC(nomeRotina)\`.
 7. Controle de Volume ou Criar Arquivo no Desktop: Chame \`controlarSistemaWindows(operacao, parametro, conteudoArquivo)\`.

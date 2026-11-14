@@ -110,7 +110,7 @@ start "JARVIS_CORE_ENGINE" /min cmd /c "npm run dev"
 
 echo [3/3] Abrindo Aplicativo Dedicado J.A.R.V.I.S. em Tela Cheia (sem abas)...
 timeout /t 3 /nobreak >nul
-start "" msedge --app=http://localhost:3000 --start-fullscreen --start-maximized
+start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://localhost:3000 --start-fullscreen --start-maximized
 exit
 `;
 

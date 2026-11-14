@@ -59,8 +59,8 @@ if %errorlevel% neq 0 (
     goto WAIT_LOOP
 )
 
-REM Abre o J.A.R.V.I.S. em modo Aplicativo Dedicado em TELA CHEIA (sem abas e sem barra de endereco)
-start "" msedge --app=http://localhost:3000 --start-fullscreen --start-maximized
+REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (sem abas, mesmo com o Edge ja aberto)
+start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://localhost:3000 --start-fullscreen --start-maximized
 
 echo.
 echo ===============================================================================

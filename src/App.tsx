@@ -114,6 +114,28 @@ export default function App() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
+  // Entra automaticamente em Tela Cheia (escondendo as abas do navegador) logo no 1º clique na tela!
+  useEffect(() => {
+    const triggerAutoFullscreenOnFirstInteraction = () => {
+      if (autoFullscreenTriggeredRef.current) return;
+      autoFullscreenTriggeredRef.current = true;
+      if (typeof document !== 'undefined' && !document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      }
+    };
+    window.addEventListener(
+      'pointerdown',
+      triggerAutoFullscreenOnFirstInteraction,
+      { once: true }
+    );
+    return () => {
+      window.removeEventListener(
+        'pointerdown',
+        triggerAutoFullscreenOnFirstInteraction
+      );
+    };
+  }, []);
+
   const [items, setItems] = useState<QuickLaunchItem[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_CATALOG);
@@ -184,10 +206,12 @@ export default function App() {
   elevenLabsConfigRef.current = elevenLabsConfig;
   const interimCommitTimerRef = useRef<number | null>(null);
   const pendingInterimRef = useRef<string>('');
+  const accumulatedFinalRef = useRef<string>('');
+  const autoFullscreenTriggeredRef = useRef<boolean>(false);
   const speakingSafetyTimerRef = useRef<number | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
-  // Janela de conversa ativa de 12 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis" a cada frase)
+  // Janela de conversa ativa de 15 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis" a cada frase)
   const activeConversationUntilRef = useRef<number>(0);
 
   const hasWakeWordPhonetic = useCallback((text: string): boolean => {
@@ -1050,12 +1074,12 @@ export default function App() {
         return true;
       }
 
-      // 5.5 FECHAR QUALQUER JOGO OU PROGRAMA ABERTO NO WINDOWS ("fechar o jogo F1 25", "fechar OBS", "sair do jogo")
+      // 5.5 FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO NO WINDOWS ("fechar F1 25", "fechar YouTube", "fechar OBS", "encerrar programa")
       if (
         /\b(fechar|fecha|feche|encerrar|encerra|encerre|sair|sai|desligar|desliga|terminar|termina|matar|mata)\b/.test(
           norm
         ) &&
-        !/\b(hud|interface|painel|janela|aba|fps|overlay|gravacao|som|volume)\b/.test(
+        !/\b(hud|interface|painel|fps|overlay|gravacao|som|volume|pc|computador|sistema|windows|maquina)\b/.test(
           norm
         )
       ) {
@@ -1069,7 +1093,7 @@ export default function App() {
             ''
           )
           .replace(
-            /^(?:para mim\s+|pra mim\s+|me\s+)?(?:do\s+|da\s+|de\s+|o\s+|a\s+|os\s+|as\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|aplicacao\s+|app\s+)?(?:do\s+|da\s+|de\s+|chamado\s+)?/i,
+            /^(?:para mim\s+|pra mim\s+|me\s+)?(?:do\s+|da\s+|de\s+|o\s+|a\s+|os\s+|as\s+|este\s+|esta\s+|esse\s+|essa\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|aplicacao\s+|app\s+|janela\s+|aba\s+)?(?:do\s+|da\s+|de\s+|chamado\s+)?/i,
             ''
           )
           .replace(
@@ -1083,7 +1107,7 @@ export default function App() {
             ? closeTarget
             : /\b(jogo|game)\b/.test(norm)
             ? 'jogo'
-            : '';
+            : 'programa';
 
         if (queryToSend) {
           try {
@@ -1105,7 +1129,7 @@ export default function App() {
                   parametro: closeData.closedName || queryToSend,
                 },
                 windowsCommand:
-                  closeData.command || `Stop-Process "${queryToSend}" -Force`,
+                  closeData.command || `taskkill /F /IM "${queryToSend}" /T`,
                 executionMode: closeData.nativeExecuted
                   ? 'nativo_pc'
                   : 'simulacao_web',
@@ -1115,7 +1139,7 @@ export default function App() {
               appendLog(
                 'BRIDGE',
                 `WIN32.SMART_CLOSE("${closeData.closedName || queryToSend}")`,
-                `Processo encerrado no Windows: ${closeData.command || queryToSend}`,
+                `Encerrar no Windows: ${closeData.command || queryToSend}`,
                 elapsed
               );
               replyAndRecord(
@@ -1506,6 +1530,86 @@ export default function App() {
         return true;
       }
 
+      // 7.7 VISÃO INTERATIVA + CLIQUE REAL EM VÍDEO DA TELA ("analisa a tela e mete a assistir X", "clica no vídeo X", "mete a dar aquele vídeo da tela")
+      const isScreenClickOrSelectVideo =
+        (/\b(tela|ecra|monitor)\b/.test(norm) &&
+          /\b(mete|meter|poe|por|coloca|colocar|assistir|ver|dar|tocar|reproduzir|clica|clicar|escolhe|escolher|abre|abrir)\b/.test(
+            norm
+          )) ||
+        /\b(clica|clicar|carrega|carregar|seleciona|selecionar)\s+(no\s+|na\s+|nesse\s+|naquele\s+|o\s+)?(primeiro|segundo|terceiro|quarto|video|filme|musica)\b/.test(
+          norm
+        ) ||
+        /\b(mete|meter|poe|por|coloca|colocar)\s+(a\s+)?(assistir|dar|tocar|rodar)\s+(esse|este|aquele|o\s+primeiro|o\s+segundo|o\s+terceiro)\s+(video)?\b/.test(
+          norm
+        );
+
+      if (isScreenClickOrSelectVideo) {
+        const videoTarget = norm
+          .replace(
+            /^.*?\b(?:mete|meter|poe|por|coloca|colocar|clica|clicar|escolhe|escolher|assistir|ver|dar|tocar)\b\s*/i,
+            ''
+          )
+          .replace(
+            /^(?:a\s+|para\s+|pra\s+)?(?:assistir|dar|tocar|ver|reproduzir|no|na|o|a)?\s*/i,
+            ''
+          )
+          .replace(/\b(?:na\s+tela|no\s+ecra|no\s+monitor|por\s+favor|chefe|agora)\b/gi, '')
+          .trim();
+
+        setVoiceState('processing');
+        triggerSubtitleBriefly(8000);
+        appendLog(
+          'TOOL',
+          `VISION.CLICK_TARGET("${videoTarget || rawText}")`,
+          'Analisando ecrã do Windows para localizar e clicar no vídeo pedido...'
+        );
+        try {
+          const t0 = performance.now();
+          const clickRes = await fetch('/api/jarvis/vision-click', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              query: videoTarget || rawText,
+              fullCommand: rawText,
+            }),
+          });
+          const clickData = await clickRes.json();
+          const elapsed = Math.round(performance.now() - t0);
+          if (clickData && clickData.ok) {
+            const rec: FunctionCallRecord = {
+              id: `fc-vclick-${Date.now()}`,
+              name: 'executarComandoPC',
+              args: {
+                alvo: clickData.videoTitle || videoTarget || 'Vídeo na Tela',
+                tipo: 'app',
+                caminho: clickData.command || clickData.url || ' screen-click',
+              },
+              windowsCommand:
+                clickData.command || `Win32.MouseClick("${videoTarget}")`,
+              executionMode: clickData.nativeExecuted
+                ? 'nativo_pc'
+                : 'simulacao_web',
+              status: 'sucesso',
+              timestamp: now,
+            };
+            appendLog(
+              'BRIDGE',
+              clickData.command || 'WIN32.VISION_CLICK()',
+              `Vídeo selecionado e iniciado: ${clickData.videoTitle || videoTarget}`,
+              elapsed
+            );
+            replyAndRecord(
+              clickData.spokenReply ||
+                `Bora lá, chefe! Já coloquei o vídeo a dar para ti.`,
+              [rec]
+            );
+            return true;
+          }
+        } catch {
+          // prossegue caso falhe
+        }
+      }
+
       // 7.8 VISÃO COMPUTACIONAL AUTOMÁTICA POR VOZ ("analisa a minha tela", "o que estás a ver na tela", "olha o meu ecrã")
       if (
         /\b(analisa|analisar|ve|ver|olha|olhar|le|ler)\s+(a\s+|o\s+)?(minha\s+|meu\s+)?(tela|ecra|monitor)\b/.test(
@@ -1547,6 +1651,104 @@ export default function App() {
           }
         } catch {
           // fallback abaixo caso não esteja no Windows
+        }
+      }
+
+      // 7.9 YOUTUBE INTELIGENTE: PESQUISAR OU METER A ASSISTIR QUALQUER VÍDEO / MÚSICA DIRETO NO YOUTUBE
+      // Ex: "mete assistir X", "mete a dar o vídeo X", "pesquisa no YouTube X", "abre o YouTube e mete X"
+      const isDirectWatchVideo =
+        /\b(mete|meter|poe|por|coloca|colocar)\s+(a\s+|para\s+|pra\s+)?(assistir|dar|tocar|reproduzir)\b/.test(
+          norm
+        ) ||
+        /\b(quero\s+assistir|quero\s+ver\s+um\s+video|quero\s+ver\s+o\s+video|assistir\s+video|assistir\s+um\s+video|ver\s+video\s+de|toca\s+a\s+musica|mete\s+a\s+musica)\b/.test(
+          norm
+        ) ||
+        (/\byoutube\b/.test(norm) &&
+          /\b(pesquisa|pesquisar|procura|procurar|busca|buscar|mete|meter|poe|por|coloca|colocar|assistir|ver|tocar|toca|dar|video|musica)\b/.test(
+            norm
+          ));
+
+      if (isDirectWatchVideo) {
+        const isSearchOnly =
+          /\b(pesquisa|pesquisar|procura|procurar|busca|buscar)\b/.test(norm) &&
+          !/\b(mete|meter|poe|por|coloca|colocar|assistir|dar|tocar|reproduzir)\b/.test(
+            norm
+          );
+
+        const ytQuery = norm
+          .replace(
+            /^(?:por favor|chefe|podes|pode|consegue|quero que)?[\s,.!]*/i,
+            ''
+          )
+          .replace(
+            /^(?:abre\s+o\s+youtube\s+e\s+|vai\s+ao\s+youtube\s+e\s+|entra\s+no\s+youtube\s+e\s+|no\s+youtube\s+)?/i,
+            ''
+          )
+          .replace(
+            /^(?:mete|meter|poe|por|coloca|colocar|quero|abrir|abre|pesquisa|pesquisar|procura|procurar|busca|buscar|toca|tocar)\s+/i,
+            ''
+          )
+          .replace(
+            /^(?:me\s+|para\s+mim\s+|pra\s+mim\s+)?(?:a\s+|para\s+|pra\s+)?(?:assistir|dar|tocar|ver|reproduzir|pesquisar|procurar)?\s*/i,
+            ''
+          )
+          .replace(
+            /^(?:um\s+video\s+de|um\s+video\s+sobre|um\s+video\s+do|um\s+video\s+da|o\s+video\s+de|o\s+video\s+do|o\s+video\s+da|o\s+video|video\s+de|video\s+sobre|video|uma\s+musica\s+de|a\s+musica|musica\s+de|musica)\s+/i,
+            ''
+          )
+          .replace(
+            /\s+(?:no\s+youtube|na\s+tela|no\s+edge|por\s+favor|chefe|agora)$/i,
+            ''
+          )
+          .replace(/^youtube\s*/i, '')
+          .trim();
+
+        if (ytQuery && ytQuery.length >= 2) {
+          try {
+            const t0 = performance.now();
+            const ytRes = await fetch('/api/jarvis/youtube-play', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                query: ytQuery,
+                mode: isSearchOnly ? 'search' : 'play',
+              }),
+            });
+            const ytData = await ytRes.json();
+            const elapsed = Math.round(performance.now() - t0);
+            if (ytData && ytData.ok) {
+              const rec: FunctionCallRecord = {
+                id: `fc-yt-${Date.now()}`,
+                name: 'executarComandoPC',
+                args: {
+                  alvo: `YouTube (${ytData.videoTitle || ytQuery})`,
+                  tipo: 'app',
+                  caminho: ytData.url || `https://www.youtube.com`,
+                },
+                windowsCommand:
+                  ytData.command || `start "" msedge "${ytData.url}"`,
+                executionMode: ytData.nativeExecuted
+                  ? 'nativo_pc'
+                  : 'simulacao_web',
+                status: 'sucesso',
+                timestamp: now,
+              };
+              appendLog(
+                'BRIDGE',
+                ytData.command || `YOUTUBE.PLAY("${ytQuery}")`,
+                `YouTube acionado: ${ytData.videoTitle || ytQuery}`,
+                elapsed
+              );
+              replyAndRecord(
+                ytData.spokenReply ||
+                  `Bora lá, chefe! Já coloquei "${ytData.videoTitle || ytQuery}" a dar no YouTube.`,
+                [rec]
+              );
+              return true;
+            }
+          } catch {
+            // prossegue caso falhe
+          }
         }
       }
 
@@ -2436,46 +2638,87 @@ export default function App() {
         interimCommitTimerRef.current = null;
       }
 
+      // Acumula pedaços finalizados (isFinal) sem cortar a frase do usuário no meio!
       if (finalChunk.trim()) {
-        const candidate = finalChunk.trim();
+        accumulatedFinalRef.current = [
+          accumulatedFinalRef.current,
+          finalChunk.trim(),
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+      }
+
+      pendingInterimRef.current = interim.trim();
+
+      const fullDraft = [
+        accumulatedFinalRef.current,
+        pendingInterimRef.current,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      if (!fullDraft) return;
+
+      // Se a frase contém "Jarvis", já abre a janela ativa de escuta para não perder o resto da frase após uma pausa!
+      if (hasWakeWordPhonetic(fullDraft)) {
+        activeConversationUntilRef.current = Date.now() + 18000;
+      }
+
+      // Se o modo Wake-Word ("JARVIS") estiver ativo e o usuário estiver falando com outra pessoa
+      // (sem dizer "Jarvis" e fora da janela ativa), descarta silenciosamente!
+      if (!isWakeWordOrFollowUpActive(fullDraft)) {
+        accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         setLiveTranscript('');
-        if (!isWakeWordOrFollowUpActive(candidate)) {
-          return;
-        }
-        processUserCommand(candidate, true);
         return;
       }
 
-      const cleanInterim = interim.trim();
-      if (cleanInterim) {
-        // Se o modo Wake-Word ("JARVIS") estiver ativo e o usuário estiver conversando com outra pessoa
-        // (sem dizer "Jarvis" e fora da janela de 12s de resposta), ignora completamente!
-        if (!isWakeWordOrFollowUpActive(cleanInterim)) {
-          pendingInterimRef.current = '';
-          setLiveTranscript('');
-          return;
+      setLiveTranscript(fullDraft);
+      triggerSubtitleBriefly(5500);
+
+      // Verifica se o usuário disse APENAS "Jarvis" (ou "Ei Jarvis") e fez uma pausa para pensar no resto da frase
+      const wordsBeyondWakeWord = fullDraft
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(
+          /\b(ei|oi|ola|fala|ok|jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)\b/gi,
+          ''
+        )
+        .replace(/[^a-z0-9]/g, '')
+        .trim();
+
+      // Se só disse "Jarvis...", espera 3.2s para ele continuar a frase sem o interromper!
+      // Se já está a falar a frase/pergunta, espera 1.8s de silêncio real após a última palavra antes de responder!
+      const silenceWaitMs = wordsBeyondWakeWord.length === 0 ? 3200 : 1800;
+
+      interimCommitTimerRef.current = window.setTimeout(() => {
+        const completeSentence = [
+          accumulatedFinalRef.current,
+          pendingInterimRef.current,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        accumulatedFinalRef.current = '';
+        pendingInterimRef.current = '';
+        interimCommitTimerRef.current = null;
+        setLiveTranscript('');
+
+        if (
+          completeSentence &&
+          !isJarvisSpeakingRef.current &&
+          isWakeWordOrFollowUpActive(completeSentence)
+        ) {
+          processUserCommand(completeSentence, true);
         }
-
-        pendingInterimRef.current = cleanInterim;
-        setLiveTranscript(cleanInterim);
-        triggerSubtitleBriefly(4000);
-
-        // GATILHO RÁPIDO DE 1ª TENTATIVA (550ms após parar de falar):
-        // Não espera o motor do Edge demorar 3s para marcar isFinal!
-        interimCommitTimerRef.current = window.setTimeout(() => {
-          const toRun = pendingInterimRef.current.trim();
-          if (
-            toRun &&
-            !isJarvisSpeakingRef.current &&
-            isWakeWordOrFollowUpActive(toRun)
-          ) {
-            pendingInterimRef.current = '';
-            setLiveTranscript('');
-            processUserCommand(toRun, true);
-          }
-        }, 550);
-      }
+      }, silenceWaitMs);
     };
 
     recognition.onerror = (event: unknown) => {
@@ -2496,16 +2739,25 @@ export default function App() {
     };
 
     recognition.onend = () => {
-      // Se o Edge fechou o ciclo de escuta antes de marcar isFinal, executa o que você acabou de falar!
-      if (pendingInterimRef.current.trim() && !isJarvisSpeakingRef.current) {
-        const leftover = pendingInterimRef.current.trim();
+      // Se o navegador reiniciou o ciclo de voz durante uma pausa mas ainda há o timer de 1.8s ativo,
+      // deixamos o timer de 1.8s disparar (ou o usuário continuar falando logo após o restart de 80ms) sem cortá-lo!
+      if (
+        !interimCommitTimerRef.current &&
+        (accumulatedFinalRef.current.trim() || pendingInterimRef.current.trim()) &&
+        !isJarvisSpeakingRef.current
+      ) {
+        const leftover = [
+          accumulatedFinalRef.current,
+          pendingInterimRef.current,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
-        if (interimCommitTimerRef.current) {
-          window.clearTimeout(interimCommitTimerRef.current);
-          interimCommitTimerRef.current = null;
-        }
         setLiveTranscript('');
-        if (isWakeWordOrFollowUpActive(leftover)) {
+        if (leftover && isWakeWordOrFollowUpActive(leftover)) {
           processUserCommand(leftover, true);
         }
       }
@@ -2523,7 +2775,7 @@ export default function App() {
           } catch {
             setVoiceState('idle');
           }
-        }, 120);
+        }, 80);
       } else {
         setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
       }
@@ -2538,6 +2790,7 @@ export default function App() {
     }
   }, [
     getOrCreateAnalyser,
+    hasWakeWordPhonetic,
     isWakeWordOrFollowUpActive,
     processUserCommand,
     triggerSubtitleBriefly,
@@ -2549,6 +2802,12 @@ export default function App() {
     if (restartTimeoutRef.current) {
       window.clearTimeout(restartTimeoutRef.current);
     }
+    if (interimCommitTimerRef.current) {
+      window.clearTimeout(interimCommitTimerRef.current);
+      interimCommitTimerRef.current = null;
+    }
+    accumulatedFinalRef.current = '';
+    pendingInterimRef.current = '';
     if (recognitionRef.current) {
       recognitionRef.current.onresult = null;
       recognitionRef.current.onerror = null;
@@ -2563,6 +2822,10 @@ export default function App() {
   }, []);
 
   const handleToggleCoreListening = useCallback(() => {
+    // Ao clicar na Esfera para ativar a voz, garante que entre em Tela Cheia (sem abas) automaticamente!
+    if (typeof document !== 'undefined' && !document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    }
     if (voiceState === 'listening') {
       stopAudioAndVoiceEngine();
     } else {
