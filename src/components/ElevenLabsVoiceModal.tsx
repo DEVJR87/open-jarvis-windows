@@ -1,0 +1,458 @@
+import React, { useState } from 'react';
+import {
+  X,
+  Volume2,
+  RefreshCw,
+  Check,
+  Sparkles,
+  Trash2,
+  Database,
+  Sliders,
+  Radio,
+} from 'lucide-react';
+import {
+  ElevenLabsVoiceConfig,
+  ElevenLabsModelId,
+  ElevenLabsRemoteVoice,
+  PRESET_JARVIS_VOICES,
+  fetchElevenLabsVoices,
+  clearElevenLabsAudioCache,
+  getMemoryCacheCount,
+} from '../services/elevenLabsTts';
+
+interface ElevenLabsVoiceModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+  config: ElevenLabsVoiceConfig;
+  onSaveConfig: (next: ElevenLabsVoiceConfig) => void;
+  onTestVoice: (testConfig: ElevenLabsVoiceConfig, sampleText: string) => void;
+}
+
+export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
+  isOpen,
+  onClose,
+  config,
+  onSaveConfig,
+  onTestVoice,
+}) => {
+  const [draft, setDraft] = useState<ElevenLabsVoiceConfig>(config);
+  const [accountVoices, setAccountVoices] = useState<ElevenLabsRemoteVoice[]>(
+    []
+  );
+  const [loadingVoices, setLoadingVoices] = useState<boolean>(false);
+  const [voiceError, setVoiceError] = useState<string>('');
+  const [savedNotice, setSavedNotice] = useState<boolean>(false);
+  const [cacheCount, setCacheCount] = useState<number>(() =>
+    getMemoryCacheCount()
+  );
+  const [samplePhrase, setSamplePhrase] = useState<string>(
+    'Sistemas da Stark Industries online, chefe. Minha modulação neural está sincronizada em tempo real com o reator central.'
+  );
+
+  if (!isOpen) return null;
+
+  const handleLoadMyVoices = async () => {
+    setVoiceError('');
+    setLoadingVoices(true);
+    try {
+      const list = await fetchElevenLabsVoices(draft.apiKey);
+      setAccountVoices(list);
+      if (list.length === 0) {
+        setVoiceError('Nenhuma voz encontrada nesta conta ElevenLabs.');
+      }
+    } catch (err: unknown) {
+      setVoiceError(
+        err instanceof Error
+          ? err.message
+          : 'Erro ao buscar vozes da ElevenLabs.'
+      );
+    } finally {
+      setLoadingVoices(false);
+    }
+  };
+
+  const handleSave = () => {
+    onSaveConfig(draft);
+    setSavedNotice(true);
+    setTimeout(() => setSavedNotice(false), 2000);
+  };
+
+  const handleClearCache = async () => {
+    await clearElevenLabsAudioCache();
+    setCacheCount(0);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 select-text">
+      <div className="w-full max-w-2xl rounded-xl hud-panel border border-[#00f3ff]/40 bg-[#040d1a] flex flex-col max-h-[90vh] overflow-hidden shadow-2xl">
+        {/* Cabeçalho */}
+        <div className="px-5 py-3.5 border-b border-[#00f3ff]/25 flex items-center justify-between bg-[#00f3ff]/10">
+          <div className="flex items-center gap-2.5">
+            <Sparkles className="w-5 h-5 text-[#ff9900]" />
+            <div>
+              <h2 className="font-display text-sm sm:text-base font-bold tracking-wider text-[#00f3ff]">
+                CONFIGURAÇÃO DE VOZ NEURAL // ELEVENLABS TTS
+              </h2>
+              <p className="font-mono text-[11px] text-cyan-300/75">
+                Voz ultra-realista em PT-BR com sincronização real de ondas na
+                Esfera Central
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            className="p-1.5 rounded-lg bg-[#02060d] text-cyan-300 hover:text-white border border-[#00f3ff]/30"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Corpo do Modal */}
+        <div className="flex-1 overflow-y-auto hud-scroll p-5 space-y-5">
+          {/* Chave da API ElevenLabs + Status */}
+          <div className="p-3.5 rounded-lg bg-[#02060d] border border-[#00f3ff]/25 space-y-3">
+            <div className="flex items-center justify-between">
+              <label className="font-display text-xs font-bold text-[#00f3ff] tracking-wider">
+                1. ELEVENLABS API KEY (xi-api-key)
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer font-mono text-xs text-cyan-200">
+                <input
+                  type="checkbox"
+                  checked={draft.enabled}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, enabled: e.target.checked }))
+                  }
+                  className="accent-[#00f3ff]"
+                />
+                <span>Ativar Motor ElevenLabs</span>
+              </label>
+            </div>
+
+            <input
+              type="password"
+              value={draft.apiKey}
+              onChange={(e) =>
+                setDraft((d) => ({ ...d, apiKey: e.target.value }))
+              }
+              placeholder="Cole aqui sua chave xi-api-key da ElevenLabs (ex: sk_...)"
+              className="w-full rounded-lg bg-[#040d1a] border border-[#00f3ff]/35 px-3.5 py-2 font-mono text-xs text-cyan-50 placeholder:text-cyan-500/40 focus:border-[#00f3ff] focus:outline-none"
+            />
+            <p className="text-[11px] text-cyan-300/70 leading-relaxed">
+              Sua chave fica salva localmente no seu navegador (
+              <code className="text-[#ff9900]">localStorage</code>). Caso esteja
+              em branco ou os créditos acabem, o J.A.R.V.I.S. faz{' '}
+              <em>fallback</em> automático para o sintetizador nativo sem travar.
+            </p>
+          </div>
+
+          {/* Voice ID + Carregar Minhas Vozes da Conta */}
+          <div className="p-3.5 rounded-lg bg-[#02060d] border border-[#00f3ff]/25 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <label className="font-display text-xs font-bold text-[#00f3ff] tracking-wider">
+                2. ESCOLHA O TIMBRE DO J.A.R.V.I.S. (VOICE ID)
+              </label>
+              <button
+                type="button"
+                onClick={handleLoadMyVoices}
+                disabled={loadingVoices}
+                className="px-3 py-1 rounded bg-[#ff9900]/20 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border border-[#ff9900]/50 font-mono text-[11px] font-bold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${
+                    loadingVoices ? 'animate-spin' : ''
+                  }`}
+                />
+                <span>
+                  {loadingVoices
+                    ? 'CARREGANDO VOZES...'
+                    : 'CARREGAR MINHAS VOZES DA ELEVENLABS'}
+                </span>
+              </button>
+            </div>
+
+            {voiceError && (
+              <div className="p-2 rounded bg-red-500/15 border border-red-400/40 font-mono text-xs text-red-300">
+                {voiceError}
+              </div>
+            )}
+
+            {/* Dropdown das Vozes da Conta do Usuário (quando carregadas) */}
+            {accountVoices.length > 0 && (
+              <div className="space-y-1.5 p-2.5 rounded bg-[#040d1a] border border-emerald-400/40">
+                <div className="font-mono text-[11px] text-emerald-400 font-bold">
+                  ✓ {accountVoices.length} VOZES ENCONTRADAS NA SUA CONTA
+                  (CLIQUE PARA SELECIONAR):
+                </div>
+                <select
+                  value={draft.voiceId}
+                  onChange={(e) => {
+                    const selected = accountVoices.find(
+                      (v) => v.voice_id === e.target.value
+                    );
+                    if (selected) {
+                      setDraft((d) => ({
+                        ...d,
+                        voiceId: selected.voice_id,
+                        voiceName: selected.name,
+                      }));
+                    }
+                  }}
+                  className="w-full rounded bg-[#02060d] border border-[#00f3ff]/40 px-3 py-2 font-mono text-xs text-cyan-50 focus:outline-none"
+                >
+                  {accountVoices.map((v) => (
+                    <option key={v.voice_id} value={v.voice_id}>
+                      {v.name} ({v.category || 'voz'}) — ID: {v.voice_id}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+
+            {/* Presets Masculinos Profundos Recomendados */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {PRESET_JARVIS_VOICES.map((preset) => {
+                const isSelected = draft.voiceId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      setDraft((d) => ({
+                        ...d,
+                        voiceId: preset.id,
+                        voiceName: preset.name,
+                      }))
+                    }
+                    className={`p-2.5 rounded-lg border text-left transition-colors ${
+                      isSelected
+                        ? 'bg-[#00f3ff]/15 border-[#00f3ff] text-white'
+                        : 'bg-[#040d1a] border-[#00f3ff]/20 text-cyan-200/80 hover:border-[#00f3ff]/50'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between font-mono text-xs font-bold">
+                      <span className="text-[#00f3ff]">{preset.name}</span>
+                      {isSelected && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded bg-[#00f3ff] text-[#02060d]">
+                          ATIVO
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] text-cyan-300/70 mt-1">
+                      {preset.desc}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Campo livre para qualquer Voice ID */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+              <div>
+                <span className="block font-mono text-[10px] text-cyan-400/80 mb-1">
+                  VOICE ID PERSONALIZADO:
+                </span>
+                <input
+                  type="text"
+                  value={draft.voiceId}
+                  onChange={(e) =>
+                    setDraft((d) => ({ ...d, voiceId: e.target.value }))
+                  }
+                  placeholder="Ex: onwK4e9ZLuTAKqWW03F9"
+                  className="w-full rounded bg-[#040d1a] border border-[#00f3ff]/30 px-3 py-1.5 font-mono text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
+                />
+              </div>
+
+              <div>
+                <span className="block font-mono text-[10px] text-cyan-400/80 mb-1">
+                  MODELO NEURAL PT-BR:
+                </span>
+                <select
+                  value={draft.modelId}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      modelId: e.target.value as ElevenLabsModelId,
+                    }))
+                  }
+                  className="w-full rounded bg-[#040d1a] border border-[#00f3ff]/30 px-3 py-1.5 font-mono text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
+                >
+                  <option value="eleven_flash_v2_5">
+                    eleven_flash_v2_5 (Ultra-Rápido ~75ms · Recomendado)
+                  </option>
+                  <option value="eleven_turbo_v2_5">
+                    eleven_turbo_v2_5 (Equilíbrio Velocidade &amp; Timbre)
+                  </option>
+                  <option value="eleven_multilingual_v2">
+                    eleven_multilingual_v2 (Máxima Expressividade)
+                  </option>
+                </select>
+              </div>
+            </div>
+          </div>
+
+          {/* Ajustes Finos do Tom do J.A.R.V.I.S. (Voice Settings) */}
+          <div className="p-3.5 rounded-lg bg-[#02060d] border border-[#00f3ff]/25 space-y-3">
+            <div className="flex items-center gap-2 font-display text-xs font-bold text-[#00f3ff] tracking-wider">
+              <Sliders className="w-3.5 h-3.5" />
+              <span>3. CALIBRAGEM DE ENTONAÇÃO STARK OS</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 font-mono text-xs">
+              <div>
+                <div className="flex justify-between text-[11px] text-cyan-200 mb-1">
+                  <span>Stability</span>
+                  <span className="text-[#00f3ff] font-bold">
+                    {draft.stability.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={draft.stability}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      stability: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="w-full accent-[#00f3ff]"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-cyan-200 mb-1">
+                  <span>Similarity Boost</span>
+                  <span className="text-[#00f3ff] font-bold">
+                    {draft.similarityBoost.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={draft.similarityBoost}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      similarityBoost: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="w-full accent-[#00f3ff]"
+                />
+              </div>
+
+              <div>
+                <div className="flex justify-between text-[11px] text-cyan-200 mb-1">
+                  <span>Style Exaggeration</span>
+                  <span className="text-[#00f3ff] font-bold">
+                    {draft.style.toFixed(2)}
+                  </span>
+                </div>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={draft.style}
+                  onChange={(e) =>
+                    setDraft((d) => ({
+                      ...d,
+                      style: parseFloat(e.target.value),
+                    }))
+                  }
+                  className="w-full accent-[#00f3ff]"
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Cache Inteligente de Frases + Testador ao Vivo */}
+          <div className="p-3.5 rounded-lg bg-[#02060d] border border-[#ff9900]/35 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-mono text-xs text-[#ff9900] font-bold">
+                <Database className="w-3.5 h-3.5" />
+                <span>
+                  CACHE INTELIGENTE DE ÁUDIO ({cacheCount} frases em memória +
+                  IndexedDB)
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={handleClearCache}
+                className="px-2.5 py-1 rounded bg-red-500/15 hover:bg-red-500/30 text-red-300 font-mono text-[10px] flex items-center gap-1"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>LIMPAR CACHE DE VOZ</span>
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <span className="block font-mono text-[10px] text-cyan-300/80">
+                FRASE DE TESTE (SINCRONIZADA COM A ESFERA CENTRAL):
+              </span>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <input
+                  type="text"
+                  value={samplePhrase}
+                  onChange={(e) => setSamplePhrase(e.target.value)}
+                  className="flex-1 rounded bg-[#040d1a] border border-[#00f3ff]/30 px-3 py-2 text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSaveConfig(draft);
+                    onTestVoice(draft, samplePhrase);
+                    setTimeout(() => setCacheCount(getMemoryCacheCount()), 1500);
+                  }}
+                  className="px-4 py-2 rounded-lg bg-[#ff9900] hover:bg-amber-400 text-[#02060d] font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors shrink-0"
+                >
+                  <Radio className="w-4 h-4" />
+                  <span>TESTAR VOZ DO J.A.R.V.I.S.</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Rodapé */}
+        <div className="px-5 py-3 border-t border-[#00f3ff]/25 bg-[#02060d] flex items-center justify-between">
+          <div className="font-mono text-[11px] text-cyan-300/75">
+            {draft.apiKey.trim()
+              ? `Motor ElevenLabs pronto (${draft.modelId})`
+              : 'Sem chave configurada (Usando Fallback Nativo PT-BR)'}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3.5 py-1.5 rounded-lg border border-cyan-500/30 text-cyan-300 font-mono text-xs hover:text-white"
+            >
+              FECHAR
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="px-4 py-1.5 rounded-lg bg-[#00f3ff] hover:bg-cyan-300 text-[#02060d] font-display text-xs font-bold flex items-center gap-1.5 transition-colors"
+            >
+              {savedNotice ? (
+                <>
+                  <Check className="w-4 h-4" />
+                  <span>SALVO COM SUCESSO!</span>
+                </>
+              ) : (
+                <>
+                  <Volume2 className="w-4 h-4" />
+                  <span>SALVAR CONFIGURAÇÃO</span>
+                </>
+              )}
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

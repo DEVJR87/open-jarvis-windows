@@ -5,6 +5,7 @@ interface StarkAudioReactorCanvasProps {
   voiceState: VoiceEngineState;
   analyserRef: React.MutableRefObject<AnalyserNode | null>;
   micActive: boolean;
+  realTtsAudioActive?: boolean;
   ecoMode: boolean;
   stealthMode?: boolean;
   onVolumeChange?: (dbLevel: number) => void;
@@ -23,6 +24,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
   voiceState,
   analyserRef,
   micActive,
+  realTtsAudioActive = false,
   ecoMode,
   stealthMode = false,
   onVolumeChange,
@@ -31,6 +33,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const voiceStateRef = useRef<VoiceEngineState>(voiceState);
   const micActiveRef = useRef<boolean>(micActive);
+  const realTtsAudioActiveRef = useRef<boolean>(realTtsAudioActive);
   const ecoModeRef = useRef<boolean>(ecoMode);
   const onVolumeChangeRef = useRef<((dbLevel: number) => void) | undefined>(
     onVolumeChange
@@ -38,6 +41,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
 
   voiceStateRef.current = voiceState;
   micActiveRef.current = micActive;
+  realTtsAudioActiveRef.current = realTtsAudioActive;
   ecoModeRef.current = ecoMode;
   onVolumeChangeRef.current = onVolumeChange;
 
@@ -90,9 +94,11 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
 
       const state = voiceStateRef.current;
       const isEco = ecoModeRef.current;
+      const isRealTts = realTtsAudioActiveRef.current;
 
+      // Em 60fps sempre que o J.A.R.V.I.S. estiver falando (ElevenLabs real) ou ouvindo
       const targetIntervalMs =
-        state === 'speaking' || (state === 'listening' && !isEco)
+        state === 'speaking' || isRealTts || (state === 'listening' && !isEco)
           ? 16
           : isEco
           ? 50
@@ -119,7 +125,13 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       const analyser = analyserRef.current;
       let avgEnergy = 0;
 
-      if (analyser && micActiveRef.current && state !== 'speaking') {
+      // 1. Leitura REAL do AnalyserNode:
+      // Funciona tanto quando a voz real da ElevenLabs está tocando (isRealTts === true)
+      // quanto quando o microfone do usuário está ativo!
+      if (
+        analyser &&
+        (isRealTts || (micActiveRef.current && state !== 'speaking'))
+      ) {
         analyser.getByteFrequencyData(freqBuffer);
         analyser.getByteTimeDomainData(timeBuffer);
         let sum = 0;
@@ -128,6 +140,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         }
         avgEnergy = sum / (64 * 255);
       } else if (state === 'speaking') {
+        // Fallback harmônico apenas quando usando window.speechSynthesis (sem chave ElevenLabs)
         for (let i = 0; i < 64; i++) {
           const wave1 = Math.sin(tick * 0.22 + i * 0.35) * 0.5 + 0.5;
           const wave2 = Math.cos(tick * 0.14 - i * 0.22) * 0.5 + 0.5;
@@ -181,9 +194,9 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         ? 'rgba(255, 153, 0, '
         : 'rgba(0, 243, 255, ';
 
-      const pulseRadiusOffset = avgEnergy * 36 * baseScale;
+      const pulseRadiusOffset = avgEnergy * 42 * baseScale;
 
-      // 1. Halo Radial Profundo
+      // 1. Halo Radial Profundo Reativo
       const radialGrad = ctx.createRadialGradient(
         cx,
         cy,
@@ -192,8 +205,8 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         cy,
         215 * baseScale + pulseRadiusOffset
       );
-      radialGrad.addColorStop(0, `${glowRgba}${0.25 + avgEnergy * 0.3})`);
-      radialGrad.addColorStop(0.55, `${glowRgba}${0.07 + avgEnergy * 0.12})`);
+      radialGrad.addColorStop(0, `${glowRgba}${0.25 + avgEnergy * 0.35})`);
+      radialGrad.addColorStop(0.55, `${glowRgba}${0.07 + avgEnergy * 0.14})`);
       radialGrad.addColorStop(1, 'rgba(2, 6, 13, 0)');
       ctx.fillStyle = radialGrad;
       ctx.beginPath();
@@ -224,11 +237,11 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       }
       ctx.restore();
 
-      // 3. Segundo Anel Segmentado (Anti-horário)
-      const ring2R = 170 * baseScale + pulseRadiusOffset * 0.4;
+      // 3. Segundo Anel Segmentado (Anti-horário, acelera com a energia da voz)
+      const ring2R = 170 * baseScale + pulseRadiusOffset * 0.45;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(-tick * (state === 'processing' ? 0.032 : 0.01));
+      ctx.rotate(-tick * (0.01 + avgEnergy * 0.025));
       ctx.strokeStyle = primaryHex;
       ctx.lineWidth = 3.2 * baseScale;
       const segments = [
@@ -246,10 +259,10 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       ctx.restore();
 
       // 4. Terceiro Anel Tracejado (Horário)
-      const ring3R = 148 * baseScale + pulseRadiusOffset * 0.55;
+      const ring3R = 148 * baseScale + pulseRadiusOffset * 0.6;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(tick * (state === 'speaking' ? 0.03 : 0.014));
+      ctx.rotate(tick * (0.014 + avgEnergy * 0.028));
       ctx.strokeStyle = secondaryHex;
       ctx.lineWidth = 2 * baseScale;
       ctx.setLineDash([
@@ -264,7 +277,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       ctx.setLineDash([]);
       ctx.restore();
 
-      // 5. Espectro de Ondas Circular FFT (48 Barras de Frequência Reativas)
+      // 5. Espectro de Ondas Circular FFT (48 Barras de Frequência Reativas à Voz Real)
       const fftBaseR = 102 * baseScale + pulseRadiusOffset * 0.45;
       const numBars = 48;
       ctx.save();
@@ -273,7 +286,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       for (let i = 0; i < numBars; i++) {
         const angle = (i / numBars) * Math.PI * 2;
         const val = freqBuffer[i] / 255;
-        const barLen = (6 + val * 44) * baseScale;
+        const barLen = (6 + val * 48) * baseScale;
 
         const x1 = Math.cos(angle) * fftBaseR;
         const y1 = Math.sin(angle) * fftBaseR;
@@ -289,14 +302,14 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       }
       ctx.restore();
 
-      // 6. Onda Osciloscópica Circular Interna
+      // 6. Onda Osciloscópica Circular Interna (Time-Domain Real da Voz)
       const waveBaseR = 66 * baseScale;
       ctx.save();
       ctx.translate(cx, cy);
       ctx.beginPath();
       for (let i = 0; i < 48; i++) {
         const angle = (i / 48) * Math.PI * 2;
-        const deviation = ((timeBuffer[i] - 128) / 128) * 18 * baseScale;
+        const deviation = ((timeBuffer[i] - 128) / 128) * 22 * baseScale;
         const r = waveBaseR + deviation;
         const x = Math.cos(angle) * r;
         const y = Math.sin(angle) * r;
@@ -307,13 +320,13 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       ctx.strokeStyle = primaryHex;
       ctx.lineWidth = 2.2 * baseScale;
       ctx.stroke();
-      ctx.fillStyle = `${glowRgba}${0.14 + avgEnergy * 0.24})`;
+      ctx.fillStyle = `${glowRgba}${0.14 + avgEnergy * 0.28})`;
       ctx.fill();
       ctx.restore();
 
       // 7. Partículas Orbitais Leves
       particles.forEach((p) => {
-        p.angle += p.speed * (1 + avgEnergy * 2.2);
+        p.angle += p.speed * (1 + avgEnergy * 2.5);
         const pr = p.radius * baseScale + pulseRadiusOffset * 0.25;
         const px = cx + Math.cos(p.angle) * pr;
         const py = cy + Math.sin(p.angle) * pr;
@@ -336,7 +349,9 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         state === 'listening'
           ? 'ESCUTA ATIVA [PT-BR]'
           : state === 'speaking'
-          ? 'MODULAÇÃO VOCAL'
+          ? isRealTts
+            ? 'VOZ NEURAL ELEVENLABS'
+            : 'MODULAÇÃO VOCAL'
           : state === 'processing'
           ? 'SINAPSE EM CURSO'
           : 'TOQUE PARA VOZ';

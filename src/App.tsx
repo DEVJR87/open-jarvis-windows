@@ -13,6 +13,7 @@ import {
   Cpu,
   Filter,
   LayoutGrid,
+  Sparkles,
 } from 'lucide-react';
 import {
   INITIAL_QUICK_LAUNCH_ITEMS,
@@ -37,10 +38,18 @@ import {
   FunctionCallRecord,
   EvolutionaryMemoryItem,
 } from './types/jarvisPtBr';
+import {
+  ElevenLabsVoiceConfig,
+  loadElevenLabsConfig,
+  saveElevenLabsConfig,
+  synthesizeElevenLabsSpeechBlob,
+  playBlobThroughAnalyser,
+} from './services/elevenLabsTts';
 import { StarkAudioReactorCanvas } from './components/StarkAudioReactorCanvas';
 import { LeftHudWing, LeftWingTab } from './components/LeftHudWing';
 import { RightHudWing } from './components/RightHudWing';
 import { LocalBridgeModal } from './components/LocalBridgeModal';
+import { ElevenLabsVoiceModal } from './components/ElevenLabsVoiceModal';
 
 interface SpeechRecognitionInstance {
   lang: string;
@@ -60,15 +69,18 @@ const STORAGE_KEY_MEMORIES = 'stark_hud_evolutionary_memory_v1';
 export default function App() {
   // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO)
   const [hudVisible, setHudVisible] = useState<boolean>(false);
-  // Painel flutuante específico aberto sob demanda quando hudVisible === false
   const [onDemandWing, setOnDemandWing] = useState<'none' | 'left' | 'right'>(
     'none'
   );
   const [leftTabOverride, setLeftTabOverride] =
     useState<LeftWingTab>('routines');
-
-  // Controle de visibilidade temporária da legenda holográfica abaixo da esfera
   const [subtitleVisible, setSubtitleVisible] = useState<boolean>(false);
+
+  // Configuração de Voz Neural ElevenLabs + Estado de Áudio Real na Esfera
+  const [elevenLabsConfig, setElevenLabsConfig] =
+    useState<ElevenLabsVoiceConfig>(() => loadElevenLabsConfig());
+  const [isVoiceModalOpen, setIsVoiceModalOpen] = useState<boolean>(false);
+  const [realTtsAudioActive, setRealTtsAudioActive] = useState<boolean>(false);
 
   const [clockStr, setClockStr] = useState<string>('14:00:00');
   const [dateStr, setDateStr] = useState<string>('SEX // 13 NOV 2026');
@@ -128,6 +140,7 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const activeTtsSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const restartTimeoutRef = useRef<number | null>(null);
   const subtitleTimeoutRef = useRef<number | null>(null);
@@ -147,6 +160,17 @@ export default function App() {
   isNativeWindowsRef.current = telemetry.isNativeWindows;
   const hudVisibleRef = useRef<boolean>(hudVisible);
   hudVisibleRef.current = hudVisible;
+  const elevenLabsConfigRef = useRef<ElevenLabsVoiceConfig>(elevenLabsConfig);
+  elevenLabsConfigRef.current = elevenLabsConfig;
+
+  const handleSaveElevenLabsConfig = useCallback(
+    (next: ElevenLabsVoiceConfig) => {
+      setElevenLabsConfig(next);
+      elevenLabsConfigRef.current = next;
+      saveElevenLabsConfig(next);
+    },
+    []
+  );
 
   // Exibe a legenda holográfica temporariamente e oculta após silêncio
   const triggerSubtitleBriefly = useCallback((durationMs = 5500) => {
@@ -206,6 +230,14 @@ export default function App() {
       }
       if (subtitleTimeoutRef.current) {
         window.clearTimeout(subtitleTimeoutRef.current);
+      }
+      if (activeTtsSourceRef.current) {
+        try {
+          activeTtsSourceRef.current.stop();
+          activeTtsSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
       }
       if (recognitionRef.current) {
         recognitionRef.current.onresult = null;
@@ -292,6 +324,22 @@ export default function App() {
       return null;
     }
   }, []);
+
+  // Garante que o AnalyserNode único exista tanto para o Microfone quanto para o Áudio Real da ElevenLabs
+  const getOrCreateAnalyser = useCallback((): {
+    ctx: AudioContext;
+    analyser: AnalyserNode;
+  } | null => {
+    const ctx = getOrCreateAudioContext();
+    if (!ctx) return null;
+    if (!analyserRef.current) {
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.78;
+      analyserRef.current = analyser;
+    }
+    return { ctx, analyser: analyserRef.current };
+  }, [getOrCreateAudioContext]);
 
   const playStarkAlarm = useCallback(() => {
     const ctx = getOrCreateAudioContext();
@@ -389,33 +437,130 @@ export default function App() {
     checkLocalBridge();
   }, [checkLocalBridge]);
 
-  // Síntese de Voz com Proteção Anti-Auto-Eco + Legenda Furtiva Temporária
-  const speakJarvis = useCallback(
-    (text: string) => {
-      setLastSpokenText(text);
-      triggerSubtitleBriefly(6500);
+  // ============================================================================
+  // MOTOR DE VOZ PRINCIPAL: ELEVENLABS NEURAL TTS (COM CACHE + ANALYSER REAL)
+  // E FALLBACK AUTOMÁTICO PARA SPEECHSYNTHESIS CASO SEM CHAVE / SEM CRÉDITOS
+  // ============================================================================
+  const speakWithJarvis = useCallback(
+    async (text: string, overrideConfig?: ElevenLabsVoiceConfig) => {
+      const cleanText = text.trim();
+      if (!cleanText) return;
 
-      if (
-        !ttsEnabled ||
-        typeof window === 'undefined' ||
-        !('speechSynthesis' in window)
-      ) {
+      setLastSpokenText(cleanText);
+      triggerSubtitleBriefly(7000);
+
+      if (!ttsEnabled) {
         setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
         return;
       }
 
-      try {
-        isJarvisSpeakingRef.current = true;
-        if (recognitionRef.current) {
-          try {
-            recognitionRef.current.stop();
-          } catch {
-            // ignore
-          }
+      // Trava Anti-Eco: Pausa o reconhecimento de voz antes de iniciar qualquer fala
+      isJarvisSpeakingRef.current = true;
+      if (recognitionRef.current) {
+        try {
+          recognitionRef.current.stop();
+        } catch {
+          // ignore
         }
+      }
 
+      // Interrompe qualquer fala anterior em andamento
+      if (activeTtsSourceRef.current) {
+        try {
+          activeTtsSourceRef.current.onended = null;
+          activeTtsSourceRef.current.stop();
+          activeTtsSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        activeTtsSourceRef.current = null;
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
-        const utter = new SpeechSynthesisUtterance(text);
+      }
+
+      const resumeListeningAfterSpeech = () => {
+        isJarvisSpeakingRef.current = false;
+        setRealTtsAudioActive(false);
+        triggerSubtitleBriefly(4000);
+        if (alwaysListeningRef.current && recognitionRef.current) {
+          if (restartTimeoutRef.current) {
+            window.clearTimeout(restartTimeoutRef.current);
+          }
+          restartTimeoutRef.current = window.setTimeout(() => {
+            try {
+              recognitionRef.current?.start();
+              setVoiceState('listening');
+            } catch {
+              setVoiceState('idle');
+            }
+          }, 220);
+        } else {
+          setVoiceState('idle');
+        }
+      };
+
+      const cfg = overrideConfig || elevenLabsConfigRef.current;
+
+      // 1. Tentativa Primária: ElevenLabs Neural TTS (com Cache em Memória/IndexedDB e sincronia real no AnalyserNode)
+      if (cfg.enabled && cfg.apiKey.trim()) {
+        const t0 = performance.now();
+        try {
+          const { blob, fromCache } = await synthesizeElevenLabsSpeechBlob(
+            cleanText,
+            cfg
+          );
+          const audioNodes = getOrCreateAnalyser();
+          if (audioNodes) {
+            appendLog(
+              'INFO',
+              fromCache
+                ? 'ELEVENLABS.CACHE_HIT(0ms)'
+                : `ELEVENLABS.STREAM(${cfg.modelId})`,
+              fromCache
+                ? `Reproduzido do cache instantâneo (0 créditos gastos): "${cleanText.slice(0, 48)}..."`
+                : `Voz neural sincronizada ao AnalyserNode em ${Math.round(performance.now() - t0)}ms.`,
+              fromCache ? 0 : Math.round(performance.now() - t0)
+            );
+
+            const sourceNode = await playBlobThroughAnalyser(
+              blob,
+              audioNodes.ctx,
+              audioNodes.analyser,
+              () => {
+                setRealTtsAudioActive(true);
+                setSubtitleVisible(true);
+                setVoiceState('speaking');
+              },
+              () => {
+                activeTtsSourceRef.current = null;
+                resumeListeningAfterSpeech();
+              }
+            );
+            activeTtsSourceRef.current = sourceNode;
+            return;
+          }
+        } catch (err: unknown) {
+          const errMsg =
+            err instanceof Error ? err.message : 'Erro ElevenLabs TTS';
+          appendLog(
+            'WARN',
+            'ELEVENLABS.FALLBACK',
+            `${errMsg} — Ativando fallback de voz nativo.`,
+            12
+          );
+        }
+      }
+
+      // 2. Fallback Automático: Sintetizador Nativo do Navegador (window.speechSynthesis)
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        resumeListeningAfterSpeech();
+        return;
+      }
+
+      try {
+        setRealTtsAudioActive(false);
+        const utter = new SpeechSynthesisUtterance(cleanText);
         utter.lang = 'pt-BR';
         utter.rate = 1.08;
         utter.pitch = 0.95;
@@ -433,26 +578,6 @@ export default function App() {
 
         if (ptVoice) utter.voice = ptVoice;
 
-        const resumeListeningAfterSpeech = () => {
-          isJarvisSpeakingRef.current = false;
-          triggerSubtitleBriefly(4000);
-          if (alwaysListeningRef.current && recognitionRef.current) {
-            if (restartTimeoutRef.current) {
-              window.clearTimeout(restartTimeoutRef.current);
-            }
-            restartTimeoutRef.current = window.setTimeout(() => {
-              try {
-                recognitionRef.current?.start();
-                setVoiceState('listening');
-              } catch {
-                setVoiceState('idle');
-              }
-            }, 220);
-          } else {
-            setVoiceState('idle');
-          }
-        };
-
         utter.onstart = () => {
           setSubtitleVisible(true);
           setVoiceState('speaking');
@@ -462,11 +587,10 @@ export default function App() {
 
         window.speechSynthesis.speak(utter);
       } catch {
-        isJarvisSpeakingRef.current = false;
-        setVoiceState('idle');
+        resumeListeningAfterSpeech();
       }
     },
-    [ttsEnabled, triggerSubtitleBriefly]
+    [ttsEnabled, getOrCreateAnalyser, appendLog, triggerSubtitleBriefly]
   );
 
   // Executa comandos no Windows (com timeout rápido de 900ms na porta 3001)
@@ -572,7 +696,6 @@ export default function App() {
 
   // ============================================================================
   // ROTEADOR LOCAL INTELIGENTE (0ms DE LATÊNCIA / ZERO CONSUMO DE COTA GEMINI)
-  // Intercepta comandos de HUD, jogos, apps, pastas, rotinas, volume, timers e hora
   // ============================================================================
   const tryLocalVoiceAndSystemRouter = useCallback(
     async (rawText: string): Promise<boolean> => {
@@ -598,8 +721,21 @@ export default function App() {
           },
           ...prev,
         ]);
-        speakJarvis(reply);
+        speakWithJarvis(reply);
       };
+
+      // 0. CONFIGURAR VOZ ELEVENLABS POR COMANDO DE VOZ
+      if (
+        /\b(configurar voz|configuracao de voz|mudar voz|trocar voz|voz da elevenlabs|elevenlabs)\b/.test(
+          norm
+        )
+      ) {
+        setIsVoiceModalOpen(true);
+        replyAndRecord(
+          'Abrindo o painel de calibragem de voz neural da ElevenLabs, chefe.'
+        );
+        return true;
+      }
 
       // 1. MOSTRAR HUD COMPLETO ("mostrar HUD", "abrir HUD", "mostrar interface", "modo tático")
       if (
@@ -732,7 +868,7 @@ export default function App() {
         return true;
       }
 
-      // 6. ACIONAR ROTINAS COMPOSTAS POR VOZ ("modo live", "prepara o pc para a live", "modo trabalho", "modo gameplay")
+      // 6. ACIONAR ROTINAS COMPOSTAS POR VOZ
       const matchedRoutine = routines.find((rt) => {
         const rName = rt.name
           .toLowerCase()
@@ -820,7 +956,6 @@ export default function App() {
           norm
         )
       ) {
-        // 8a. Verifica se bate com algum item do Catálogo (nome ou apelidos)
         const matchedCatalogItem = items.find((item) => {
           const itemNorm = item.name
             .toLowerCase()
@@ -852,7 +987,6 @@ export default function App() {
           return true;
         }
 
-        // 8b. Sites rápidos e utilitários nativos do Windows
         const directTargets: Array<{
           keywords: string[];
           name: string;
@@ -929,7 +1063,7 @@ export default function App() {
         }
       }
 
-      // 9. CRIAR TIMER RÁPIDO POR VOZ ("timer de 5 minutos", "cronômetro de 30 segundos")
+      // 9. CRIAR TIMER RÁPIDO POR VOZ
       const timerMatch = norm.match(
         /\b(?:timer|cronometro|alarme)\s+(?:de\s+)?(\d+)\s*(minuto|minutos|segundo|segundos|hora|horas)\b/
       );
@@ -958,7 +1092,7 @@ export default function App() {
         return true;
       }
 
-      // 10. SALVAR MEMÓRIA EVOLUTIVA DIRETA ("lembra que...", "memoriza que...")
+      // 10. SALVAR MEMÓRIA EVOLUTIVA DIRETA
       const memMatch = rawText.match(
         /^(?:jarvis[,.\s!]*)?(?:lembra|lembre|memoriza|memorize|guarda na mem[oó]ria)\s+que\s+(.+)$/i
       );
@@ -985,7 +1119,15 @@ export default function App() {
 
       return false;
     },
-    [items, routines, telemetry.cpu, telemetry.ram, executeOnWindows, appendLog, speakJarvis]
+    [
+      items,
+      routines,
+      telemetry.cpu,
+      telemetry.ram,
+      executeOnWindows,
+      appendLog,
+      speakWithJarvis,
+    ]
   );
 
   // Processa ordens de voz e texto (1º Roteador Local 0ms -> 2º Gemini API com Lock Anti-429)
@@ -1002,7 +1144,6 @@ export default function App() {
         return;
       }
 
-      // Filtro anti-duplicação (evita disparos repetidos em menos de 2.5s)
       const nowMs = Date.now();
       if (
         lastCommandMetaRef.current.text.toLowerCase() ===
@@ -1027,13 +1168,11 @@ export default function App() {
         ...prev,
       ]);
 
-      // Camada 1: Tenta resolver em 0ms no Roteador Local (HUD, Apps, Jogos, Rotinas, Volume, Hora, Timers)
       const handledLocally = await tryLocalVoiceAndSystemRouter(cleanCmd);
       if (handledLocally) {
         return;
       }
 
-      // Camada 2: Pergunta complexa -> Envia ao Gemini com trava contra chamadas concorrentes
       if (isProcessingCommandRef.current) {
         return;
       }
@@ -1208,7 +1347,6 @@ export default function App() {
               };
               setActivePanel(novoPainel);
               setPanelHistory((prev) => [novoPainel, ...prev.slice(0, 7)]);
-              // Abertura Inteligente Sob Demanda: se o HUD estiver oculto, abre APENAS o painel flutuante direito!
               if (!hudVisibleRef.current) {
                 setOnDemandWing('right');
               }
@@ -1322,11 +1460,11 @@ export default function App() {
           ...prev,
         ]);
 
-        speakJarvis(reply);
+        speakWithJarvis(reply);
       } catch {
         const fallbackMsg =
           'Sistemas locais prontos, chefe. Diga o programa ou comando que deseja acionar.';
-        speakJarvis(fallbackMsg);
+        speakWithJarvis(fallbackMsg);
       } finally {
         isProcessingCommandRef.current = false;
       }
@@ -1339,7 +1477,7 @@ export default function App() {
       tryLocalVoiceAndSystemRouter,
       executeOnWindows,
       appendLog,
-      speakJarvis,
+      speakWithJarvis,
       triggerSubtitleBriefly,
     ]
   );
@@ -1388,7 +1526,7 @@ export default function App() {
         },
         ...prev,
       ]);
-      speakJarvis(data.spokenSummary);
+      speakWithJarvis(data.spokenSummary);
     } catch {
       setVoiceState('idle');
     }
@@ -1447,14 +1585,10 @@ export default function App() {
           },
         });
         micStreamRef.current = stream;
-        const audioCtx = getOrCreateAudioContext();
-        if (audioCtx && !analyserRef.current) {
-          const source = audioCtx.createMediaStreamSource(stream);
-          const analyser = audioCtx.createAnalyser();
-          analyser.fftSize = 256;
-          analyser.smoothingTimeConstant = 0.78;
-          source.connect(analyser);
-          analyserRef.current = analyser;
+        const audioNodes = getOrCreateAnalyser();
+        if (audioNodes) {
+          const source = audioNodes.ctx.createMediaStreamSource(stream);
+          source.connect(audioNodes.analyser);
         }
         setMicStreamActive(true);
       } catch {
@@ -1566,7 +1700,7 @@ export default function App() {
     } catch {
       setVoiceState('idle');
     }
-  }, [getOrCreateAudioContext, processUserCommand, triggerSubtitleBriefly]);
+  }, [getOrCreateAnalyser, processUserCommand, triggerSubtitleBriefly]);
 
   const stopAudioAndVoiceEngine = useCallback(() => {
     setAlwaysListening(false);
@@ -1611,7 +1745,10 @@ export default function App() {
   // Atalhos globais de teclado (Ctrl+Shift+J = Microfone | Alt+H = Alternar HUD | Esc = Fechar painel / Modo Furtivo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') || (e.ctrlKey && e.code === 'Space')) {
+      if (
+        (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') ||
+        (e.ctrlKey && e.code === 'Space')
+      ) {
         e.preventDefault();
         handleToggleCoreListening();
       } else if (e.altKey && e.key.toLowerCase() === 'h') {
@@ -1619,7 +1756,9 @@ export default function App() {
         setHudVisible((prev) => !prev);
         setOnDemandWing('none');
       } else if (e.key === 'Escape') {
-        if (onDemandWing !== 'none') {
+        if (isVoiceModalOpen) {
+          setIsVoiceModalOpen(false);
+        } else if (onDemandWing !== 'none') {
           setOnDemandWing('none');
         } else if (hudVisible) {
           setHudVisible(false);
@@ -1628,7 +1767,7 @@ export default function App() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleCoreListening, onDemandWing, hudVisible]);
+  }, [handleToggleCoreListening, onDemandWing, hudVisible, isVoiceModalOpen]);
 
   const handleVolumeLevelUpdate = useCallback((amp: number) => {
     setTelemetry((prev) =>
@@ -1658,7 +1797,7 @@ export default function App() {
       },
       ...prev,
     ]);
-    speakJarvis(spoken);
+    speakWithJarvis(spoken);
   };
 
   const handleQuickRoutine = async (routine: PcRoutine) => {
@@ -1687,7 +1826,7 @@ export default function App() {
       },
       ...prev,
     ]);
-    speakJarvis(spoken);
+    speakWithJarvis(spoken);
   };
 
   const handleManualSubmit = (e: React.FormEvent) => {
@@ -1698,6 +1837,8 @@ export default function App() {
   };
 
   const isWindowsReady = telemetry.isNativeWindows || bridgeOnline;
+  const isElevenLabsConfigured =
+    elevenLabsConfig.enabled && Boolean(elevenLabsConfig.apiKey.trim());
   const showActiveSubtitle =
     Boolean(liveTranscript) ||
     voiceState === 'speaking' ||
@@ -1707,9 +1848,7 @@ export default function App() {
   return (
     <div
       className={`relative w-screen h-screen overflow-hidden flex flex-col justify-between select-none transition-colors duration-500 ${
-        hudVisible
-          ? 'stark-grid-bg p-3 sm:p-4'
-          : 'bg-[#02060d] p-4'
+        hudVisible ? 'stark-grid-bg p-3 sm:p-4' : 'bg-[#02060d] p-4'
       } ${ecoMode ? 'eco-flat' : ''}`}
     >
       <input
@@ -1720,7 +1859,6 @@ export default function App() {
         onChange={handleFileUploadVision}
       />
 
-      {/* Moldura sci-fi sutil apenas quando o HUD Tático está visível */}
       {hudVisible && (
         <div className="pointer-events-none fixed inset-2 border border-[#00f3ff]/15 rounded-2xl transition-opacity duration-500" />
       )}
@@ -1731,19 +1869,19 @@ export default function App() {
       {/* =================================================================== */}
       {!hudVisible && (
         <div className="relative w-full h-full flex flex-col items-center justify-center">
-          {/* Esfera Holográfica Central Imponente (460px - 530px) */}
           <div className="relative flex flex-col items-center justify-center">
             <StarkAudioReactorCanvas
               voiceState={voiceState}
               analyserRef={analyserRef}
               micActive={micStreamActive}
+              realTtsAudioActive={realTtsAudioActive}
               ecoMode={ecoMode}
               stealthMode={true}
               onVolumeChange={handleVolumeLevelUpdate}
               onClickCore={handleToggleCoreListening}
             />
 
-            {/* Legenda Holográfica Sutil (aparece apenas quando você fala ou o Jarvis responde e some em silêncio) */}
+            {/* Legenda Holográfica Sutil */}
             <div
               className={`mt-4 max-w-xl px-6 py-2.5 text-center transition-all duration-500 ${
                 showActiveSubtitle && (liveTranscript || lastSpokenText)
@@ -1763,7 +1901,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* ABERTURA INTELIGENTE SOB DEMANDA: Painel Flutuante Esquerdo (Rotinas/Jogos/Timers) */}
+          {/* ABERTURA INTELIGENTE SOB DEMANDA: Painel Flutuante Esquerdo */}
           {onDemandWing === 'left' && (
             <div className="fixed left-4 top-6 bottom-6 w-[350px] sm:w-[390px] z-30 animate-in fade-in slide-in-from-left-6 duration-300">
               <LeftHudWing
@@ -1840,7 +1978,7 @@ export default function App() {
             </div>
           )}
 
-          {/* ABERTURA INTELIGENTE SOB DEMANDA: Painel Flutuante Direito (Roteiros/Códigos/Pesquisa) */}
+          {/* ABERTURA INTELIGENTE SOB DEMANDA: Painel Flutuante Direito */}
           {onDemandWing === 'right' && (
             <div className="fixed right-4 top-6 bottom-6 w-[360px] sm:w-[440px] z-30 animate-in fade-in slide-in-from-right-6 duration-300">
               <RightHudWing
@@ -1856,7 +1994,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Micro-ícone quase invisível no canto inferior direito (opacity-20 hover:opacity-100) */}
+          {/* Micro-ícones quase invisíveis no canto inferior direito (opacity-20 hover:opacity-100) */}
           <div className="fixed bottom-4 right-4 z-40 flex items-center gap-2 opacity-20 hover:opacity-100 transition-opacity duration-300">
             <button
               type="button"
@@ -1881,6 +2019,19 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setIsVoiceModalOpen(true)}
+              className={`p-2.5 rounded-full border transition-colors ${
+                isElevenLabsConfigured
+                  ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 hover:bg-emerald-400 hover:text-[#02060d]'
+                  : 'bg-[#040d1a]/90 border-[#ff9900]/50 text-[#ff9900] hover:bg-[#ff9900] hover:text-[#02060d]'
+              }`}
+              title="Configurar Voz Neural ElevenLabs (Timbre Realista PT-BR)"
+            >
+              <Sparkles className="w-4 h-4" />
+            </button>
+
+            <button
+              type="button"
               onClick={() => {
                 setHudVisible(true);
                 setOnDemandWing('none');
@@ -1896,11 +2047,9 @@ export default function App() {
 
       {/* =================================================================== */}
       {/* 2. MODO TÁTICO COMPLETO (hudVisible === true)                       */}
-      {/* Ativado por voz ("Jarvis, mostrar HUD") ou pelo micro-ícone         */}
       {/* =================================================================== */}
       {hudVisible && (
         <>
-          {/* CANTOS SUPERIORES DO HUD */}
           <div className="relative z-20 flex items-start justify-between gap-3 animate-in fade-in duration-300">
             <div className="flex flex-wrap items-center gap-3.5 px-3.5 py-2 rounded-lg hud-panel">
               <div>
@@ -1924,7 +2073,7 @@ export default function App() {
                   <div className="font-bold text-cyan-100">{telemetry.ram}%</div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-cyan-400/70">MIC FFT</div>
+                  <div className="text-[9px] text-cyan-400/70">AUDIO FFT</div>
                   <div className="font-bold text-[#ff9900]">
                     {telemetry.micAmp}dB
                   </div>
@@ -1940,10 +2089,28 @@ export default function App() {
                   setOnDemandWing('none');
                 }}
                 className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#ff9900]/15 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border-[#ff9900]/50 flex items-center gap-1.5 transition-colors"
-                title="Ocultar todos os painéis e deixar apenas a Esfera Central (ou diga 'Jarvis, modo furtivo')"
+                title="Ocultar todos os painéis e deixar apenas a Esfera Central"
               >
                 <EyeOff className="w-3.5 h-3.5" />
                 <span>MODO FURTIVO (SÓ ESFERA)</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsVoiceModalOpen(true)}
+                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                  isElevenLabsConfigured
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50 hover:bg-emerald-400 hover:text-[#02060d]'
+                    : 'bg-[#040d1a] text-[#ff9900] border-[#ff9900]/50 hover:bg-[#ff9900] hover:text-[#02060d]'
+                }`}
+                title="Configurar API Key e Voice ID da ElevenLabs"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>
+                  {isElevenLabsConfigured
+                    ? `VOZ ELEVENLABS: ${elevenLabsConfig.voiceName.split(' ')[0].toUpperCase()}`
+                    : 'CONFIGURAR VOZ ELEVENLABS'}
+                </span>
               </button>
 
               <button
@@ -1954,19 +2121,15 @@ export default function App() {
                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
                     : 'bg-[#040d1a] text-cyan-300 border-[#00f3ff]/30'
                 }`}
-                title="Reduz o consumo gráfico da GPU para quase 0%"
               >
                 <Cpu className="w-3.5 h-3.5" />
-                <span>
-                  {ecoMode ? 'ECO GPU: ATIVO' : 'MODO 60FPS'}
-                </span>
+                <span>{ecoMode ? 'ECO GPU: ATIVO' : 'MODO 60FPS'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleCaptureScreenVision}
                 className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#040d1a] hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/40 flex items-center gap-1.5 transition-colors"
-                title="O J.A.R.V.I.S. captura e analisa o que está na sua tela agora"
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>ANALISAR TELA</span>
@@ -2088,6 +2251,7 @@ export default function App() {
                   voiceState={voiceState}
                   analyserRef={analyserRef}
                   micActive={micStreamActive}
+                  realTtsAudioActive={realTtsAudioActive}
                   ecoMode={ecoMode}
                   stealthMode={false}
                   onVolumeChange={handleVolumeLevelUpdate}
@@ -2110,7 +2274,9 @@ export default function App() {
                     {voiceState === 'listening'
                       ? 'CAPTANDO COMANDO DE VOZ EM PORTUGUÊS...'
                       : voiceState === 'speaking'
-                      ? 'SÍNTESE VOCAL J.A.R.V.I.S. EM TRANSMISSÃO'
+                      ? realTtsAudioActive
+                        ? 'VOZ NEURAL ELEVENLABS SINCRONIZADA AO REATOR'
+                        : 'SÍNTESE VOCAL J.A.R.V.I.S. EM TRANSMISSÃO'
                       : voiceState === 'processing'
                       ? 'PROCESSANDO SINAPSE GEMINI...'
                       : 'DIGA "OCULTAR HUD" PARA VOLTAR AO MODO FURTIVO'}
@@ -2238,6 +2404,19 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => setIsVoiceModalOpen(true)}
+                className={`p-2 rounded-lg border transition-colors shrink-0 ${
+                  isElevenLabsConfigured
+                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
+                    : 'bg-[#ff9900]/15 border-[#ff9900]/40 text-[#ff9900]'
+                }`}
+                title="Configurar Voz Neural ElevenLabs"
+              >
+                <Sparkles className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setTtsEnabled((v) => !v)}
                 className={`p-2 rounded-lg border transition-colors shrink-0 ${
                   ttsEnabled
@@ -2260,6 +2439,15 @@ export default function App() {
           </div>
         </>
       )}
+
+      {/* Modal de Configuração de Voz Neural ElevenLabs */}
+      <ElevenLabsVoiceModal
+        isOpen={isVoiceModalOpen}
+        onClose={() => setIsVoiceModalOpen(false)}
+        config={elevenLabsConfig}
+        onSaveConfig={handleSaveElevenLabsConfig}
+        onTestVoice={(testCfg, phrase) => speakWithJarvis(phrase, testCfg)}
+      />
 
       {/* Modal de Configuração de Atalhos e Instalador .BAT */}
       <LocalBridgeModal

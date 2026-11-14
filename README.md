@@ -6,12 +6,17 @@ Assistente pessoal inteligente 100% em **Português do Brasil (PT-BR)** inspirad
 
 ## ✨ Principais Funcionalidades
 
-### 1. 🔵 Modo Puro J.A.R.V.I.S. (Furtivo / Minimalista) & HUD Tático
+### 1. 🎙️ Voz Neural Ultra-Realista (ElevenLabs TTS + Sincronização Real FFT)
+* **Integração Direta ElevenLabs (`eleven_flash_v2_5` / `eleven_multilingual_v2`):** Substitui a voz robótica do navegador por timbres masculinos profundos e realistas em Português do Brasil (com *fallback* automático para `speechSynthesis` caso sem chave ou sem créditos).
+* **Sincronização Real com a Esfera Central:** O fluxo de áudio MP3 da ElevenLabs é decodificado via `Web Audio API` (`decodeAudioData`) e conectado diretamente ao `AnalyserNode` da Esfera Central, fazendo os anéis e barras de frequência pulsarem exatamente no ritmo real das ondas sonoras da voz do J.A.R.V.I.S.
+* **Cache Inteligente de Frases (`Map` + `IndexedDB`):** Frases recorrentes do sistema ficam salvas localmente para reprodução em **0ms** e **zero gasto de créditos** na ElevenLabs.
+
+### 2. 🔵 Modo Puro J.A.R.V.I.S. (Furtivo / Minimalista) & HUD Tático
 * **Modo Furtivo (Padrão ao iniciar):** Tela 100% limpa com fundo escuro profundo (`#02060d`) exibindo apenas a **Esfera Holográfica Central** (Reator de Áudio HTML5 Canvas 60 FPS) que pulsa em tempo real com a frequência da sua voz (FFT) e com a voz do J.A.R.V.I.S., acompanhada de uma legenda holográfica sutil que desaparece automaticamente em silêncio.
 * **Modo Tático Completo:** Ao dizer *"Jarvis, mostrar HUD"* (ou pressionar `Alt + H`), a interface expande os painéis laterais de telemetria real de CPU/RAM, catálogo de jogos/apps/pastas, memória evolutiva, cronômetros e terminal de comando.
 * **Abertura Inteligente Sob Demanda:** Se você estiver no Modo Furtivo e pedir algo visual (ex: *"Jarvis, cria um roteiro..."* ou *"Jarvis, mostra minhas rotinas"*), apenas o painel flutuante específico é aberto, mantendo o restante da tela limpo.
 
-### 2. ⚡ Roteador Local Instantâneo (0ms de Latência & Economia de Cota)
+### 3. ⚡ Roteador Local Instantâneo (0ms de Latência & Economia de Cota)
 * Comandos diretos do sistema são interceptados e executados **localmente em 0ms**, sem gastar requisições da API Gemini:
   * Controle visual do HUD (*"mostrar HUD"*, *"ocultar HUD"*, *"modo furtivo"*, *"fechar painel"*).
   * Abertura de Jogos, Aplicativos, Sites e Pastas do Windows Explorer.
