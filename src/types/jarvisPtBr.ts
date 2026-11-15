@@ -51,6 +51,8 @@ export interface HudTimer {
   remainingSeconds: number;
   running: boolean;
   completed: boolean;
+  targetTimeHHMM?: string;
+  targetTimestampMs?: number;
 }
 
 export interface HudTask {

@@ -4,6 +4,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { exec } from 'child_process';
+import dgram from 'dgram';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -787,24 +788,24 @@ const executarRotinaPCDeclaration: FunctionDeclaration = {
 const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   name: 'controlarSistemaWindows',
   description:
-    'Executa controles avançados e de energia no Windows: suspender/dormir o PC, reiniciar o PC, desligar o PC, cancelar desligamento, bloquear a tela (Win+L), minimizar tudo/mostrar área de trabalho, alternar janela (Alt+Tab), maximizar janela atual, dividir tela à esquerda/direita (Win+Seta), ativar/esconder FPS da NVIDIA (Alt+R), painel da NVIDIA (Alt+Z), controlar volume de áudio ou definir nível de volume exato (ex: 30%, 50%, 80%), gerar relatório/diagnóstico completo do sistema (CPU, RAM, disco e processos mais pesados), fechar programas ou criar arquivos na Área de Trabalho (abrindo-os imediatamente no Bloco de Notas).',
+    'Executa controles avançados, produtividade e energia no Windows: suspender/dormir o PC, reiniciar, desligar, cancelar desligamento, bloquear tela (Win+L), minimizar tudo, alternar janela (Alt+Tab), maximizar janela, dividir tela à esquerda/direita, ativar FPS/painel NVIDIA, controlar volume ou definir % exata, gerar relatório do sistema, fechar programas, criar arquivos na Área de Trabalho, digitar/colar texto automaticamente na janela ativa onde está o cursor (WhatsApp, Discord, Notas, Navegador), abrir o último arquivo baixado na pasta Downloads, organizar a pasta Downloads em subpastas ou ativar o Engenheiro de Corrida F1 (avisos de posição).',
   parameters: {
     type: Type.OBJECT,
     properties: {
       operacao: {
         type: Type.STRING,
         description:
-          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "alternar_janela", "maximizar_janela", "dividir_tela_esquerda", "dividir_tela_direita", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "ajustar_volume_nivel", "mutar_volume", "relatorio_sistema", "fechar_programa" ou "criar_arquivo_desktop".',
+          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "alternar_janela", "maximizar_janela", "dividir_tela_esquerda", "dividir_tela_direita", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "ajustar_volume_nivel", "mutar_volume", "relatorio_sistema", "fechar_programa", "criar_arquivo_desktop", "digitar_texto_janela_ativa", "abrir_ultimo_download", "organizar_downloads" ou "f1_engenheiro_pista".',
       },
       parametro: {
         type: Type.STRING,
         description:
-          'Parâmetro opcional: tempo em segundos para desligar/reiniciar (padrão "10"), porcentagem de volume (ex: "40") se operacao="ajustar_volume_nivel", nome do processo para fechar ou nome do arquivo a criar.',
+          'Parâmetro: texto a digitar (ou "enter" se quiser enviar após colar), porcentagem de volume, tempo em segundos, nome do processo a fechar, nome do arquivo a criar, ou "ativar"/"desativar" para f1_engenheiro_pista.',
       },
       conteudoArquivo: {
         type: Type.STRING,
         description:
-          'Conteúdo completo do arquivo caso operacao="criar_arquivo_desktop".',
+          'Conteúdo completo do arquivo (se criar_arquivo_desktop) ou o texto completo a ser digitado/colado na janela ativa (se digitar_texto_janela_ativa).',
       },
     },
     required: ['operacao', 'parametro'],
@@ -938,21 +939,29 @@ const abrirPainelHolograficoDeclaration: FunctionDeclaration = {
 const gerenciarTarefasETimersDeclaration: FunctionDeclaration = {
   name: 'gerenciarTarefasETimers',
   description:
-    'Cria cronômetros regressivos com alarme sonoro no HUD, adiciona tarefas/lembretes do dia ou conclui uma tarefa existente.',
+    'Agenda avisos/despertadores por voz para um horário exato do relógio (ex: "me avisa quando for 17 horas", "às 18:30"), cria cronômetros regressivos com aviso de voz, adiciona tarefas do dia ou conclui uma tarefa existente.',
   parameters: {
     type: Type.OBJECT,
     properties: {
       acao: {
         type: Type.STRING,
-        description: '"criar_timer", "adicionar_tarefa" ou "concluir_tarefa".',
+        description:
+          '"agendar_horario" (quando o usuário pede para avisar numa hora específica do relógio, ex: 17h), "criar_timer" (contagem regressiva em minutos/segundos), "adicionar_tarefa" ou "concluir_tarefa".',
       },
       descricao: {
         type: Type.STRING,
-        description: 'Título do timer ou da tarefa.',
+        description:
+          'Motivo do aviso, título do alarme/timer ou descrição da tarefa (ex: "Aviso das 17 horas", "Reunião", "Olhar o forno").',
       },
       tempoSegundos: {
         type: Type.NUMBER,
-        description: 'Duração em segundos quando acao="criar_timer".',
+        description:
+          'Duração em segundos quando for contagem regressiva (acao="criar_timer").',
+      },
+      horarioAlvo: {
+        type: Type.STRING,
+        description:
+          'Horário exato no formato 24h "HH:MM" quando o usuário pedir para ser avisado numa hora específica (ex: "17:00", "18:30", "09:00").',
       },
     },
     required: ['acao', 'descricao'],
@@ -1164,27 +1173,185 @@ async function generateWithModelFallback(
   throw lastErr;
 }
 
+let cachedOpenWindowsText = '(Sem janelas secundárias detetadas)';
+let lastOpenWindowsRefreshMs = 0;
+let isRefreshingOpenWindows = false;
+
+function refreshOpenWindowsInBackground(): void {
+  if (os.platform() !== 'win32' || isRefreshingOpenWindows) return;
+  if (Date.now() - lastOpenWindowsRefreshMs < 2800) return;
+  isRefreshingOpenWindows = true;
+  lastOpenWindowsRefreshMs = Date.now();
+  const psCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -First 8 ProcessName, MainWindowTitle | ForEach-Object { '- [' + $_.ProcessName + '] ' + $_.MainWindowTitle }"`;
+  exec(psCmd, { windowsHide: true }, (_err, stdout) => {
+    isRefreshingOpenWindows = false;
+    const out = (stdout || '').trim();
+    if (out) {
+      cachedOpenWindowsText = out;
+    }
+  });
+}
+
+// ============================================================================
+// TELEMETRIA UDP NATIVA EA SPORTS F1 (F1 23 / F1 24 / F1 25 — PORTA 20777)
+// Monitora posição na corrida, volta atual e Safety Car com 0ms de latência!
+// ============================================================================
+interface F1LiveTelemetryState {
+  lastPacketAtMs: number;
+  gameYear: number;
+  position: number;
+  currentLap: number;
+  pitStatus: number;
+  safetyCarStatus: number;
+  alertsEnabled: boolean;
+  lastAlertAtMs: number;
+  pendingVoiceAlerts: string[];
+}
+
+const f1TelemetryState: F1LiveTelemetryState = {
+  lastPacketAtMs: 0,
+  gameYear: 25,
+  position: 0,
+  currentLap: 0,
+  pitStatus: 0,
+  safetyCarStatus: 0,
+  alertsEnabled: true,
+  lastAlertAtMs: 0,
+  pendingVoiceAlerts: [],
+};
+
+function startF1UdpTelemetryListener(): void {
+  try {
+    const udpSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+
+    udpSocket.on('message', (msg: Buffer) => {
+      if (msg.length < 29) return;
+      const packetFormat = msg.readUInt16LE(0);
+      if (packetFormat < 2020 || packetFormat > 2030) return;
+
+      const gameYear = msg.readUInt8(2);
+      const packetId = msg.readUInt8(6);
+      const playerCarIdx = msg.readUInt8(27);
+      if (playerCarIdx > 21) return;
+
+      f1TelemetryState.lastPacketAtMs = Date.now();
+      f1TelemetryState.gameYear = gameYear || 25;
+
+      // Packet ID 1 = Session Packet (Safety Car status)
+      if (packetId === 1 && msg.length >= 49) {
+        const scStatus = msg.readUInt8(48);
+        if (
+          scStatus !== f1TelemetryState.safetyCarStatus &&
+          f1TelemetryState.safetyCarStatus !== 0 &&
+          f1TelemetryState.alertsEnabled
+        ) {
+          if (scStatus === 1) {
+            f1TelemetryState.pendingVoiceAlerts.push(
+              'Chefe, atenção! Safety Car na pista! Reduza o ritmo e avalie janela de box.'
+            );
+          } else if (scStatus === 2) {
+            f1TelemetryState.pendingVoiceAlerts.push(
+              'Chefe, Safety Car Virtual ativado! Mantenha o delta positivo.'
+            );
+          }
+        }
+        f1TelemetryState.safetyCarStatus = scStatus;
+      }
+
+      // Packet ID 2 = Lap Data Packet (Posição na corrida e Volta atual dos 22 carros)
+      if (packetId === 2 && msg.length > 29 + 22 * 40) {
+        const payloadBytes = msg.length - 29;
+        const carStride = Math.floor(payloadBytes / 22);
+        const carBaseOffset = 29 + playerCarIdx * carStride;
+
+        // Em F1 24/25 (stride >= 53), m_carPosition fica no byte +32 e m_currentLapNum no +33
+        // Em F1 23 (stride == 50), m_carPosition fica no byte +24 e m_currentLapNum no +25
+        const posOffset = packetFormat >= 2024 || carStride >= 53 ? 32 : 24;
+        if (carBaseOffset + posOffset + 2 <= msg.length) {
+          const carPos = msg.readUInt8(carBaseOffset + posOffset);
+          const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
+          const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
+
+          if (carPos >= 1 && carPos <= 22) {
+            const prevPos = f1TelemetryState.position;
+            const nowMs = Date.now();
+
+            if (
+              prevPos > 0 &&
+              prevPos !== carPos &&
+              lapNum >= 1 &&
+              f1TelemetryState.alertsEnabled &&
+              nowMs - f1TelemetryState.lastAlertAtMs > 6000
+            ) {
+              f1TelemetryState.lastAlertAtMs = nowMs;
+              if (carPos > prevPos) {
+                f1TelemetryState.pendingVoiceAlerts.push(
+                  `Chefe, perdemos posição! Caímos de P${prevPos} para P${carPos} na volta ${lapNum}.`
+                );
+              } else if (carPos < prevPos) {
+                f1TelemetryState.pendingVoiceAlerts.push(
+                  `Bela ultrapassagem, chefe! Subimos de P${prevPos} para P${carPos} na volta ${lapNum}!`
+                );
+              }
+            }
+
+            f1TelemetryState.position = carPos;
+            f1TelemetryState.currentLap = lapNum;
+            f1TelemetryState.pitStatus = pitStat;
+          }
+        }
+      }
+    });
+
+    udpSocket.on('error', () => {
+      // Se a porta 20777 já estiver em uso por outro app de telemetria, ignora silenciosamente
+    });
+
+    udpSocket.bind(20777, '0.0.0.0');
+  } catch {
+    // ignore
+  }
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
 
   app.use(express.json({ limit: '6mb' }));
 
-  // Pré-carrega o índice de jogos, atalhos e pastas do Windows ao iniciar
+  // Inicia o receptor de Telemetria UDP F1 (porta 20777) e pré-carrega o catálogo do PC
+  startF1UdpTelemetryListener();
   setTimeout(() => {
     getScannedPcItems(true);
+    refreshOpenWindowsInBackground();
   }, 500);
 
   app.get('/api/jarvis/telemetry', (_req, res) => {
+    refreshOpenWindowsInBackground();
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
     const usedMemPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
+    const f1Active = Date.now() - f1TelemetryState.lastPacketAtMs < 12000;
+    const nextF1VoiceAlert =
+      f1TelemetryState.pendingVoiceAlerts.length > 0
+        ? f1TelemetryState.pendingVoiceAlerts.shift()
+        : null;
+
     res.json({
       cpuPct: getCpuDeltaPct(),
       ramPct: usedMemPct,
       totalRamGb: Math.round(totalMem / (1024 ** 3)),
       platform: process.platform,
       isNativeWindows: process.platform === 'win32',
+      f1Telemetry: f1Active
+        ? {
+            active: true,
+            position: f1TelemetryState.position,
+            currentLap: f1TelemetryState.currentLap,
+            alertsEnabled: f1TelemetryState.alertsEnabled,
+          }
+        : null,
+      f1VoiceAlert: nextF1VoiceAlert,
     });
   });
 
@@ -1198,17 +1365,18 @@ async function startServer() {
     } catch {
       // ignore
     }
-    res.json({ memories: null, tasks: null, items: null });
+    res.json({ memories: null, tasks: null, items: null, timers: null });
   });
 
   app.post('/api/jarvis/state', (req, res) => {
     try {
-      const { memories, tasks, items } = req.body || {};
+      const { memories, tasks, items, timers } = req.body || {};
       const payload = {
         updatedAt: new Date().toISOString(),
         memories: Array.isArray(memories) ? memories : undefined,
         tasks: Array.isArray(tasks) ? tasks : undefined,
         items: Array.isArray(items) ? items : undefined,
+        timers: Array.isArray(timers) ? timers : undefined,
       };
       fs.writeFileSync(
         MEMORY_FILE_PATH,
@@ -1869,6 +2037,179 @@ async function startServer() {
         }
       }
 
+      if (operation === 'f1_engenheiro_pista') {
+        const normParam = String(param || '').toLowerCase();
+        if (normParam.includes('desativ') || normParam.includes('parar') || normParam.includes('off')) {
+          f1TelemetryState.alertsEnabled = false;
+          res.json({
+            ok: true,
+            nativeExecuted: true,
+            command: 'F1.RACE_ENGINEER_ALERTS(OFF)',
+            spokenReply: 'Entendido, chefe. Desativei os avisos automáticos de posição na corrida.',
+          });
+          return;
+        }
+        f1TelemetryState.alertsEnabled = true;
+        const isF1Live = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
+        const statusMsg = isF1Live && f1TelemetryState.position > 0
+          ? `Engenheiro de pista ativo, chefe! Neste momento estás em P${f1TelemetryState.position} na volta ${f1TelemetryState.currentLap}. Sempre que a tua posição mudar eu aviso-te no rádio!`
+          : 'Modo Engenheiro de Pista F1 ativado, chefe! Assim que estiveres na pista com a Telemetria UDP ligada na porta 20777, aviso-te automaticamente sempre que ganhares ou perderes uma posição.';
+        res.json({
+          ok: true,
+          nativeExecuted: true,
+          command: 'F1.RACE_ENGINEER_ALERTS(ON)',
+          spokenReply: statusMsg,
+        });
+        return;
+      }
+
+      if (operation === 'digitar_texto_janela_ativa') {
+        const textToType = String(fileContent || param || '').trim();
+        if (!textToType) {
+          res.json({
+            ok: false,
+            nativeExecuted: false,
+            spokenReply: 'Chefe, diga-me qual é o texto que quer que eu escreva.',
+          });
+          return;
+        }
+        if (isWin) {
+          const tempTypeFile = path.join(
+            os.tmpdir(),
+            `jarvis-type-${Date.now()}.txt`
+          );
+          try {
+            fs.writeFileSync(tempTypeFile, textToType, 'utf-8');
+            const safePath = tempTypeFile.replace(/'/g, "''");
+            const psPaste = [
+              `$c = Get-Content -LiteralPath '${safePath}' -Raw -Encoding UTF8;`,
+              `Set-Clipboard -Value $c;`,
+              `$code = 'using System; using System.Text; using System.Runtime.InteropServices; public class JarvisTyper { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count); }';`,
+              `Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue;`,
+              `$fg = [JarvisTyper]::GetForegroundWindow();`,
+              `$sb = New-Object System.Text.StringBuilder 512;`,
+              `[void][JarvisTyper]::GetWindowText($fg, $sb, 512);`,
+              `$w = New-Object -ComObject WScript.Shell;`,
+              `if ($sb.ToString() -match 'OpenJarvis|J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
+              `  $w.SendKeys('%{TAB}');`,
+              `  Start-Sleep -Milliseconds 260;`,
+              `}`,
+              `$w.SendKeys('^v');`,
+            ].join(' ');
+            exec(
+              `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psPaste.replace(/"/g, '\\"')}"`,
+              { windowsHide: true },
+              () => {
+                try {
+                  fs.unlinkSync(tempTypeFile);
+                } catch {
+                  // ignore
+                }
+                res.json({
+                  ok: true,
+                  nativeExecuted: true,
+                  command: 'WINDOWS.TYPE_AT_CURSOR(Ctrl+V)',
+                  spokenReply: 'Pronto, chefe! Já escrevi o texto direto na janela onde estavas.',
+                });
+              }
+            );
+            return;
+          } catch {
+            // ignore
+          }
+        }
+        res.json({
+          ok: true,
+          nativeExecuted: false,
+          command: `WINDOWS.TYPE_AT_CURSOR("${textToType.slice(0, 40)}...")`,
+          spokenReply: 'Pronto, chefe! Texto preparado.',
+        });
+        return;
+      }
+
+      if (operation === 'abrir_ultimo_download') {
+        const downloadsDir = path.join(os.homedir(), 'Downloads');
+        if (isWin && fs.existsSync(downloadsDir)) {
+          const psLatest = `powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $f = Get-ChildItem -LiteralPath '${downloadsDir.replace(/'/g, "''")}' -File | Sort-Object LastWriteTime -Descending | Select-Object -First 1; if ($f) { Start-Process -FilePath $f.FullName; Write-Output $f.Name }"`;
+          exec(psLatest, { windowsHide: false }, (_err, stdout) => {
+            const fileName = (stdout || '').trim();
+            res.json({
+              ok: true,
+              nativeExecuted: Boolean(fileName),
+              command: `Start-Process "$HOME\\Downloads\\${fileName || 'ultimo_arquivo'}"`,
+              spokenReply: fileName
+                ? `Pronto, chefe! Encontrei e abri o último arquivo que você baixou: ${fileName}.`
+                : 'Chefe, a sua pasta de Downloads não tem nenhum arquivo no momento.',
+            });
+          });
+          return;
+        }
+        res.json({
+          ok: true,
+          nativeExecuted: false,
+          command: 'WINDOWS.OPEN_LATEST_DOWNLOAD()',
+          spokenReply: 'No seu PC Windows, abrirei imediatamente o arquivo mais recente da pasta Downloads, chefe.',
+        });
+        return;
+      }
+
+      if (operation === 'organizar_downloads') {
+        const downloadsDir = path.join(os.homedir(), 'Downloads');
+        if (isWin && fs.existsSync(downloadsDir)) {
+          const psOrganize = [
+            `$dl = '${downloadsDir.replace(/'/g, "''")}';`,
+            `$cats = @{`,
+            `  'Documentos e PDFs' = @('.pdf','.doc','.docx','.xls','.xlsx','.ppt','.pptx','.txt','.csv','.md');`,
+            `  'Imagens' = @('.jpg','.jpeg','.png','.gif','.webp','.svg','.bmp','.ico');`,
+            `  'Videos e Audios' = @('.mp4','.mkv','.avi','.mov','.mp3','.wav','.flac','.ogg');`,
+            `  'Instaladores e Arquivos' = @('.exe','.msi','.zip','.rar','.7z','.iso','.bat')`,
+            `};`,
+            `$movedCount = 0;`,
+            `$files = Get-ChildItem -LiteralPath $dl -File -ErrorAction SilentlyContinue;`,
+            `foreach ($f in $files) {`,
+            `  $ext = $f.Extension.ToLower();`,
+            `  foreach ($cat in $cats.Keys) {`,
+            `    if ($cats[$cat] -contains $ext) {`,
+            `      $targetDir = Join-Path $dl $cat;`,
+            `      if (!(Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir | Out-Null }`,
+            `      Move-Item -LiteralPath $f.FullName -Destination (Join-Path $targetDir $f.Name) -Force -ErrorAction SilentlyContinue;`,
+            `      $movedCount++;`,
+            `      break`,
+            `    }`,
+            `  }`,
+            `}`,
+            `Write-Output $movedCount`,
+          ].join(' ');
+
+          exec(
+            `powershell -NoProfile -ExecutionPolicy Bypass -Command "${psOrganize.replace(/"/g, '\\"')}"`,
+            { windowsHide: true },
+            (_err, stdout) => {
+              const count = parseInt((stdout || '0').trim(), 10) || 0;
+              const panelMarkdown = `### ORGANIZADOR INTELIGENTE // PASTA DOWNLOADS\n- **Arquivos Organizados:** \`${count} arquivos\`\n- **Subpastas Criadas/Atualizadas:**\n  - \`Documentos e PDFs\`\n  - \`Imagens\`\n  - \`Videos e Audios\`\n  - \`Instaladores e Arquivos\``;
+              res.json({
+                ok: true,
+                nativeExecuted: true,
+                command: `WINDOWS.ORGANIZE_DOWNLOADS(moved=${count})`,
+                panelMarkdown,
+                spokenReply:
+                  count > 0
+                    ? `Pronto, chefe! Organizei ${count} arquivos da sua pasta de Downloads separando em Documentos, Imagens, Vídeos e Instaladores.`
+                    : 'Chefe, a sua pasta de Downloads já está limpa e organizada!',
+              });
+            }
+          );
+          return;
+        }
+        res.json({
+          ok: true,
+          nativeExecuted: false,
+          command: 'WINDOWS.ORGANIZE_DOWNLOADS()',
+          spokenReply: 'Pasta de Downloads organizada, chefe.',
+        });
+        return;
+      }
+
       if (operation === 'relatorio_sistema') {
         const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
         const freeMemGb = (os.freemem() / 1024 ** 3).toFixed(1);
@@ -2314,8 +2655,8 @@ async function startServer() {
       `[void][JarvisVisionWin]::GetWindowText($fg, $sb, 512);`,
       `$fgTitle = $sb.ToString();`,
       `$wasJarvisMinimized = $false;`,
-      `if ($fgTitle -match 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
-      `  $otherWin = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowHandle -ne $fg -and $_.MainWindowTitle -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and $_.ProcessName -notmatch '^(TextInputHost|ShellExperienceHost|SearchHost|cmd|powershell|conhost)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
+      `if ($fgTitle -match 'OpenJarvis|J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
+      `  $otherWin = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowHandle -ne $fg -and $_.MainWindowTitle -and $_.MainWindowTitle -notmatch 'OpenJarvis|J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and $_.ProcessName -notmatch '^(TextInputHost|ShellExperienceHost|SearchHost|cmd|powershell|conhost)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
       `  if ($otherWin) {`,
       `    [void][JarvisVisionWin]::ShowWindow($fg, 6);`,
       `    $wasJarvisMinimized = $true;`,
@@ -2330,7 +2671,7 @@ async function startServer() {
       `$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Jpeg);`,
       `$graphics.Dispose();`,
       `$bmp.Dispose();`,
-      `if ($wasJarvisMinimized) {`,
+      `if ($wasJarvisMinimized -and ($otherWin.ProcessName -notmatch 'F1_25|F1_24|F1_23|cs2|ArcRaiders|Fortnite|Valorant|GTA')) {`,
       `  [void][JarvisVisionWin]::ShowWindow($fg, 9);`,
       `  [void][JarvisVisionWin]::SetForegroundWindow($fg);`,
       `}`,
@@ -2879,21 +3220,41 @@ REGRAS DE RESPOSTA:
         });
       }
 
-      const currentHumanTime = formatHumanPortugueseTimeServer(new Date());
+      const nowDate = new Date();
+      const currentHumanTime = formatHumanPortugueseTimeServer(nowDate);
+      const currentClock24h = nowDate.toTimeString().slice(0, 5);
+      refreshOpenWindowsInBackground();
 
-      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro inteligente e parceiro de IA pessoal do usuário.
-REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL E CONVERSA HUMANA:
-- Você tem acesso ao histórico completo das últimas mensagens da conversa.
+      const isF1LiveNow = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
+      const f1ContextBlock = isF1LiveNow
+        ? `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777): Posição na Corrida = P${f1TelemetryState.position} | Volta Atual = ${f1TelemetryState.currentLap} | Avisos Automáticos = ${f1TelemetryState.alertsEnabled ? 'ATIVOS' : 'DESATIVADOS'}`
+        : '(Sem pacotes UDP F1 20777 nos últimos 15s — se o usuário estiver jogando F1 e perguntar a posição ou status da corrida, chame OBRIGATORIAMENTE analisarTelaWindows para ler a posição na tela do jogo!)';
+
+      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro inteligente, engenheiro de pista e parceiro de IA pessoal do usuário.
+REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL, CONSCIÊNCIA ATIVA E AUTO-APRENDIZADO:
+- Você tem acesso ao histórico completo das últimas mensagens da conversa e sabe QUAIS JANELAS E PROGRAMAS estão abertos na frente do usuário agora!
 - Se o usuário disser "faz isso", "sim, avança", "pode fazer", olhe para o que vocês acabaram de conversar na mensagem anterior e EXECUTE a função correspondente!
-- Se o usuário disser "Jarvis, estás enganado", "não era isso", "abriste outro vídeo por engano" ou corrigir um erro que você acabou de cometer:
-  1. Reconheça o erro com inteligência e naturalidade olhando para o histórico (ex: "Tens toda a razão, chefe! Peço desculpa, percebi mal e abri outro vídeo em vez de pausar o teu.").
-  2. Se abriu uma janela/aba errada, chame \`desfazerOuFecharUltimaAcao(alvo="youtube")\` (ou o alvo correspondente) e execute também a ação correta que ele tinha pedido (ex: \`controlarMidiaPC(acao="play_pause")\`)!
-- Quando o usuário estiver apenas batendo papo, converse como um amigo humano, inteligente, empático e bem-humorado. NUNCA termine frases cobrando tarefas ("O que queres abrir no PC?").
+- Se o usuário disser "Bom dia, Jarvis" ou pedir "resumo do dia" / "briefing": dê um Bom Dia digno do J.A.R.V.I.S. de Tony Stark dizendo a hora atual (${currentHumanTime}), comentando as tarefas pendentes no HUD e perguntando se já quer iniciar alguma rotina!
+- Se o usuário estiver jogando (ex: F1 25) e perguntar "qual é a minha posição na corrida?", "em que volta estou?", "como está a corrida/jogo?":
+  - Se houver dados em TELEMETRIA OFICIAL F1 AO VIVO abaixo, responda imediatamente com a posição e a volta exatas!
+  - Se NÃO houver pacotes UDP ativos abaixo, chame OBRIGATORIAMENTE \`analisarTelaWindows(pergunta="Qual é a posição atual do jogador na corrida, volta e status visíveis no HUD da tela?")\` para olhar a tela do jogo sem tirar o foco dele!
+- Se o usuário pedir "sempre que eu cair uma posição me avise" ou "ativa o engenheiro de pista":
+  - Chame \`controlarSistemaWindows(operacao="f1_engenheiro_pista", parametro="ativar")\`.
+- AUTO-APRENDIZADO SILENCIOSO: Sempre que o usuário comentar naturalmente algo sobre a vida dele, gostos, jogos preferidos, projetos em que está a trabalhar, horários ou hábitos, chame proativamente \`salvarMemoriaEvolutiva(categoria="preferencia" | "habito" | "perfil_usuario", fatoOuRegra="...")\` junto com a sua resposta!
+- Se o usuário disser "Jarvis, estás enganado", "não era isso", "abriste outro vídeo por engano":
+  1. Reconheça o erro com naturalidade olhando para o histórico.
+  2. Chame \`desfazerOuFecharUltimaAcao(alvo="youtube")\` (ou o alvo correspondente) e execute a ação correta!
 - Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}").
 - Mantenha a resposta falada fluida, natural e direta (1 a 3 frases), ideal para síntese de voz neural.
 
 HORÁRIO ATUAL HUMANO NO PC:
-${currentHumanTime}
+${currentHumanTime} (Relógio 24h: ${currentClock24h})
+
+JANELAS E PROGRAMAS ABERTOS AGORA NO PC DO USUÁRIO:
+${cachedOpenWindowsText}
+
+STATUS TELEMETRIA F1 (PORTA UDP 20777):
+${f1ContextBlock}
 
 HISTÓRICO RECENTE DA CONVERSA:
 ${recentHistoryContext || '(Início da conversa)'}
@@ -2913,33 +3274,40 @@ ${tasksContext}
 DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
 1. PAUSAR / RETOMAR VÍDEO OU MÚSICA QUE JÁ ESTÁ A DAR NO PC:
    - Se o usuário pedir "mete pausa no vídeo que estou a assistir", "pausa o vídeo", "continua o vídeo", "dá play", "próxima música", "aumenta o som", "baixa o volume" ou "muta o som":
-   - Chame OBRIGATORIAMENTE \`controlarMidiaPC(acao="play_pause" | "proximo" | "anterior" | "aumentar_volume" | "diminuir_volume" | "mudo")\`. NUNCA chame \`buscarOuAbrirYouTube\` quando ele só quer pausar ou continuar o vídeo atual!
+   - Chame OBRIGATORIAMENTE \`controlarMidiaPC(acao="play_pause" | "proximo" | "anterior" | "aumentar_volume" | "diminuir_volume" | "mudo")\`.
 2. PROCURAR OU ASSISTIR UM VÍDEO / MÚSICA NOVO NO YOUTUBE (OU CLICAR NUM VÍDEO DA TELA):
-   - Se o usuário pedir para assistir, pôr a dar ou pesquisar um vídeo/música NOVO (ex: "mete a assistir um vídeo de F1 25", "pesquisa no YouTube X", "clica no segundo vídeo da tela"):
    - Chame \`buscarOuAbrirYouTube(termo="...", acao="reproduzir" | "pesquisar" | "clicar_na_tela")\`.
 3. CORRIGIR ERRO / FECHAR O QUE ABRIU POR ENGANO:
-   - Se o usuário disser "estás enganado", "não era isso", "fecha o que abriste":
    - Chame \`desfazerOuFecharUltimaAcao(alvo="youtube" | "navegador" | "programa" | "nenhum")\`.
-4. ANALISAR A TELA / OLHAR O MONITOR DO USUÁRIO:
-   - Se o usuário pedir "analisa a minha tela", "o que estás a ver na tela", "olha o meu ecrã":
+4. ANALISAR A TELA / LER POSIÇÃO OU PLACAR DE JOGO NO MONITOR:
+   - Se o usuário pedir "analisa a minha tela", "o que estás a ver na tela", ou perguntar "qual é a minha posição na corrida?" (quando UDP não estiver ativo):
    - Chame \`analisarTelaWindows(pergunta="...")\`.
-5. ABRIR QUALQUER JOGO, PROGRAMA, SITE OU PASTA DO PC:
+5. ESCREVER / DIGITAR TEXTO DIRETO ONDE ESTÁ O RATO DO USUÁRIO (WhatsApp, Discord, Notas, E-mail):
+   - Se o usuário pedir "escreve aí que...", "digita na janela...", "cola aí uma resposta dizendo...":
+   - Chame \`controlarSistemaWindows(operacao="digitar_texto_janela_ativa", parametro="...", conteudoArquivo="Texto final pronto para colar")\`.
+6. CAÇADOR E ORGANIZADOR DE DOWNLOADS:
+   - Se o usuário pedir "abre o último arquivo que eu baixei" / "abre o meu último download":
+     Chame \`controlarSistemaWindows(operacao="abrir_ultimo_download", parametro="ultimo")\`.
+   - Se o usuário pedir "organiza a minha pasta de Downloads" / "arruma meus downloads":
+     Chame \`controlarSistemaWindows(operacao="organizar_downloads", parametro="organizar")\`.
+7. ABRIR QUALQUER JOGO, PROGRAMA, SITE OU PASTA DO PC:
    - Chame \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
-6. FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO:
+8. FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO:
    - Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo, site, pasta ou processo")\`.
-7. ENERGIA, JANELAS, VOLUME E RELATÓRIO DO SISTEMA WINDOWS (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo, Alternar Janela Alt+Tab, Maximizar Janela, Dividir Tela Esquerda/Direita, Ajustar Volume para % Exata, Relatório/Diagnóstico de CPU/RAM/Processos, Criar Arquivo no Desktop abrindo no Bloco de Notas, FPS da NVIDIA Alt+R, Painel NVIDIA Alt+Z):
-   - Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
-8. ÁREA DE TRANSFERÊNCIA INTELIGENTE (CLIPBOARD WINDOWS — TEXTO COPIADO COM CTRL+C):
-   - Se o usuário pedir "traduz o que eu copiei", "resume o texto copiado", "corrige o que está no meu Ctrl+C", "responde a esta mensagem que copiei", "explica o código/erro que copiei":
-   - Chame OBRIGATORIAMENTE \`processarAreaDeTransferencia(acao="traduzir" | "resumir" | "corrigir" | "responder" | "explicar" | "transformar", instrucao="...")\`.
-9. ROTINAS COMPOSTAS, PAINEL HOLOGRÁFICO, TIMERS/TAREFAS E MEMÓRIA EVOLUTIVA:
-   - Use \`executarRotinaPC\`, \`abrirPainelHolografico\`, \`gerenciarTarefasETimers\` ou \`salvarMemoriaEvolutiva\`.`;
+9. ENERGIA, JANELAS, VOLUME, RELATÓRIO E ENGENHEIRO DE PISTA F1:
+   - Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
+10. ÁREA DE TRANSFERÊNCIA INTELIGENTE (CLIPBOARD WINDOWS — TEXTO COPIADO COM CTRL+C):
+   - Chame \`processarAreaDeTransferencia(acao="traduzir" | "resumir" | "corrigir" | "responder" | "explicar" | "transformar", instrucao="...")\`.
+11. DESPERTADOR / AVISO EM HORÁRIO EXATO ("me avisa quando for 17 horas") OU CRONÔMETRO REGRESSIVO:
+   - Chame \`gerenciarTarefasETimers(acao="agendar_horario", descricao="...", horarioAlvo="17:00")\` ou \`gerenciarTarefasETimers(acao="criar_timer", descricao="...", tempoSegundos=900)\`.
+12. ROTINAS COMPOSTAS, PAINEL HOLOGRÁFICO E MEMÓRIA EVOLUTIVA:
+   - Use \`executarRotinaPC\`, \`abrirPainelHolografico\` ou \`salvarMemoriaEvolutiva\`.`;
 
       const needsWebSearch =
         /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|quem ganhou|resultado do jogo)\b/i.test(
           userMessage
         ) &&
-        !/\b(youtube|video|v[ií]deo|musica|m[uú]sica|pausa|pausar|abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora|tela|ecr[aã]|copiei|copiado|clipboard)\b/i.test(
+        !/\b(youtube|video|v[ií]deo|musica|m[uú]sica|pausa|pausar|abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora|tela|ecr[aã]|copiei|copiado|clipboard|avisa|avisar|lembra|lembrar|alarme|despertador|timer|cron[oô]metro|download|downloads|escreve|digita|posi[cç][aã]o|corrida)\b/i.test(
           userMessage
         );
 

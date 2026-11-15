@@ -206,8 +206,12 @@ export default function App() {
   const interimCommitTimerRef = useRef<number | null>(null);
   const pendingInterimRef = useRef<string>('');
   const accumulatedFinalRef = useRef<string>('');
+  const lastDraftTextRef = useRef<string>('');
   const autoFullscreenTriggeredRef = useRef<boolean>(false);
   const speakingSafetyTimerRef = useRef<number | null>(null);
+  const lastCommandStartMsRef = useRef<number>(0);
+  const lastSpeechStartMsRef = useRef<number>(0);
+  const speakWithJarvisRef = useRef<((text: string) => void) | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
   // Janela de conversa ativa de 60 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis")
@@ -271,6 +275,22 @@ export default function App() {
         if (Array.isArray(disk.items) && disk.items.length > 0) {
           setItems(disk.items);
         }
+        if (Array.isArray(disk.timers) && disk.timers.length > 0) {
+          const nowMs = Date.now();
+          const restoredTimers: HudTimer[] = disk.timers
+            .map((tm: HudTimer) => {
+              if (tm.running && !tm.completed && tm.targetTimestampMs) {
+                const rem = Math.max(
+                  1,
+                  Math.round((tm.targetTimestampMs - nowMs) / 1000)
+                );
+                return { ...tm, remainingSeconds: rem };
+              }
+              return tm;
+            })
+            .filter((tm: HudTimer) => !tm.completed);
+          setTimers(restoredTimers);
+        }
       })
       .catch(() => {});
   }, []);
@@ -287,11 +307,11 @@ export default function App() {
       fetch('/api/jarvis/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memories, tasks, items }),
+        body: JSON.stringify({ memories, tasks, items, timers }),
       }).catch(() => {});
     }, 600);
     return () => window.clearTimeout(syncTimer);
-  }, [items, memories, tasks]);
+  }, [items, memories, tasks, timers]);
 
   // Cleanup completo no desmonte do componente (Zero Memory Leaks)
   useEffect(() => {
@@ -360,7 +380,6 @@ export default function App() {
     const clockTimer = setInterval(updateClock, 1000);
 
     const fetchTelemetry = async () => {
-      if (document.hidden) return;
       try {
         const res = await fetch('/api/jarvis/telemetry');
         if (res.ok) {
@@ -371,13 +390,31 @@ export default function App() {
             ram: data.ramPct ?? prev.ram,
             isNativeWindows: Boolean(data.isNativeWindows),
           }));
+          if (
+            typeof data.f1VoiceAlert === 'string' &&
+            data.f1VoiceAlert.trim() &&
+            !isJarvisSpeakingRef.current &&
+            !isProcessingCommandRef.current
+          ) {
+            const alertText = data.f1VoiceAlert.trim();
+            setMessages((prev) => [
+              {
+                id: `f1-${Date.now()}`,
+                sender: 'jarvis',
+                text: alertText,
+                timestamp: new Date().toTimeString().slice(0, 8),
+              },
+              ...prev,
+            ]);
+            speakWithJarvisRef.current?.(alertText);
+          }
         }
       } catch {
         // ignore
       }
     };
     fetchTelemetry();
-    const telemetryTimer = setInterval(fetchTelemetry, 3500);
+    const telemetryTimer = setInterval(fetchTelemetry, 2800);
 
     return () => {
       clearInterval(clockTimer);
@@ -441,14 +478,35 @@ export default function App() {
     });
   }, [getOrCreateAudioContext]);
 
+  const timersRef = useRef<HudTimer[]>(timers);
+  timersRef.current = timers;
+
   useEffect(() => {
     const timerInterval = setInterval(() => {
-      setTimers((prev) => {
-        if (!prev.some((t) => t.running && !t.completed)) return prev;
-        return prev.map((tm) => {
+      const currentList = timersRef.current;
+      if (!currentList.some((t) => t.running && !t.completed)) return;
+
+      const triggeredAlerts: HudTimer[] = [];
+      const nowMs = Date.now();
+
+      for (const tm of currentList) {
+        if (!tm.running || tm.completed) continue;
+        const nextRemaining = tm.targetTimestampMs
+          ? Math.max(0, Math.round((tm.targetTimestampMs - nowMs) / 1000))
+          : tm.remainingSeconds - 1;
+        if (nextRemaining <= 0) {
+          triggeredAlerts.push(tm);
+        }
+      }
+
+      setTimers((prev) =>
+        prev.map((tm) => {
           if (!tm.running || tm.completed) return tm;
-          if (tm.remainingSeconds <= 1) {
-            playStarkAlarm();
+          const nextRemaining = tm.targetTimestampMs
+            ? Math.max(0, Math.round((tm.targetTimestampMs - nowMs) / 1000))
+            : tm.remainingSeconds - 1;
+
+          if (nextRemaining <= 0) {
             return {
               ...tm,
               remainingSeconds: 0,
@@ -456,9 +514,34 @@ export default function App() {
               completed: true,
             };
           }
-          return { ...tm, remainingSeconds: tm.remainingSeconds - 1 };
-        });
-      });
+          return { ...tm, remainingSeconds: nextRemaining };
+        })
+      );
+
+      if (triggeredAlerts.length > 0) {
+        playStarkAlarm();
+        const first = triggeredAlerts[0];
+        const cleanReason = first.label
+          .replace(/^\d{1,2}:\d{2}\s*[—-]\s*/, '')
+          .trim();
+        const spokenAlert = first.targetTimeHHMM
+          ? `Chefe, com licença! Já são ${first.targetTimeHHMM}, conforme você me pediu para avisar${cleanReason && cleanReason.toLowerCase() !== 'aviso agendado' ? `: ${cleanReason}` : ''}.`
+          : `Chefe, com licença! O seu temporizador para ${cleanReason || first.label} acabou de terminar.`;
+
+        setVoiceState('critical');
+        setMessages((prev) => [
+          {
+            id: `al-${Date.now()}`,
+            sender: 'jarvis',
+            text: spokenAlert,
+            timestamp: new Date().toTimeString().slice(0, 8),
+          },
+          ...prev,
+        ]);
+        window.setTimeout(() => {
+          speakWithJarvisRef.current?.(spokenAlert);
+        }, 450);
+      }
     }, 1000);
     return () => clearInterval(timerInterval);
   }, [playStarkAlarm]);
@@ -531,6 +614,7 @@ export default function App() {
 
       // Trava Anti-Eco: Pausa o reconhecimento de voz antes de iniciar qualquer fala
       isJarvisSpeakingRef.current = true;
+      lastSpeechStartMsRef.current = Date.now();
       if (recognitionRef.current) {
         try {
           recognitionRef.current.stop();
@@ -696,6 +780,7 @@ export default function App() {
     },
     [ttsEnabled, getOrCreateAnalyser, appendLog, triggerSubtitleBriefly]
   );
+  speakWithJarvisRef.current = speakWithJarvis;
 
   // Executa comandos no Windows (sempre tenta primeiro o servidor local /api/jarvis/execute-native)
   const executeOnWindows = useCallback(
@@ -922,6 +1007,14 @@ export default function App() {
         return;
       }
 
+      // Auto-Cura: Se uma requisição anterior ficou presa há mais de 15s (ex: PC suspendeu), destrava automaticamente!
+      if (
+        isProcessingCommandRef.current &&
+        Date.now() - lastCommandStartMsRef.current > 15000
+      ) {
+        isProcessingCommandRef.current = false;
+      }
+
       // Se uma requisição anterior ainda estiver em andamento, enfileira a nova fala para NUNCA ignorar o usuário!
       if (isProcessingCommandRef.current) {
         queuedVoiceCommandRef.current = { text: cleanCmd, viaVoice };
@@ -943,13 +1036,17 @@ export default function App() {
       ]);
 
       isProcessingCommandRef.current = true;
+      lastCommandStartMsRef.current = Date.now();
       setVoiceState('processing');
       const t0 = performance.now();
 
       try {
+        const cmdAbort = new AbortController();
+        const cmdTimeout = window.setTimeout(() => cmdAbort.abort(), 16000);
         const res = await fetch('/api/jarvis/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: cmdAbort.signal,
           body: JSON.stringify({
             userMessage: cleanCmd,
             catalogItems: items,
@@ -959,6 +1056,7 @@ export default function App() {
             recentMessages: previousHistory,
           }),
         });
+        window.clearTimeout(cmdTimeout);
 
         const data = await res.json();
         if (!res.ok || data.error) {
@@ -981,7 +1079,11 @@ export default function App() {
             fc.name === 'processarAreaDeTransferencia' ||
             (fc.name === 'controlarSistemaWindows' &&
               (fc.args?.operacao === 'fechar_programa' ||
-                fc.args?.operacao === 'relatorio_sistema'))
+                fc.args?.operacao === 'relatorio_sistema' ||
+                fc.args?.operacao === 'abrir_ultimo_download' ||
+                fc.args?.operacao === 'organizar_downloads' ||
+                fc.args?.operacao === 'digitar_texto_janela_ativa' ||
+                fc.args?.operacao === 'f1_engenheiro_pista'))
         );
 
         const initialReply =
@@ -1405,10 +1507,60 @@ export default function App() {
 
             case 'gerenciarTarefasETimers': {
               const acao = String(args.acao || 'adicionar_tarefa');
-              const descricao = String(args.descricao || 'Lembrete Tático');
+              const descricao = String(args.descricao || 'Aviso Agendado');
               const tempoSegundos = Number(args.tempoSegundos || 0);
+              const horarioAlvoRaw = String(args.horarioAlvo || '').trim();
 
-              if (acao === 'criar_timer' || tempoSegundos > 0) {
+              // Verifica se há um horário exato "HH:MM" ou "17 horas" no parâmetro ou no próprio comando
+              const timeMatch =
+                horarioAlvoRaw.match(/(\d{1,2})(?:[:h](\d{2}))?/) ||
+                (acao === 'agendar_horario'
+                  ? cleanCmd.match(/\b(\d{1,2})\s*(?:horas?|h|:)\s*(\d{2})?\b/i)
+                  : null);
+
+              if (acao === 'agendar_horario' || (horarioAlvoRaw && timeMatch)) {
+                const targetHour = Math.min(
+                  23,
+                  Math.max(0, parseInt(timeMatch?.[1] || '17', 10))
+                );
+                const targetMin = Math.min(
+                  59,
+                  Math.max(0, parseInt(timeMatch?.[2] || '0', 10))
+                );
+                const nowDate = new Date();
+                const targetDate = new Date(
+                  nowDate.getFullYear(),
+                  nowDate.getMonth(),
+                  nowDate.getDate(),
+                  targetHour,
+                  targetMin,
+                  0,
+                  0
+                );
+                // Se o horário já passou hoje, agenda para amanhã nesse mesmo horário
+                if (targetDate.getTime() <= nowDate.getTime()) {
+                  targetDate.setDate(targetDate.getDate() + 1);
+                }
+                const secsUntilTarget = Math.max(
+                  5,
+                  Math.round((targetDate.getTime() - nowDate.getTime()) / 1000)
+                );
+                const hhmmStr = `${String(targetHour).padStart(2, '0')}:${String(targetMin).padStart(2, '0')}`;
+
+                setTimers((prev) => [
+                  {
+                    id: `tm-clock-${Date.now()}`,
+                    label: `${hhmmStr} — ${descricao.toUpperCase()}`,
+                    totalSeconds: secsUntilTarget,
+                    remainingSeconds: secsUntilTarget,
+                    running: true,
+                    completed: false,
+                    targetTimeHHMM: hhmmStr,
+                    targetTimestampMs: targetDate.getTime(),
+                  },
+                  ...prev,
+                ]);
+              } else if (acao === 'criar_timer' || tempoSegundos > 0) {
                 const secs = tempoSegundos > 0 ? tempoSegundos : 120;
                 setTimers((prev) => [
                   {
@@ -1418,6 +1570,7 @@ export default function App() {
                     remainingSeconds: secs,
                     running: true,
                     completed: false,
+                    targetTimestampMs: Date.now() + secs * 1000,
                   },
                   ...prev,
                 ]);
@@ -1752,6 +1905,14 @@ export default function App() {
     recognition.interimResults = true;
 
     recognition.onresult = (event: unknown) => {
+      // Auto-Cura: se isJarvisSpeakingRef ficou preso há mais de 10s, destrava na hora!
+      if (
+        isJarvisSpeakingRef.current &&
+        Date.now() - lastSpeechStartMsRef.current > 10000
+      ) {
+        isJarvisSpeakingRef.current = false;
+        setRealTtsAudioActive(false);
+      }
       if (isJarvisSpeakingRef.current) return;
 
       const ev = event as {
@@ -1774,11 +1935,6 @@ export default function App() {
         } else {
           interim += piece;
         }
-      }
-
-      if (interimCommitTimerRef.current) {
-        window.clearTimeout(interimCommitTimerRef.current);
-        interimCommitTimerRef.current = null;
       }
 
       // Acumula pedaços finalizados (isFinal) sem cortar a frase do usuário no meio!
@@ -1812,9 +1968,26 @@ export default function App() {
       }
 
       // Sempre exibe na legenda o que está a ser captado para o usuário ver que o microfone está vivo
-      // e NUNCA apaga o texto acumulado no meio da fala (pois o usuário pode dizer "Jarvis" no meio ou no fim da frase!)
       setLiveTranscript(fullDraft);
       triggerSubtitleBriefly(5500);
+
+      // CORREÇÃO CRÍTICA PARA MICROSOFT EDGE:
+      // No Edge, o motor de voz dispara onresult repetidamente com o MESMO texto interim se houver ruído de fundo.
+      // Só reiniciamos o cronômetro de silêncio se o texto realmente mudou (ou se o chunk virou isFinal)!
+      const normDraft = fullDraft.toLowerCase();
+      if (
+        normDraft === lastDraftTextRef.current &&
+        !finalChunk.trim() &&
+        interimCommitTimerRef.current !== null
+      ) {
+        return;
+      }
+      lastDraftTextRef.current = normDraft;
+
+      if (interimCommitTimerRef.current) {
+        window.clearTimeout(interimCommitTimerRef.current);
+        interimCommitTimerRef.current = null;
+      }
 
       // Verifica se o usuário disse APENAS "Jarvis" (ou "Ei Jarvis") e fez uma pausa para pensar no resto da frase
       const wordsBeyondWakeWord = fullDraft
@@ -1828,16 +2001,12 @@ export default function App() {
         .replace(/[^a-z0-9]/g, '')
         .trim();
 
-      // Proteção Anti-Corte + Resposta Rápida:
-      // - Se só disse "Jarvis...", espera 3.2s para ele pensar e continuar sem o cortar.
-      // - Se ainda há palavras em pronúncia (interim ativo), espera 2.0s para nunca cortar no meio de uma frase ou respiração.
-      // - Quando a frase já estabilizou (isFinal concluído), espera 1.45s de silêncio limpo e envia!
       const silenceWaitMs =
         wordsBeyondWakeWord.length === 0
           ? 3200
           : pendingInterimRef.current.length > 0
-          ? 2000
-          : 1450;
+          ? 1850
+          : 1350;
 
       interimCommitTimerRef.current = window.setTimeout(() => {
         const completeSentence = [
@@ -1851,6 +2020,7 @@ export default function App() {
 
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
+        lastDraftTextRef.current = '';
         interimCommitTimerRef.current = null;
         setLiveTranscript('');
 
@@ -1972,16 +2142,58 @@ export default function App() {
     if (voiceState === 'listening') {
       stopAudioAndVoiceEngine();
     } else {
+      activeConversationUntilRef.current = Date.now() + 90000;
       setAlwaysListening(true);
       alwaysListeningRef.current = true;
       startAudioAndVoiceEngine();
     }
   }, [voiceState, stopAudioAndVoiceEngine, startAudioAndVoiceEngine]);
 
+  // Auto-Cura ao voltar para o PC / acordar o Windows de suspensão (evita precisar apertar F5 de um dia para o outro)
+  useEffect(() => {
+    const healVoiceAndAudioOnWake = () => {
+      if (document.hidden) return;
+      if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {});
+      }
+      const nowMs = Date.now();
+      if (
+        isJarvisSpeakingRef.current &&
+        nowMs - lastSpeechStartMsRef.current > 10000
+      ) {
+        isJarvisSpeakingRef.current = false;
+        setRealTtsAudioActive(false);
+      }
+      if (
+        isProcessingCommandRef.current &&
+        nowMs - lastCommandStartMsRef.current > 15000
+      ) {
+        isProcessingCommandRef.current = false;
+      }
+      if (alwaysListeningRef.current && !isJarvisSpeakingRef.current) {
+        try {
+          recognitionRef.current?.start();
+          setVoiceState('listening');
+        } catch {
+          // Já está rodando normalmente
+        }
+      }
+    };
+    window.addEventListener('focus', healVoiceAndAudioOnWake);
+    document.addEventListener('visibilitychange', healVoiceAndAudioOnWake);
+    return () => {
+      window.removeEventListener('focus', healVoiceAndAudioOnWake);
+      document.removeEventListener('visibilitychange', healVoiceAndAudioOnWake);
+    };
+  }, []);
+
   const handleToggleAlwaysListening = () => {
     const next = !alwaysListening;
     setAlwaysListening(next);
     alwaysListeningRef.current = next;
+    if (next) {
+      activeConversationUntilRef.current = Date.now() + 90000;
+    }
     if (next && voiceState !== 'listening') {
       startAudioAndVoiceEngine();
     } else if (!next && voiceState === 'listening') {
