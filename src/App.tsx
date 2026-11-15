@@ -214,6 +214,15 @@ export default function App() {
   const speakWithJarvisRef = useRef<((text: string) => void) | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
+  const memoriesRef = useRef<EvolutionaryMemoryItem[]>(memories);
+  memoriesRef.current = memories;
+  const itemsRef = useRef<QuickLaunchItem[]>(items);
+  itemsRef.current = items;
+  const tasksRef = useRef<HudTask[]>(tasks);
+  tasksRef.current = tasks;
+  const processUserCommandRef = useRef<
+    ((rawText: string, viaVoice?: boolean) => Promise<void>) | null
+  >(null);
   // Janela de conversa ativa de 60 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis")
   const activeConversationUntilRef = useRef<number>(0);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
@@ -1069,10 +1078,10 @@ export default function App() {
           signal: cmdAbort.signal,
           body: JSON.stringify({
             userMessage: cleanCmd,
-            catalogItems: items,
+            catalogItems: itemsRef.current,
             routines,
-            currentTasks: tasks,
-            evolutionaryMemories: memories,
+            currentTasks: tasksRef.current,
+            evolutionaryMemories: memoriesRef.current,
             recentMessages: previousHistory,
           }),
         });
@@ -1478,7 +1487,11 @@ export default function App() {
                   fatoOuRegra: fato,
                   learnedAt: now.slice(0, 5),
                 };
-                setMemories((prev) => [newMem, ...prev]);
+                setMemories((prev) => {
+                  const next = [newMem, ...prev];
+                  memoriesRef.current = next;
+                  return next;
+                });
                 appendLog(
                   'MEMORY',
                   `MEMORY.LEARN("${catRaw}")`,
@@ -1718,16 +1731,13 @@ export default function App() {
           const nextCmd = queuedVoiceCommandRef.current;
           queuedVoiceCommandRef.current = null;
           window.setTimeout(() => {
-            processUserCommand(nextCmd.text, nextCmd.viaVoice);
+            processUserCommandRef.current?.(nextCmd.text, nextCmd.viaVoice);
           }, 80);
         }
       }
     },
     [
-      items,
       routines,
-      tasks,
-      memories,
       isWakeWordOrFollowUpActive,
       tryLocalHudVisibilityOnly,
       executeOnWindows,
@@ -1736,6 +1746,7 @@ export default function App() {
       triggerSubtitleBriefly,
     ]
   );
+  processUserCommandRef.current = processUserCommand;
 
   // Visão Computacional ("ANALISAR TELA")
   const analyzeImageBase64 = async (dataUrl: string) => {
@@ -2057,7 +2068,7 @@ export default function App() {
           !isJarvisSpeakingRef.current &&
           isWakeWordOrFollowUpActive(completeSentence)
         ) {
-          processUserCommand(completeSentence, true);
+          processUserCommandRef.current?.(completeSentence, true);
         }
       }, silenceWaitMs);
     };

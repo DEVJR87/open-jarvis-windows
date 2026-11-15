@@ -1481,7 +1481,7 @@ function startF1UdpTelemetryListener(): void {
               return;
             }
 
-            // Estabilizador (Debounce de 2.2s): Só confirma mudança de posição se ela se mantiver firme por 2.2 segundos!
+            // Estabilizador rápido (1.2s): Confirma a mudança real de posição na pista sem atrasar o aviso de ultrapassagem
             if (carPos !== f1TelemetryState.candidatePosition) {
               f1TelemetryState.candidatePosition = carPos;
               f1TelemetryState.candidatePositionSinceMs = nowMs;
@@ -1490,7 +1490,7 @@ function startF1UdpTelemetryListener(): void {
 
             if (
               carPos !== f1TelemetryState.position &&
-              nowMs - f1TelemetryState.candidatePositionSinceMs >= 2200
+              nowMs - f1TelemetryState.candidatePositionSinceMs >= 1200
             ) {
               const prevPos = f1TelemetryState.position;
               f1TelemetryState.position = carPos;
@@ -1500,18 +1500,18 @@ function startF1UdpTelemetryListener(): void {
               );
 
               if (
-                lapNum >= 1 &&
                 f1TelemetryState.alertsEnabled &&
-                nowMs - f1TelemetryState.lastAlertAtMs > 12000
+                nowMs - f1TelemetryState.lastAlertAtMs > 3500
               ) {
                 f1TelemetryState.lastAlertAtMs = nowMs;
+                const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
                 if (carPos > prevPos) {
                   f1TelemetryState.pendingVoiceAlerts = [
-                    `Chefe, perdemos posição! Caímos de P${prevPos} para P${carPos} na volta ${lapNum}.`,
+                    `Chefe, perdemos posição! Caímos de P${prevPos} para P${carPos}${lapSuffix}.`,
                   ];
                 } else if (carPos < prevPos) {
                   f1TelemetryState.pendingVoiceAlerts = [
-                    `Bela ultrapassagem, chefe! Subimos de P${prevPos} para P${carPos} na volta ${lapNum}!`,
+                    `Bela ultrapassagem, chefe! Subimos de P${prevPos} para P${carPos}${lapSuffix}!`,
                   ];
                 }
               }
@@ -3434,14 +3434,38 @@ REGRAS DE RESPOSTA:
             .join('\n')
         : '';
 
-      const memoriesContext = Array.isArray(evolutionaryMemories)
-        ? evolutionaryMemories
-            .map(
-              (m: { categoria: string; fatoOuRegra: string }) =>
-                `- [${m.categoria.toUpperCase()}] ${m.fatoOuRegra}`
-            )
-            .join('\n')
-        : '';
+      // Combina as memórias enviadas pelo frontend com as memórias salvas em disco (jarvis-memory.json) para nunca perder uma ordem recente
+      let mergedMemories: Array<{ categoria: string; fatoOuRegra: string }> =
+        Array.isArray(evolutionaryMemories) ? [...evolutionaryMemories] : [];
+      try {
+        if (fs.existsSync(MEMORY_FILE_PATH)) {
+          const diskRaw = JSON.parse(fs.readFileSync(MEMORY_FILE_PATH, 'utf-8'));
+          if (Array.isArray(diskRaw?.memories)) {
+            const seenRules = new Set(
+              mergedMemories.map((m) => String(m.fatoOuRegra || '').trim().toLowerCase())
+            );
+            for (const dm of diskRaw.memories) {
+              const ruleKey = String(dm?.fatoOuRegra || '').trim().toLowerCase();
+              if (ruleKey && !seenRules.has(ruleKey)) {
+                seenRules.add(ruleKey);
+                mergedMemories.push({
+                  categoria: String(dm.categoria || 'preferencia'),
+                  fatoOuRegra: String(dm.fatoOuRegra),
+                });
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      const memoriesContext = mergedMemories
+        .map(
+          (m: { categoria: string; fatoOuRegra: string }) =>
+            `- [${String(m.categoria || 'preferencia').toUpperCase()}] ${m.fatoOuRegra}`
+        )
+        .join('\n');
 
       const tasksContext = Array.isArray(currentTasks)
         ? currentTasks
@@ -3533,7 +3557,10 @@ REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL, CONSCIÊNCIA ATIVA E AUTO-APRE
   - Se NÃO houver pacotes UDP ativos abaixo, chame OBRIGATORIAMENTE \`analisarTelaWindows(pergunta="Qual é a posição atual do jogador na corrida, volta e status visíveis no HUD da tela?")\` para olhar a tela do jogo sem tirar o foco dele!
 - Se o usuário pedir "sempre que eu cair uma posição me avise" ou "ativa o engenheiro de pista":
   - Chame \`controlarSistemaWindows(operacao="f1_engenheiro_pista", parametro="ativar")\`.
-- AUTO-APRENDIZADO SILENCIOSO: Sempre que o usuário comentar naturalmente algo sobre a vida dele, gostos, jogos preferidos, projetos em que está a trabalhar, horários ou hábitos, chame proativamente \`salvarMemoriaEvolutiva(categoria="preferencia" | "habito" | "perfil_usuario", fatoOuRegra="...")\` junto com a sua resposta!
+- AUTO-APRENDIZADO E OBEDIÊNCIA ESTRITA À MEMÓRIA EVOLUTIVA:
+  1. Sempre que o usuário der uma ordem de comportamento (ex: "quando alternar janela diga apenas 'já alternei'") ou comentar preferências/hábitos, chame \`salvarMemoriaEvolutiva(categoria="preferencia" | "habito" | "perfil_usuario", fatoOuRegra="...")\`.
+  2. ANTES de formular qualquer resposta falada, leia atentamente a seção "MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO" abaixo e OBEDEÇA EXATAMENTE às ordens de fala ou comportamento gravadas lá!
+  3. SEMPRE envie sua fala final em texto (\`response.text\`) junto com a chamada de função (\`functionCall\`), e NUNCA fale nomes técnicos com "_" (underline).
 - Se o usuário disser "Jarvis, estás enganado", "não era isso", "abriste outro vídeo por engano":
   1. Reconheça o erro com naturalidade olhando para o histórico.
   2. Chame \`desfazerOuFecharUltimaAcao(alvo="youtube")\` (ou o alvo correspondente) e execute a ação correta!
@@ -3644,40 +3671,124 @@ DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
         )
         .filter(Boolean);
 
-      if (!spokenReply && functionCalls.length > 0) {
-        const parts = functionCalls.map((fc) => {
+      // Se o Gemini chamou salvarMemoriaEvolutiva, já grava imediatamente no disco do servidor para valer no próximo segundo
+      for (const fc of functionCalls) {
+        if (fc.name === 'salvarMemoriaEvolutiva') {
           const args = (fc.args || {}) as Record<string, unknown>;
-          if (fc.name === 'controlarMidiaPC') {
-            if (args.acao === 'play_pause')
-              return 'alternando a pausa/reprodução do teu vídeo atual';
-            return `ajustando a multimídia (${args.acao})`;
+          const fato = String(args.fatoOuRegra || '').trim();
+          const cat = String(args.categoria || 'preferencia').trim();
+          if (fato) {
+            try {
+              const existing = fs.existsSync(MEMORY_FILE_PATH)
+                ? JSON.parse(fs.readFileSync(MEMORY_FILE_PATH, 'utf-8'))
+                : {};
+              const prevList = Array.isArray(existing.memories)
+                ? existing.memories
+                : [];
+              const nextMem = {
+                id: `mem-${Date.now()}`,
+                categoria: cat,
+                fatoOuRegra: fato,
+                learnedAt: new Date().toTimeString().slice(0, 5),
+              };
+              fs.writeFileSync(
+                MEMORY_FILE_PATH,
+                JSON.stringify(
+                  {
+                    ...existing,
+                    updatedAt: new Date().toISOString(),
+                    memories: [nextMem, ...prevList],
+                  },
+                  null,
+                  2
+                ),
+                'utf-8'
+              );
+            } catch {
+              // ignore
+            }
           }
-          if (fc.name === 'buscarOuAbrirYouTube')
-            return `abrindo "${args.termo}" no YouTube`;
-          if (fc.name === 'desfazerOuFecharUltimaAcao')
-            return `corrigindo e fechando ${args.alvo}`;
-          if (fc.name === 'analisarTelaWindows')
-            return `analisando a tua tela agora`;
-          if (fc.name === 'processarAreaDeTransferencia')
-            return `processando o texto da tua área de transferência`;
-          if (fc.name === 'controlarInterfaceHUD')
-            return `ajustando a interface (${args.acao})`;
-          if (fc.name === 'executarComandoPC') return `abrindo ${args.alvo}`;
-          if (fc.name === 'executarRotinaPC') return `iniciando ${args.nomeRotina}`;
-          if (fc.name === 'controlarSistemaWindows')
-            return `acionando ${args.operacao}`;
-          if (fc.name === 'salvarMemoriaEvolutiva')
-            return `gravando essa diretriz na minha memória evolutiva permanente`;
-          if (fc.name === 'abrirPainelHolografico')
-            return `projetando "${args.titulo}" no painel holográfico`;
-          if (fc.name === 'gerenciarTarefasETimers')
-            return `configurando "${args.descricao}" no visor tático`;
-          return `acionando ${fc.name}`;
-        });
-        spokenReply = `Pronto, chefe! Estou ${parts.join(' e ')}.`;
+        }
+      }
+
+      if (!spokenReply && functionCalls.length > 0) {
+        // Caso o modelo retorne apenas a tool call sem texto, usa frases curtas e humanas (NUNCA lendo "_" / underline!)
+        if (
+          functionCalls.length === 1 &&
+          functionCalls[0].name === 'controlarSistemaWindows' &&
+          (functionCalls[0].args as Record<string, unknown>)?.operacao ===
+            'alternar_janela'
+        ) {
+          spokenReply = 'Já alternei.';
+        } else {
+          const humanOpMap: Record<string, string> = {
+            alternar_janela: 'alternando a janela',
+            maximizar_janela: 'maximizando a janela',
+            minimizar_tudo: 'minimizando as janelas',
+            dividir_tela_esquerda: 'dividindo a tela à esquerda',
+            dividir_tela_direita: 'dividindo a tela à direita',
+            aumentar_volume: 'aumentando o volume',
+            diminuir_volume: 'diminuindo o volume',
+            ajustar_volume_nivel: 'ajustando o volume',
+            mutar_volume: 'silenciando o áudio',
+            suspender_pc: 'colocando o PC em suspensão',
+            hibernar_pc: 'hibernando o PC',
+            reiniciar_pc: 'reiniciando o PC',
+            desligar_pc: 'desligando o PC',
+            cancelar_desligamento: 'cancelando o desligamento',
+            bloquear_pc: 'bloqueando a tela',
+            relatorio_sistema: 'gerando o relatório do sistema',
+            fechar_programa: 'fechando o programa',
+            criar_arquivo_desktop: 'criando o arquivo na Área de Trabalho',
+            digitar_texto_janela_ativa: 'digitando o texto na janela ativa',
+            abrir_ultimo_download: 'abrindo o teu último download',
+            organizar_downloads: 'organizando a tua pasta de Downloads',
+            f1_engenheiro_pista: 'configurando o engenheiro de pista',
+            nvidia_fps: 'alternando o contador de FPS',
+            nvidia_overlay: 'abrindo o painel da NVIDIA',
+          };
+
+          const parts = functionCalls.map((fc) => {
+            const args = (fc.args || {}) as Record<string, unknown>;
+            if (fc.name === 'controlarMidiaPC') {
+              const acao = String(args.acao || '').replace(/_/g, ' ');
+              if (args.acao === 'play_pause')
+                return 'alternando a reprodução da mídia';
+              return `ajustando a multimídia (${acao})`;
+            }
+            if (fc.name === 'buscarOuAbrirYouTube')
+              return `abrindo "${args.termo}" no YouTube`;
+            if (fc.name === 'desfazerOuFecharUltimaAcao')
+              return `fechando ${args.alvo}`;
+            if (fc.name === 'analisarTelaWindows')
+              return `analisando a tua tela agora`;
+            if (fc.name === 'processarAreaDeTransferencia')
+              return `processando a tua área de transferência`;
+            if (fc.name === 'controlarInterfaceHUD')
+              return `ajustando a interface`;
+            if (fc.name === 'executarComandoPC') return `abrindo ${args.alvo}`;
+            if (fc.name === 'executarRotinaPC')
+              return `iniciando ${args.nomeRotina}`;
+            if (fc.name === 'controlarSistemaWindows') {
+              const op = String(args.operacao || '');
+              return humanOpMap[op] || `executando ${op.replace(/_/g, ' ')}`;
+            }
+            if (fc.name === 'salvarMemoriaEvolutiva')
+              return `guardando essa ordem na minha memória`;
+            if (fc.name === 'abrirPainelHolografico')
+              return `projetando "${args.titulo}" no painel`;
+            if (fc.name === 'gerenciarTarefasETimers')
+              return `configurando "${args.descricao}"`;
+            return `executando o comando`;
+          });
+          spokenReply = `Pronto, chefe! Estou ${parts.join(' e ')}.`;
+        }
       } else if (!spokenReply) {
         spokenReply = 'Entendido, chefe.';
       }
+
+      // Garante que nenhum "_" (underline) residual seja lido pelo sintetizador de voz
+      spokenReply = spokenReply.replace(/_/g, ' ');
 
       res.json({
         reply: spokenReply,
