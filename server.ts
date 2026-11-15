@@ -1198,6 +1198,7 @@ function refreshOpenWindowsInBackground(): void {
 // ============================================================================
 interface F1LiveTelemetryState {
   lastPacketAtMs: number;
+  packetFormat: number;
   gameYear: number;
   position: number;
   currentLap: number;
@@ -1205,11 +1206,14 @@ interface F1LiveTelemetryState {
   safetyCarStatus: number;
   alertsEnabled: boolean;
   lastAlertAtMs: number;
+  hasLoggedConnection: boolean;
+  detectedPosOffset: number;
   pendingVoiceAlerts: string[];
 }
 
 const f1TelemetryState: F1LiveTelemetryState = {
   lastPacketAtMs: 0,
+  packetFormat: 2026,
   gameYear: 25,
   position: 0,
   currentLap: 0,
@@ -1217,8 +1221,76 @@ const f1TelemetryState: F1LiveTelemetryState = {
   safetyCarStatus: 0,
   alertsEnabled: true,
   lastAlertAtMs: 0,
+  hasLoggedConnection: false,
+  detectedPosOffset: -1,
   pendingVoiceAlerts: [],
 };
+
+function findBestHeaderAndStride(msgLen: number): {
+  headerSize: number;
+  carStride: number;
+} {
+  for (const h of [29, 30, 32, 24, 28, 31]) {
+    for (const trail of [2, 0, 4, 1, 3]) {
+      const rem = msgLen - h - trail;
+      if (rem >= 22 * 40 && rem % 22 === 0) {
+        return { headerSize: h, carStride: rem / 22 };
+      }
+    }
+  }
+  return { headerSize: 29, carStride: Math.floor((msgLen - 29) / 22) };
+}
+
+function detectCarPositionOffset(
+  msg: Buffer,
+  headerSize: number,
+  carStride: number,
+  playerCarIdx: number
+): number {
+  const priorityOffsets = [32, 33, 34, 35, 36, 37, 38, 24, 28, 30];
+  const allOffsets: number[] = [...priorityOffsets];
+  for (let off = 16; off <= carStride - 4; off++) {
+    if (!allOffsets.includes(off)) allOffsets.push(off);
+  }
+
+  for (const off of allOffsets) {
+    if (off < 0 || off + 2 >= carStride) continue;
+    const playerBase = headerSize + playerCarIdx * carStride;
+    if (playerBase + off + 2 >= msg.length) continue;
+
+    const playerPos = msg.readUInt8(playerBase + off);
+    const playerLap = msg.readUInt8(playerBase + off + 1);
+    const playerPit = msg.readUInt8(playerBase + off + 2);
+    if (playerPos < 1 || playerPos > 22 || playerLap > 120 || playerPit > 4) {
+      continue;
+    }
+
+    const seenPositions = new Set<number>();
+    let validGrid = true;
+    let activeCars = 0;
+
+    for (let c = 0; c < 22; c++) {
+      const base = headerSize + c * carStride;
+      if (base + off + 2 >= msg.length) break;
+      const p = msg.readUInt8(base + off);
+      const l = msg.readUInt8(base + off + 1);
+      const pit = msg.readUInt8(base + off + 2);
+      if (p === 0) continue;
+      if (p > 22 || l > 120 || pit > 5 || seenPositions.has(p)) {
+        validGrid = false;
+        break;
+      }
+      seenPositions.add(p);
+      activeCars++;
+    }
+
+    if (validGrid && activeCars >= 1 && seenPositions.has(1)) {
+      return off;
+    }
+  }
+
+  return 32;
+}
 
 function startF1UdpTelemetryListener(): void {
   try {
@@ -1227,7 +1299,7 @@ function startF1UdpTelemetryListener(): void {
     udpSocket.on('message', (msg: Buffer) => {
       if (msg.length < 29) return;
       const packetFormat = msg.readUInt16LE(0);
-      if (packetFormat < 2020 || packetFormat > 2030) return;
+      if (packetFormat < 2020 || packetFormat > 2035) return;
 
       const gameYear = msg.readUInt8(2);
       const packetId = msg.readUInt8(6);
@@ -1235,7 +1307,15 @@ function startF1UdpTelemetryListener(): void {
       if (playerCarIdx > 21) return;
 
       f1TelemetryState.lastPacketAtMs = Date.now();
+      f1TelemetryState.packetFormat = packetFormat;
       f1TelemetryState.gameYear = gameYear || 25;
+
+      if (!f1TelemetryState.hasLoggedConnection) {
+        f1TelemetryState.hasLoggedConnection = true;
+        console.log(
+          `[STARK F1 UDP] Conectado ao F1 na porta 20777! (Formato UDP: ${packetFormat} | Carro Player Idx: ${playerCarIdx})`
+        );
+      }
 
       // Packet ID 1 = Session Packet (Safety Car status)
       if (packetId === 1 && msg.length >= 49) {
@@ -1259,14 +1339,17 @@ function startF1UdpTelemetryListener(): void {
       }
 
       // Packet ID 2 = Lap Data Packet (Posição na corrida e Volta atual dos 22 carros)
-      if (packetId === 2 && msg.length > 29 + 22 * 40) {
-        const payloadBytes = msg.length - 29;
-        const carStride = Math.floor(payloadBytes / 22);
-        const carBaseOffset = 29 + playerCarIdx * carStride;
+      if (packetId === 2 && msg.length > 29 + 22 * 35) {
+        const { headerSize, carStride } = findBestHeaderAndStride(msg.length);
+        const posOffset = detectCarPositionOffset(
+          msg,
+          headerSize,
+          carStride,
+          playerCarIdx
+        );
+        f1TelemetryState.detectedPosOffset = posOffset;
 
-        // Em F1 24/25 (stride >= 53), m_carPosition fica no byte +32 e m_currentLapNum no +33
-        // Em F1 23 (stride == 50), m_carPosition fica no byte +24 e m_currentLapNum no +25
-        const posOffset = packetFormat >= 2024 || carStride >= 53 ? 32 : 24;
+        const carBaseOffset = headerSize + playerCarIdx * carStride;
         if (carBaseOffset + posOffset + 2 <= msg.length) {
           const carPos = msg.readUInt8(carBaseOffset + posOffset);
           const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
@@ -1274,14 +1357,21 @@ function startF1UdpTelemetryListener(): void {
 
           if (carPos >= 1 && carPos <= 22) {
             const prevPos = f1TelemetryState.position;
+            const prevLap = f1TelemetryState.currentLap;
             const nowMs = Date.now();
+
+            if (prevPos !== carPos || prevLap !== lapNum) {
+              console.log(
+                `[STARK F1 PISTA] Posicao Atual: P${carPos} | Volta: ${lapNum} (Formato=${packetFormat}, Stride=${carStride}, Offset=${posOffset})`
+              );
+            }
 
             if (
               prevPos > 0 &&
               prevPos !== carPos &&
               lapNum >= 1 &&
               f1TelemetryState.alertsEnabled &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 6000
+              nowMs - f1TelemetryState.lastAlertAtMs > 5000
             ) {
               f1TelemetryState.lastAlertAtMs = nowMs;
               if (carPos > prevPos) {
@@ -1303,11 +1393,17 @@ function startF1UdpTelemetryListener(): void {
       }
     });
 
-    udpSocket.on('error', () => {
-      // Se a porta 20777 já estiver em uso por outro app de telemetria, ignora silenciosamente
+    udpSocket.on('error', (err) => {
+      console.warn(
+        `[STARK F1 UDP] Aviso na porta 20777: ${err.message} (Verifique se outro app como Fanatec/D-BOX não está ocupando a porta 20777)`
+      );
     });
 
-    udpSocket.bind(20777, '0.0.0.0');
+    udpSocket.bind(20777, '0.0.0.0', () => {
+      console.log(
+        '[STARK F1 UDP] Engenheiro de Pista escutando Telemetria F1 na porta UDP 20777 (Formatos 2023 a 2026)...'
+      );
+    });
   } catch {
     // ignore
   }
@@ -3112,6 +3208,44 @@ REGRAS DE RESPOSTA:
 
     if (!userMessage || typeof userMessage !== 'string') {
       res.status(400).json({ error: 'Comando ausente.' });
+      return;
+    }
+
+    // INTERCEPTADOR DIRETO DE TELEMETRIA / POSIÇÃO NA CORRIDA:
+    // Se o usuário perguntar "qual é a minha posição?", "em que posição estou?", "qual minha posição na corrida?":
+    // 1. Se a Telemetria UDP 20777 estiver ativa com a posição do carro, responde em 5ms sem esperar pela nuvem!
+    // 2. Se o UDP não tiver enviado posição (ex: porta ocupada pelo Fanatec ou modo Time Trial), aciona imediatamente analisarTelaWindows para ler a posição na tela, nunca inventando outro assunto!
+    const isAskingRacePosition =
+      /\b(minha\s+posi[cç][aã]o|em\s+que\s+posi[cç][aã]o|qual\s+(?:[eé]\s+)?(?:a\s+)?minha\s+posi[cç][aã]o|em\s+que\s+lugar\s+(?:eu\s+)?estou|posi[cç][aã]o\s+na\s+corrida)\b/i.test(
+        userMessage
+      );
+
+    if (isAskingRacePosition) {
+      const f1Recent = Date.now() - f1TelemetryState.lastPacketAtMs < 30000;
+      if (f1Recent && f1TelemetryState.position > 0) {
+        const pos = f1TelemetryState.position;
+        const lap = f1TelemetryState.currentLap || 1;
+        res.json({
+          reply: `Chefe, neste momento você está na ${pos}ª posição, P${pos}, na volta ${lap} da corrida!`,
+          functionCalls: [],
+          searchSources: [],
+        });
+        return;
+      }
+
+      res.json({
+        reply: 'Olhando a posição na tua tela agora, chefe.',
+        functionCalls: [
+          {
+            name: 'analisarTelaWindows',
+            args: {
+              pergunta:
+                'Olhe exclusivamente para o HUD da corrida na tela (ex: POS 1/20, P3, Volta) e responda direto ao ponto em qual posição da corrida e em qual volta o jogador está neste momento.',
+            },
+          },
+        ],
+        searchSources: [],
+      });
       return;
     }
 
