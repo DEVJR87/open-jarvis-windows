@@ -217,6 +217,7 @@ export default function App() {
   // Janela de conversa ativa de 60 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis")
   const activeConversationUntilRef = useRef<number>(0);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
+  const pendingF1VoiceAlertRef = useRef<string | null>(null);
 
   const hasWakeWordPhonetic = useCallback((text: string): boolean => {
     const norm = text
@@ -392,9 +393,7 @@ export default function App() {
           }));
           if (
             typeof data.f1VoiceAlert === 'string' &&
-            data.f1VoiceAlert.trim() &&
-            !isJarvisSpeakingRef.current &&
-            !isProcessingCommandRef.current
+            data.f1VoiceAlert.trim()
           ) {
             const alertText = data.f1VoiceAlert.trim();
             setMessages((prev) => [
@@ -406,7 +405,11 @@ export default function App() {
               },
               ...prev,
             ]);
-            speakWithJarvisRef.current?.(alertText);
+            if (!isJarvisSpeakingRef.current && !isProcessingCommandRef.current) {
+              speakWithJarvisRef.current?.(alertText);
+            } else {
+              pendingF1VoiceAlertRef.current = alertText;
+            }
           }
         }
       } catch {
@@ -638,10 +641,14 @@ export default function App() {
         window.speechSynthesis.cancel();
       }
 
-      // Watchdog de segurança para o microfone nunca ficar preso bloqueado
+      // Watchdog de segurança dinâmico proporcional ao tamanho da fala (nunca corta falas longas no meio!)
       if (speakingSafetyTimerRef.current) {
         window.clearTimeout(speakingSafetyTimerRef.current);
       }
+      const dynamicWatchdogMs = Math.max(
+        14000,
+        Math.min(28000, cleanText.length * 95)
+      );
       speakingSafetyTimerRef.current = window.setTimeout(() => {
         if (isJarvisSpeakingRef.current) {
           isJarvisSpeakingRef.current = false;
@@ -655,7 +662,7 @@ export default function App() {
             }
           }
         }
-      }, 9000);
+      }, dynamicWatchdogMs);
 
       const resumeListeningAfterSpeech = () => {
         if (speakingSafetyTimerRef.current) {
@@ -664,6 +671,16 @@ export default function App() {
         }
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
+
+        if (pendingF1VoiceAlertRef.current) {
+          const nextAlert = pendingF1VoiceAlertRef.current;
+          pendingF1VoiceAlertRef.current = null;
+          window.setTimeout(() => {
+            speakWithJarvisRef.current?.(nextAlert);
+          }, 250);
+          return;
+        }
+
         // Abre uma janela de 60 segundos de conversa contínua após o J.A.R.V.I.S. responder,
         // para que o usuário possa responder ou corrigir sem repetir "Jarvis" imediatamente!
         activeConversationUntilRef.current = Date.now() + 60000;
@@ -1007,10 +1024,10 @@ export default function App() {
         return;
       }
 
-      // Auto-Cura: Se uma requisição anterior ficou presa há mais de 15s (ex: PC suspendeu), destrava automaticamente!
+      // Auto-Cura: Se uma requisição anterior ficou presa há mais de 30s (ex: PC suspendeu), destrava automaticamente!
       if (
         isProcessingCommandRef.current &&
-        Date.now() - lastCommandStartMsRef.current > 15000
+        Date.now() - lastCommandStartMsRef.current > 30000
       ) {
         isProcessingCommandRef.current = false;
       }
@@ -1042,7 +1059,10 @@ export default function App() {
 
       try {
         const cmdAbort = new AbortController();
-        const cmdTimeout = window.setTimeout(() => cmdAbort.abort(), 16000);
+        const cmdTimeout = window.setTimeout(
+          () => cmdAbort.abort(new Error('TIMEOUT_LIMITE')),
+          28000
+        );
         const res = await fetch('/api/jarvis/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -1266,6 +1286,8 @@ export default function App() {
                   status: 'sucesso',
                   timestamp: now,
                 });
+              } else if (visData?.error) {
+                overrideSpokenReply = String(visData.error);
               }
               break;
             }
@@ -1660,10 +1682,16 @@ export default function App() {
           speakWithJarvis(reply);
         }
       } catch (err: unknown) {
-        const realDiagnostic =
-          err instanceof Error && err.message
-            ? err.message
-            : 'Chefe, houve uma falha na conexão com o núcleo Gemini. Verifique a chave nas configurações.';
+        const rawErrMsg =
+          err instanceof Error && err.message ? err.message : String(err || '');
+        const isAbortOrTimeout =
+          /signal is aborted|aborted without reason|AbortError|TIMEOUT_LIMITE/i.test(
+            rawErrMsg
+          );
+        const realDiagnostic = isAbortOrTimeout
+          ? 'Chefe, o processamento demorou mais que o esperado por conta da carga do jogo. Pode repetir o comando?'
+          : rawErrMsg ||
+            'Chefe, houve uma falha na conexão com o núcleo Gemini. Verifique a chave nas configurações.';
 
         appendLog(
           'WARN',
@@ -2159,14 +2187,14 @@ export default function App() {
       const nowMs = Date.now();
       if (
         isJarvisSpeakingRef.current &&
-        nowMs - lastSpeechStartMsRef.current > 10000
+        nowMs - lastSpeechStartMsRef.current > 18000
       ) {
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
       }
       if (
         isProcessingCommandRef.current &&
-        nowMs - lastCommandStartMsRef.current > 15000
+        nowMs - lastCommandStartMsRef.current > 30000
       ) {
         isProcessingCommandRef.current = false;
       }

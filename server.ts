@@ -1079,12 +1079,12 @@ function formatGeminiErrorDiagnostic(err: unknown): string {
 // E THINKING LEVEL LOW PARA RESPOSTA DE VOZ INSTANTÂNEA (~400ms)
 // ============================================================================
 const OFFICIAL_GEMINI_MODEL_CHAIN = [
+  'gemini-2.5-flash',
+  'gemini-2.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
-  'gemini-2.5-flash',
-  'gemini-2.5-flash-lite',
 ] as const;
 
 let stickyWorkingModel: string | null = null;
@@ -1203,10 +1203,12 @@ interface F1LiveTelemetryState {
   position: number;
   currentLap: number;
   pitStatus: number;
+  speedKmh: number;
   safetyCarStatus: number;
   alertsEnabled: boolean;
   lastAlertAtMs: number;
   hasLoggedConnection: boolean;
+  hasLoggedLapPacket: boolean;
   detectedPosOffset: number;
   pendingVoiceAlerts: string[];
 }
@@ -1218,78 +1220,135 @@ const f1TelemetryState: F1LiveTelemetryState = {
   position: 0,
   currentLap: 0,
   pitStatus: 0,
+  speedKmh: 0,
   safetyCarStatus: 0,
   alertsEnabled: true,
   lastAlertAtMs: 0,
   hasLoggedConnection: false,
+  hasLoggedLapPacket: false,
   detectedPosOffset: -1,
   pendingVoiceAlerts: [],
 };
 
-function findBestHeaderAndStride(msgLen: number): {
+function detectLapDataLayout(msg: Buffer): {
   headerSize: number;
   carStride: number;
-} {
-  for (const h of [29, 30, 32, 24, 28, 31]) {
-    for (const trail of [2, 0, 4, 1, 3]) {
-      const rem = msgLen - h - trail;
+  posOffset: number;
+  playerCarIdx: number;
+} | null {
+  const candidateHeaders = [29, 30, 31, 32, 28, 24, 33, 34, 27, 26, 25, 35, 36];
+  const priorityOffsets = [32, 33, 34, 35, 36, 37, 38, 39, 40, 30, 31, 28, 29, 24];
+
+  let bestMatch: {
+    headerSize: number;
+    carStride: number;
+    posOffset: number;
+    playerCarIdx: number;
+    score: number;
+  } | null = null;
+
+  for (const h of candidateHeaders) {
+    const maxPossibleStride = Math.min(72, Math.floor((msg.length - h) / 22));
+    if (maxPossibleStride < 40) continue;
+
+    // Prioriza strides que deixam resto típico (trail 2 ou 0), mas testa todos os strides de 40 a maxPossibleStride
+    const stridesToTest: number[] = [];
+    for (const trail of [2, 0, 1, 3, 4, 5, 6, 8, 10, 12]) {
+      const rem = msg.length - h - trail;
       if (rem >= 22 * 40 && rem % 22 === 0) {
-        return { headerSize: h, carStride: rem / 22 };
+        const s = rem / 22;
+        if (s >= 40 && s <= 72 && !stridesToTest.includes(s)) {
+          stridesToTest.push(s);
+        }
+      }
+    }
+    for (let s = 48; s <= maxPossibleStride; s++) {
+      if (!stridesToTest.includes(s)) stridesToTest.push(s);
+    }
+
+    for (const stride of stridesToTest) {
+      const trail = msg.length - h - 22 * stride;
+      if (trail < 0 || trail > 64) continue;
+
+      let pIdx = 0;
+      if (h >= 2 && msg.readUInt8(h - 2) <= 21) {
+        pIdx = msg.readUInt8(h - 2);
+      } else if (msg.length > 27 && msg.readUInt8(27) <= 21) {
+        pIdx = msg.readUInt8(27);
+      }
+
+      const offsetsToTest: number[] = [...priorityOffsets];
+      for (let off = 14; off <= stride - 3; off++) {
+        if (!offsetsToTest.includes(off)) offsetsToTest.push(off);
+      }
+
+      for (const off of offsetsToTest) {
+        if (off < 0 || off + 2 >= stride) continue;
+        const playerBase = h + pIdx * stride;
+        if (playerBase + off + 2 >= msg.length) continue;
+
+        const playerPos = msg.readUInt8(playerBase + off);
+        const playerLap = msg.readUInt8(playerBase + off + 1);
+        const playerPit = msg.readUInt8(playerBase + off + 2);
+        if (playerPos < 1 || playerPos > 22 || playerLap > 120 || playerPit > 5) {
+          continue;
+        }
+
+        const seenPositions = new Set<number>();
+        const laps: number[] = [];
+        let validGrid = true;
+        let activeCars = 0;
+
+        for (let c = 0; c < 22; c++) {
+          const base = h + c * stride;
+          if (base + off + 2 >= msg.length) break;
+          const p = msg.readUInt8(base + off);
+          const l = msg.readUInt8(base + off + 1);
+          const pit = msg.readUInt8(base + off + 2);
+          if (p === 0) continue;
+          if (p > 22 || l > 120 || pit > 5 || seenPositions.has(p)) {
+            validGrid = false;
+            break;
+          }
+          seenPositions.add(p);
+          laps.push(l);
+          activeCars++;
+        }
+
+        if (!validGrid || activeCars < 1) continue;
+        if (activeCars >= 3 && !seenPositions.has(1) && !seenPositions.has(2)) {
+          continue;
+        }
+
+        let score = activeCars * 10;
+        if (seenPositions.has(1)) score += 15;
+        if (seenPositions.has(2)) score += 15;
+        if (seenPositions.has(3)) score += 15;
+        if (h === 29) score += 10;
+        if (trail === 2) score += 12;
+        else if (trail === 0) score += 8;
+        if (priorityOffsets.includes(off)) score += 6;
+
+        if (laps.length >= 2) {
+          const minLap = Math.min(...laps);
+          const maxLap = Math.max(...laps);
+          if (maxLap - minLap <= 3) score += 25;
+        }
+
+        if (!bestMatch || score > bestMatch.score) {
+          bestMatch = {
+            headerSize: h,
+            carStride: stride,
+            posOffset: off,
+            playerCarIdx: pIdx,
+            score,
+          };
+        }
       }
     }
   }
-  return { headerSize: 29, carStride: Math.floor((msgLen - 29) / 22) };
-}
 
-function detectCarPositionOffset(
-  msg: Buffer,
-  headerSize: number,
-  carStride: number,
-  playerCarIdx: number
-): number {
-  const priorityOffsets = [32, 33, 34, 35, 36, 37, 38, 24, 28, 30];
-  const allOffsets: number[] = [...priorityOffsets];
-  for (let off = 16; off <= carStride - 4; off++) {
-    if (!allOffsets.includes(off)) allOffsets.push(off);
-  }
-
-  for (const off of allOffsets) {
-    if (off < 0 || off + 2 >= carStride) continue;
-    const playerBase = headerSize + playerCarIdx * carStride;
-    if (playerBase + off + 2 >= msg.length) continue;
-
-    const playerPos = msg.readUInt8(playerBase + off);
-    const playerLap = msg.readUInt8(playerBase + off + 1);
-    const playerPit = msg.readUInt8(playerBase + off + 2);
-    if (playerPos < 1 || playerPos > 22 || playerLap > 120 || playerPit > 4) {
-      continue;
-    }
-
-    const seenPositions = new Set<number>();
-    let validGrid = true;
-    let activeCars = 0;
-
-    for (let c = 0; c < 22; c++) {
-      const base = headerSize + c * carStride;
-      if (base + off + 2 >= msg.length) break;
-      const p = msg.readUInt8(base + off);
-      const l = msg.readUInt8(base + off + 1);
-      const pit = msg.readUInt8(base + off + 2);
-      if (p === 0) continue;
-      if (p > 22 || l > 120 || pit > 5 || seenPositions.has(p)) {
-        validGrid = false;
-        break;
-      }
-      seenPositions.add(p);
-      activeCars++;
-    }
-
-    if (validGrid && activeCars >= 1 && seenPositions.has(1)) {
-      return off;
-    }
-  }
-
-  return 32;
+  return bestMatch;
 }
 
 function startF1UdpTelemetryListener(): void {
@@ -1297,14 +1356,15 @@ function startF1UdpTelemetryListener(): void {
     const udpSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
 
     udpSocket.on('message', (msg: Buffer) => {
-      if (msg.length < 29) return;
+      if (msg.length < 24) return;
       const packetFormat = msg.readUInt16LE(0);
-      if (packetFormat < 2020 || packetFormat > 2035) return;
+      if (packetFormat < 2018 || packetFormat > 2035) return;
 
       const gameYear = msg.readUInt8(2);
-      const packetId = msg.readUInt8(6);
-      const playerCarIdx = msg.readUInt8(27);
-      if (playerCarIdx > 21) return;
+      const packetIdByte6 = msg.readUInt8(6);
+      const packetIdByte5 = msg.readUInt8(5);
+      const packetId =
+        packetFormat >= 2023 ? packetIdByte6 : packetIdByte6 <= 15 ? packetIdByte6 : packetIdByte5;
 
       f1TelemetryState.lastPacketAtMs = Date.now();
       f1TelemetryState.packetFormat = packetFormat;
@@ -1313,7 +1373,7 @@ function startF1UdpTelemetryListener(): void {
       if (!f1TelemetryState.hasLoggedConnection) {
         f1TelemetryState.hasLoggedConnection = true;
         console.log(
-          `[STARK F1 UDP] Conectado ao F1 na porta 20777! (Formato UDP: ${packetFormat} | Carro Player Idx: ${playerCarIdx})`
+          `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat} | Tam: ${msg.length}B)`
         );
       }
 
@@ -1338,56 +1398,81 @@ function startF1UdpTelemetryListener(): void {
         f1TelemetryState.safetyCarStatus = scStatus;
       }
 
-      // Packet ID 2 = Lap Data Packet (Posição na corrida e Volta atual dos 22 carros)
-      if (packetId === 2 && msg.length > 29 + 22 * 35) {
-        const { headerSize, carStride } = findBestHeaderAndStride(msg.length);
-        const posOffset = detectCarPositionOffset(
-          msg,
-          headerSize,
-          carStride,
-          playerCarIdx
-        );
-        f1TelemetryState.detectedPosOffset = posOffset;
-
-        const carBaseOffset = headerSize + playerCarIdx * carStride;
-        if (carBaseOffset + posOffset + 2 <= msg.length) {
-          const carPos = msg.readUInt8(carBaseOffset + posOffset);
-          const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
-          const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
-
-          if (carPos >= 1 && carPos <= 22) {
-            const prevPos = f1TelemetryState.position;
-            const prevLap = f1TelemetryState.currentLap;
-            const nowMs = Date.now();
-
-            if (prevPos !== carPos || prevLap !== lapNum) {
-              console.log(
-                `[STARK F1 PISTA] Posicao Atual: P${carPos} | Volta: ${lapNum} (Formato=${packetFormat}, Stride=${carStride}, Offset=${posOffset})`
-              );
+      // Packet ID 6 = Car Telemetry Packet (Velocidade em km/h no offset 0 do carro)
+      if (packetId === 6 && msg.length >= 29 + 22 * 50) {
+        const pIdx = msg.readUInt8(27) <= 21 ? msg.readUInt8(27) : 0;
+        for (const h of [29, 30, 31, 32, 24]) {
+          for (const tr of [3, 2, 0, 1, 4]) {
+            const rem = msg.length - h - tr;
+            if (rem > 0 && rem % 22 === 0) {
+              const stride = rem / 22;
+              const base = h + pIdx * stride;
+              if (base + 2 <= msg.length) {
+                const spd = msg.readUInt16LE(base);
+                if (spd >= 0 && spd <= 420) {
+                  f1TelemetryState.speedKmh = spd;
+                }
+              }
+              break;
             }
+          }
+        }
+      }
 
-            if (
-              prevPos > 0 &&
-              prevPos !== carPos &&
-              lapNum >= 1 &&
-              f1TelemetryState.alertsEnabled &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 5000
-            ) {
-              f1TelemetryState.lastAlertAtMs = nowMs;
-              if (carPos > prevPos) {
-                f1TelemetryState.pendingVoiceAlerts.push(
-                  `Chefe, perdemos posição! Caímos de P${prevPos} para P${carPos} na volta ${lapNum}.`
-                );
-              } else if (carPos < prevPos) {
-                f1TelemetryState.pendingVoiceAlerts.push(
-                  `Bela ultrapassagem, chefe! Subimos de P${prevPos} para P${carPos} na volta ${lapNum}!`
+      // Packet ID 2 = Lap Data Packet (ou qualquer pacote com tamanho de LapData 22 carros)
+      if ((packetId === 2 || (msg.length >= 1100 && msg.length <= 1420)) && msg.length > 24 + 22 * 38) {
+        const layout = detectLapDataLayout(msg);
+        if (!layout && packetId === 2 && !f1TelemetryState.hasLoggedLapPacket) {
+          f1TelemetryState.hasLoggedLapPacket = true;
+          console.log(
+            `[STARK F1 UDP] Pacote LapData recebido (Tam=${msg.length}B, Formato=${packetFormat}), calibrando leitor de grelha...`
+          );
+        }
+
+        if (layout) {
+          const { headerSize, carStride, posOffset, playerCarIdx } = layout;
+          f1TelemetryState.detectedPosOffset = posOffset;
+
+          const carBaseOffset = headerSize + playerCarIdx * carStride;
+          if (carBaseOffset + posOffset + 2 < msg.length) {
+            const carPos = msg.readUInt8(carBaseOffset + posOffset);
+            const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
+            const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
+
+            if (carPos >= 1 && carPos <= 22) {
+              const prevPos = f1TelemetryState.position;
+              const prevLap = f1TelemetryState.currentLap;
+              const nowMs = Date.now();
+
+              if (prevPos !== carPos || prevLap !== lapNum) {
+                console.log(
+                  `[STARK F1 PISTA] Posicao Atual: P${carPos} | Volta: ${lapNum} (Formato=${packetFormat}, Header=${headerSize}, Stride=${carStride}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
                 );
               }
-            }
 
-            f1TelemetryState.position = carPos;
-            f1TelemetryState.currentLap = lapNum;
-            f1TelemetryState.pitStatus = pitStat;
+              if (
+                prevPos > 0 &&
+                prevPos !== carPos &&
+                lapNum >= 1 &&
+                f1TelemetryState.alertsEnabled &&
+                nowMs - f1TelemetryState.lastAlertAtMs > 5000
+              ) {
+                f1TelemetryState.lastAlertAtMs = nowMs;
+                if (carPos > prevPos) {
+                  f1TelemetryState.pendingVoiceAlerts.push(
+                    `Chefe, perdemos posição! Caímos de P${prevPos} para P${carPos} na volta ${lapNum}.`
+                  );
+                } else if (carPos < prevPos) {
+                  f1TelemetryState.pendingVoiceAlerts.push(
+                    `Bela ultrapassagem, chefe! Subimos de P${prevPos} para P${carPos} na volta ${lapNum}!`
+                  );
+                }
+              }
+
+              f1TelemetryState.position = carPos;
+              f1TelemetryState.currentLap = lapNum;
+              f1TelemetryState.pitStatus = pitStat;
+            }
           }
         }
       }
@@ -1400,8 +1485,13 @@ function startF1UdpTelemetryListener(): void {
     });
 
     udpSocket.bind(20777, '0.0.0.0', () => {
+      try {
+        udpSocket.setBroadcast(true);
+      } catch {
+        // ignore
+      }
       console.log(
-        '[STARK F1 UDP] Engenheiro de Pista escutando Telemetria F1 na porta UDP 20777 (Formatos 2023 a 2026)...'
+        '[STARK F1 UDP] Engenheiro de Pista escutando Telemetria F1 na porta UDP 20777 (Formatos 2023 a 2026 + Broadcast)...'
       );
     });
   } catch {
@@ -2812,16 +2902,38 @@ async function startServer() {
               ],
             },
             systemInstruction:
-              'Você é o J.A.R.V.I.S., um amigo e parceiro inteligente sentado ao lado do usuário olhando para o monitor dele. No primeiro parágrafo (2 frases curtas e naturais), fale diretamente com ele sobre o que você está vendo na tela, sem soar robótico. Depois, se útil, traga detalhes em Markdown.',
+              'Você é o J.A.R.V.I.S., parceiro inteligente e engenheiro de pista sentado ao lado do usuário. REGRA DE OURO PARA O PRIMEIRO PARÁGRAFO (QUE SERÁ FALADO EM VOZ ALTA): Nunca faça introduções genéricas. Se houver uma corrida de F1 ou jogo na tela, ou se o usuário fez uma pergunta específica, diga IMEDIATAMENTE na PRIMEIRA FRASE a resposta exata com os números principais (ex: "Chefe, você está na 21ª posição de 22 carros, na volta 3 de 5, a 206 km/h!"). Depois, no segundo parágrafo em diante, traga o painel detalhado em Markdown.',
           });
 
           const fullText = (
             response.text || 'Estou a ver a tua tela aqui, chefe.'
           ).trim();
-          const firstParagraph = fullText
+          let firstParagraph = fullText
             .split('\n\n')[0]
             .replace(/[#*`]/g, '')
-            .slice(0, 280);
+            .slice(0, 300);
+
+          // Garante que se a Posição Atual tiver sido listada nos tópicos em Markdown mas omitida no 1º parágrafo, ela seja falada em voz alta!
+          const posMatch = fullText.match(
+            /Posi[cç][aã]o\s*Atual\s*:\s*\*?\*?\s*([^\n*]+)/i
+          );
+          const lapMatch = fullText.match(
+            /Volta\s*Atual\s*:\s*\*?\*?\s*([^\n*]+)/i
+          );
+          if (
+            posMatch &&
+            posMatch[1] &&
+            !/\b(\d+[ºª°]\s*lugar|P\d+|posi[cç][aã]o)\b/i.test(firstParagraph)
+          ) {
+            const posClean = posMatch[1].replace(/[#*`]/g, '').trim();
+            const lapClean = lapMatch?.[1]
+              ? `, ${lapMatch[1].replace(/[#*`]/g, '').trim()}`
+              : '';
+            firstParagraph = `Chefe, você está em ${posClean}${lapClean}. ${firstParagraph}`.slice(
+              0,
+              320
+            );
+          }
 
           res.json({
             ok: true,
@@ -3216,7 +3328,7 @@ REGRAS DE RESPOSTA:
     // 1. Se a Telemetria UDP 20777 estiver ativa com a posição do carro, responde em 5ms sem esperar pela nuvem!
     // 2. Se o UDP não tiver enviado posição (ex: porta ocupada pelo Fanatec ou modo Time Trial), aciona imediatamente analisarTelaWindows para ler a posição na tela, nunca inventando outro assunto!
     const isAskingRacePosition =
-      /\b(minha\s+posi[cç][aã]o|em\s+que\s+posi[cç][aã]o|qual\s+(?:[eé]\s+)?(?:a\s+)?minha\s+posi[cç][aã]o|em\s+que\s+lugar\s+(?:eu\s+)?estou|posi[cç][aã]o\s+na\s+corrida)\b/i.test(
+      /\b(minha\s+posi[cç][aã]o|em\s+que\s+posi[cç][aã]o|que\s+posi[cç][aã]o\s+(?:eu\s+)?(?:estou|t[oô]|vou)|qual\s+(?:[eé]\s+)?(?:a\s+)?minha\s+posi[cç][aã]o|em\s+que\s+lugar\s+(?:eu\s+)?(?:estou|t[oô]|vou)|qual\s+(?:[eé]\s+)?(?:o\s+)?meu\s+lugar|posi[cç][aã]o\s+na\s+corrida)\b/i.test(
         userMessage
       );
 
@@ -3225,8 +3337,12 @@ REGRAS DE RESPOSTA:
       if (f1Recent && f1TelemetryState.position > 0) {
         const pos = f1TelemetryState.position;
         const lap = f1TelemetryState.currentLap || 1;
+        const spdTxt =
+          f1TelemetryState.speedKmh > 0
+            ? `, a ${f1TelemetryState.speedKmh} quilômetros por hora`
+            : '';
         res.json({
-          reply: `Chefe, neste momento você está na ${pos}ª posição, P${pos}, na volta ${lap} da corrida!`,
+          reply: `Chefe, neste momento você está na ${pos}ª posição, P${pos}, na volta ${lap} da corrida${spdTxt}!`,
           functionCalls: [],
           searchSources: [],
         });

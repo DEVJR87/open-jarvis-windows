@@ -47,14 +47,10 @@ if not exist ".env" (
     echo.
 )
 
-REM 4. Verifica se o servidor J.A.R.V.I.S. ja esta ligado na porta 3000 (evita janelas duplicadas)
-powershell -Command "try { $r = Invoke-WebRequest -Uri 'http://localhost:3000/api/jarvis/telemetry' -UseBasicParsing -TimeoutSec 1; exit 0 } catch { exit 1 }" >nul 2>nul
-if %errorlevel% equ 0 (
-    echo [2/3] Motor J.A.R.V.I.S. ja esta ativo na porta 3000! Reutilizando servidor...
-    goto LAUNCH_EDGE_APP
-)
-
-echo [2/3] Iniciando Motor Neural do J.A.R.V.I.S. na porta 3000...
+REM 4. Limpa qualquer processo antigo preso nas portas 3000 ou 24678 para carregar sempre o codigo mais recente sem erro EADDRINUSE
+echo [2/3] Preparando porta 3000 e iniciando Motor Neural atualizado do J.A.R.V.I.S...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetTCPConnection -LocalPort 3000,24678 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 4 } | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }" >nul 2>nul
+timeout /t 1 /nobreak >nul
 start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
 
 echo [3/3] Aguardando o servidor ligar na porta 3000...
