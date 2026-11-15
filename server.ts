@@ -4,7 +4,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { exec } from 'child_process';
+import crypto from 'crypto';
 import dgram from 'dgram';
+import https from 'https';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -1236,128 +1238,174 @@ const f1TelemetryState: F1LiveTelemetryState = {
   pendingVoiceAlerts: [],
 };
 
-function detectLapDataLayout(msg: Buffer): {
+function detectLapDataLayout(
+  msg: Buffer,
+  packetFormat = 2026
+): {
   headerSize: number;
   carStride: number;
   posOffset: number;
   playerCarIdx: number;
+  numCars: number;
 } | null {
-  // No Packet ID 2 (LapData), o cabeçalho tem 29 bytes (F1 23/24/25/26) ou 24 bytes (F1 22)
-  // e o final do pacote tem apenas 2 bytes de TimeTrial (ou 0).
+  // No Formato UDP 2026 (F1 25 Expansão 2026 com 11 equipes), m_lapData tem 24 carros (m_lapData[24]).
+  // Nos Formatos 2023/2024/2025, m_lapData tem 22 carros (m_lapData[22]).
+  const candidateCarCounts =
+    packetFormat >= 2026 ? [24, 22, 20] : [22, 24, 20];
   const candidateHeaders = [29, 28, 30, 24, 31, 32];
-  const candidateTrails = [2, 0, 1, 3, 4];
-  const priorityOffsets = [32, 33, 34, 35, 30, 31, 36, 37, 38];
+  const candidateTrails = [2, 0, 1, 3, 4, 6, 8];
+  const priorityOffsets = [32, 33, 34, 30, 31, 35, 36, 37, 38];
 
   let bestMatch: {
     headerSize: number;
     carStride: number;
     posOffset: number;
     playerCarIdx: number;
+    numCars: number;
     score: number;
   } | null = null;
 
-  for (const h of candidateHeaders) {
-    for (const trail of candidateTrails) {
-      const rem = msg.length - h - trail;
-      if (rem < 22 * 42 || rem > 22 * 68 || rem % 22 !== 0) continue;
-      const stride = rem / 22;
-
-      let pIdx = 0;
-      if (h >= 2 && msg.readUInt8(h - 2) <= 21) {
-        pIdx = msg.readUInt8(h - 2);
-      } else if (msg.length > 27 && msg.readUInt8(27) <= 21) {
-        pIdx = msg.readUInt8(27);
-      }
-
-      const offsetsToTest: number[] = [...priorityOffsets];
-      for (let off = 24; off <= stride - 6; off++) {
-        if (!offsetsToTest.includes(off)) offsetsToTest.push(off);
-      }
-
-      for (const off of offsetsToTest) {
-        if (off < 0 || off + 5 >= stride) continue;
-        const playerBase = h + pIdx * stride;
-        if (playerBase + off + 5 >= msg.length) continue;
-
-        const playerPos = msg.readUInt8(playerBase + off);
-        const playerLap = msg.readUInt8(playerBase + off + 1);
-        const playerPit = msg.readUInt8(playerBase + off + 2);
-        const playerStops = msg.readUInt8(playerBase + off + 3);
-        const playerSector = msg.readUInt8(playerBase + off + 4);
-        const playerInvalid = msg.readUInt8(playerBase + off + 5);
-
-        // Valida os 6 bytes consecutivos reais da estrutura LapData da EA Sports:
-        // [0]=carPosition(1..22), [1]=currentLapNum(0..100), [2]=pitStatus(0..2),
-        // [3]=numPitStops(0..15), [4]=sector(0..2), [5]=currentLapInvalid(0..1)
-        if (
-          playerPos < 1 ||
-          playerPos > 22 ||
-          playerLap > 100 ||
-          playerPit > 2 ||
-          playerStops > 15 ||
-          playerSector > 2 ||
-          playerInvalid > 1
-        ) {
+  for (const numCars of candidateCarCounts) {
+    for (const h of candidateHeaders) {
+      for (const trail of candidateTrails) {
+        const rem = msg.length - h - trail;
+        if (rem < numCars * 40 || rem > numCars * 72 || rem % numCars !== 0) {
           continue;
         }
+        const stride = rem / numCars;
 
-        const seenPositions = new Set<number>();
-        const laps: number[] = [];
-        let validGrid = true;
-        let activeCars = 0;
-        let maxPosSeen = 0;
+        let pIdx = 0;
+        if (h >= 2 && msg.readUInt8(h - 2) < numCars) {
+          pIdx = msg.readUInt8(h - 2);
+        } else if (msg.length > 27 && msg.readUInt8(27) < numCars) {
+          pIdx = msg.readUInt8(27);
+        }
 
-        for (let c = 0; c < 22; c++) {
-          const base = h + c * stride;
-          if (base + off + 5 >= msg.length) break;
-          const p = msg.readUInt8(base + off);
-          const l = msg.readUInt8(base + off + 1);
-          const pit = msg.readUInt8(base + off + 2);
-          const stops = msg.readUInt8(base + off + 3);
-          const sec = msg.readUInt8(base + off + 4);
-          const inv = msg.readUInt8(base + off + 5);
+        const offsetsToTest: number[] = [...priorityOffsets];
+        for (let off = 24; off <= stride - 6; off++) {
+          if (!offsetsToTest.includes(off)) offsetsToTest.push(off);
+        }
 
-          if (p === 0) continue;
+        for (const off of offsetsToTest) {
+          if (off < 0 || off + 5 >= stride) continue;
+          const playerBase = h + pIdx * stride;
+          if (playerBase + off + 5 >= msg.length) continue;
+
+          const playerPos = msg.readUInt8(playerBase + off);
+          const playerLap = msg.readUInt8(playerBase + off + 1);
+          const playerPit = msg.readUInt8(playerBase + off + 2);
+          const playerStops = msg.readUInt8(playerBase + off + 3);
+          const playerSector = msg.readUInt8(playerBase + off + 4);
+          const playerInvalid = msg.readUInt8(playerBase + off + 5);
+
+          // Valida os 6 bytes consecutivos reais da estrutura LapData da EA Sports:
+          // [0]=carPosition(1..24), [1]=currentLapNum(0..200), [2]=pitStatus(0..2),
+          // [3]=numPitStops(0..25), [4]=sector(0..2), [5]=currentLapInvalid(0..1)
           if (
-            p > 22 ||
-            l > 100 ||
-            pit > 2 ||
-            stops > 15 ||
-            sec > 2 ||
-            inv > 1 ||
-            seenPositions.has(p)
+            playerPos < 1 ||
+            playerPos > numCars ||
+            playerLap > 200 ||
+            playerPit > 2 ||
+            playerStops > 25 ||
+            playerSector > 2 ||
+            playerInvalid > 1
           ) {
-            validGrid = false;
-            break;
+            continue;
           }
-          seenPositions.add(p);
-          if (p > maxPosSeen) maxPosSeen = p;
-          laps.push(l);
-          activeCars++;
+
+          const seenPositions = new Set<number>();
+          const laps: number[] = [];
+          let validGrid = true;
+          let activeCars = 0;
+          let maxPosSeen = 0;
+
+          for (let c = 0; c < numCars; c++) {
+            const base = h + c * stride;
+            if (base + off + 5 >= msg.length) break;
+            const p = msg.readUInt8(base + off);
+            const l = msg.readUInt8(base + off + 1);
+            const pit = msg.readUInt8(base + off + 2);
+            const sec = msg.readUInt8(base + off + 4);
+            const inv = msg.readUInt8(base + off + 5);
+
+            if (p === 0) continue;
+            if (
+              p > numCars ||
+              pit > 3 ||
+              sec > 3 ||
+              inv > 1 ||
+              seenPositions.has(p)
+            ) {
+              validGrid = false;
+              break;
+            }
+            seenPositions.add(p);
+            if (p > maxPosSeen) maxPosSeen = p;
+            if (l <= 200) laps.push(l);
+            activeCars++;
+          }
+
+          if (!validGrid || activeCars < 1) continue;
+
+          let score = activeCars * 15;
+          if (seenPositions.has(1)) score += 25;
+          if (activeCars >= 10 && maxPosSeen === activeCars) score += 30;
+          if (h === 29) score += 25;
+          if (trail === 2) score += 25;
+          if (off === 32 || off === 33 || off === 30) score += 35;
+          else if (off >= 30 && off <= 35) score += 20;
+          if (packetFormat >= 2026 && numCars === 24) score += 30;
+          if (packetFormat < 2026 && numCars === 22) score += 30;
+
+          if (laps.length >= 2) {
+            const minLap = Math.min(...laps);
+            const maxLap = Math.max(...laps);
+            if (maxLap - minLap <= 2) score += 30;
+          }
+
+          if (!bestMatch || score > bestMatch.score) {
+            bestMatch = {
+              headerSize: h,
+              carStride: stride,
+              posOffset: off,
+              playerCarIdx: pIdx,
+              numCars,
+              score,
+            };
+          }
         }
+      }
+    }
+  }
 
-        if (!validGrid || activeCars < 1 || !seenPositions.has(1)) continue;
-        // Em corrida normal (>= 10 carros), todos os lugares de 1 até activeCars devem existir sem buracos
-        if (activeCars >= 10 && maxPosSeen !== activeCars) continue;
+  // Fallback direto para a geometria oficial do PacketLapData (ID=2) caso o jogador esteja em Time Trial ou volta única
+  if (!bestMatch && msg.length >= 900) {
+    const h = 29;
+    const numCars =
+      (msg.length - h - 2) % 24 === 0
+        ? 24
+        : (msg.length - h - 2) % 22 === 0
+        ? 22
+        : packetFormat >= 2026
+        ? 24
+        : 22;
+    const stride = Math.floor((msg.length - h) / numCars);
+    const pIdx = msg.readUInt8(27) < numCars ? msg.readUInt8(27) : 0;
+    const playerBase = h + pIdx * stride;
 
-        let score = activeCars * 15;
-        if (h === 29) score += 20;
-        if (trail === 2) score += 25;
-        if (off >= 30 && off <= 35) score += 20;
-
-        if (laps.length >= 2) {
-          const minLap = Math.min(...laps);
-          const maxLap = Math.max(...laps);
-          if (maxLap - minLap <= 2) score += 30;
-        }
-
-        if (!bestMatch || score > bestMatch.score) {
-          bestMatch = {
+    for (const off of [32, 33, 30, 34, 31, 35]) {
+      if (playerBase + off + 5 < msg.length) {
+        const pos = msg.readUInt8(playerBase + off);
+        const pit = msg.readUInt8(playerBase + off + 2);
+        const sec = msg.readUInt8(playerBase + off + 4);
+        const inv = msg.readUInt8(playerBase + off + 5);
+        if (pos >= 1 && pos <= numCars && pit <= 2 && sec <= 2 && inv <= 1) {
+          return {
             headerSize: h,
             carStride: stride,
             posOffset: off,
             playerCarIdx: pIdx,
-            score,
+            numCars,
           };
         }
       }
@@ -1412,10 +1460,16 @@ function startF1UdpTelemetryListener(): void {
         return;
       }
 
-      // Packet ID 6 = Car Telemetry Packet (Velocidade em km/h no offset 0 do carro)
+      // Packet ID 6 = Car Telemetry Packet (Velocidade em km/h no offset 0 do carro — suporta 22 ou 24 carros)
       if (packetId === 6 && msg.length >= 29 + 22 * 50) {
-        const pIdx = msg.readUInt8(27) <= 21 ? msg.readUInt8(27) : 0;
-        const stride = Math.floor((msg.length - 29) / 22);
+        const numCars =
+          (msg.length - 29) % 24 === 0 ||
+          (msg.length - 29 - 3) % 24 === 0 ||
+          packetFormat >= 2026
+            ? 24
+            : 22;
+        const pIdx = msg.readUInt8(27) < numCars ? msg.readUInt8(27) : 0;
+        const stride = Math.floor((msg.length - 29) / numCars);
         const base = 29 + pIdx * stride;
         if (base + 2 <= msg.length) {
           const spd = msg.readUInt16LE(base);
@@ -1426,15 +1480,15 @@ function startF1UdpTelemetryListener(): void {
         return;
       }
 
-      // EXCLUSIVAMENTE Packet ID 2 = Lap Data Packet (NUNCA lê outros pacotes para não confundir marchas/pneus com posição!)
-      if (packetId === 2 && msg.length >= 29 + 22 * 42) {
+      // EXCLUSIVAMENTE Packet ID 2 = Lap Data Packet (suporta 22 carros F1 23-25 e 24 carros Formato 2026)
+      if (packetId === 2 && msg.length >= 29 + 20 * 40) {
         let headerSize = f1TelemetryState.lockedHeaderSize;
         let carStride = f1TelemetryState.lockedCarStride;
         let posOffset = f1TelemetryState.lockedPosOffset;
-        let playerCarIdx = msg.readUInt8(27) <= 21 ? msg.readUInt8(27) : 0;
+        let playerCarIdx = msg.readUInt8(27) <= 23 ? msg.readUInt8(27) : 0;
 
         if (headerSize < 0 || carStride < 0 || posOffset < 0) {
-          const layout = detectLapDataLayout(msg);
+          const layout = detectLapDataLayout(msg, packetFormat);
           if (!layout) {
             if (!f1TelemetryState.hasLoggedLapPacket) {
               f1TelemetryState.hasLoggedLapPacket = true;
@@ -1453,9 +1507,9 @@ function startF1UdpTelemetryListener(): void {
           f1TelemetryState.lockedCarStride = carStride;
           f1TelemetryState.lockedPosOffset = posOffset;
           console.log(
-            `[STARK F1 UDP] Grelha LapData (ID=2) TRAVADA com sucesso! (Tam=${msg.length}B, Header=${headerSize}, Stride=${carStride}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
+            `[STARK F1 UDP] Grelha LapData (ID=2) TRAVADA com sucesso! (Tam=${msg.length}B, Carros=${layout.numCars}, Header=${headerSize}, Stride=${carStride}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
           );
-        } else if (headerSize >= 2 && msg.readUInt8(headerSize - 2) <= 21) {
+        } else if (headerSize >= 2 && msg.readUInt8(headerSize - 2) <= 23) {
           playerCarIdx = msg.readUInt8(headerSize - 2);
         }
 
@@ -1465,12 +1519,12 @@ function startF1UdpTelemetryListener(): void {
           const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
           const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
 
-          if (carPos >= 1 && carPos <= 22 && pitStat <= 2) {
+          if (carPos >= 1 && carPos <= 24 && pitStat <= 3) {
             const nowMs = Date.now();
             f1TelemetryState.currentLap = lapNum;
             f1TelemetryState.pitStatus = pitStat;
 
-            // Define a posição inicial imediatamente ao entrar na pista
+            // Define a posição inicial imediatamente ao entrar na pista e avisa no rádio
             if (f1TelemetryState.position === 0) {
               f1TelemetryState.position = carPos;
               f1TelemetryState.candidatePosition = carPos;
@@ -1478,10 +1532,18 @@ function startF1UdpTelemetryListener(): void {
               console.log(
                 `[STARK F1 PISTA] Posicao Inicial: P${carPos} | Volta: ${lapNum}`
               );
+              if (f1TelemetryState.alertsEnabled) {
+                f1TelemetryState.lastAlertAtMs = nowMs;
+                const lapInitTxt =
+                  lapNum >= 1 ? ` na volta ${lapNum}` : ' no grid';
+                f1TelemetryState.pendingVoiceAlerts = [
+                  `Telemetria sincronizada, chefe! Estamos em P${carPos}${lapInitTxt}.`,
+                ];
+              }
               return;
             }
 
-            // Estabilizador rápido (1.2s): Confirma a mudança real de posição na pista sem atrasar o aviso de ultrapassagem
+            // Estabilizador rápido (1.0s): Confirma a mudança real de posição na pista sem atrasar o aviso de ultrapassagem
             if (carPos !== f1TelemetryState.candidatePosition) {
               f1TelemetryState.candidatePosition = carPos;
               f1TelemetryState.candidatePositionSinceMs = nowMs;
@@ -1490,7 +1552,7 @@ function startF1UdpTelemetryListener(): void {
 
             if (
               carPos !== f1TelemetryState.position &&
-              nowMs - f1TelemetryState.candidatePositionSinceMs >= 1200
+              nowMs - f1TelemetryState.candidatePositionSinceMs >= 1000
             ) {
               const prevPos = f1TelemetryState.position;
               f1TelemetryState.position = carPos;
@@ -1501,7 +1563,7 @@ function startF1UdpTelemetryListener(): void {
 
               if (
                 f1TelemetryState.alertsEnabled &&
-                nowMs - f1TelemetryState.lastAlertAtMs > 3500
+                nowMs - f1TelemetryState.lastAlertAtMs > 3000
               ) {
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
@@ -2721,11 +2783,192 @@ async function startServer() {
     }
   });
 
+  // ==========================================================================
+  // MOTOR DE VOZ NEURAL GRATUITO & ILIMITADO (MICROSOFT EDGE NEURAL TTS)
+  // Vozes: pt-BR-AntonioNeural (Jarvis BR) e pt-PT-DuarteNeural (Jarvis PT)
+  // Zero custo, zero chave de API e fallback automático caso ElevenLabs fique sem créditos!
+  // ==========================================================================
+  const EDGE_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
+
+  function generateEdgeSecMsGec(): string {
+    const WIN_EPOCH = 11644473600;
+    let ticks = Math.floor(Date.now() / 1000) + WIN_EPOCH;
+    ticks -= ticks % 300;
+    ticks *= 1e7;
+    const strToHash = `${ticks.toFixed(0)}${EDGE_TRUSTED_CLIENT_TOKEN}`;
+    return crypto
+      .createHash('sha256')
+      .update(strToHash, 'ascii')
+      .digest('hex')
+      .toUpperCase();
+  }
+
+  function synthesizeEdgeNeuralMp3(
+    text: string,
+    voice = 'pt-BR-AntonioNeural'
+  ): Promise<Buffer> {
+    return new Promise((resolve, reject) => {
+      const reqId = crypto.randomUUID().replace(/-/g, '');
+      const secMsGec = generateEdgeSecMsGec();
+      const wsKey = crypto.randomBytes(16).toString('base64');
+      const wsPath = `/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=${EDGE_TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=1-132.0.2957.140&ConnectionId=${reqId}`;
+
+      const timeout = setTimeout(() => {
+        reject(new Error('EDGE_TTS_TIMEOUT'));
+      }, 6500);
+
+      const req = https.request({
+        host: 'api.msedgeservices.com',
+        port: 443,
+        path: wsPath,
+        method: 'GET',
+        headers: {
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': wsKey,
+          Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0',
+        },
+      });
+
+      const sendWsText = (socket: import('net').Socket, str: string) => {
+        const payload = Buffer.from(str, 'utf8');
+        const mask = crypto.randomBytes(4);
+        let header: Buffer;
+        if (payload.length < 126) {
+          header = Buffer.alloc(2);
+          header[0] = 0x81;
+          header[1] = 0x80 | payload.length;
+        } else {
+          header = Buffer.alloc(4);
+          header[0] = 0x81;
+          header[1] = 0x80 | 126;
+          header.writeUInt16BE(payload.length, 2);
+        }
+        const masked = Buffer.alloc(payload.length);
+        for (let i = 0; i < payload.length; i++) {
+          masked[i] = payload[i] ^ mask[i % 4];
+        }
+        socket.write(Buffer.concat([header, mask, masked]));
+      };
+
+      req.on('upgrade', (_res, socket) => {
+        const configMsg = `X-Timestamp:${new Date().toISOString()}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`;
+        sendWsText(socket, configMsg);
+
+        const escaped = text
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;');
+        const xmlLang = voice.startsWith('pt-PT') ? 'pt-PT' : 'pt-BR';
+        const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${xmlLang}"><voice name="${voice}"><prosody rate="+6%" pitch="-2Hz">${escaped}</prosody></voice></speak>`;
+        const ssmlMsg = `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${new Date().toISOString()}Z\r\nPath:ssml\r\n\r\n${ssml}`;
+        sendWsText(socket, ssmlMsg);
+
+        let recvBuf = Buffer.alloc(0);
+        const audioChunks: Buffer[] = [];
+
+        socket.on('data', (chunk: Buffer) => {
+          recvBuf = Buffer.concat([recvBuf, chunk]);
+          while (recvBuf.length >= 2) {
+            const byte0 = recvBuf[0];
+            const opcode = byte0 & 0x0f;
+            let len = recvBuf[1] & 0x7f;
+            let offset = 2;
+            if (len === 126) {
+              if (recvBuf.length < 4) break;
+              len = recvBuf.readUInt16BE(2);
+              offset = 4;
+            } else if (len === 127) {
+              if (recvBuf.length < 10) break;
+              len = Number(recvBuf.readBigUInt64BE(2));
+              offset = 10;
+            }
+            if (recvBuf.length < offset + len) break;
+            const frameData = recvBuf.subarray(offset, offset + len);
+            recvBuf = recvBuf.subarray(offset + len);
+
+            if (opcode === 0x02 && frameData.length >= 2) {
+              const headerLen = frameData.readUInt16BE(0);
+              const headerStr = frameData
+                .subarray(2, 2 + headerLen)
+                .toString('utf8');
+              if (headerStr.includes('Path:audio')) {
+                audioChunks.push(frameData.subarray(2 + headerLen));
+              }
+            } else if (opcode === 0x01) {
+              const txt = frameData.toString('utf8');
+              if (txt.includes('Path:turn.end')) {
+                clearTimeout(timeout);
+                socket.destroy();
+                resolve(Buffer.concat(audioChunks));
+                return;
+              }
+            } else if (opcode === 0x08) {
+              clearTimeout(timeout);
+              socket.destroy();
+              resolve(Buffer.concat(audioChunks));
+              return;
+            }
+          }
+        });
+
+        socket.on('error', (err) => {
+          clearTimeout(timeout);
+          reject(err);
+        });
+      });
+
+      req.on('response', (res) => {
+        clearTimeout(timeout);
+        reject(new Error(`EDGE_TTS_HTTP_${res.statusCode}`));
+      });
+
+      req.on('error', (err) => {
+        clearTimeout(timeout);
+        reject(err);
+      });
+
+      req.end();
+    });
+  }
+
+  async function synthesizeFreeNeuralMp3WithBackup(
+    text: string,
+    voiceId = 'edge_antonio_neural'
+  ): Promise<Buffer> {
+    const edgeVoice =
+      voiceId === 'edge_duarte_neural'
+        ? 'pt-PT-DuarteNeural'
+        : 'pt-BR-AntonioNeural';
+    try {
+      const mp3Buf = await synthesizeEdgeNeuralMp3(text, edgeVoice);
+      if (mp3Buf && mp3Buf.length > 200) {
+        return mp3Buf;
+      }
+    } catch {
+      // Fallback secundário gratuito (Google Translate TTS MP3) caso a rede bloqueie o WebSocket
+    }
+
+    const encoded = encodeURIComponent(text.slice(0, 200));
+    const tl = voiceId === 'edge_duarte_neural' ? 'pt-PT' : 'pt-BR';
+    const gUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encoded}&tl=${tl}&total=1&idx=0&textlen=${text.length}&client=tw-ob&prev=input&ttsspeed=1`;
+    const gRes = await fetch(gUrl, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!gRes.ok) {
+      throw new Error(`FREE_TTS_HTTP_${gRes.status}`);
+    }
+    return Buffer.from(await gRes.arrayBuffer());
+  }
+
   app.post('/api/jarvis/elevenlabs/tts', async (req, res) => {
     const cleanKey = sanitizeElevenLabsKey(req.body?.apiKey);
     const cleanText = String(req.body?.text || '').trim();
     const requestedVoiceId =
-      String(req.body?.voiceId || '').trim() || 'onwK4e9ZLuTAKqWW03F9';
+      String(req.body?.voiceId || '').trim() || 'edge_antonio_neural';
     const requestedModelId =
       String(req.body?.modelId || '').trim() || 'eleven_flash_v2_5';
     const stability = Number(req.body?.stability ?? 0.55);
@@ -2733,22 +2976,35 @@ async function startServer() {
     const style = Number(req.body?.style ?? 0.25);
     const useSpeakerBoost = Boolean(req.body?.useSpeakerBoost ?? true);
 
-    if (!cleanKey) {
-      res.status(400).json({ error: 'Chave da ElevenLabs ausente.' });
-      return;
-    }
-
-    if (cleanKey.startsWith('AIza')) {
-      res.status(400).json({
-        error:
-          'A chave colada começa com "AIza" (essa é do Google Gemini). Cole a chave da ElevenLabs (começa com "sk_").',
-      });
-      return;
-    }
-
     if (!cleanText) {
       res.status(400).json({ error: 'Texto para síntese vazio.' });
       return;
+    }
+
+    // Se o usuário escolheu a Voz Neural Gratuita (Antônio Neural / Duarte Neural) OU não tem chave ElevenLabs:
+    if (
+      requestedVoiceId.startsWith('edge_') ||
+      !cleanKey ||
+      cleanKey.startsWith('AIza')
+    ) {
+      try {
+        const freeBuffer = await synthesizeFreeNeuralMp3WithBackup(
+          cleanText,
+          requestedVoiceId
+        );
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Content-Length', freeBuffer.length);
+        res.send(freeBuffer);
+        return;
+      } catch (err: unknown) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Falha no motor de voz neural gratuito.',
+        });
+        return;
+      }
     }
 
     const attemptSynthesize = async (
@@ -2791,14 +3047,12 @@ async function startServer() {
     };
 
     try {
-      // 1ª Tentativa: Modelo e voz escolhidos (com voice_settings compatíveis com v2.5)
       let response = await attemptSynthesize(
         requestedVoiceId,
         requestedModelId,
         false
       );
 
-      // 2ª Tentativa automática se der HTTP 400 (tenta eleven_multilingual_v2 com settings mínimas)
       if (!response.ok && response.status === 400) {
         response = await attemptSynthesize(
           requestedVoiceId,
@@ -2807,7 +3061,6 @@ async function startServer() {
         );
       }
 
-      // 3ª Tentativa automática se a Voice ID não estiver liberada na conta gratuita (usa Daniel oficial)
       if (
         !response.ok &&
         (response.status === 400 || response.status === 404) &&
@@ -2820,21 +3073,18 @@ async function startServer() {
         );
       }
 
+      // Se a conta ElevenLabs estiver sem créditos (401/402/429), cai automaticamente para Antônio Neural Gratuito sem deixar o Jarvis mudo!
       if (!response.ok) {
-        let errDetail = `HTTP ${response.status}`;
-        try {
-          const errJson = await response.json();
-          errDetail =
-            errJson?.detail?.message ||
-            errJson?.detail?.status ||
-            errJson?.message ||
-            errDetail;
-        } catch {
-          // ignore
-        }
-        res.status(response.status).json({
-          error: `ElevenLabs recusou a síntese (${errDetail}). Verifique se sua chave tem a permissão "Text to Speech -> Access" ativada na ElevenLabs.`,
-        });
+        console.log(
+          `[STARK TTS] ElevenLabs sem créditos ou indisponível (HTTP ${response.status}). Usando Antônio Neural Gratuito automaticamente!`
+        );
+        const freeBuffer = await synthesizeFreeNeuralMp3WithBackup(
+          cleanText,
+          'edge_antonio_neural'
+        );
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Content-Length', freeBuffer.length);
+        res.send(freeBuffer);
         return;
       }
 
@@ -2843,13 +3093,23 @@ async function startServer() {
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', buffer.length);
       res.send(buffer);
-    } catch (err: unknown) {
-      res.status(500).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Falha ao conectar com ElevenLabs TTS.',
-      });
+    } catch {
+      try {
+        const freeBuffer = await synthesizeFreeNeuralMp3WithBackup(
+          cleanText,
+          'edge_antonio_neural'
+        );
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Content-Length', freeBuffer.length);
+        res.send(freeBuffer);
+      } catch (err: unknown) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Falha ao sintetizar voz.',
+        });
+      }
     }
   });
 

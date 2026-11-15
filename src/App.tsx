@@ -716,8 +716,8 @@ export default function App() {
 
       const cfg = overrideConfig || elevenLabsConfigRef.current;
 
-      // 1. Tentativa Primária: ElevenLabs Neural TTS (com Cache em Memória/IndexedDB e sincronia real no AnalyserNode)
-      if (cfg.enabled && cfg.apiKey.trim()) {
+      // 1. Tentativa Primária: Motor Neural do Servidor (Antônio/Duarte Neural 100% Gratuito & Ilimitado OU ElevenLabs com Cache + AnalyserNode)
+      if (cfg.enabled) {
         const t0 = performance.now();
         try {
           const { blob, fromCache } = await synthesizeElevenLabsSpeechBlob(

@@ -29,32 +29,42 @@ export const PRESET_JARVIS_VOICES: Array<{
   desc: string;
 }> = [
   {
+    id: 'edge_antonio_neural',
+    name: 'Antônio Neural (100% Grátis & Ilimitado - PT-BR)',
+    desc: 'Voz neural masculina profunda estilo J.A.R.V.I.S. (Sem chave, 0 créditos gastos)',
+  },
+  {
+    id: 'edge_duarte_neural',
+    name: 'Duarte Neural (100% Grátis & Ilimitado - PT-PT)',
+    desc: 'Voz neural masculina europeia clássica (Sem chave, 0 créditos gastos)',
+  },
+  {
     id: 'onwK4e9ZLuTAKqWW03F9',
-    name: 'Daniel (J.A.R.V.I.S. Clássico)',
-    desc: 'Timbre britânico profundo, calmo e autoritário em PT-BR',
+    name: 'Daniel (ElevenLabs - J.A.R.V.I.S. Clássico)',
+    desc: 'Timbre britânico profundo, calmo e autoritário em PT-BR (Requer créditos ElevenLabs)',
   },
   {
     id: 'pNInz6obpgDQGcFmaJgB',
-    name: 'Adam (Grave Cinematográfico)',
-    desc: 'Voz masculina grave, ressonante e imponente em PT-BR',
+    name: 'Adam (ElevenLabs - Grave Cinematográfico)',
+    desc: 'Voz masculina grave, ressonante e imponente em PT-BR (Requer créditos ElevenLabs)',
   },
   {
     id: 'JBFqnCBsd6RMkjVDRZzb',
-    name: 'George (Mordomo Britânico)',
-    desc: 'Elegante, articulado e sereno estilo Stark OS',
+    name: 'George (ElevenLabs - Mordomo Britânico)',
+    desc: 'Elegante, articulado e sereno estilo Stark OS (Requer créditos ElevenLabs)',
   },
   {
     id: 'N2lVS1w4EtoT3dr4eOWO',
-    name: 'Callum (Tático & Preciso)',
-    desc: 'Entonação firme para relatórios de telemetria e operações',
+    name: 'Callum (ElevenLabs - Tático & Preciso)',
+    desc: 'Entonação firme para relatórios de telemetria e operações (Requer créditos ElevenLabs)',
   },
 ];
 
 export const DEFAULT_ELEVENLABS_CONFIG: ElevenLabsVoiceConfig = {
   enabled: true,
   apiKey: '',
-  voiceId: 'onwK4e9ZLuTAKqWW03F9', // Daniel - excelente português nos modelos Flash v2.5 / Multilingual v2
-  voiceName: 'Daniel (J.A.R.V.I.S. Clássico)',
+  voiceId: 'edge_antonio_neural',
+  voiceName: 'Antônio Neural (100% Grátis & Ilimitado - PT-BR)',
   modelId: 'eleven_flash_v2_5',
   stability: 0.55,
   similarityBoost: 0.8,
@@ -250,16 +260,6 @@ export async function synthesizeElevenLabsSpeechBlob(
   const cleanText = text.trim();
   const cleanKey = sanitizeElevenLabsApiKey(config.apiKey);
   const voiceId = config.voiceId.trim() || DEFAULT_ELEVENLABS_CONFIG.voiceId;
-
-  if (!cleanKey) {
-    throw new Error('ELEVENLABS_KEY_MISSING');
-  }
-
-  if (cleanKey.startsWith('AIza')) {
-    throw new Error(
-      'Chave incorreta: você colou uma chave Gemini (AIza...) no lugar da chave ElevenLabs (sk_...).'
-    );
-  }
 
   const cacheKey = buildCacheKey(cleanText, config);
   const cached = await getCachedAudioBlob(cacheKey);
