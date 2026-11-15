@@ -48,7 +48,7 @@ import {
   playBlobThroughAnalyser,
 } from './services/elevenLabsTts';
 import { StarkAudioReactorCanvas } from './components/StarkAudioReactorCanvas';
-import { LeftHudWing, LeftWingTab } from './components/LeftHudWing';
+import { LeftHudWing } from './components/LeftHudWing';
 import { RightHudWing } from './components/RightHudWing';
 import { LocalBridgeModal } from './components/LocalBridgeModal';
 import { ElevenLabsVoiceModal } from './components/ElevenLabsVoiceModal';
@@ -74,8 +74,6 @@ export default function App() {
   const [onDemandWing, setOnDemandWing] = useState<'none' | 'left' | 'right'>(
     'none'
   );
-  const [leftTabOverride, setLeftTabOverride] =
-    useState<LeftWingTab>('routines');
   const [subtitleVisible, setSubtitleVisible] = useState<boolean>(false);
 
   // Configuração de Voz Neural ElevenLabs + Estado de Áudio Real na Esfera
@@ -182,6 +180,7 @@ export default function App() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const activeTtsSourceRef = useRef<AudioBufferSourceNode | null>(null);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const restartTimeoutRef = useRef<number | null>(null);
@@ -320,6 +319,14 @@ export default function App() {
         } catch {
           // ignore
         }
+      }
+      if (micSourceRef.current) {
+        try {
+          micSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        micSourceRef.current = null;
       }
       if (micStreamRef.current) {
         micStreamRef.current.getTracks().forEach((track) => track.stop());
@@ -505,10 +512,6 @@ export default function App() {
     return false;
   }, [appendLog]);
 
-  useEffect(() => {
-    checkLocalBridge();
-  }, [checkLocalBridge]);
-
   // ============================================================================
   // MOTOR DE VOZ PRINCIPAL: ELEVENLABS NEURAL TTS (COM CACHE + ANALYSER REAL)
   // E FALLBACK AUTOMÁTICO PARA SPEECHSYNTHESIS CASO SEM CHAVE / SEM CRÉDITOS
@@ -585,14 +588,17 @@ export default function App() {
           if (restartTimeoutRef.current) {
             window.clearTimeout(restartTimeoutRef.current);
           }
+          // Se um programa/vídeo ainda estiver sendo aberto em paralelo, aguarda 320ms extras para evitar captar o estouro de áudio inicial
+          const resumeDelayMs = isProcessingCommandRef.current ? 350 : 90;
           restartTimeoutRef.current = window.setTimeout(() => {
+            if (isJarvisSpeakingRef.current) return;
             try {
               recognitionRef.current?.start();
               setVoiceState('listening');
             } catch {
               setVoiceState('idle');
             }
-          }, 75);
+          }, resumeDelayMs);
         } else {
           setVoiceState('idle');
         }
@@ -972,8 +978,10 @@ export default function App() {
         const needsDeferredSpeech = rawCalls.some(
           (fc: { name?: string; args?: Record<string, unknown> }) =>
             fc.name === 'analisarTelaWindows' ||
+            fc.name === 'processarAreaDeTransferencia' ||
             (fc.name === 'controlarSistemaWindows' &&
-              fc.args?.operacao === 'fechar_programa')
+              (fc.args?.operacao === 'fechar_programa' ||
+                fc.args?.operacao === 'relatorio_sistema'))
         );
 
         const initialReply =
@@ -1160,6 +1168,47 @@ export default function App() {
               break;
             }
 
+            case 'processarAreaDeTransferencia': {
+              const acao = String(args.acao || 'transformar');
+              const instrucao = String(args.instrucao || cleanCmd);
+              const clipRes = await fetch('/api/jarvis/clipboard', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ acao, instrucao }),
+              });
+              const clipData = await clipRes.json();
+              if (clipData && clipData.ok) {
+                const clipPanel: HolographicPanelData = {
+                  id: `holo-clip-${Date.now()}`,
+                  modulo: 'ia_texto',
+                  titulo: `CLIPBOARD INTELIGENTE // ${acao.toUpperCase()}`,
+                  conteudo:
+                    clipData.detailedMarkdown ||
+                    'Texto processado e copiado para a Área de Transferência.',
+                  timestamp: now.slice(0, 5),
+                };
+                setActivePanel(clipPanel);
+                setPanelHistory((prev) => [clipPanel, ...prev.slice(0, 7)]);
+                if (!hudVisibleRef.current) {
+                  setOnDemandWing('right');
+                }
+                overrideSpokenReply = clipData.spokenSummary || '';
+                executedCalls.push({
+                  id: `fc-clip-${Date.now()}`,
+                  name: 'processarAreaDeTransferencia',
+                  args,
+                  windowsCommand:
+                    clipData.command || `CLIPBOARD.${acao.toUpperCase()}()`,
+                  executionMode: clipData.nativeExecuted
+                    ? 'nativo_pc'
+                    : 'simulacao_web',
+                  status: 'sucesso',
+                  timestamp: now,
+                });
+              }
+              break;
+            }
+
             case 'controlarInterfaceHUD': {
               const acao = String(args.acao || 'mostrar_hud');
               if (acao === 'mostrar_hud') {
@@ -1260,6 +1309,23 @@ export default function App() {
                   }),
                 });
                 const sysData = await sysRes.json();
+                if (sysData?.panelMarkdown) {
+                  const diagPanel: HolographicPanelData = {
+                    id: `holo-diag-${Date.now()}`,
+                    modulo: 'diagnostico',
+                    titulo: 'TELEMETRIA WINDOWS // RELATÓRIO DE SISTEMA',
+                    conteudo: sysData.panelMarkdown,
+                    timestamp: now.slice(0, 5),
+                  };
+                  setActivePanel(diagPanel);
+                  setPanelHistory((prev) => [diagPanel, ...prev.slice(0, 7)]);
+                  if (!hudVisibleRef.current) {
+                    setOnDemandWing('right');
+                  }
+                }
+                if (sysData?.spokenReply) {
+                  overrideSpokenReply = sysData.spokenReply;
+                }
                 executedCalls.push({
                   id: `fc-sys-${Date.now()}`,
                   name: 'controlarSistemaWindows',
@@ -1639,14 +1705,24 @@ export default function App() {
           },
         });
         micStreamRef.current = stream;
-        const audioNodes = getOrCreateAnalyser();
-        if (audioNodes) {
-          const source = audioNodes.ctx.createMediaStreamSource(stream);
-          source.connect(audioNodes.analyser);
-        }
         setMicStreamActive(true);
       } catch {
         // fallback para animação harmônica caso sem microfone físico
+      }
+    }
+
+    if (micStreamRef.current) {
+      const audioNodes = getOrCreateAnalyser();
+      if (audioNodes && !micSourceRef.current) {
+        try {
+          const source = audioNodes.ctx.createMediaStreamSource(
+            micStreamRef.current
+          );
+          source.connect(audioNodes.analyser);
+          micSourceRef.current = source;
+        } catch {
+          // ignore
+        }
       }
     }
 
@@ -2081,7 +2157,6 @@ export default function App() {
                 timers={timers}
                 tasks={tasks}
                 memories={memories}
-                activeTabOverride={leftTabOverride}
                 onCloseFloating={() => setOnDemandWing('none')}
                 onExecuteItem={handleQuickItem}
                 onExecuteRoutine={handleQuickRoutine}
@@ -2381,7 +2456,6 @@ export default function App() {
                 timers={timers}
                 tasks={tasks}
                 memories={memories}
-                activeTabOverride={leftTabOverride}
                 onExecuteItem={handleQuickItem}
                 onExecuteRoutine={handleQuickRoutine}
                 onAddTimer={(label, secs) =>

@@ -47,6 +47,13 @@ if not exist ".env" (
     echo.
 )
 
+REM 4. Verifica se o servidor J.A.R.V.I.S. ja esta ligado na porta 3000 (evita janelas duplicadas)
+powershell -Command "try { $r = Invoke-WebRequest -Uri 'http://localhost:3000/api/jarvis/telemetry' -UseBasicParsing -TimeoutSec 1; exit 0 } catch { exit 1 }" >nul 2>nul
+if %errorlevel% equ 0 (
+    echo [2/3] Motor J.A.R.V.I.S. ja esta ativo na porta 3000! Reutilizando servidor...
+    goto LAUNCH_EDGE_APP
+)
+
 echo [2/3] Iniciando Motor Neural do J.A.R.V.I.S. na porta 3000...
 start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
 
@@ -59,6 +66,7 @@ if %errorlevel% neq 0 (
     goto WAIT_LOOP
 )
 
+:LAUNCH_EDGE_APP
 REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (sem abas, mesmo com o Edge ja aberto)
 start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://localhost:3000 --start-fullscreen --start-maximized
 

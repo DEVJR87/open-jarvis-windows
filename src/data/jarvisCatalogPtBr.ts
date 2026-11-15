@@ -54,7 +54,7 @@ export const INITIAL_QUICK_LAUNCH_ITEMS: QuickLaunchItem[] = [
     id: 'app-discord',
     name: 'Discord',
     category: 'app',
-    targetPath: 'C:\\Users\\Usuario\\AppData\\Local\\Discord\\Update.exe --processStart Discord.exe',
+    targetPath: '%LOCALAPPDATA%\\Discord\\Update.exe --processStart Discord.exe',
     platformOrType: 'Executável .exe',
     voiceAliases: ['discord', 'voz'],
     executionCount: 61,
@@ -63,45 +63,45 @@ export const INITIAL_QUICK_LAUNCH_ITEMS: QuickLaunchItem[] = [
     id: 'app-vscode',
     name: 'Visual Studio Code',
     category: 'app',
-    targetPath: 'C:\\Users\\Usuario\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe',
+    targetPath: '%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe',
     platformOrType: 'Executável .exe',
     voiceAliases: ['vscode', 'vs code', 'editor'],
     executionCount: 74,
   },
   {
     id: 'folder-videos',
-    name: 'Vídeos do Canal',
+    name: 'Pasta Vídeos',
     category: 'folder',
-    targetPath: 'C:\\Users\\Usuario\\Videos\\CanalYouTube',
+    targetPath: '%USERPROFILE%\\Videos',
     platformOrType: 'Windows Explorer',
     voiceAliases: ['vídeos do canal', 'pasta do canal', 'vídeos'],
     executionCount: 41,
   },
   {
-    id: 'folder-gravacoes',
-    name: 'Gravações OBS',
+    id: 'folder-desktop',
+    name: 'Área de Trabalho',
     category: 'folder',
-    targetPath: 'C:\\Users\\Usuario\\Videos\\GravacoesOBS',
+    targetPath: '%USERPROFILE%\\Desktop',
     platformOrType: 'Windows Explorer',
-    voiceAliases: ['gravações', 'pasta de gravações', 'brutos'],
+    voiceAliases: ['área de trabalho', 'ambiente de trabalho', 'desktop'],
     executionCount: 28,
   },
   {
     id: 'folder-downloads',
     name: 'Downloads',
     category: 'folder',
-    targetPath: 'C:\\Users\\Usuario\\Downloads',
+    targetPath: '%USERPROFILE%\\Downloads',
     platformOrType: 'Windows Explorer',
-    voiceAliases: ['downloads', 'pasta de downloads'],
+    voiceAliases: ['downloads', 'pasta de downloads', 'transferências'],
     executionCount: 49,
   },
   {
-    id: 'folder-projetos',
-    name: 'Projetos & IA',
+    id: 'folder-documentos',
+    name: 'Meus Documentos',
     category: 'folder',
-    targetPath: 'C:\\Projetos\\Stark-OpenJarvis',
+    targetPath: '%USERPROFILE%\\Documents',
     platformOrType: 'Windows Explorer',
-    voiceAliases: ['projetos', 'pasta de projetos', 'repositórios'],
+    voiceAliases: ['documentos', 'pasta de documentos'],
     executionCount: 37,
   },
 ];
@@ -110,16 +110,16 @@ export const INITIAL_ROUTINES: PcRoutine[] = [
   {
     id: 'routine-live',
     name: 'Modo Live / Gravação',
-    description: 'Inicia OBS Studio, Discord e abre a pasta de Gravações e Vídeos do Canal.',
+    description: 'Inicia OBS Studio, Discord e abre a pasta de Vídeos.',
     triggerPhrase: 'Jarvis, prepara o PC para a live',
-    itemIds: ['app-obs', 'app-discord', 'folder-gravacoes', 'folder-videos'],
+    itemIds: ['app-obs', 'app-discord', 'folder-videos'],
   },
   {
     id: 'routine-work',
     name: 'Modo Trabalho & Dev',
-    description: 'Abre Visual Studio Code, Microsoft Edge e diretório de Projetos & IA.',
+    description: 'Abre Visual Studio Code, Microsoft Edge e pasta de Documentos.',
     triggerPhrase: 'Jarvis, ativa o modo trabalho',
-    itemIds: ['app-vscode', 'app-edge-google', 'folder-projetos'],
+    itemIds: ['app-vscode', 'app-edge-google', 'folder-documentos'],
   },
   {
     id: 'routine-gameplay',
@@ -149,7 +149,7 @@ export const INITIAL_EVOLUTIONARY_MEMORIES: EvolutionaryMemoryItem[] = [
     id: 'mem-3',
     categoria: 'perfil_usuario',
     fatoOuRegra:
-      'Respostas verbais devem ser diretas, em Português do Brasil, tratando o operador como "chefe".',
+      'Respostas verbais devem ser diretas, em Português, tratando o operador como "chefe".',
     learnedAt: '13:25',
   },
 ];
@@ -172,16 +172,7 @@ export const INITIAL_HOLOGRAPHIC_PANEL: HolographicPanelData = {
    - Pergunte qualquer notícia/cotação atual ou clique em **"ANALISAR TELA"** no topo do reator para o J.A.R.V.I.S. enxergar a sua tela!`,
 };
 
-export const INITIAL_TIMERS: HudTimer[] = [
-  {
-    id: 'timer-1',
-    label: 'VERIFICAÇÃO DE TELEMETRIA ECO',
-    totalSeconds: 300,
-    remainingSeconds: 240,
-    running: true,
-    completed: false,
-  },
-];
+export const INITIAL_TIMERS: HudTimer[] = [];
 
 export const INITIAL_TASKS: HudTask[] = [
   {

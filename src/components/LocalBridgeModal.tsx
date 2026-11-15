@@ -69,12 +69,13 @@ export const LocalBridgeModal: React.FC<LocalBridgeModalProps> = ({
 
   const iniciarJarvisBat = `@echo off
 chcp 65001 >nul
+cd /d "%~dp0"
 title STARK INDUSTRIES OS // J.A.R.V.I.S. LAUNCHER (PT-BR)
 color 0B
 
 echo ===============================================================================
 echo    STARK INDUSTRIES OS // J.A.R.V.I.S. - INICIADOR DE APLICATIVO WINDOWS
-echo    Modo Ultra-Leve (Otimizado para Gameplay e Lives no OBS Studio)
+echo    Pasta do Projeto: %CD%
 echo ===============================================================================
 echo.
 
@@ -82,14 +83,14 @@ where node >nul 2>nul
 if %errorlevel% neq 0 (
     color 0C
     echo [ERRO] O Node.js nao foi encontrado no seu Windows!
-    echo Baixe e instale gratuitamente em: https://nodejs.org
+    echo Baixe e instale gratuitamente a versao LTS em: https://nodejs.org
     pause
     exit /b 1
 )
 
-if not exist "node_modules\\" (
+if not exist "node_modules\\express" (
     echo [1/3] Primeira execucao detectada! Instalando componentes do J.A.R.V.I.S...
-    call npm install
+    call npm install --legacy-peer-deps
     echo.
 )
 
@@ -105,12 +106,26 @@ if not exist ".env" (
     echo.
 )
 
-echo [2/3] Iniciando Motor Neural e Ponte Nativa do Windows na porta 3000...
-start "JARVIS_CORE_ENGINE" /min cmd /c "npm run dev"
+powershell -Command "try { $r = Invoke-WebRequest -Uri 'http://localhost:3000/api/jarvis/telemetry' -UseBasicParsing -TimeoutSec 1; exit 0 } catch { exit 1 }" >nul 2>nul
+if %errorlevel% equ 0 (
+    echo [2/3] Motor J.A.R.V.I.S. ja esta ativo na porta 3000! Reutilizando servidor...
+    goto LAUNCH_EDGE_APP
+)
 
-echo [3/3] Abrindo Aplicativo Dedicado J.A.R.V.I.S. em Tela Cheia (sem abas)...
-timeout /t 3 /nobreak >nul
-start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://localhost:3000 --start-fullscreen --start-maximized
+echo [2/3] Iniciando Motor Neural do J.A.R.V.I.S. na porta 3000...
+start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
+
+echo [3/3] Aguardando o servidor ligar na porta 3000...
+:WAIT_LOOP
+timeout /t 2 /nobreak >nul
+powershell -Command "try { $r = Invoke-WebRequest -Uri 'http://localhost:3000/api/jarvis/telemetry' -UseBasicParsing -TimeoutSec 1; exit 0 } catch { exit 1 }" >nul 2>nul
+if %errorlevel% neq 0 (
+    echo    ... carregando nucleo J.A.R.V.I.S., aguarde ...
+    goto WAIT_LOOP
+)
+
+:LAUNCH_EDGE_APP
+start "" msedge --user-data-dir="%LOCALAPPDATA%\\JarvisStarkOS_App" --app=http://localhost:3000 --start-fullscreen --start-maximized
 exit
 `;
 

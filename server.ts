@@ -544,16 +544,9 @@ function scanRealWindowsPrograms(results: DiscoveredPcItem[]) {
   }
 }
 
-function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
-  const now = Date.now();
-  if (
-    !forceRefresh &&
-    cachedPcItems.length > 0 &&
-    now - lastScanTimestamp < 45000
-  ) {
-    return cachedPcItems;
-  }
+let isScanInProgress = false;
 
+function buildScannedPcItemsSync(): DiscoveredPcItem[] {
   const results: DiscoveredPcItem[] = [];
   if (process.platform === 'win32') {
     const home = os.homedir();
@@ -570,22 +563,14 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
       'C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs',
     ];
 
-    // 1. Escaneia atalhos reais da Área de Trabalho e Menu Iniciar (.lnk e .url)
     for (const d of shortcutDirs) {
       walkShortcutsRecursive(d, results, 0);
     }
-
-    // 2. Escaneia programas instalados reais nos discos C:, D:, E:, F:, G: (OBS, Discord, Steam, etc.)
     scanRealWindowsPrograms(results);
-
-    // 3. Escaneia manifestos da Steam em todos os discos
     scanSteamManifests(results);
-
-    // 4. Escaneia pastas reais do usuário e subpastas
     scanUserFolders(results);
   }
 
-  // 5. Adiciona o banco de jogos conhecidos (incluindo ARC Raiders)
   for (const game of KNOWN_GAMES_DB) {
     for (const kw of game.keywords) {
       results.push({
@@ -598,8 +583,28 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
   }
 
   cachedPcItems = results;
-  lastScanTimestamp = now;
+  lastScanTimestamp = Date.now();
   return results;
+}
+
+function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
+  const now = Date.now();
+  if (cachedPcItems.length === 0 || forceRefresh) {
+    return buildScannedPcItemsSync();
+  }
+  // Se o cache já existe mas tem mais de 60s, retorna o cache instantaneamente (0ms)
+  // e atualiza em background sem bloquear a resposta de voz!
+  if (now - lastScanTimestamp >= 60000 && !isScanInProgress) {
+    isScanInProgress = true;
+    setImmediate(() => {
+      try {
+        buildScannedPcItemsSync();
+      } finally {
+        isScanInProgress = false;
+      }
+    });
+  }
+  return cachedPcItems;
 }
 
 function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
@@ -782,19 +787,19 @@ const executarRotinaPCDeclaration: FunctionDeclaration = {
 const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   name: 'controlarSistemaWindows',
   description:
-    'Executa controles avançados e de energia no Windows: suspender/dormir o PC, reiniciar o PC, desligar o PC, cancelar desligamento, bloquear a tela (Win+L), minimizar tudo/mostrar área de trabalho, ativar/esconder FPS da NVIDIA (Alt+R), painel da NVIDIA (Alt+Z), controlar volume de áudio, fechar programas ou criar arquivos na Área de Trabalho.',
+    'Executa controles avançados e de energia no Windows: suspender/dormir o PC, reiniciar o PC, desligar o PC, cancelar desligamento, bloquear a tela (Win+L), minimizar tudo/mostrar área de trabalho, alternar janela (Alt+Tab), maximizar janela atual, dividir tela à esquerda/direita (Win+Seta), ativar/esconder FPS da NVIDIA (Alt+R), painel da NVIDIA (Alt+Z), controlar volume de áudio ou definir nível de volume exato (ex: 30%, 50%, 80%), gerar relatório/diagnóstico completo do sistema (CPU, RAM, disco e processos mais pesados), fechar programas ou criar arquivos na Área de Trabalho (abrindo-os imediatamente no Bloco de Notas).',
   parameters: {
     type: Type.OBJECT,
     properties: {
       operacao: {
         type: Type.STRING,
         description:
-          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "mutar_volume", "fechar_programa" ou "criar_arquivo_desktop".',
+          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "alternar_janela", "maximizar_janela", "dividir_tela_esquerda", "dividir_tela_direita", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "ajustar_volume_nivel", "mutar_volume", "relatorio_sistema", "fechar_programa" ou "criar_arquivo_desktop".',
       },
       parametro: {
         type: Type.STRING,
         description:
-          'Parâmetro opcional: tempo em segundos para desligar/reiniciar (padrão "10"), nome do processo para fechar ou nome do arquivo a criar.',
+          'Parâmetro opcional: tempo em segundos para desligar/reiniciar (padrão "10"), porcentagem de volume (ex: "40") se operacao="ajustar_volume_nivel", nome do processo para fechar ou nome do arquivo a criar.',
       },
       conteudoArquivo: {
         type: Type.STRING,
@@ -803,6 +808,28 @@ const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
       },
     },
     required: ['operacao', 'parametro'],
+  },
+};
+
+const processarAreaDeTransferenciaDeclaration: FunctionDeclaration = {
+  name: 'processarAreaDeTransferencia',
+  description:
+    'Lê automaticamente o texto que está copiado na Área de Transferência do Windows (Ctrl+C / Clipboard), processa com IA (traduz, resume, corrige gramática/código, cria uma resposta, explica ou transforma conforme pedido) e já copia o resultado pronto de volta para o Clipboard (Ctrl+V) além de mostrar no Painel Holográfico.',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      acao: {
+        type: Type.STRING,
+        description:
+          'Ação a realizar sobre o texto copiado: "traduzir", "resumir", "corrigir", "responder", "explicar" ou "transformar".',
+      },
+      instrucao: {
+        type: Type.STRING,
+        description:
+          'Instrução detalhada do que o usuário pediu para fazer com o texto copiado (ex: "traduzir para português", "responder de forma profissional confirmando a reunião", "explicar este erro").',
+      },
+    },
+    required: ['acao', 'instrucao'],
   },
 };
 
@@ -1192,77 +1219,6 @@ async function startServer() {
     } catch {
       res.json({ ok: false });
     }
-  });
-
-  // ==========================================================================
-  // ROTA DE BUSCA E ABERTURA UNIVERSAL DO WINDOWS (/api/jarvis/smart-open)
-  // Vasculha Atalhos Reais, Discos C:-G:, Steam, Menu Iniciar, Pastas e Shell AppsFolder
-  // ==========================================================================
-  app.post('/api/jarvis/smart-open', (req, res) => {
-    const { query = '' } = req.body || {};
-    const rawQuery = String(query).trim();
-    const normQuery = normalizeText(rawQuery);
-    const isWin = process.platform === 'win32';
-
-    if (!normQuery) {
-      res.json({ ok: false });
-      return;
-    }
-
-    const bestMatch = findBestPcMatch(rawQuery);
-
-    if (bestMatch) {
-      const winCmd = buildWindowsNativeCommand(
-        bestMatch.category,
-        bestMatch.targetPath
-      );
-      const spokenReply =
-        bestMatch.category === 'folder'
-          ? `Deixa comigo! Já abri ${bestMatch.name} no teu Windows Explorer.`
-          : bestMatch.category === 'game'
-          ? `Bora lá! Já estou a iniciar o ${bestMatch.name}.`
-          : `Pronto! Já estou a abrir o ${bestMatch.name}.`;
-
-      if (isWin) {
-        exec(winCmd, { windowsHide: false }, () => {});
-      }
-      res.json({
-        ok: true,
-        nativeExecuted: isWin,
-        matchedName: bestMatch.name,
-        category: bestMatch.category,
-        targetPath: bestMatch.targetPath,
-        command: winCmd,
-        spokenReply,
-      });
-      return;
-    }
-
-    // Se estiver no Windows e não achou nos atalhos/discos, consulta o registo de Apps do Windows (Get-StartApps)
-    if (isWin) {
-      const safeTerm = normQuery.replace(/[^a-z0-9\s]/g, '').trim();
-      const psFindApp = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$app = Get-StartApps | Where-Object { $_.Name -match '${safeTerm}' } | Select-Object -First 1; if ($app) { Start-Process explorer.exe -ArgumentList ('shell:AppsFolder\\' + $app.AppID); Write-Output $app.Name }"`;
-
-      exec(psFindApp, { windowsHide: true }, (_err, stdout) => {
-        const foundName = (stdout || '').trim();
-        if (foundName) {
-          res.json({
-            ok: true,
-            nativeExecuted: true,
-            matchedName: foundName,
-            category: 'app',
-            targetPath: `shell:AppsFolder\\${foundName}`,
-            command: `explorer.exe shell:AppsFolder\\${foundName}`,
-            spokenReply: `Pronto, chefe! Já iniciei o ${foundName}.`,
-          });
-        } else {
-          res.json({ ok: false });
-        }
-      });
-      return;
-    }
-
-    res.json({ ok: false });
   });
 
   // ==========================================================================
@@ -1895,10 +1851,13 @@ async function startServer() {
             ? path.join(desktopDir, safeFile)
             : path.join(__dirname, safeFile);
           fs.writeFileSync(targetFile, String(fileContent || ''), 'utf-8');
+          if (isWin) {
+            exec(`notepad.exe "${targetFile}"`, { windowsHide: false });
+          }
           res.json({
             ok: true,
             nativeExecuted: isWin,
-            command: `fs.writeFileSync("${targetFile}")`,
+            command: `fs.writeFileSync("${targetFile}") && notepad.exe "${targetFile}"`,
           });
           return;
         } catch (err: unknown) {
@@ -1910,6 +1869,78 @@ async function startServer() {
         }
       }
 
+      if (operation === 'relatorio_sistema') {
+        const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
+        const freeMemGb = (os.freemem() / 1024 ** 3).toFixed(1);
+        const usedMemPct = Math.round(
+          ((os.totalmem() - os.freemem()) / os.totalmem()) * 100
+        );
+        const uptimeHours = (os.uptime() / 3600).toFixed(1);
+
+        if (isWin) {
+          const psReport = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$procs = Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 5 Name, @{Name='RAM_MB';Expression={[math]::Round($_.WorkingSet64 / 1MB, 0)}}; $disks = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Used -gt 0 } | Select-Object Name, @{Name='Free_GB';Expression={[math]::Round($_.Free / 1GB, 1)}}, @{Name='Total_GB';Expression={[math]::Round(($_.Used + $_.Free) / 1GB, 1)}}; @{ procs = $procs; disks = $disks } | ConvertTo-Json -Compress"`;
+          exec(psReport, { windowsHide: true }, (_err, stdout) => {
+            let procsList = '';
+            let disksList = '';
+            let topProcSpoken = '';
+            try {
+              const parsed = JSON.parse((stdout || '{}').trim());
+              const procs = Array.isArray(parsed.procs)
+                ? parsed.procs
+                : parsed.procs
+                  ? [parsed.procs]
+                  : [];
+              const disks = Array.isArray(parsed.disks)
+                ? parsed.disks
+                : parsed.disks
+                  ? [parsed.disks]
+                  : [];
+              if (procs.length > 0) {
+                topProcSpoken = ` O processo mais pesado no momento é ${procs[0].Name}, consumindo ${procs[0].RAM_MB} megabytes.`;
+                procsList = procs
+                  .map(
+                    (p: { Name: string; RAM_MB: number }, i: number) =>
+                      `${i + 1}. **${p.Name}** — \`${p.RAM_MB} MB\``
+                  )
+                  .join('\n');
+              }
+              if (disks.length > 0) {
+                disksList = disks
+                  .map(
+                    (d: { Name: string; Free_GB: number; Total_GB: number }) =>
+                      `- Disco **${d.Name}:** \`${d.Free_GB} GB livres\` de \`${d.Total_GB} GB\``
+                  )
+                  .join('\n');
+              }
+            } catch {
+              // ignore parse error
+            }
+
+            const panelMarkdown = `### DIAGNÓSTICO EM TEMPO REAL // STARK TELEMETRY\n- **Memória RAM:** \`${usedMemPct}%\` em uso (\`${freeMemGb} GB\` livres de \`${totalMemGb} GB\`)\n- **Tempo Ativo (Uptime):** \`${uptimeHours} horas\`\n\n#### ARMAZENAMENTO NOS DISCOS\n${disksList || '- Unidade C: Operacional'}\n\n#### TOP 5 PROCESSOS MAIS PESADOS (RAM)\n${procsList || '1. Sistema Operacional Windows'}`;
+            const spokenReply = `Chefe, a memória RAM está em ${usedMemPct} por cento de uso, com ${freeMemGb} gigabytes livres de ${totalMemGb}.${topProcSpoken} Abri o relatório detalhado no teu painel.`;
+
+            res.json({
+              ok: true,
+              nativeExecuted: true,
+              command: 'WINDOWS.SYSTEM_DIAGNOSTICS_REPORT()',
+              panelMarkdown,
+              spokenReply,
+            });
+          });
+          return;
+        }
+
+        const panelMarkdown = `### DIAGNÓSTICO DO SISTEMA\n- **Memória RAM:** \`${usedMemPct}%\` em uso (\`${freeMemGb} GB\` livres de \`${totalMemGb} GB\`)\n- **Tempo Ativo:** \`${uptimeHours} horas\``;
+        res.json({
+          ok: true,
+          nativeExecuted: false,
+          command: 'SYSTEM.DIAGNOSTICS_REPORT()',
+          panelMarkdown,
+          spokenReply: `Chefe, a memória RAM está em ${usedMemPct}% de uso, com ${freeMemGb} gigabytes livres.`,
+        });
+        return;
+      }
+
       let sysCmd = '';
       if (operation === 'play_pause' || operation === 'media_play_pause') {
         sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]179)"`;
@@ -1918,11 +1949,26 @@ async function startServer() {
       } else if (operation === 'anterior' || operation === 'media_prev') {
         sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]177)"`;
       } else if (operation === 'aumentar_volume') {
-        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]175)"`;
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$w = New-Object -ComObject WScript.Shell; 1..5 | ForEach-Object { $w.SendKeys([char]175); Start-Sleep -Milliseconds 25 }"`;
       } else if (operation === 'diminuir_volume') {
-        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]174)"`;
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$w = New-Object -ComObject WScript.Shell; 1..5 | ForEach-Object { $w.SendKeys([char]174); Start-Sleep -Milliseconds 25 }"`;
+      } else if (operation === 'ajustar_volume_nivel') {
+        const targetPct = Math.max(
+          0,
+          Math.min(100, parseInt(String(param).replace(/\D/g, ''), 10) || 50)
+        );
+        const steps = Math.round(targetPct / 2);
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$w = New-Object -ComObject WScript.Shell; 1..50 | ForEach-Object { $w.SendKeys([char]174) }; if (${steps} -gt 0) { 1..${steps} | ForEach-Object { $w.SendKeys([char]175) } }"`;
       } else if (operation === 'mutar_volume' || operation === 'mudo') {
         sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys([char]173)"`;
+      } else if (operation === 'alternar_janela') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "(New-Object -ComObject WScript.Shell).SendKeys('%{TAB}')"`;
+      } else if (operation === 'maximizar_janela') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "$ signature = '[DllImport(\\"user32.dll\\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\\"user32.dll\\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);'; $t = Add-Type -MemberDefinition $signature -Name 'WinMax' -Namespace 'Stark' -PassThru; $fg = $t::GetForegroundWindow(); $t::ShowWindow($fg, 3) | Out-Null"`;
+      } else if (operation === 'dividir_tela_esquerda') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class KbdSnapL { [DllImport(\\"user32.dll\\")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); }'; [KbdSnapL]::keybd_event(0x5B, 0, 0, [UIntPtr]::Zero); [KbdSnapL]::keybd_event(0x25, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [KbdSnapL]::keybd_event(0x25, 0, 2, [UIntPtr]::Zero); [KbdSnapL]::keybd_event(0x5B, 0, 2, [UIntPtr]::Zero)"`;
+      } else if (operation === 'dividir_tela_direita') {
+        sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class KbdSnapR { [DllImport(\\"user32.dll\\")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); }'; [KbdSnapR]::keybd_event(0x5B, 0, 0, [UIntPtr]::Zero); [KbdSnapR]::keybd_event(0x27, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 60; [KbdSnapR]::keybd_event(0x27, 0, 2, [UIntPtr]::Zero); [KbdSnapR]::keybd_event(0x5B, 0, 2, [UIntPtr]::Zero)"`;
       } else if (operation === 'suspender_pc') {
         sysCmd = `powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)"`;
       } else if (operation === 'hibernar_pc') {
@@ -2267,10 +2313,12 @@ async function startServer() {
       `$sb = New-Object System.Text.StringBuilder 512;`,
       `[void][JarvisVisionWin]::GetWindowText($fg, $sb, 512);`,
       `$fgTitle = $sb.ToString();`,
+      `$wasJarvisMinimized = $false;`,
       `if ($fgTitle -match 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000') {`,
       `  $otherWin = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowHandle -ne $fg -and $_.MainWindowTitle -and $_.MainWindowTitle -notmatch 'J\\.A\\.R\\.V\\.I\\.S|STARK|localhost:3000' -and $_.ProcessName -notmatch '^(TextInputHost|ShellExperienceHost|SearchHost|cmd|powershell|conhost)$' } | Sort-Object WorkingSet64 -Descending | Select-Object -First 1;`,
       `  if ($otherWin) {`,
       `    [void][JarvisVisionWin]::ShowWindow($fg, 6);`,
+      `    $wasJarvisMinimized = $true;`,
       `    [void][JarvisVisionWin]::SetForegroundWindow($otherWin.MainWindowHandle);`,
       `    Start-Sleep -Milliseconds 280;`,
       `  }`,
@@ -2282,6 +2330,10 @@ async function startServer() {
       `$bmp.Save('${escapedPath}', [System.Drawing.Imaging.ImageFormat]::Jpeg);`,
       `$graphics.Dispose();`,
       `$bmp.Dispose();`,
+      `if ($wasJarvisMinimized) {`,
+      `  [void][JarvisVisionWin]::ShowWindow($fg, 9);`,
+      `  [void][JarvisVisionWin]::SetForegroundWindow($fg);`,
+      `}`,
       `Write-Output ('OK|' + $bounds.Width + '|' + $bounds.Height)`,
     ].join(' ');
 
@@ -2594,6 +2646,118 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
     }
   });
 
+  app.post('/api/jarvis/clipboard', async (req, res) => {
+    const { acao = 'transformar', instrucao = '', geminiApiKey } = req.body || {};
+    const isWin = os.platform() === 'win32';
+
+    const readWindowsClipboard = (): Promise<string> =>
+      new Promise((resolve) => {
+        if (!isWin) {
+          resolve('');
+          return;
+        }
+        exec(
+          'powershell -NoProfile -ExecutionPolicy Bypass -Command "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw"',
+          { windowsHide: true, maxBuffer: 5 * 1024 * 1024 },
+          (_err, stdout) => {
+            resolve((stdout || '').trim());
+          }
+        );
+      });
+
+    const writeWindowsClipboard = (textToCopy: string): Promise<boolean> =>
+      new Promise((resolve) => {
+        if (!isWin || !textToCopy) {
+          resolve(false);
+          return;
+        }
+        const tempClipFile = path.join(
+          os.tmpdir(),
+          `jarvis-clip-${Date.now()}.txt`
+        );
+        try {
+          fs.writeFileSync(tempClipFile, textToCopy, 'utf-8');
+          const safePath = tempClipFile.replace(/'/g, "''");
+          exec(
+            `powershell -NoProfile -ExecutionPolicy Bypass -Command "$c = Get-Content -LiteralPath '${safePath}' -Raw -Encoding UTF8; Set-Clipboard -Value $c"`,
+            { windowsHide: true },
+            () => {
+              try {
+                fs.unlinkSync(tempClipFile);
+              } catch {
+                // ignore
+              }
+              resolve(true);
+            }
+          );
+        } catch {
+          resolve(false);
+        }
+      });
+
+    try {
+      const clipboardText = await readWindowsClipboard();
+      if (!clipboardText) {
+        res.json({
+          ok: true,
+          empty: true,
+          spokenSummary:
+            'Chefe, a tua área de transferência está vazia ou não contém texto copiado no momento. Faz Ctrl+C no texto que queres e pede-me de novo.',
+          detailedMarkdown:
+            '### ÁREA DE TRANSFERÊNCIA VAZIA\nNenhum texto foi detetado no Clipboard do Windows (`Ctrl+C`).',
+        });
+        return;
+      }
+
+      const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
+      const prompt = `Você é o J.A.R.V.I.S. O usuário copiou o seguinte conteúdo na Área de Transferência do Windows (Ctrl+C):
+"""
+${clipboardText.slice(0, 12000)}
+"""
+
+Ação solicitada: ${acao}
+Instrução do usuário: ${instrucao || acao}
+
+REGRAS DE RESPOSTA:
+1. Na PRIMEIRA LINHA, escreva um resumo falado curto (1 a 2 frases naturais em português) dizendo o que você fez com o texto copiado e avisando que o resultado já está copiado no Ctrl+V dele.
+2. Na SEGUNDA LINHA, escreva exatamente: ---RESULTADO---
+3. Da TERCEIRA LINHA em diante, entregue APENAS o texto final processado (a tradução, o resumo, a resposta pronta para enviar, o código corrigido, etc.), sem aspas extras, pois esse bloco exato será enviado para o Clipboard (Ctrl+V) do usuário.`;
+
+      const response = await generateWithModelFallback(ai, {
+        contents: prompt,
+        systemInstruction:
+          'Você é o J.A.R.V.I.S., assistente inteligente de produtividade no Windows. Siga rigorosamente o formato com ---RESULTADO---.',
+      });
+
+      const rawOutput = (response.text || '').trim();
+      const parts = rawOutput.split('---RESULTADO---');
+      const spokenSummary =
+        (parts[0] || '')
+          .replace(/[#*`]/g, '')
+          .trim() ||
+        'Pronto, chefe! Processei o texto que tinhas copiado e já coloquei o resultado no teu Ctrl+V.';
+      const processedResult = (parts[1] || rawOutput).trim();
+
+      const copiedBack = await writeWindowsClipboard(processedResult);
+
+      const detailedMarkdown = `### CLIPBOARD INTELIGENTE // ${String(acao).toUpperCase()}\n**Status:** \`${copiedBack ? 'COPIADO AUTOMATICAMENTE PARA O SEU CTRL+V' : 'PROCESSADO NO PAINEL'}\`\n\n#### RESULTADO PRONTO:\n\`\`\`\n${processedResult}\n\`\`\`\n\n#### TEXTO ORIGINAL COPIADO:\n> ${clipboardText.slice(0, 600)}${clipboardText.length > 600 ? '...' : ''}`;
+
+      res.json({
+        ok: true,
+        nativeExecuted: isWin,
+        copiedBack,
+        spokenSummary,
+        detailedMarkdown,
+        command: `CLIPBOARD.${String(acao).toUpperCase()}()`,
+      });
+    } catch (err: unknown) {
+      res.status(500).json({
+        ok: false,
+        error: `Chefe, houve uma falha ao processar a área de transferência: ${formatGeminiErrorDiagnostic(err)}`,
+      });
+    }
+  });
+
   app.post('/api/jarvis/command', async (req, res) => {
     const {
       userMessage,
@@ -2763,16 +2927,19 @@ DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
    - Chame \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 6. FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO:
    - Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo, site, pasta ou processo")\`.
-7. ENERGIA E SISTEMA WINDOWS (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo, FPS da NVIDIA Alt+R, Painel NVIDIA Alt+Z):
-   - Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
-8. ROTINAS COMPOSTAS, PAINEL HOLOGRÁFICO, TIMERS/TAREFAS E MEMÓRIA EVOLUTIVA:
+7. ENERGIA, JANELAS, VOLUME E RELATÓRIO DO SISTEMA WINDOWS (Suspender/Dormir PC, Hibernar, Reiniciar PC, Desligar PC, Cancelar Desligamento, Bloquear Tela Win+L, Minimizar Tudo, Alternar Janela Alt+Tab, Maximizar Janela, Dividir Tela Esquerda/Direita, Ajustar Volume para % Exata, Relatório/Diagnóstico de CPU/RAM/Processos, Criar Arquivo no Desktop abrindo no Bloco de Notas, FPS da NVIDIA Alt+R, Painel NVIDIA Alt+Z):
+   - Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
+8. ÁREA DE TRANSFERÊNCIA INTELIGENTE (CLIPBOARD WINDOWS — TEXTO COPIADO COM CTRL+C):
+   - Se o usuário pedir "traduz o que eu copiei", "resume o texto copiado", "corrige o que está no meu Ctrl+C", "responde a esta mensagem que copiei", "explica o código/erro que copiei":
+   - Chame OBRIGATORIAMENTE \`processarAreaDeTransferencia(acao="traduzir" | "resumir" | "corrigir" | "responder" | "explicar" | "transformar", instrucao="...")\`.
+9. ROTINAS COMPOSTAS, PAINEL HOLOGRÁFICO, TIMERS/TAREFAS E MEMÓRIA EVOLUTIVA:
    - Use \`executarRotinaPC\`, \`abrirPainelHolografico\`, \`gerenciarTarefasETimers\` ou \`salvarMemoriaEvolutiva\`.`;
 
       const needsWebSearch =
         /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|quem ganhou|resultado do jogo)\b/i.test(
           userMessage
         ) &&
-        !/\b(youtube|video|v[ií]deo|musica|m[uú]sica|pausa|pausar|abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora|tela|ecr[aã])\b/i.test(
+        !/\b(youtube|video|v[ií]deo|musica|m[uú]sica|pausa|pausar|abrir|abre|abra|fechar|fecha|feche|encerrar|encerra|edge|navegador|pagina|p[aá]gina|site|fps|nvidia|horas|hora|tela|ecr[aã]|copiei|copiado|clipboard)\b/i.test(
           userMessage
         );
 
@@ -2785,6 +2952,7 @@ DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
                 buscarOuAbrirYouTubeDeclaration,
                 desfazerOuFecharUltimaAcaoDeclaration,
                 analisarTelaWindowsDeclaration,
+                processarAreaDeTransferenciaDeclaration,
                 controlarInterfaceHUDDeclaration,
                 executarComandoPCDeclaration,
                 executarRotinaPCDeclaration,
@@ -2829,6 +2997,8 @@ DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
             return `corrigindo e fechando ${args.alvo}`;
           if (fc.name === 'analisarTelaWindows')
             return `analisando a tua tela agora`;
+          if (fc.name === 'processarAreaDeTransferencia')
+            return `processando o texto da tua área de transferência`;
           if (fc.name === 'controlarInterfaceHUD')
             return `ajustando a interface (${args.acao})`;
           if (fc.name === 'executarComandoPC') return `abrindo ${args.alvo}`;
