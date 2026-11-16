@@ -92,7 +92,15 @@ export default function App() {
   });
 
   const [ecoMode, setEcoMode] = useState<boolean>(true);
-  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(false);
+  const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('stark_hud_wake_word_only_v1');
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return false;
+  });
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const handleToggleFullscreen = useCallback(() => {
@@ -235,17 +243,18 @@ export default function App() {
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
-    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|chaves|jarbas|ja vi)\b/.test(
+    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas)\b/.test(
       norm
     );
   }, []);
 
   const isWakeWordOrFollowUpActive = useCallback(
     (text: string): boolean => {
-      if (!wakeWordOnlyRef.current) return true;
-      if (hasWakeWordPhonetic(text)) return true;
-      if (Date.now() < activeConversationUntilRef.current) return true;
-      return false;
+      // Se o FILTRO "JARVIS" estiver ON, exige ESTRITAMENTE a palavra "Jarvis" na frase (nunca atende TV ou conversas paralelas!)
+      if (wakeWordOnlyRef.current) {
+        return hasWakeWordPhonetic(text);
+      }
+      return true;
     },
     [hasWakeWordPhonetic]
   );
@@ -1973,6 +1982,11 @@ export default function App() {
       } catch {
         // fallback para animação harmônica caso sem microfone físico
       }
+    } else if (micStreamRef.current) {
+      micStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = true;
+      });
+      setMicStreamActive(true);
     }
 
     if (micStreamRef.current) {
@@ -2004,6 +2018,7 @@ export default function App() {
       recognitionRef.current.onerror = null;
       recognitionRef.current.onend = null;
       try {
+        recognitionRef.current.abort?.();
         recognitionRef.current.stop();
       } catch {
         // ignore
@@ -2016,6 +2031,9 @@ export default function App() {
     recognition.interimResults = true;
 
     recognition.onresult = (event: unknown) => {
+      // Se o microfone foi desligado pelo usuário, ignora imediatamente qualquer som!
+      if (!alwaysListeningRef.current) return;
+
       // Auto-Cura: se isJarvisSpeakingRef ficou preso há mais de 10s, destrava na hora!
       if (
         isJarvisSpeakingRef.current &&
@@ -2073,12 +2091,18 @@ export default function App() {
 
       if (!fullDraft) return;
 
-      // Se a frase contém "Jarvis", já abre a janela ativa de escuta por 60s para não perder o resto da frase após uma pausa!
-      if (hasWakeWordPhonetic(fullDraft)) {
-        activeConversationUntilRef.current = Date.now() + 60000;
+      // Se o FILTRO "JARVIS" estiver ON e a frase ainda NÃO tiver a palavra "Jarvis",
+      // não mostra legendas da TV e limpa rascunhos finalizados sem a palavra "Jarvis"!
+      if (wakeWordOnlyRef.current && !hasWakeWordPhonetic(fullDraft)) {
+        if (finalChunk.trim() && !pendingInterimRef.current) {
+          accumulatedFinalRef.current = '';
+          lastDraftTextRef.current = '';
+        }
+        setLiveTranscript('');
+        return;
       }
 
-      // Sempre exibe na legenda o que está a ser captado para o usuário ver que o microfone está vivo
+      // Sempre exibe na legenda o que está a ser captado quando válido
       setLiveTranscript(fullDraft);
       triggerSubtitleBriefly(5500);
 
@@ -2223,25 +2247,65 @@ export default function App() {
   const stopAudioAndVoiceEngine = useCallback(() => {
     setAlwaysListening(false);
     alwaysListeningRef.current = false;
+    activeConversationUntilRef.current = 0;
+    queuedVoiceCommandRef.current = null;
+
     if (restartTimeoutRef.current) {
       window.clearTimeout(restartTimeoutRef.current);
+      restartTimeoutRef.current = null;
     }
     if (interimCommitTimerRef.current) {
       window.clearTimeout(interimCommitTimerRef.current);
       interimCommitTimerRef.current = null;
     }
+    if (speakingSafetyTimerRef.current) {
+      window.clearTimeout(speakingSafetyTimerRef.current);
+      speakingSafetyTimerRef.current = null;
+    }
+
     accumulatedFinalRef.current = '';
     pendingInterimRef.current = '';
+    lastDraftTextRef.current = '';
+    setLiveTranscript('');
+
+    // Interrompe imediatamente o reconhecimento de voz do navegador
     if (recognitionRef.current) {
       recognitionRef.current.onresult = null;
       recognitionRef.current.onerror = null;
       recognitionRef.current.onend = null;
       try {
+        recognitionRef.current.abort?.();
         recognitionRef.current.stop();
       } catch {
         // ignore
       }
+      recognitionRef.current = null;
     }
+
+    // Desativa fisicamente a captação do microfone para não ouvir absolutamente nada
+    if (micStreamRef.current) {
+      micStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = false;
+      });
+    }
+    setMicStreamActive(false);
+
+    // Se o Jarvis estava falando na hora em que o usuário desligou o microfone, cala a fala imediatamente
+    if (activeTtsSourceRef.current) {
+      try {
+        activeTtsSourceRef.current.onended = null;
+        activeTtsSourceRef.current.stop();
+        activeTtsSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      activeTtsSourceRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    isJarvisSpeakingRef.current = false;
+    setRealTtsAudioActive(false);
     setVoiceState('idle');
   }, []);
 
@@ -2250,10 +2314,13 @@ export default function App() {
     if (typeof document !== 'undefined' && !document.fullscreenElement) {
       document.documentElement.requestFullscreen?.().catch(() => {});
     }
-    if (voiceState === 'listening') {
+    if (
+      alwaysListeningRef.current ||
+      voiceState === 'listening' ||
+      isJarvisSpeakingRef.current
+    ) {
       stopAudioAndVoiceEngine();
     } else {
-      activeConversationUntilRef.current = Date.now() + 90000;
       setAlwaysListening(true);
       alwaysListeningRef.current = true;
       startAudioAndVoiceEngine();
@@ -2299,15 +2366,12 @@ export default function App() {
   }, []);
 
   const handleToggleAlwaysListening = () => {
-    const next = !alwaysListening;
-    setAlwaysListening(next);
-    alwaysListeningRef.current = next;
+    const next = !alwaysListeningRef.current;
     if (next) {
-      activeConversationUntilRef.current = Date.now() + 90000;
-    }
-    if (next && voiceState !== 'listening') {
+      setAlwaysListening(true);
+      alwaysListeningRef.current = true;
       startAudioAndVoiceEngine();
-    } else if (!next && voiceState === 'listening') {
+    } else {
       stopAudioAndVoiceEngine();
     }
   };
@@ -2966,7 +3030,23 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setWakeWordOnly((w) => !w)}
+                onClick={() => {
+                  const next = !wakeWordOnly;
+                  setWakeWordOnly(next);
+                  wakeWordOnlyRef.current = next;
+                  activeConversationUntilRef.current = 0;
+                  accumulatedFinalRef.current = '';
+                  pendingInterimRef.current = '';
+                  setLiveTranscript('');
+                  try {
+                    localStorage.setItem(
+                      'stark_hud_wake_word_only_v1',
+                      String(next)
+                    );
+                  } catch {
+                    // ignore
+                  }
+                }}
                 className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
                   wakeWordOnly
                     ? 'bg-[#ff9900]/20 text-[#ff9900] border-[#ff9900]/50'
