@@ -231,8 +231,11 @@ export default function App() {
   const processUserCommandRef = useRef<
     ((rawText: string, viaVoice?: boolean) => Promise<void>) | null
   >(null);
-  // Janela de conversa ativa de 60 segundos após o J.A.R.V.I.S. falar (permite responder sem repetir "Jarvis")
+  // Janela curta (14s) aberta EXCLUSIVAMENTE quando o próprio usuário acabou de falar "Jarvis"
+  // (nunca aberta pela saudação inicial nem pela TV!)
   const activeConversationUntilRef = useRef<number>(0);
+  const isRecognitionRunningRef = useRef<boolean>(false);
+  const startAudioAndVoiceEngineRef = useRef<(() => Promise<void>) | null>(null);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
   const pendingF1VoiceAlertRef = useRef<string | null>(null);
   const hasGreetedSessionRef = useRef<boolean>(false);
@@ -243,18 +246,17 @@ export default function App() {
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
-    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas)\b/.test(
+    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/.test(
       norm
     );
   }, []);
 
   const isWakeWordOrFollowUpActive = useCallback(
     (text: string): boolean => {
-      // Se o FILTRO "JARVIS" estiver ON, exige ESTRITAMENTE a palavra "Jarvis" na frase (nunca atende TV ou conversas paralelas!)
-      if (wakeWordOnlyRef.current) {
-        return hasWakeWordPhonetic(text);
-      }
-      return true;
+      if (!wakeWordOnlyRef.current) return true;
+      if (hasWakeWordPhonetic(text)) return true;
+      if (Date.now() < activeConversationUntilRef.current) return true;
+      return false;
     },
     [hasWakeWordPhonetic]
   );
@@ -692,6 +694,7 @@ export default function App() {
 
       // Trava Anti-Eco: Pausa o reconhecimento de voz antes de iniciar qualquer fala
       isJarvisSpeakingRef.current = true;
+      isRecognitionRunningRef.current = false;
       lastSpeechStartMsRef.current = Date.now();
       if (recognitionRef.current) {
         try {
@@ -756,23 +759,27 @@ export default function App() {
           return;
         }
 
-        // Abre uma janela de 60 segundos de conversa contínua após o J.A.R.V.I.S. responder,
-        // para que o usuário possa responder ou corrigir sem repetir "Jarvis" imediatamente!
-        activeConversationUntilRef.current = Date.now() + 60000;
+        // Nota: NÃO abrimos activeConversationUntilRef automaticamente após a fala do Jarvis
+        // para que a TV ou barulho no quarto NUNCA disparem um loop com o FILTRO "JARVIS": ON!
         triggerSubtitleBriefly(4000);
-        if (alwaysListeningRef.current && recognitionRef.current) {
+        if (alwaysListeningRef.current) {
           if (restartTimeoutRef.current) {
             window.clearTimeout(restartTimeoutRef.current);
           }
-          // Se um programa/vídeo ainda estiver sendo aberto em paralelo, aguarda 320ms extras para evitar captar o estouro de áudio inicial
-          const resumeDelayMs = isProcessingCommandRef.current ? 350 : 90;
+          const resumeDelayMs = isProcessingCommandRef.current ? 350 : 120;
           restartTimeoutRef.current = window.setTimeout(() => {
-            if (isJarvisSpeakingRef.current) return;
+            if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
             try {
-              recognitionRef.current?.start();
-              setVoiceState('listening');
+              if (recognitionRef.current) {
+                recognitionRef.current.start();
+                isRecognitionRunningRef.current = true;
+                setVoiceState('listening');
+              } else {
+                startAudioAndVoiceEngineRef.current?.();
+              }
             } catch {
-              setVoiceState('idle');
+              // Se a instância antiga do navegador travou, recria uma nova limpa!
+              startAudioAndVoiceEngineRef.current?.();
             }
           }, resumeDelayMs);
         } else {
@@ -1077,8 +1084,10 @@ export default function App() {
         return;
       }
 
-      // Se o usuário falou com o J.A.R.V.I.S., renova a janela de conversa ativa por 60s
-      activeConversationUntilRef.current = Date.now() + 60000;
+      // Só abre janela curta de 14s se o PRÓPRIO usuário falou "Jarvis" nesta frase
+      if (hasWakeWordPhonetic(cleanCmd)) {
+        activeConversationUntilRef.current = Date.now() + 14000;
+      }
 
       const nowMs = Date.now();
       if (
@@ -2031,8 +2040,8 @@ export default function App() {
     recognition.interimResults = true;
 
     recognition.onresult = (event: unknown) => {
-      // Se o microfone foi desligado pelo usuário, ignora imediatamente qualquer som!
       if (!alwaysListeningRef.current) return;
+      isRecognitionRunningRef.current = true;
 
       // Auto-Cura: se isJarvisSpeakingRef ficou preso há mais de 10s, destrava na hora!
       if (
@@ -2091,24 +2100,17 @@ export default function App() {
 
       if (!fullDraft) return;
 
-      // Se o FILTRO "JARVIS" estiver ON e a frase ainda NÃO tiver a palavra "Jarvis",
-      // não mostra legendas da TV e limpa rascunhos finalizados sem a palavra "Jarvis"!
-      if (wakeWordOnlyRef.current && !hasWakeWordPhonetic(fullDraft)) {
-        if (finalChunk.trim() && !pendingInterimRef.current) {
-          accumulatedFinalRef.current = '';
-          lastDraftTextRef.current = '';
-        }
-        setLiveTranscript('');
-        return;
+      // Se o usuário falou "Jarvis" em qualquer ponto da frase, abre 14s para não perder o resto da frase após uma pausa!
+      if (hasWakeWordPhonetic(fullDraft)) {
+        activeConversationUntilRef.current = Date.now() + 14000;
       }
 
-      // Sempre exibe na legenda o que está a ser captado quando válido
-      setLiveTranscript(fullDraft);
-      triggerSubtitleBriefly(5500);
+      // Exibe na legenda o que o microfone está ouvindo em tempo real (sem apagar a frase no meio!)
+      if (!wakeWordOnlyRef.current || isWakeWordOrFollowUpActive(fullDraft)) {
+        setLiveTranscript(fullDraft);
+        triggerSubtitleBriefly(5500);
+      }
 
-      // CORREÇÃO CRÍTICA PARA MICROSOFT EDGE:
-      // No Edge, o motor de voz dispara onresult repetidamente com o MESMO texto interim se houver ruído de fundo.
-      // Só reiniciamos o cronômetro de silêncio se o texto realmente mudou (ou se o chunk virou isFinal)!
       const normDraft = fullDraft.toLowerCase();
       if (
         normDraft === lastDraftTextRef.current &&
@@ -2124,24 +2126,32 @@ export default function App() {
         interimCommitTimerRef.current = null;
       }
 
-      // Verifica se o usuário disse APENAS "Jarvis" (ou "Ei Jarvis") e fez uma pausa para pensar no resto da frase
-      const wordsBeyondWakeWord = fullDraft
+      const cleanAscii = fullDraft
         .toLowerCase()
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
+        .trim();
+
+      // Verifica se o usuário disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...", "abrir o...", "pesquisa...")
+      const wordsBeyondWakeWord = cleanAscii
         .replace(
-          /\b(ei|oi|ola|fala|ok|jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|chaves|jarbas)\b/gi,
+          /\b(ei|oi|ola|fala|ok|jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/gi,
           ''
         )
         .replace(/[^a-z0-9]/g, '')
         .trim();
 
+      const isIncompleteCommandTail =
+        /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|fechar|fecha|pesquisar|pesquisa|procurar|procura|colocar|coloca|tocar|toca)(?:\s+(?:o|a|os|as|um|uma|meu|minha))?(?:\s+(?:jogo|game|programa|aplicativo|app|pasta|video|musica|no|na))?$/i.test(
+          cleanAscii
+        );
+
       const silenceWaitMs =
-        wordsBeyondWakeWord.length === 0
+        wordsBeyondWakeWord.length === 0 || isIncompleteCommandTail
           ? 3200
           : pendingInterimRef.current.length > 0
-          ? 1850
-          : 1350;
+          ? 1950
+          : 1450;
 
       interimCommitTimerRef.current = window.setTimeout(() => {
         const completeSentence = [
@@ -2170,6 +2180,7 @@ export default function App() {
     };
 
     recognition.onerror = (event: unknown) => {
+      isRecognitionRunningRef.current = false;
       const errCode = (event as { error?: string })?.error;
       if (
         errCode === 'not-allowed' ||
@@ -2187,8 +2198,7 @@ export default function App() {
     };
 
     recognition.onend = () => {
-      // Se o navegador reiniciou o ciclo de voz durante uma pausa mas ainda há o timer de 1.8s ativo,
-      // deixamos o timer de 1.8s disparar (ou o usuário continuar falando logo após o restart de 80ms) sem cortá-lo!
+      isRecognitionRunningRef.current = false;
       if (
         !interimCommitTimerRef.current &&
         (accumulatedFinalRef.current.trim() || pendingInterimRef.current.trim()) &&
@@ -2206,7 +2216,7 @@ export default function App() {
         pendingInterimRef.current = '';
         setLiveTranscript('');
         if (leftover && isWakeWordOrFollowUpActive(leftover)) {
-          processUserCommand(leftover, true);
+          processUserCommandRef.current?.(leftover, true);
         }
       }
 
@@ -2219,11 +2229,12 @@ export default function App() {
           if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
           try {
             recognition.start();
+            isRecognitionRunningRef.current = true;
             setVoiceState('listening');
           } catch {
-            setVoiceState('idle');
+            // Se a instância do navegador falhar no restart, o Watchdog recria automaticamente
           }
-        }, 80);
+        }, 100);
       } else {
         setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
       }
@@ -2232,21 +2243,47 @@ export default function App() {
     recognitionRef.current = recognition;
     try {
       recognition.start();
+      isRecognitionRunningRef.current = true;
       setVoiceState('listening');
     } catch {
+      isRecognitionRunningRef.current = false;
       setVoiceState('idle');
     }
   }, [
     getOrCreateAnalyser,
     hasWakeWordPhonetic,
     isWakeWordOrFollowUpActive,
-    processUserCommand,
     triggerSubtitleBriefly,
   ]);
+  startAudioAndVoiceEngineRef.current = startAudioAndVoiceEngine;
+
+  // Watchdog contínuo de Auto-Cura do Microfone (a cada 2.5s):
+  // Garante que se o SpeechRecognition do Edge/Chrome cair silenciosamente enquanto o microfone está ON,
+  // ele seja religado ou recriado na hora (nunca ficando com 27dB na tela mas surdo à voz!).
+  useEffect(() => {
+    const micWatchdog = window.setInterval(() => {
+      if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
+      if (!isRecognitionRunningRef.current) {
+        try {
+          if (recognitionRef.current) {
+            recognitionRef.current.start();
+            isRecognitionRunningRef.current = true;
+            setVoiceState('listening');
+          } else {
+            startAudioAndVoiceEngineRef.current?.();
+          }
+        } catch {
+          startAudioAndVoiceEngineRef.current?.();
+        }
+      }
+    }, 2500);
+    return () => window.clearInterval(micWatchdog);
+  }, []);
 
   const stopAudioAndVoiceEngine = useCallback(() => {
     setAlwaysListening(false);
     alwaysListeningRef.current = false;
+    isRecognitionRunningRef.current = false;
     activeConversationUntilRef.current = 0;
     queuedVoiceCommandRef.current = null;
 

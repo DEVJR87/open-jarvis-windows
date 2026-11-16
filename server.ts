@@ -645,14 +645,21 @@ const PC_QUERY_STOPWORDS = new Set([
   'meu',
   'minha',
   'jogo',
+  'jogos',
   'game',
+  'games',
   'programa',
+  'programas',
   'aplicativo',
+  'aplicativos',
   'aplicacao',
   'app',
+  'apps',
   'atalho',
+  'atalhos',
   'icone',
   'pasta',
+  'pastas',
   'pc',
   'computador',
   'jarvis',
@@ -668,6 +675,10 @@ const PC_QUERY_STOPWORDS = new Set([
 
 function normalizePhoneticPt(text: string): string {
   return normalizeText(text)
+    .replace(
+      /\b(roblox|robo\s+run|roubo\s+run|hobby\s+run|robe\s+run|robi\s+run|rob\s+ran|rob\s+ram|rob\s+rum|rob\s+ra|rob\s+rã|robrun)\b/g,
+      'rob run'
+    )
     .replace(/\b(hobby|robe|robi|robb|roub|roba)\b/g, 'rob')
     .replace(/\b(ran|ram|rum|ra|rã|runn)\b/g, 'run')
     .replace(/ph/g, 'f')
@@ -709,29 +720,42 @@ function stringSimilarity(a: string, b: string): number {
 function cleanPcSearchQuery(rawQuery: string): string {
   const norm = normalizeText(rawQuery);
   if (!norm) return '';
-  const filtered = norm
+  return norm
     .split(' ')
     .filter((w) => w && !PC_QUERY_STOPWORDS.has(w))
     .join(' ')
     .trim();
-  return filtered || norm;
 }
 
 function findBestPcMatchWithScore(
-  rawQuery: string
+  rawQuery: string,
+  options?: { excludeFolders?: boolean; onlyFolders?: boolean }
 ): { item: DiscoveredPcItem; score: number } | null {
   const cleanQuery = cleanPcSearchQuery(rawQuery);
   if (!cleanQuery || cleanQuery.length < 2) return null;
 
-  const phoneticQuery = normalizePhoneticPt(cleanQuery);
+  const discovered = getScannedPcItems(false);
+
+  // Se o usuário pediu literalmente "roblox" e existir mesmo o Roblox instalado no PC, prioriza o Roblox real;
+  // caso contrário (quando o microfone corrigiu "Rob Run" para "Roblox"), usa a fonética "rob run"!
+  const hasRealRobloxInstalled = discovered.some(
+    (d) => d.category !== 'folder' && normalizeText(d.name).includes('roblox')
+  );
+  const phoneticQuery =
+    cleanQuery === 'roblox' && hasRealRobloxInstalled
+      ? 'roblox'
+      : normalizePhoneticPt(cleanQuery);
+
   const queryWords = cleanQuery.split(' ').filter((w) => w.length >= 2);
   const phoneticQueryWords = phoneticQuery.split(' ').filter((w) => w.length >= 2);
 
-  const discovered = getScannedPcItems(false);
   let bestMatch: DiscoveredPcItem | null = null;
   let bestScore = 0;
 
   for (const item of discovered) {
+    if (options?.excludeFolders && item.category === 'folder') continue;
+    if (options?.onlyFolders && item.category !== 'folder') continue;
+
     const itemNorm = cleanPcSearchQuery(item.normName || item.name);
     if (!itemNorm) continue;
 
@@ -741,7 +765,7 @@ function findBestPcMatchWithScore(
 
     let score = 0;
 
-    // 1. Correspondência exata ou fonética exata ("rob run" === "rob run" ou "hobby run" -> "rob run")
+    // 1. Correspondência exata ou fonética exata ("rob run" === "rob run" ou "roblox"/"hobby run" -> "rob run")
     if (itemNorm === cleanQuery || item.normName === cleanQuery) {
       score = 100;
     } else if (itemPhonetic && itemPhonetic === phoneticQuery) {
@@ -763,10 +787,14 @@ function findBestPcMatchWithScore(
       }
 
       // 3. Correspondência palavra por palavra (impede que 1 palavra solta ou sigla curta abra o jogo errado)
-      if (queryWords.length > 0 && itemWords.length > 0) {
+      const activeQWords =
+        phoneticQueryWords.length >= queryWords.length
+          ? phoneticQueryWords
+          : queryWords;
+      if (activeQWords.length > 0 && itemWords.length > 0) {
         let matchedQueryWords = 0;
-        for (let qi = 0; qi < queryWords.length; qi++) {
-          const qw = queryWords[qi];
+        for (let qi = 0; qi < activeQWords.length; qi++) {
+          const qw = queryWords[qi] || activeQWords[qi];
           const pqw = phoneticQueryWords[qi] || qw;
           const wordHit = itemWords.some((iw, ii) => {
             const piw = itemPhoneticWords[ii] || iw;
@@ -782,19 +810,19 @@ function findBestPcMatchWithScore(
           if (wordHit) matchedQueryWords++;
         }
 
-        const queryCoverage = matchedQueryWords / queryWords.length;
+        const queryCoverage = matchedQueryWords / activeQWords.length;
         const itemCoverage = matchedQueryWords / itemWords.length;
 
-        if (matchedQueryWords === queryWords.length && queryWords.length >= 2) {
+        if (matchedQueryWords === activeQWords.length && activeQWords.length >= 2) {
           score = Math.max(score, 88 + Math.round(itemCoverage * 8));
         } else if (
-          matchedQueryWords === queryWords.length &&
-          queryWords.length === 1 &&
-          queryWords[0].length >= 4
+          matchedQueryWords === activeQWords.length &&
+          activeQWords.length === 1 &&
+          activeQWords[0].length >= 4
         ) {
           score = Math.max(score, 78 + Math.round(itemCoverage * 12));
         } else if (
-          queryWords.length >= 2 &&
+          activeQWords.length >= 2 &&
           queryCoverage >= 0.66 &&
           bestCharSim >= 0.68
         ) {
@@ -814,8 +842,11 @@ function findBestPcMatchWithScore(
     : null;
 }
 
-function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
-  const matched = findBestPcMatchWithScore(rawQuery);
+function findBestPcMatch(
+  rawQuery: string,
+  options?: { excludeFolders?: boolean; onlyFolders?: boolean }
+): DiscoveredPcItem | null {
+  const matched = findBestPcMatchWithScore(rawQuery, options);
   return matched ? matched.item : null;
 }
 
@@ -3234,7 +3265,9 @@ async function startServer() {
 
     if (!isWebUrl) {
       const searchKey = String(name || targetPath || '').trim();
-      const realMatch = findBestPcMatch(searchKey);
+      const realMatch = findBestPcMatch(searchKey, {
+        excludeFolders: category !== 'folder',
+      });
       if (realMatch) {
         resolvedCategory = realMatch.category;
         resolvedPath = realMatch.targetPath;
@@ -4286,23 +4319,34 @@ REGRAS DE RESPOSTA:
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
     // Quando o usuário pede "abrir o jogo rob run", "abre o rob run", "iniciar o jogo X",
-    // se o scanner do PC encontrar o jogo com alta precisão (inclusive fonética em português),
-    // executa em 5ms sem depender de latência da nuvem e sem risco de abrir o jogo errado!
+    // se o scanner do PC encontrar o jogo com alta precisão (inclusive se o microfone escreveu "Roblox" para "Rob Run"),
+    // executa em 5ms e PROÍBE abrir pastas (como "Pasta JOGOS GABRIEL") quando o pedido não for explicitamente "pasta"!
     const openIntentMatch = userMessage
       .trim()
       .match(
-        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|app\s+|atalho\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
       );
 
-    if (openIntentMatch && openIntentMatch[1]) {
-      const rawTarget = openIntentMatch[1].trim();
+    if (openIntentMatch && openIntentMatch[2]) {
+      const explicitKind = (openIntentMatch[1] || '').toLowerCase();
+      const rawTarget = openIntentMatch[2].trim();
+      const wantsFolderExplicitly =
+        explicitKind === 'pasta' ||
+        explicitKind === 'diretório' ||
+        explicitKind === 'diretorio' ||
+        /\b(pasta|diret[oó]rio|downloads|documentos|imagens|v[ií]deos|disco\s+[cd])\b/i.test(
+          userMessage
+        );
       const isYoutubeOrWebOrSpecial =
-        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|painel|relat[oó]rio|engenheiro)\b/i.test(
+        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|painel|relat[oó]rio|engenheiro|hud|tela)\b/i.test(
           rawTarget
         );
 
       if (!isYoutubeOrWebOrSpecial) {
-        const pcHit = findBestPcMatchWithScore(rawTarget);
+        const pcHit = findBestPcMatchWithScore(rawTarget, {
+          excludeFolders: !wantsFolderExplicitly,
+          onlyFolders: wantsFolderExplicitly && (explicitKind === 'pasta' || explicitKind === 'diretório' || explicitKind === 'diretorio'),
+        });
         if (pcHit && pcHit.score >= 76) {
           res.json({
             reply: sanitizeChefeByMemory(
@@ -4331,7 +4375,7 @@ REGRAS DE RESPOSTA:
     try {
       const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
 
-      const catalogContext = Array.isArray(catalogItems)
+      const baseCatalog = Array.isArray(catalogItems)
         ? catalogItems
             .map(
               (i: {
@@ -4344,6 +4388,23 @@ REGRAS DE RESPOSTA:
             )
             .join('\n')
         : '';
+
+      // Adiciona APENAS os nomes curtos (sem caminhos longos!) dos jogos/apps reais descobertos no PC (~150 bytes)
+      // para que a IA saiba que "Rob Run" existe no PC sem pesar o prompt!
+      const uniqueInstalledGameAndAppNames = Array.from(
+        new Set(
+          getScannedPcItems(false)
+            .filter((item) => item.category !== 'folder' && item.name.length <= 32)
+            .map((item) => item.name.trim())
+        )
+      ).slice(0, 35);
+
+      const installedNamesHint =
+        uniqueInstalledGameAndAppNames.length > 0
+          ? `\nJOGOS E APPS REAIS DESCOBERTOS NO PC: ${uniqueInstalledGameAndAppNames.join(', ')} (Nota: se o microfone transcrever "Roblox", "Robô" ou "Hobby Run" quando o usuário pedir para abrir um jogo e "Rob Run" estiver instalado, abra "Rob Run"! NUNCA abra uma pasta quando o usuário pedir para abrir um jogo!)`
+          : '';
+
+      const catalogContext = `${baseCatalog}${installedNamesHint}`;
 
       const routinesContext = Array.isArray(routines)
         ? routines
