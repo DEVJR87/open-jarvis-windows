@@ -610,34 +610,196 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
   return cachedPcItems;
 }
 
-function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
-  const normQuery = normalizeText(rawQuery);
-  if (!normQuery) return null;
+const PC_QUERY_STOPWORDS = new Set([
+  'abrir',
+  'abre',
+  'abra',
+  'abram',
+  'iniciar',
+  'inicia',
+  'inicie',
+  'jogar',
+  'joga',
+  'jogue',
+  'executar',
+  'executa',
+  'execute',
+  'rodar',
+  'roda',
+  'rode',
+  'ligar',
+  'liga',
+  'lancamento',
+  'lancar',
+  'o',
+  'a',
+  'os',
+  'as',
+  'um',
+  'uma',
+  'do',
+  'da',
+  'de',
+  'no',
+  'na',
+  'meu',
+  'minha',
+  'jogo',
+  'game',
+  'programa',
+  'aplicativo',
+  'aplicacao',
+  'app',
+  'atalho',
+  'icone',
+  'pasta',
+  'pc',
+  'computador',
+  'jarvis',
+  'por',
+  'favor',
+  'chefe',
+  'agora',
+  'pra',
+  'para',
+  'mim',
+  'ai',
+]);
+
+function normalizePhoneticPt(text: string): string {
+  return normalizeText(text)
+    .replace(/\b(hobby|robe|robi|robb|roub|roba)\b/g, 'rob')
+    .replace(/\b(ran|ram|rum|ra|rã|runn)\b/g, 'run')
+    .replace(/ph/g, 'f')
+    .replace(/k/g, 'c')
+    .replace(/w/g, 'v')
+    .replace(/y/g, 'i')
+    .replace(/([bcdfghjklmnpqrstvwxz])\1+/g, '$1')
+    .replace(/\b([a-z]{3,})e\b/g, '$1')
+    .trim();
+}
+
+function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  const matrix: number[][] = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 0; j <= b.length; j++) matrix[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      matrix[i][j] = Math.min(
+        matrix[i - 1][j] + 1,
+        matrix[i][j - 1] + 1,
+        matrix[i - 1][j - 1] + cost
+      );
+    }
+  }
+  return matrix[a.length][b.length];
+}
+
+function stringSimilarity(a: string, b: string): number {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 1;
+  return 1 - levenshteinDistance(a, b) / maxLen;
+}
+
+function cleanPcSearchQuery(rawQuery: string): string {
+  const norm = normalizeText(rawQuery);
+  if (!norm) return '';
+  const filtered = norm
+    .split(' ')
+    .filter((w) => w && !PC_QUERY_STOPWORDS.has(w))
+    .join(' ')
+    .trim();
+  return filtered || norm;
+}
+
+function findBestPcMatchWithScore(
+  rawQuery: string
+): { item: DiscoveredPcItem; score: number } | null {
+  const cleanQuery = cleanPcSearchQuery(rawQuery);
+  if (!cleanQuery || cleanQuery.length < 2) return null;
+
+  const phoneticQuery = normalizePhoneticPt(cleanQuery);
+  const queryWords = cleanQuery.split(' ').filter((w) => w.length >= 2);
+  const phoneticQueryWords = phoneticQuery.split(' ').filter((w) => w.length >= 2);
 
   const discovered = getScannedPcItems(false);
   let bestMatch: DiscoveredPcItem | null = null;
   let bestScore = 0;
-  const queryWords = normQuery.split(' ').filter((w) => w.length >= 2);
 
   for (const item of discovered) {
-    if (!item.normName) continue;
+    const itemNorm = cleanPcSearchQuery(item.normName || item.name);
+    if (!itemNorm) continue;
+
+    const itemPhonetic = normalizePhoneticPt(itemNorm);
+    const itemWords = itemNorm.split(' ').filter((w) => w.length >= 2);
+    const itemPhoneticWords = itemPhonetic.split(' ').filter((w) => w.length >= 2);
+
     let score = 0;
-    if (item.normName === normQuery) {
+
+    // 1. Correspondência exata ou fonética exata ("rob run" === "rob run" ou "hobby run" -> "rob run")
+    if (itemNorm === cleanQuery || item.normName === cleanQuery) {
       score = 100;
-    } else if (
-      item.normName.includes(normQuery) ||
-      normQuery.includes(item.normName)
-    ) {
-      score = 75 + Math.min(20, item.normName.length);
-    } else if (queryWords.length > 0) {
-      const matchedWords = queryWords.filter((w) => item.normName.includes(w));
-      if (matchedWords.length === queryWords.length) {
-        score = 65;
-      } else if (
-        matchedWords.length >= 1 &&
-        matchedWords.some((w) => w.length >= 3)
-      ) {
-        score = 45 * (matchedWords.length / queryWords.length);
+    } else if (itemPhonetic && itemPhonetic === phoneticQuery) {
+      score = 96;
+    } else {
+      // 2. Similaridade global de caracteres / fonética (ex: "rob ran" vs "rob run")
+      const directSim = stringSimilarity(
+        cleanQuery.replace(/\s+/g, ''),
+        itemNorm.replace(/\s+/g, '')
+      );
+      const phoneticSim = stringSimilarity(
+        phoneticQuery.replace(/\s+/g, ''),
+        itemPhonetic.replace(/\s+/g, '')
+      );
+      const bestCharSim = Math.max(directSim, phoneticSim);
+
+      if (bestCharSim >= 0.82) {
+        score = Math.round(bestCharSim * 95);
+      }
+
+      // 3. Correspondência palavra por palavra (impede que 1 palavra solta ou sigla curta abra o jogo errado)
+      if (queryWords.length > 0 && itemWords.length > 0) {
+        let matchedQueryWords = 0;
+        for (let qi = 0; qi < queryWords.length; qi++) {
+          const qw = queryWords[qi];
+          const pqw = phoneticQueryWords[qi] || qw;
+          const wordHit = itemWords.some((iw, ii) => {
+            const piw = itemPhoneticWords[ii] || iw;
+            if (iw === qw || piw === pqw) return true;
+            if (qw.length >= 4 && iw.length >= 4) {
+              return (
+                stringSimilarity(qw, iw) >= 0.78 ||
+                stringSimilarity(pqw, piw) >= 0.8
+              );
+            }
+            return false;
+          });
+          if (wordHit) matchedQueryWords++;
+        }
+
+        const queryCoverage = matchedQueryWords / queryWords.length;
+        const itemCoverage = matchedQueryWords / itemWords.length;
+
+        if (matchedQueryWords === queryWords.length && queryWords.length >= 2) {
+          score = Math.max(score, 88 + Math.round(itemCoverage * 8));
+        } else if (
+          matchedQueryWords === queryWords.length &&
+          queryWords.length === 1 &&
+          queryWords[0].length >= 4
+        ) {
+          score = Math.max(score, 78 + Math.round(itemCoverage * 12));
+        } else if (
+          queryWords.length >= 2 &&
+          queryCoverage >= 0.66 &&
+          bestCharSim >= 0.68
+        ) {
+          score = Math.max(score, Math.round(bestCharSim * 85));
+        }
       }
     }
 
@@ -647,7 +809,14 @@ function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
     }
   }
 
-  return bestScore >= 40 ? bestMatch : null;
+  return bestMatch && bestScore >= 68
+    ? { item: bestMatch, score: bestScore }
+    : null;
+}
+
+function findBestPcMatch(rawQuery: string): DiscoveredPcItem | null {
+  const matched = findBestPcMatchWithScore(rawQuery);
+  return matched ? matched.item : null;
 }
 
 // ============================================================================
@@ -1111,6 +1280,31 @@ function supportsThinkingConfig(modelName: string): boolean {
   );
 }
 
+function callGeminiWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  modelName: string
+): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          `[TIMEOUT_MODELO] O modelo ${modelName} excedeu ${timeoutMs}ms.`
+        )
+      );
+    }, timeoutMs);
+    promise
+      .then((val) => {
+        clearTimeout(timer);
+        resolve(val);
+      })
+      .catch((err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+  });
+}
+
 async function generateWithModelFallback(
   ai: GoogleGenAI,
   params: {
@@ -1120,24 +1314,28 @@ async function generateWithModelFallback(
   }
 ) {
   let lastErr: unknown;
-  const modelsToTry = buildOrderedModelList();
+  // Limita a até 3 modelos Gemini rápidos com timeout individual de 6.2s para NUNCA estourar os 28s do cliente
+  const modelsToTry = buildOrderedModelList().slice(0, 3);
 
-  // 1ª Passada: Com Tools + ThinkingLevel.LOW (resposta instantânea sem atraso de raciocínio longo)
   for (const modelName of modelsToTry) {
     try {
-      const result = await ai.models.generateContent({
-        model: modelName,
-        contents: params.contents as never,
-        config: {
-          systemInstruction: params.systemInstruction,
-          ...(supportsThinkingConfig(modelName)
-            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-            : {}),
-          ...(params.tools && params.tools.length > 0
-            ? { tools: params.tools as never }
-            : {}),
-        },
-      });
+      const result = await callGeminiWithTimeout(
+        ai.models.generateContent({
+          model: modelName,
+          contents: params.contents as never,
+          config: {
+            systemInstruction: params.systemInstruction,
+            ...(supportsThinkingConfig(modelName)
+              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+              : {}),
+            ...(params.tools && params.tools.length > 0
+              ? { tools: params.tools as never }
+              : {}),
+          },
+        }),
+        6200,
+        modelName
+      );
       stickyWorkingModel = modelName;
       return result;
     } catch (err) {
@@ -1145,32 +1343,166 @@ async function generateWithModelFallback(
       if (/404|NOT_FOUND|no longer available/i.test(msg)) {
         unavailableModelsCache.add(modelName);
       }
-      console.warn(`[STARK OS] Modelo ${modelName} falhou, tentando fallback:`, msg);
+      console.warn(
+        `[STARK OS] Modelo ${modelName} falhou ou demorou >6.2s, trocando imediatamente:`,
+        msg
+      );
       lastErr = err;
     }
   }
 
-  // 2ª Passada de Segurança: Caso o erro tenha sido específico de config/tools
-  for (const modelName of buildOrderedModelList()) {
+  // 3ª Camada: Multi-Cérebro Gratuito Sem Chave (GPT-4o-mini -> Qwen -> DeepSeek -> Mistral)
+  // Entra em ação automaticamente caso todos os modelos Gemini estejam sobrecarregados (503) ou sem cota (429)
+  const freeModels = ['openai', 'qwen-coder', 'deepseek', 'mistral'];
+  const sysText = String(params.systemInstruction || 'Você é o J.A.R.V.I.S., assistente inteligente em português.');
+  let userPromptText = '';
+  if (typeof params.contents === 'string') {
+    userPromptText = params.contents;
+  } else if (Array.isArray(params.contents)) {
+    userPromptText = params.contents
+      .map((c: { role?: string; parts?: Array<{ text?: string }> }) => {
+        const txt = Array.isArray(c?.parts)
+          ? c.parts.map((p) => p?.text || '').join('\n')
+          : '';
+        return txt ? `${c.role === 'model' ? 'J.A.R.V.I.S.' : 'Usuário'}: ${txt}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+  }
+
+  for (const freeModel of freeModels) {
     try {
-      const result = await ai.models.generateContent({
-        model: modelName,
-        contents: params.contents as never,
-        config: {
-          systemInstruction: params.systemInstruction,
-          ...(params.tools && params.tools.length > 0
-            ? { tools: params.tools as never }
-            : {}),
-        },
+      const controller = new AbortController();
+      const tId = setTimeout(() => controller.abort(), 9500);
+      const freeRes = await fetch('https://text.pollinations.ai/openai', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          model: freeModel,
+          messages: [
+            {
+              role: 'system',
+              content:
+                sysText +
+                '\nIMPORTANTE: Responda APENAS com a fala final direta em português (1 a 2 frases curtas), sem markdown.',
+            },
+            { role: 'user', content: userPromptText || 'Olá Jarvis' },
+          ],
+        }),
       });
-      stickyWorkingModel = modelName;
-      return result;
-    } catch (err) {
-      lastErr = err;
+      clearTimeout(tId);
+      if (freeRes.ok) {
+        const freeData = await freeRes.json();
+        const replyText = String(
+          freeData?.choices?.[0]?.message?.content || ''
+        ).trim();
+        if (replyText) {
+          console.log(
+            `[STARK MULTI-IA] Resposta gerada pelo cérebro gratuito (${freeModel})!`
+          );
+          return {
+            text: replyText,
+            functionCalls: [],
+            candidates: [],
+          } as never;
+        }
+      }
+    } catch {
+      // tenta o próximo modelo gratuito da fila
     }
   }
 
   throw lastErr;
+}
+
+// ============================================================================
+// CLIMA E TEMPERATURA LOCAL EM TEMPO REAL (OPEN-METEO — 100% GRATUITO E SEM CHAVE)
+// ============================================================================
+let cachedWeatherText = 'Clima local ainda sendo sincronizado';
+let cachedWeatherShort = '';
+let lastWeatherFetchMs = 0;
+
+function decodeWmoWeatherCode(code: number): string {
+  if (code === 0) return 'céu limpo';
+  if (code === 1 || code === 2) return 'parcialmente nublado';
+  if (code === 3) return 'céu nublado';
+  if (code === 45 || code === 48) return 'nevoeiro';
+  if (code >= 51 && code <= 57) return 'garoa leve';
+  if (code >= 61 && code <= 67) return 'chuva';
+  if (code >= 71 && code <= 77) return 'neve';
+  if (code >= 80 && code <= 82) return 'pancadas de chuva';
+  if (code >= 95) return 'trovoadas';
+  return 'tempo estável';
+}
+
+async function fetchLocalWeatherSummary(): Promise<{
+  fullText: string;
+  spokenPart: string;
+}> {
+  if (cachedWeatherShort && Date.now() - lastWeatherFetchMs < 20 * 60 * 1000) {
+    return { fullText: cachedWeatherText, spokenPart: cachedWeatherShort };
+  }
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3200);
+    let city = '';
+    let lat = 0;
+    let lon = 0;
+
+    try {
+      const geoRes = await fetch('https://ipwho.is/', {
+        signal: controller.signal,
+      });
+      if (geoRes.ok) {
+        const geo = await geoRes.json();
+        if (geo && geo.latitude && geo.longitude) {
+          city = String(geo.city || '');
+          lat = Number(geo.latitude);
+          lon = Number(geo.longitude);
+        }
+      }
+    } catch {
+      // fallback geo
+    }
+
+    if (!lat && !lon) {
+      const geoRes2 = await fetch(
+        'http://ip-api.com/json/?fields=status,city,lat,lon',
+        { signal: controller.signal }
+      );
+      if (geoRes2.ok) {
+        const geo2 = await geoRes2.json();
+        if (geo2 && geo2.lat && geo2.lon) {
+          city = String(geo2.city || '');
+          lat = Number(geo2.lat);
+          lon = Number(geo2.lon);
+        }
+      }
+    }
+
+    if (lat || lon) {
+      const wUrl = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current=temperature_2m,weather_code&timezone=auto`;
+      const wRes = await fetch(wUrl, { signal: controller.signal });
+      clearTimeout(timer);
+      if (wRes.ok) {
+        const wData = await wRes.json();
+        const temp = Math.round(Number(wData?.current?.temperature_2m ?? 20));
+        const desc = decodeWmoWeatherCode(
+          Number(wData?.current?.weather_code ?? 0)
+        );
+        const cityPart = city ? ` em ${city}` : ' na sua região';
+        cachedWeatherShort = `estão ${temp} graus com ${desc}${cityPart}`;
+        cachedWeatherText = `Localização: ${city || 'Local'} | Temperatura Atual: ${temp}°C | Condição: ${desc}`;
+        lastWeatherFetchMs = Date.now();
+        return { fullText: cachedWeatherText, spokenPart: cachedWeatherShort };
+      }
+    }
+    clearTimeout(timer);
+  } catch {
+    // ignore
+  }
+  return { fullText: cachedWeatherText, spokenPart: cachedWeatherShort };
 }
 
 let cachedOpenWindowsText = '(Sem janelas secundárias detetadas)';
@@ -1206,10 +1538,14 @@ interface F1LiveTelemetryState {
   currentLap: number;
   pitStatus: number;
   speedKmh: number;
+  gapToCarAheadSec: number;
+  penaltiesSec: number;
+  cornerWarnings: number;
   safetyCarStatus: number;
   alertsEnabled: boolean;
   raceEngineerMode: boolean;
   lastAlertAtMs: number;
+  lastDrsAlertAtMs: number;
   lastOvertakeVariant: number;
   lastLossVariant: number;
   hasLoggedConnection: boolean;
@@ -1230,10 +1566,14 @@ const f1TelemetryState: F1LiveTelemetryState = {
   currentLap: 0,
   pitStatus: 0,
   speedKmh: 0,
+  gapToCarAheadSec: 0,
+  penaltiesSec: 0,
+  cornerWarnings: 0,
   safetyCarStatus: 0,
   alertsEnabled: true,
   raceEngineerMode: true,
   lastAlertAtMs: 0,
+  lastDrsAlertAtMs: 0,
   lastOvertakeVariant: -1,
   lastLossVariant: -1,
   hasLoggedConnection: false,
@@ -1293,9 +1633,14 @@ function sanitizeChefeByMemory(
 function pickF1OvertakeCallout(
   prevPos: number,
   newPos: number,
-  lapNum: number
+  lapNum: number,
+  gapAheadSec = 0
 ): string {
   const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
+  const gapHint =
+    newPos > 1 && gapAheadSec > 0.1 && gapAheadSec < 15
+      ? ` O P${newPos - 1} está a ${gapAheadSec.toFixed(1).replace('.', ',')} segundos à frente!`
+      : '';
   if (newPos === 1) {
     const p1Lines = [
       `Liderança da corrida, P1! Bela manobra${lapSuffix}, agora abre vantagem e controla o ritmo!`,
@@ -1309,8 +1654,8 @@ function pickF1OvertakeCallout(
 
   if (newPos <= 3 && prevPos > 3) {
     const podiumLines = [
-      `Entramos na zona de pódio! Subimos de P${prevPos} para P${newPos}${lapSuffix}, bela manobra!`,
-      `P${newPos} garantido${lapSuffix}! Estamos no pódio, mantém esse ritmo forte!`,
+      `Entramos na zona de pódio! Subimos de P${prevPos} para P${newPos}${lapSuffix}, bela manobra!${gapHint}`,
+      `P${newPos} garantido${lapSuffix}! Estamos no pódio, mantém esse ritmo forte!${gapHint}`,
     ];
     f1TelemetryState.lastOvertakeVariant =
       (f1TelemetryState.lastOvertakeVariant + 1) % podiumLines.length;
@@ -1320,11 +1665,11 @@ function pickF1OvertakeCallout(
   }
 
   const lines = [
-    `Boa manobra na freada! Subimos de P${prevPos} para P${newPos}${lapSuffix}!`,
-    `Bela ultrapassagem por dentro! P${newPos} é nosso${lapSuffix}, já foca no próximo carro à frente!`,
-    `Posição ganha! Deixamos o P${prevPos} para trás, estamos em P${newPos}${lapSuffix}. Ritmo excelente!`,
-    `Ultrapassagem limpa! Subimos para P${newPos}${lapSuffix}, cuida da tração na saída de curva!`,
-    `Isso aí, bela execução! Ganhamos o P${newPos}${lapSuffix}, mantém o pé embaixo!`,
+    `Boa manobra na freada! Subimos de P${prevPos} para P${newPos}${lapSuffix}!${gapHint}`,
+    `Bela ultrapassagem por dentro! P${newPos} é nosso${lapSuffix}!${gapHint || ' Já foca no próximo carro à frente!'}`,
+    `Posição ganha! Deixamos o P${prevPos} para trás, estamos em P${newPos}${lapSuffix}.${gapHint || ' Ritmo excelente!'}`,
+    `Ultrapassagem limpa! Subimos para P${newPos}${lapSuffix}, cuida da tração na saída de curva!${gapHint}`,
+    `Isso aí, bela execução! Ganhamos o P${newPos}${lapSuffix}, mantém o pé embaixo!${gapHint}`,
     `Passamos! P${newPos} confirmado${lapSuffix}, usa o DRS para descolar do carro de trás!`,
   ];
   f1TelemetryState.lastOvertakeVariant =
@@ -1631,6 +1976,50 @@ function startF1UdpTelemetryListener(): void {
           const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
           const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
 
+          // Lê Delta para o carro da frente (em segundos) e Punições/Advertências de limite de pista se caberem no stride
+          if (posOffset >= 18 && carBaseOffset + posOffset - 16 <= msg.length) {
+            const deltaMs = msg.readUInt16LE(carBaseOffset + posOffset - 18);
+            const deltaMin = msg.readUInt8(carBaseOffset + posOffset - 16);
+            if (carPos > 1 && deltaMin === 0 && deltaMs > 40 && deltaMs < 45000) {
+              f1TelemetryState.gapToCarAheadSec = Number(
+                (deltaMs / 1000).toFixed(1)
+              );
+            } else if (carPos === 1) {
+              f1TelemetryState.gapToCarAheadSec = 0;
+            }
+          }
+
+          if (carBaseOffset + posOffset + 8 < msg.length) {
+            const penSec = msg.readUInt8(carBaseOffset + posOffset + 6);
+            const cornerWarn = msg.readUInt8(carBaseOffset + posOffset + 8);
+            const nowPenMs = Date.now();
+            if (
+              penSec <= 60 &&
+              penSec > f1TelemetryState.penaltiesSec &&
+              f1TelemetryState.position > 0 &&
+              f1TelemetryState.alertsEnabled &&
+              nowPenMs - f1TelemetryState.lastAlertAtMs > 4000
+            ) {
+              f1TelemetryState.lastAlertAtMs = nowPenMs;
+              f1TelemetryState.pendingVoiceAlerts = [
+                `Atenção! Punição de ${penSec} segundos aplicada pela direção de prova. Foco no ritmo para compensar na pista!`,
+              ];
+            } else if (
+              cornerWarn <= 15 &&
+              cornerWarn > f1TelemetryState.cornerWarnings &&
+              f1TelemetryState.position > 0 &&
+              f1TelemetryState.alertsEnabled &&
+              nowPenMs - f1TelemetryState.lastAlertAtMs > 5000
+            ) {
+              f1TelemetryState.lastAlertAtMs = nowPenMs;
+              f1TelemetryState.pendingVoiceAlerts = [
+                `Cuidado com os limites de pista! Recebemos advertência de corte de curva, mantém o carro dentro das linhas brancas!`,
+              ];
+            }
+            if (penSec <= 60) f1TelemetryState.penaltiesSec = penSec;
+            if (cornerWarn <= 15) f1TelemetryState.cornerWarnings = cornerWarn;
+          }
+
           if (carPos >= 1 && carPos <= 24 && pitStat <= 3) {
             const nowMs = Date.now();
             const prevLap = f1TelemetryState.currentLap;
@@ -1678,6 +2067,27 @@ function startF1UdpTelemetryListener(): void {
               }
             }
 
+            // Aviso de ataque na janela de DRS (< 0.9s do carro da frente)
+            if (
+              f1TelemetryState.alertsEnabled &&
+              carPos > 1 &&
+              lapNum >= 2 &&
+              pitStat === 0 &&
+              f1TelemetryState.gapToCarAheadSec >= 0.2 &&
+              f1TelemetryState.gapToCarAheadSec <= 0.9 &&
+              nowMs - f1TelemetryState.lastDrsAlertAtMs > 38000 &&
+              nowMs - f1TelemetryState.lastAlertAtMs > 6000
+            ) {
+              f1TelemetryState.lastDrsAlertAtMs = nowMs;
+              f1TelemetryState.lastAlertAtMs = nowMs;
+              const gapStr = f1TelemetryState.gapToCarAheadSec
+                .toFixed(1)
+                .replace('.', ',');
+              f1TelemetryState.pendingVoiceAlerts = [
+                `Estamos a ${gapStr} segundos do P${carPos - 1}! Dentro da janela de DRS, prepara o ataque na reta!`,
+              ];
+            }
+
             // Aviso de abertura de nova volta (se não houve alerta de posição nos últimos 7s)
             if (
               f1TelemetryState.alertsEnabled &&
@@ -1686,8 +2096,14 @@ function startF1UdpTelemetryListener(): void {
               nowMs - f1TelemetryState.lastAlertAtMs > 7000
             ) {
               f1TelemetryState.lastAlertAtMs = nowMs;
+              const gapLapTxt =
+                carPos > 1 &&
+                f1TelemetryState.gapToCarAheadSec > 0.1 &&
+                f1TelemetryState.gapToCarAheadSec < 20
+                  ? ` Carro da frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos.`
+                  : '';
               f1TelemetryState.pendingVoiceAlerts = [
-                `Abrindo a volta ${lapNum} em P${carPos}. Ritmo consistente, continua assim!`,
+                `Abrindo a volta ${lapNum} em P${carPos}.${gapLapTxt} Ritmo consistente!`,
               ];
             }
 
@@ -1720,7 +2136,12 @@ function startF1UdpTelemetryListener(): void {
                   ];
                 } else if (carPos < prevPos) {
                   f1TelemetryState.pendingVoiceAlerts = [
-                    pickF1OvertakeCallout(prevPos, carPos, lapNum),
+                    pickF1OvertakeCallout(
+                      prevPos,
+                      carPos,
+                      lapNum,
+                      f1TelemetryState.gapToCarAheadSec
+                    ),
                   ];
                 }
               }
@@ -1757,12 +2178,41 @@ async function startServer() {
 
   app.use(express.json({ limit: '6mb' }));
 
-  // Inicia o receptor de Telemetria UDP F1 (porta 20777) e pré-carrega o catálogo do PC
+  // Inicia o receptor de Telemetria UDP F1 (porta 20777), clima local e pré-carrega o catálogo do PC
   startF1UdpTelemetryListener();
   setTimeout(() => {
     getScannedPcItems(true);
     refreshOpenWindowsInBackground();
+    fetchLocalWeatherSummary().catch(() => {});
   }, 500);
+
+  // Endpoint de Saudação Automática Inicial com Hora Humana + Temperatura Local Real
+  app.get('/api/jarvis/greeting', async (_req, res) => {
+    const now = new Date();
+    const h = now.getHours();
+    const periodGreeting =
+      h >= 5 && h < 12
+        ? 'Bom dia'
+        : h >= 12 && h < 18
+        ? 'Boa tarde'
+        : 'Boa noite';
+    const humanTime = formatHumanPortugueseTimeServer(now);
+    const { spokenPart, fullText } = await fetchLocalWeatherSummary();
+    const weatherClause = spokenPart ? `, ${spokenPart}` : '';
+    const f1Active = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
+    const f1Clause =
+      f1Active && f1TelemetryState.position > 0
+        ? ` Telemetria do F1 25 conectada em P${f1TelemetryState.position}.`
+        : ' Todos os sistemas e o rádio de pista estão prontos.';
+
+    const rawGreeting = `${periodGreeting}, chefe! Sistemas online. Agora são ${humanTime}${weatherClause}.${f1Clause}`;
+    res.json({
+      ok: true,
+      greeting: sanitizeChefeByMemory(rawGreeting),
+      weatherSummary: fullText,
+      timeHuman: humanTime,
+    });
+  });
 
   app.get('/api/jarvis/telemetry', (_req, res) => {
     refreshOpenWindowsInBackground();
@@ -1786,6 +2236,7 @@ async function startServer() {
             active: true,
             position: f1TelemetryState.position,
             currentLap: f1TelemetryState.currentLap,
+            gapToCarAheadSec: f1TelemetryState.gapToCarAheadSec,
             alertsEnabled: f1TelemetryState.alertsEnabled,
           }
         : null,
@@ -3796,9 +4247,15 @@ REGRAS DE RESPOSTA:
           f1TelemetryState.speedKmh > 0
             ? `, a ${f1TelemetryState.speedKmh} por hora`
             : '';
+        const gapTxt =
+          pos > 1 &&
+          f1TelemetryState.gapToCarAheadSec > 0.1 &&
+          f1TelemetryState.gapToCarAheadSec < 30
+            ? ` O P${pos - 1} está a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos à nossa frente.`
+            : '';
         res.json({
           reply: sanitizeChefeByMemory(
-            `Estás em P${pos}${lapTxt}${spdTxt}. Mantém o foco no traçado!`,
+            `Estás em P${pos}${lapTxt}${spdTxt}.${gapTxt || ' Mantém o foco no traçado!'}`,
             evolutionaryMemories
           ),
           functionCalls: [],
@@ -3826,22 +4283,76 @@ REGRAS DE RESPOSTA:
       return;
     }
 
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
+    // Quando o usuário pede "abrir o jogo rob run", "abre o rob run", "iniciar o jogo X",
+    // se o scanner do PC encontrar o jogo com alta precisão (inclusive fonética em português),
+    // executa em 5ms sem depender de latência da nuvem e sem risco de abrir o jogo errado!
+    const openIntentMatch = userMessage
+      .trim()
+      .match(
+        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:jogo\s+|game\s+|programa\s+|aplicativo\s+|app\s+|atalho\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+      );
+
+    if (openIntentMatch && openIntentMatch[1]) {
+      const rawTarget = openIntentMatch[1].trim();
+      const isYoutubeOrWebOrSpecial =
+        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|painel|relat[oó]rio|engenheiro)\b/i.test(
+          rawTarget
+        );
+
+      if (!isYoutubeOrWebOrSpecial) {
+        const pcHit = findBestPcMatchWithScore(rawTarget);
+        if (pcHit && pcHit.score >= 76) {
+          res.json({
+            reply: sanitizeChefeByMemory(
+              `Bora lá, chefe! Abrindo ${pcHit.item.name} agora mesmo.`,
+              evolutionaryMemories
+            ),
+            functionCalls: [
+              {
+                id: `fc-open-${Date.now()}`,
+                name: 'executarComandoPC',
+                args: {
+                  acao: 'abrir',
+                  alvo: pcHit.item.name,
+                  tipo: pcHit.item.category,
+                  caminho: pcHit.item.targetPath,
+                },
+              },
+            ],
+            searchSources: [],
+          });
+          return;
+        }
+      }
+    }
+
     try {
       const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
 
-      const catalogContext = Array.isArray(catalogItems)
-        ? catalogItems
-            .map(
-              (i: {
-                name: string;
-                category: string;
-                targetPath: string;
-                voiceAliases?: string[];
-              }) =>
-                `- [${i.category.toUpperCase()}] "${i.name}" | Caminho: "${i.targetPath}" | Apelidos: ${(i.voiceAliases || []).join(', ')}`
-            )
-            .join('\n')
-        : '';
+      const frontendCatalogLines = Array.isArray(catalogItems)
+        ? catalogItems.map(
+            (i: {
+              name: string;
+              category: string;
+              targetPath: string;
+              voiceAliases?: string[];
+            }) =>
+              `- [${i.category.toUpperCase()}] "${i.name}" | Caminho: "${i.targetPath}" | Apelidos: ${(i.voiceAliases || []).join(', ')}`
+          )
+        : [];
+
+      const scannedPcItems = getScannedPcItems(false);
+      const scannedPcLines = scannedPcItems
+        .slice(0, 80)
+        .map(
+          (item) =>
+            `- [${item.category.toUpperCase()} INSTALADO NO PC] "${item.name}" | Caminho: "${item.targetPath}"`
+        );
+
+      const catalogContext = [...frontendCatalogLines, ...scannedPcLines].join(
+        '\n'
+      );
 
       const routinesContext = Array.isArray(routines)
         ? routines
@@ -3992,8 +4503,11 @@ REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL, CONSCIÊNCIA ATIVA E AUTO-APRE
 - Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}").
 - Mantenha a resposta falada fluida, natural e direta (1 a 3 frases), ideal para síntese de voz neural.
 
-HORÁRIO ATUAL HUMANO NO PC:
+      HORÁRIO ATUAL HUMANO NO PC:
 ${currentHumanTime} (Relógio 24h: ${currentClock24h})
+
+CLIMA E TEMPERATURA LOCAL ATUAL DO USUÁRIO:
+${cachedWeatherText}
 
 JANELAS E PROGRAMAS ABERTOS AGORA NO PC DO USUÁRIO:
 ${cachedOpenWindowsText}

@@ -227,6 +227,8 @@ export default function App() {
   const activeConversationUntilRef = useRef<number>(0);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
   const pendingF1VoiceAlertRef = useRef<string | null>(null);
+  const hasGreetedSessionRef = useRef<boolean>(false);
+  const pendingStartupGreetingRef = useRef<string | null>(null);
 
   const hasWakeWordPhonetic = useCallback((text: string): boolean => {
     const norm = text
@@ -428,11 +430,66 @@ export default function App() {
     fetchTelemetry();
     const telemetryTimer = setInterval(fetchTelemetry, 2800);
 
+    // Saudação Automática Inicial com Hora Humana + Temperatura e Clima Local Real
+    const fetchInitialGreeting = async () => {
+      if (hasGreetedSessionRef.current) return;
+      try {
+        const res = await fetch('/api/jarvis/greeting');
+        if (res.ok) {
+          const data = await res.json();
+          if (data?.greeting && !hasGreetedSessionRef.current) {
+            hasGreetedSessionRef.current = true;
+            const greetTxt = String(data.greeting).trim();
+            setMessages((prev) => [
+              {
+                id: `greet-${Date.now()}`,
+                sender: 'jarvis',
+                text: greetTxt,
+                timestamp: new Date().toTimeString().slice(0, 8),
+              },
+              ...prev,
+            ]);
+            setLastSpokenText(greetTxt);
+            triggerSubtitleBriefly(9000);
+            // Tenta falar imediatamente; se o navegador exigir 1º clique na tela para liberar o som, guarda para falar no clique!
+            if (
+              audioCtxRef.current &&
+              audioCtxRef.current.state === 'running'
+            ) {
+              speakWithJarvisRef.current?.(greetTxt);
+            } else {
+              pendingStartupGreetingRef.current = greetTxt;
+              speakWithJarvisRef.current?.(greetTxt);
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    };
+    const greetTimer = window.setTimeout(fetchInitialGreeting, 700);
+
+    const playPendingGreetingOnFirstInteraction = () => {
+      if (pendingStartupGreetingRef.current && !isJarvisSpeakingRef.current) {
+        const txt = pendingStartupGreetingRef.current;
+        pendingStartupGreetingRef.current = null;
+        speakWithJarvisRef.current?.(txt);
+      }
+    };
+    window.addEventListener('pointerdown', playPendingGreetingOnFirstInteraction, {
+      once: true,
+    });
+
     return () => {
       clearInterval(clockTimer);
       clearInterval(telemetryTimer);
+      clearTimeout(greetTimer);
+      window.removeEventListener(
+        'pointerdown',
+        playPendingGreetingOnFirstInteraction
+      );
     };
-  }, []);
+  }, [triggerSubtitleBriefly]);
 
   const getOrCreateAudioContext = useCallback((): AudioContext | null => {
     try {
@@ -742,6 +799,7 @@ export default function App() {
               audioNodes.ctx,
               audioNodes.analyser,
               () => {
+                pendingStartupGreetingRef.current = null;
                 setRealTtsAudioActive(true);
                 setSubtitleVisible(true);
                 setVoiceState('speaking');
@@ -1701,10 +1759,16 @@ export default function App() {
           /signal is aborted|aborted without reason|AbortError|TIMEOUT_LIMITE/i.test(
             rawErrMsg
           );
+        const avoidChefeClient = memoriesRef.current.some((m) =>
+          /n[aã]o\s+(?:me\s+)?cham(?:e|ar|es)\s+(?:mais\s+)?(?:de\s+)?chefe|sem\s+(?:me\s+)?chamar\s+(?:de\s+)?chefe|pare\s+de\s+(?:me\s+)?chamar\s+(?:de\s+)?chefe/i.test(
+            String(m.fatoOuRegra || '')
+          )
+        );
+        const prefixTitle = avoidChefeClient ? '' : 'Chefe, ';
         const realDiagnostic = isAbortOrTimeout
-          ? 'Chefe, o processamento demorou mais que o esperado por conta da carga do jogo. Pode repetir o comando?'
+          ? `${prefixTitle ? prefixTitle + 'o' : 'O'} processamento demorou mais que o esperado. Pode repetir o comando?`
           : rawErrMsg ||
-            'Chefe, houve uma falha na conexão com o núcleo Gemini. Verifique a chave nas configurações.';
+            `${prefixTitle ? prefixTitle + 'houve' : 'Houve'} uma falha na conexão com o núcleo de IA.`;
 
         appendLog(
           'WARN',
