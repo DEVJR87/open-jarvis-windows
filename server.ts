@@ -3445,16 +3445,19 @@ async function startServer() {
       };
 
       req.on('upgrade', (_res, socket) => {
-        const configMsg = `X-Timestamp:${new Date().toISOString()}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`;
+        const nowIso = new Date().toISOString();
+        const configMsg = `X-Timestamp:${nowIso}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`;
         sendWsText(socket, configMsg);
 
         const escaped = text
           .replace(/&/g, '&amp;')
           .replace(/</g, '&lt;')
-          .replace(/>/g, '&gt;');
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&apos;');
         const xmlLang = voice.startsWith('pt-PT') ? 'pt-PT' : 'pt-BR';
         const ssml = `<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="${xmlLang}"><voice name="${voice}"><prosody rate="+6%" pitch="-2Hz">${escaped}</prosody></voice></speak>`;
-        const ssmlMsg = `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${new Date().toISOString()}Z\r\nPath:ssml\r\n\r\n${ssml}`;
+        const ssmlMsg = `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${nowIso}\r\nPath:ssml\r\n\r\n${ssml}`;
         sendWsText(socket, ssmlMsg);
 
         let recvBuf = Buffer.alloc(0);
@@ -3529,29 +3532,39 @@ async function startServer() {
     text: string,
     voiceId = 'edge_antonio_neural'
   ): Promise<Buffer> {
-    const edgeVoice =
+    const primaryVoice =
       voiceId === 'edge_duarte_neural'
         ? 'pt-PT-DuarteNeural'
         : 'pt-BR-AntonioNeural';
-    try {
-      const mp3Buf = await synthesizeEdgeNeuralMp3(text, edgeVoice);
-      if (mp3Buf && mp3Buf.length > 200) {
-        return mp3Buf;
+    const secondaryMaleVoice =
+      primaryVoice === 'pt-BR-AntonioNeural'
+        ? 'pt-PT-DuarteNeural'
+        : 'pt-BR-AntonioNeural';
+
+    // Faz até 3 tentativas rápidas na voz neural masculina principal (Antônio ou Duarte)
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const mp3Buf = await synthesizeEdgeNeuralMp3(text, primaryVoice);
+        if (mp3Buf && mp3Buf.length > 200) {
+          return mp3Buf;
+        }
+      } catch (err) {
+        lastError = err;
+        await new Promise((r) => setTimeout(r, 140 * attempt));
       }
-    } catch {
-      // Fallback secundário gratuito (Google Translate TTS MP3) caso a rede bloqueie o WebSocket
     }
 
-    const encoded = encodeURIComponent(text.slice(0, 200));
-    const tl = voiceId === 'edge_duarte_neural' ? 'pt-PT' : 'pt-BR';
-    const gUrl = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encoded}&tl=${tl}&total=1&idx=0&textlen=${text.length}&client=tw-ob&prev=input&ttsspeed=1`;
-    const gRes = await fetch(gUrl, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    if (!gRes.ok) {
-      throw new Error(`FREE_TTS_HTTP_${gRes.status}`);
+    // Se o nó de borda da voz principal oscilar, usa a segunda voz masculina neural (Duarte/Antônio) — NUNCA voz feminina robótica!
+    const backupMaleBuf = await synthesizeEdgeNeuralMp3(
+      text,
+      secondaryMaleVoice
+    );
+    if (backupMaleBuf && backupMaleBuf.length > 200) {
+      return backupMaleBuf;
     }
-    return Buffer.from(await gRes.arrayBuffer());
+
+    throw lastError || new Error('EDGE_MALE_NEURAL_TTS_FAILED');
   }
 
   app.post('/api/jarvis/elevenlabs/tts', async (req, res) => {

@@ -838,15 +838,23 @@ export default function App() {
         utter.pitch = 0.95;
 
         const voices = window.speechSynthesis.getVoices();
+        const isFemaleName = (n: string) =>
+          /maria|francisca|raquel|fernanda|luciana|heloisa|thalita|camila|vitoria|female|mulher/i.test(
+            n
+          );
         const ptVoice =
           voices.find(
             (v) =>
-              v.lang.toLowerCase().includes('pt-br') &&
-              (v.name.toLowerCase().includes('natural') ||
-                v.name.toLowerCase().includes('google') ||
-                v.name.toLowerCase().includes('antonio') ||
-                v.name.toLowerCase().includes('daniel'))
-          ) || voices.find((v) => v.lang.toLowerCase().includes('pt'));
+              v.lang.toLowerCase().includes('pt') &&
+              /antonio|duarte|daniel|julio|nicolau|humberto|valerio|male/i.test(
+                v.name.toLowerCase()
+              )
+          ) ||
+          voices.find(
+            (v) =>
+              v.lang.toLowerCase().includes('pt') && !isFemaleName(v.name)
+          ) ||
+          voices.find((v) => v.lang.toLowerCase().includes('pt'));
 
         if (ptVoice) utter.voice = ptVoice;
 
