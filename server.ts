@@ -1252,7 +1252,6 @@ function formatGeminiErrorDiagnostic(err: unknown): string {
 const OFFICIAL_GEMINI_MODEL_CHAIN = [
   'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
-  'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
 ] as const;
 
@@ -1274,35 +1273,7 @@ function buildOrderedModelList(): string[] {
 }
 
 function supportsThinkingConfig(modelName: string): boolean {
-  return (
-    modelName.startsWith('gemini-3') ||
-    modelName.startsWith('gemini-4')
-  );
-}
-
-function callGeminiWithTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number,
-  modelName: string
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(
-        new Error(
-          `[TIMEOUT_MODELO] O modelo ${modelName} excedeu ${timeoutMs}ms.`
-        )
-      );
-    }, timeoutMs);
-    promise
-      .then((val) => {
-        clearTimeout(timer);
-        resolve(val);
-      })
-      .catch((err) => {
-        clearTimeout(timer);
-        reject(err);
-      });
-  });
+  return modelName.startsWith('gemini-3');
 }
 
 async function generateWithModelFallback(
@@ -1314,28 +1285,24 @@ async function generateWithModelFallback(
   }
 ) {
   let lastErr: unknown;
-  // Limita a até 3 modelos Gemini rápidos com timeout individual de 6.2s para NUNCA estourar os 28s do cliente
-  const modelsToTry = buildOrderedModelList().slice(0, 3);
+  const modelsToTry = buildOrderedModelList();
 
+  // 1ª Passada: Com Tools + ThinkingLevel.LOW (resposta instantânea sem atraso de raciocínio longo)
   for (const modelName of modelsToTry) {
     try {
-      const result = await callGeminiWithTimeout(
-        ai.models.generateContent({
-          model: modelName,
-          contents: params.contents as never,
-          config: {
-            systemInstruction: params.systemInstruction,
-            ...(supportsThinkingConfig(modelName)
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
-            ...(params.tools && params.tools.length > 0
-              ? { tools: params.tools as never }
-              : {}),
-          },
-        }),
-        6200,
-        modelName
-      );
+      const result = await ai.models.generateContent({
+        model: modelName,
+        contents: params.contents as never,
+        config: {
+          systemInstruction: params.systemInstruction,
+          ...(supportsThinkingConfig(modelName)
+            ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+            : {}),
+          ...(params.tools && params.tools.length > 0
+            ? { tools: params.tools as never }
+            : {}),
+        },
+      });
       stickyWorkingModel = modelName;
       return result;
     } catch (err) {
@@ -1343,10 +1310,27 @@ async function generateWithModelFallback(
       if (/404|NOT_FOUND|no longer available/i.test(msg)) {
         unavailableModelsCache.add(modelName);
       }
-      console.warn(
-        `[STARK OS] Modelo ${modelName} falhou ou demorou >6.2s, trocando imediatamente:`,
-        msg
-      );
+      console.warn(`[STARK OS] Modelo ${modelName} falhou, tentando fallback:`, msg);
+      lastErr = err;
+    }
+  }
+
+  // 2ª Passada de Segurança: Caso o erro tenha sido específico de config/tools
+  for (const modelName of buildOrderedModelList()) {
+    try {
+      const result = await ai.models.generateContent({
+        model: modelName,
+        contents: params.contents as never,
+        config: {
+          systemInstruction: params.systemInstruction,
+          ...(params.tools && params.tools.length > 0
+            ? { tools: params.tools as never }
+            : {}),
+        },
+      });
+      stickyWorkingModel = modelName;
+      return result;
+    } catch (err) {
       lastErr = err;
     }
   }
@@ -1354,7 +1338,10 @@ async function generateWithModelFallback(
   // 3ª Camada: Multi-Cérebro Gratuito Sem Chave (GPT-4o-mini -> Qwen -> DeepSeek -> Mistral)
   // Entra em ação automaticamente caso todos os modelos Gemini estejam sobrecarregados (503) ou sem cota (429)
   const freeModels = ['openai', 'qwen-coder', 'deepseek', 'mistral'];
-  const sysText = String(params.systemInstruction || 'Você é o J.A.R.V.I.S., assistente inteligente em português.');
+  const sysText = String(
+    params.systemInstruction ||
+      'Você é o J.A.R.V.I.S., assistente inteligente em português.'
+  ).slice(0, 1200);
   let userPromptText = '';
   if (typeof params.contents === 'string') {
     userPromptText = params.contents;
@@ -1369,6 +1356,7 @@ async function generateWithModelFallback(
       .filter(Boolean)
       .join('\n');
   }
+  const compactUserPrompt = (userPromptText || 'Olá Jarvis').slice(-1500);
 
   for (const freeModel of freeModels) {
     try {
@@ -1387,7 +1375,7 @@ async function generateWithModelFallback(
                 sysText +
                 '\nIMPORTANTE: Responda APENAS com a fala final direta em português (1 a 2 frases curtas), sem markdown.',
             },
-            { role: 'user', content: userPromptText || 'Olá Jarvis' },
+            { role: 'user', content: compactUserPrompt },
           ],
         }),
       });
@@ -4330,29 +4318,19 @@ REGRAS DE RESPOSTA:
     try {
       const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
 
-      const frontendCatalogLines = Array.isArray(catalogItems)
-        ? catalogItems.map(
-            (i: {
-              name: string;
-              category: string;
-              targetPath: string;
-              voiceAliases?: string[];
-            }) =>
-              `- [${i.category.toUpperCase()}] "${i.name}" | Caminho: "${i.targetPath}" | Apelidos: ${(i.voiceAliases || []).join(', ')}`
-          )
-        : [];
-
-      const scannedPcItems = getScannedPcItems(false);
-      const scannedPcLines = scannedPcItems
-        .slice(0, 80)
-        .map(
-          (item) =>
-            `- [${item.category.toUpperCase()} INSTALADO NO PC] "${item.name}" | Caminho: "${item.targetPath}"`
-        );
-
-      const catalogContext = [...frontendCatalogLines, ...scannedPcLines].join(
-        '\n'
-      );
+      const catalogContext = Array.isArray(catalogItems)
+        ? catalogItems
+            .map(
+              (i: {
+                name: string;
+                category: string;
+                targetPath: string;
+                voiceAliases?: string[];
+              }) =>
+                `- [${i.category.toUpperCase()}] "${i.name}" | Caminho: "${i.targetPath}" | Apelidos: ${(i.voiceAliases || []).join(', ')}`
+            )
+            .join('\n')
+        : '';
 
       const routinesContext = Array.isArray(routines)
         ? routines
