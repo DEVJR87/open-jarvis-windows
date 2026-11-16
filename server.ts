@@ -1208,7 +1208,10 @@ interface F1LiveTelemetryState {
   speedKmh: number;
   safetyCarStatus: number;
   alertsEnabled: boolean;
+  raceEngineerMode: boolean;
   lastAlertAtMs: number;
+  lastOvertakeVariant: number;
+  lastLossVariant: number;
   hasLoggedConnection: boolean;
   hasLoggedLapPacket: boolean;
   lockedHeaderSize: number;
@@ -1229,7 +1232,10 @@ const f1TelemetryState: F1LiveTelemetryState = {
   speedKmh: 0,
   safetyCarStatus: 0,
   alertsEnabled: true,
+  raceEngineerMode: true,
   lastAlertAtMs: 0,
+  lastOvertakeVariant: -1,
+  lastLossVariant: -1,
   hasLoggedConnection: false,
   hasLoggedLapPacket: false,
   lockedHeaderSize: -1,
@@ -1237,6 +1243,112 @@ const f1TelemetryState: F1LiveTelemetryState = {
   lockedPosOffset: -1,
   pendingVoiceAlerts: [],
 };
+
+// Lê as memórias salvas em disco (e na sessão) para respeitar se o usuário pediu para NÃO ser chamado de "chefe"
+function shouldAvoidCallingChefe(
+  extraMemories?: Array<{ fatoOuRegra?: string }>
+): boolean {
+  try {
+    const rules: string[] = [];
+    if (Array.isArray(extraMemories)) {
+      for (const m of extraMemories) {
+        if (m?.fatoOuRegra) rules.push(String(m.fatoOuRegra));
+      }
+    }
+    if (fs.existsSync(MEMORY_FILE_PATH)) {
+      const raw = JSON.parse(fs.readFileSync(MEMORY_FILE_PATH, 'utf-8'));
+      if (Array.isArray(raw?.memories)) {
+        for (const m of raw.memories) {
+          if (m?.fatoOuRegra) rules.push(String(m.fatoOuRegra));
+        }
+      }
+    }
+    const combined = rules
+      .join(' | ')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    return /(nao\s+(?:me\s+)?cham(?:e|ar|es)\s+(?:mais\s+)?(?:de\s+)?chefe|sem\s+(?:dizer|falar|chamar)\s+chefe|pare\s+de\s+(?:me\s+)?chamar\s+(?:de\s+)?chefe|nunca\s+(?:me\s+)?chame\s+(?:de\s+)?chefe)/.test(
+      combined
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeChefeByMemory(
+  text: string,
+  extraMemories?: Array<{ fatoOuRegra?: string }>
+): string {
+  if (!shouldAvoidCallingChefe(extraMemories)) return text;
+  return text
+    .replace(/^chefe,\s*/i, '')
+    .replace(/,\s*chefe([!?.])/gi, '$1')
+    .replace(/,\s*chefe,\s*/gi, ', ')
+    .replace(/\s+chefe([!?.])/gi, '$1')
+    .replace(/^([a-záéíóúâêôãõç])/, (m) => m.toUpperCase())
+    .trim();
+}
+
+function pickF1OvertakeCallout(
+  prevPos: number,
+  newPos: number,
+  lapNum: number
+): string {
+  const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
+  if (newPos === 1) {
+    const p1Lines = [
+      `Liderança da corrida, P1! Bela manobra${lapSuffix}, agora abre vantagem e controla o ritmo!`,
+      `Assumimos o P1${lapSuffix}! Ultrapassagem perfeita, pista limpa pela frente!`,
+      `P1 é nosso${lapSuffix}! Excelente execução na freada, agora gerencia os pneus e a bateria!`,
+    ];
+    f1TelemetryState.lastOvertakeVariant =
+      (f1TelemetryState.lastOvertakeVariant + 1) % p1Lines.length;
+    return sanitizeChefeByMemory(p1Lines[f1TelemetryState.lastOvertakeVariant]);
+  }
+
+  if (newPos <= 3 && prevPos > 3) {
+    const podiumLines = [
+      `Entramos na zona de pódio! Subimos de P${prevPos} para P${newPos}${lapSuffix}, bela manobra!`,
+      `P${newPos} garantido${lapSuffix}! Estamos no pódio, mantém esse ritmo forte!`,
+    ];
+    f1TelemetryState.lastOvertakeVariant =
+      (f1TelemetryState.lastOvertakeVariant + 1) % podiumLines.length;
+    return sanitizeChefeByMemory(
+      podiumLines[f1TelemetryState.lastOvertakeVariant]
+    );
+  }
+
+  const lines = [
+    `Boa manobra na freada! Subimos de P${prevPos} para P${newPos}${lapSuffix}!`,
+    `Bela ultrapassagem por dentro! P${newPos} é nosso${lapSuffix}, já foca no próximo carro à frente!`,
+    `Posição ganha! Deixamos o P${prevPos} para trás, estamos em P${newPos}${lapSuffix}. Ritmo excelente!`,
+    `Ultrapassagem limpa! Subimos para P${newPos}${lapSuffix}, cuida da tração na saída de curva!`,
+    `Isso aí, bela execução! Ganhamos o P${newPos}${lapSuffix}, mantém o pé embaixo!`,
+    `Passamos! P${newPos} confirmado${lapSuffix}, usa o DRS para descolar do carro de trás!`,
+  ];
+  f1TelemetryState.lastOvertakeVariant =
+    (f1TelemetryState.lastOvertakeVariant + 1) % lines.length;
+  return sanitizeChefeByMemory(lines[f1TelemetryState.lastOvertakeVariant]);
+}
+
+function pickF1PositionLossCallout(
+  prevPos: number,
+  newPos: number,
+  lapNum: number
+): string {
+  const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
+  const lines = [
+    `Perdemos posição, caímos de P${prevPos} para P${newPos}${lapSuffix}. Cola no vácuo para dar o troco no DRS!`,
+    `Caímos para P${newPos}${lapSuffix}. Cabeça fria, prepara a saída de curva e busca de volta na reta!`,
+    `Posição perdida, estamos em P${newPos}${lapSuffix}. Economiza bateria agora para contra-atacar na zona de DRS!`,
+    `Fomos ultrapassados, P${newPos} agora${lapSuffix}. Mantém a pressão no espelho dele que ele vai errar!`,
+    `Descemos de P${prevPos} para P${newPos}${lapSuffix}. Sem pânico, mantém o ritmo constante que a janela vai abrir!`,
+  ];
+  f1TelemetryState.lastLossVariant =
+    (f1TelemetryState.lastLossVariant + 1) % lines.length;
+  return sanitizeChefeByMemory(lines[f1TelemetryState.lastLossVariant]);
+}
 
 function detectLapDataLayout(
   msg: Buffer,
@@ -1521,6 +1633,8 @@ function startF1UdpTelemetryListener(): void {
 
           if (carPos >= 1 && carPos <= 24 && pitStat <= 3) {
             const nowMs = Date.now();
+            const prevLap = f1TelemetryState.currentLap;
+            const prevPit = f1TelemetryState.pitStatus;
             f1TelemetryState.currentLap = lapNum;
             f1TelemetryState.pitStatus = pitStat;
 
@@ -1535,12 +1649,46 @@ function startF1UdpTelemetryListener(): void {
               if (f1TelemetryState.alertsEnabled) {
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 const lapInitTxt =
-                  lapNum >= 1 ? ` na volta ${lapNum}` : ' no grid';
+                  lapNum >= 1 ? ` na volta ${lapNum}` : ' no grid de largada';
                 f1TelemetryState.pendingVoiceAlerts = [
-                  `Telemetria sincronizada, chefe! Estamos em P${carPos}${lapInitTxt}.`,
+                  sanitizeChefeByMemory(
+                    `Rádio de pista conectado! Estamos em P${carPos}${lapInitTxt}. Boa corrida, foco na largada!`
+                  ),
                 ];
               }
               return;
+            }
+
+            // Aviso de Entrada/Saída do Box (Pit Stop) digno de Engenheiro de F1
+            if (
+              f1TelemetryState.alertsEnabled &&
+              pitStat !== prevPit &&
+              nowMs - f1TelemetryState.lastAlertAtMs > 4000
+            ) {
+              if (pitStat === 1 && prevPit === 0) {
+                f1TelemetryState.lastAlertAtMs = nowMs;
+                f1TelemetryState.pendingVoiceAlerts = [
+                  'Box, box! Atenção ao limite de velocidade na entrada do pit lane!',
+                ];
+              } else if (pitStat === 0 && (prevPit === 1 || prevPit === 2)) {
+                f1TelemetryState.lastAlertAtMs = nowMs;
+                f1TelemetryState.pendingVoiceAlerts = [
+                  `Saída do box limpa, voltamos à pista em P${carPos}. Aquece bem os pneus nas primeiras curvas!`,
+                ];
+              }
+            }
+
+            // Aviso de abertura de nova volta (se não houve alerta de posição nos últimos 7s)
+            if (
+              f1TelemetryState.alertsEnabled &&
+              prevLap >= 1 &&
+              lapNum === prevLap + 1 &&
+              nowMs - f1TelemetryState.lastAlertAtMs > 7000
+            ) {
+              f1TelemetryState.lastAlertAtMs = nowMs;
+              f1TelemetryState.pendingVoiceAlerts = [
+                `Abrindo a volta ${lapNum} em P${carPos}. Ritmo consistente, continua assim!`,
+              ];
             }
 
             // Estabilizador rápido (1.0s): Confirma a mudança real de posição na pista sem atrasar o aviso de ultrapassagem
@@ -1566,14 +1714,13 @@ function startF1UdpTelemetryListener(): void {
                 nowMs - f1TelemetryState.lastAlertAtMs > 3000
               ) {
                 f1TelemetryState.lastAlertAtMs = nowMs;
-                const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
                 if (carPos > prevPos) {
                   f1TelemetryState.pendingVoiceAlerts = [
-                    `Chefe, perdemos posição! Caímos de P${prevPos} para P${carPos}${lapSuffix}.`,
+                    pickF1PositionLossCallout(prevPos, carPos, lapNum),
                   ];
                 } else if (carPos < prevPos) {
                   f1TelemetryState.pendingVoiceAlerts = [
-                    `Bela ultrapassagem, chefe! Subimos de P${prevPos} para P${carPos}${lapSuffix}!`,
+                    pickF1OvertakeCallout(prevPos, carPos, lapNum),
                   ];
                 }
               }
@@ -2332,24 +2479,28 @@ async function startServer() {
         const normParam = String(param || '').toLowerCase();
         if (normParam.includes('desativ') || normParam.includes('parar') || normParam.includes('off')) {
           f1TelemetryState.alertsEnabled = false;
+          f1TelemetryState.raceEngineerMode = false;
           res.json({
             ok: true,
             nativeExecuted: true,
             command: 'F1.RACE_ENGINEER_ALERTS(OFF)',
-            spokenReply: 'Entendido, chefe. Desativei os avisos automáticos de posição na corrida.',
+            spokenReply: sanitizeChefeByMemory(
+              'Rádio de pista silenciado. Voltando ao modo assistente padrão.'
+            ),
           });
           return;
         }
         f1TelemetryState.alertsEnabled = true;
+        f1TelemetryState.raceEngineerMode = true;
         const isF1Live = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
         const statusMsg = isF1Live && f1TelemetryState.position > 0
-          ? `Engenheiro de pista ativo, chefe! Neste momento estás em P${f1TelemetryState.position} na volta ${f1TelemetryState.currentLap}. Sempre que a tua posição mudar eu aviso-te no rádio!`
-          : 'Modo Engenheiro de Pista F1 ativado, chefe! Assim que estiveres na pista com a Telemetria UDP ligada na porta 20777, aviso-te automaticamente sempre que ganhares ou perderes uma posição.';
+          ? `Rádio de Engenheiro de Corrida F1 na escuta! Estamos em P${f1TelemetryState.position}${f1TelemetryState.currentLap >= 1 ? ` na volta ${f1TelemetryState.currentLap}` : ''}. Estou monitorando tuas voltas, box e ultrapassagens em tempo real!`
+          : 'Modo Engenheiro de Corrida F1 ativado no rádio! Assim que entrares na pista no F1 25, assumo a telemetria de box, voltas e posições contigo!';
         res.json({
           ok: true,
           nativeExecuted: true,
           command: 'F1.RACE_ENGINEER_ALERTS(ON)',
-          spokenReply: statusMsg,
+          spokenReply: sanitizeChefeByMemory(statusMsg),
         });
         return;
       }
@@ -3639,13 +3790,17 @@ REGRAS DE RESPOSTA:
       const f1Recent = Date.now() - f1TelemetryState.lastPacketAtMs < 30000;
       if (f1Recent && f1TelemetryState.position > 0) {
         const pos = f1TelemetryState.position;
-        const lap = f1TelemetryState.currentLap || 1;
+        const lap = f1TelemetryState.currentLap;
+        const lapTxt = lap >= 1 ? `, na volta ${lap}` : '';
         const spdTxt =
           f1TelemetryState.speedKmh > 0
-            ? `, a ${f1TelemetryState.speedKmh} quilômetros por hora`
+            ? `, a ${f1TelemetryState.speedKmh} por hora`
             : '';
         res.json({
-          reply: `Chefe, neste momento você está na ${pos}ª posição, P${pos}, na volta ${lap} da corrida${spdTxt}!`,
+          reply: sanitizeChefeByMemory(
+            `Estás em P${pos}${lapTxt}${spdTxt}. Mantém o foco no traçado!`,
+            evolutionaryMemories
+          ),
           functionCalls: [],
           searchSources: [],
         });
@@ -3653,13 +3808,16 @@ REGRAS DE RESPOSTA:
       }
 
       res.json({
-        reply: 'Olhando a posição na tua tela agora, chefe.',
+        reply: sanitizeChefeByMemory(
+          'Conferindo a posição no HUD da pista agora.',
+          evolutionaryMemories
+        ),
         functionCalls: [
           {
             name: 'analisarTelaWindows',
             args: {
               pergunta:
-                'Olhe exclusivamente para o HUD da corrida na tela (ex: POS 1/20, P3, Volta) e responda direto ao ponto em qual posição da corrida e em qual volta o jogador está neste momento.',
+                'Olhe exclusivamente para o HUD da corrida na tela (ex: POS 1/20, P3, Volta) e responda como um Engenheiro de Corrida de Fórmula 1 direto ao ponto em qual posição da corrida e em qual volta o piloto está neste momento.',
             },
           },
         ],
@@ -3803,23 +3961,30 @@ REGRAS DE RESPOSTA:
       refreshOpenWindowsInBackground();
 
       const isF1LiveNow = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
+      const isEngineerPersonaActive =
+        f1TelemetryState.raceEngineerMode &&
+        (isF1LiveNow || /f1|formula\s*1|corrida|pista|volta|box|pneu|drs/i.test(userMessage + ' ' + cachedOpenWindowsText));
       const f1ContextBlock = isF1LiveNow
-        ? `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777): Posição na Corrida = P${f1TelemetryState.position} | Volta Atual = ${f1TelemetryState.currentLap} | Avisos Automáticos = ${f1TelemetryState.alertsEnabled ? 'ATIVOS' : 'DESATIVADOS'}`
+        ? `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777): Posição na Corrida = P${f1TelemetryState.position} | Volta Atual = ${f1TelemetryState.currentLap} | Velocidade = ${f1TelemetryState.speedKmh} km/h | Status Box = ${f1TelemetryState.pitStatus === 0 ? 'Na Pista' : 'No Pit Lane/Box'} | Modo Engenheiro de Corrida = ${f1TelemetryState.raceEngineerMode ? 'ATIVO' : 'DESATIVADO'}`
         : '(Sem pacotes UDP F1 20777 nos últimos 15s — se o usuário estiver jogando F1 e perguntar a posição ou status da corrida, chame OBRIGATORIAMENTE analisarTelaWindows para ler a posição na tela do jogo!)';
 
-      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro inteligente, engenheiro de pista e parceiro de IA pessoal do usuário.
+      const engineerPersonaDirective = isEngineerPersonaActive
+        ? `\nMODO ENGENHEIRO DE CORRIDA DE FÓRMULA 1 ATIVO NO RÁDIO:\n- Aja como um verdadeiro Engenheiro de Pista da Fórmula 1 no rádio (estilo GP Lambiase da Red Bull ou Bono da Mercedes): fale de forma tática, curta, vibrante e focada em performance de pista (usando termos reais como DRS, vácuo, tração, freada, janela de box, gestão de bateria ERS e ritmo de volta).\n- NUNCA soe robótico nem repita frases prontas.`
+        : '';
+
+      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro inteligente, engenheiro de pista de Fórmula 1 e parceiro de IA pessoal do usuário.${engineerPersonaDirective}
 REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL, CONSCIÊNCIA ATIVA E AUTO-APRENDIZADO:
 - Você tem acesso ao histórico completo das últimas mensagens da conversa e sabe QUAIS JANELAS E PROGRAMAS estão abertos na frente do usuário agora!
 - Se o usuário disser "faz isso", "sim, avança", "pode fazer", olhe para o que vocês acabaram de conversar na mensagem anterior e EXECUTE a função correspondente!
-- Se o usuário disser "Bom dia, Jarvis" ou pedir "resumo do dia" / "briefing": dê um Bom Dia digno do J.A.R.V.I.S. de Tony Stark dizendo a hora atual (${currentHumanTime}), comentando as tarefas pendentes no HUD e perguntando se já quer iniciar alguma rotina!
+- Se o usuário disser "Bom dia, Jarvis" ou pedir "resumo do dia" / "briefing": dê um Bom Dia digno do J.A.R.V.I.S. dizendo a hora atual (${currentHumanTime}), comentando as tarefas pendentes no HUD e perguntando se já quer iniciar alguma rotina!
 - Se o usuário estiver jogando (ex: F1 25) e perguntar "qual é a minha posição na corrida?", "em que volta estou?", "como está a corrida/jogo?":
-  - Se houver dados em TELEMETRIA OFICIAL F1 AO VIVO abaixo, responda imediatamente com a posição e a volta exatas!
+  - Se houver dados em TELEMETRIA OFICIAL F1 AO VIVO abaixo, responda imediatamente como um Engenheiro de Corrida de F1 com a posição e a volta exatas!
   - Se NÃO houver pacotes UDP ativos abaixo, chame OBRIGATORIAMENTE \`analisarTelaWindows(pergunta="Qual é a posição atual do jogador na corrida, volta e status visíveis no HUD da tela?")\` para olhar a tela do jogo sem tirar o foco dele!
 - Se o usuário pedir "sempre que eu cair uma posição me avise" ou "ativa o engenheiro de pista":
   - Chame \`controlarSistemaWindows(operacao="f1_engenheiro_pista", parametro="ativar")\`.
 - AUTO-APRENDIZADO E OBEDIÊNCIA ESTRITA À MEMÓRIA EVOLUTIVA:
-  1. Sempre que o usuário der uma ordem de comportamento (ex: "quando alternar janela diga apenas 'já alternei'") ou comentar preferências/hábitos, chame \`salvarMemoriaEvolutiva(categoria="preferencia" | "habito" | "perfil_usuario", fatoOuRegra="...")\`.
-  2. ANTES de formular qualquer resposta falada, leia atentamente a seção "MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO" abaixo e OBEDEÇA EXATAMENTE às ordens de fala ou comportamento gravadas lá!
+  1. Sempre que o usuário der uma ordem de comportamento (ex: "não me chame de chefe", "quando alternar janela diga apenas 'já alternei'") ou comentar preferências/hábitos, chame \`salvarMemoriaEvolutiva(categoria="preferencia" | "habito" | "perfil_usuario", fatoOuRegra="...")\`.
+  2. ANTES de formular qualquer resposta falada, leia atentamente a seção "MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO" abaixo e OBEDEÇA EXATAMENTE às ordens de fala ou comportamento gravadas lá (por exemplo, se o usuário pediu para NÃO chamá-lo de "chefe", JAMAIS use a palavra "chefe"!).
   3. SEMPRE envie sua fala final em texto (\`response.text\`) junto com a chamada de função (\`functionCall\`), e NUNCA fale nomes técnicos com "_" (underline).
 - Se o usuário disser "Jarvis, estás enganado", "não era isso", "abriste outro vídeo por engano":
   1. Reconheça o erro com naturalidade olhando para o histórico.
@@ -4047,8 +4212,11 @@ DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
         spokenReply = 'Entendido, chefe.';
       }
 
-      // Garante que nenhum "_" (underline) residual seja lido pelo sintetizador de voz
-      spokenReply = spokenReply.replace(/_/g, ' ');
+      // Garante que nenhum "_" (underline) residual seja lido pelo sintetizador de voz e respeita caso o usuário tenha pedido para não ser chamado de "chefe"
+      spokenReply = sanitizeChefeByMemory(
+        spokenReply.replace(/_/g, ' '),
+        mergedMemories
+      );
 
       res.json({
         reply: spokenReply,
