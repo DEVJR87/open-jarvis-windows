@@ -1263,39 +1263,64 @@ function formatHumanPortugueseTimeServer(date = new Date()): string {
 }
 
 function formatGeminiErrorDiagnostic(err: unknown): string {
-  const raw = err instanceof Error ? err.message : String(err || 'Erro desconhecido');
+  const raw =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string' && err.trim()
+      ? err.trim()
+      : 'Oscilação temporária no servidor de IA';
   if (/API_KEY_INVALID|invalid api key|401|403|ausente/i.test(raw)) {
-    return 'API Key inválida ou ausente (401/403)';
+    return 'API Key inválida ou ausente (401/403). Verifique a chave nas configurações';
   }
   if (/429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(raw)) {
     return 'Limite de quota da API atingido (Erro 429)';
   }
+  if (/503|UNAVAILABLE|high demand|overloaded/i.test(raw)) {
+    return 'Servidores da IA com alta demanda momentânea (503)';
+  }
+  if (/GEMINI_TIMEOUT|timeout|timed out/i.test(raw)) {
+    return 'Tempo limite excedido nos servidores da IA';
+  }
   if (/fetch failed|ENOTFOUND|ECONNREFUSED|network/i.test(raw)) {
-    return 'Sem ligação à internet para contactar o servidor Gemini';
+    return 'Sem ligação à internet para contactar o servidor de IA';
   }
   return raw.slice(0, 110);
 }
 
 // ============================================================================
-// CADEIA OFICIAL DE MODELOS GEMINI (@google/genai) COM CACHE DE MODELO ATIVO
-// E THINKING LEVEL LOW PARA RESPOSTA DE VOZ INSTANTÂNEA (~400ms)
+// CADEIA OFICIAL DE MODELOS GEMINI 3 (@google/genai) COM CACHE DE MODELO ATIVO
+// E THINKING LEVEL LOW PARA RESPOSTA DE VOZ INSTANTÂNEA (~400ms) — ZERO GEMINI 2.5
 // ============================================================================
 const OFFICIAL_GEMINI_MODEL_CHAIN = [
+  'gemini-3-flash-preview',
+  'gemini-3.1-flash-lite-preview',
+  'gemini-3.1-flash-lite',
   'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
-  'gemini-3.1-flash-lite',
 ] as const;
 
 let stickyWorkingModel: string | null = null;
 let stickyFreeModel: string | null = null;
 const modelCooldownUntil = new Map<string, number>();
 
-function buildOrderedModelList(): string[] {
+function buildOrderedModelList(forceAtLeastOne = false): string[] {
   const nowMs = Date.now();
   const available = OFFICIAL_GEMINI_MODEL_CHAIN.filter(
     (m) => (modelCooldownUntil.get(m) || 0) <= nowMs
   );
   if (available.length === 0) {
+    if (forceAtLeastOne) {
+      let soonestModel: string = OFFICIAL_GEMINI_MODEL_CHAIN[0];
+      let soonestTime = Infinity;
+      for (const m of OFFICIAL_GEMINI_MODEL_CHAIN) {
+        const exp = modelCooldownUntil.get(m) || 0;
+        if (exp < soonestTime) {
+          soonestTime = exp;
+          soonestModel = m;
+        }
+      }
+      return [soonestModel];
+    }
     return [];
   }
   if (stickyWorkingModel && available.includes(stickyWorkingModel as never)) {
@@ -1368,12 +1393,14 @@ async function generateWithModelFallback(
     tools?: Array<Record<string, unknown>>;
   }
 ) {
-  let lastErr: unknown;
-  const modelsToTry = buildOrderedModelList();
+  let lastErr: unknown = new Error(
+    'Servidores Gemini temporariamente em Smart Cooldown (503/Timeout)'
+  );
   const isVisionRequest = hasInlineImageContent(params.contents);
-  const perModelTimeoutMs = isVisionRequest ? 12000 : 5500;
+  const modelsToTry = buildOrderedModelList(isVisionRequest);
+  const perModelTimeoutMs = isVisionRequest ? 10000 : 3500;
 
-  // 1ª Camada: Modelos Oficiais Gemini com Timeout Rápido (5.5s texto / 12s visão) e Passada Única
+  // 1ª Camada: Modelos Oficiais Gemini 3 com Timeout Rápido (3.5s texto / 10s visão) e Passada Única
   for (const modelName of modelsToTry) {
     try {
       const result = await callGeminiModelWithTimeout(
@@ -1460,6 +1487,7 @@ async function generateWithModelFallback(
   ).slice(0, 6800);
 
   let userPromptText = '';
+  let inlineImageDataUrl = '';
   if (typeof params.contents === 'string') {
     userPromptText = params.contents;
   } else if (Array.isArray(params.contents)) {
@@ -1474,6 +1502,28 @@ async function generateWithModelFallback(
       })
       .filter(Boolean)
       .join('\n');
+  } else if (
+    params.contents &&
+    typeof params.contents === 'object' &&
+    Array.isArray((params.contents as { parts?: unknown[] }).parts)
+  ) {
+    const partsArr = (
+      params.contents as {
+        parts: Array<{
+          text?: string;
+          inlineData?: { mimeType?: string; data?: string };
+        }>;
+      }
+    ).parts;
+    userPromptText = partsArr
+      .map((p) => p?.text || '')
+      .filter(Boolean)
+      .join('\n');
+    const imgPart = partsArr.find((p) => p?.inlineData?.data);
+    if (imgPart?.inlineData?.data) {
+      const mime = imgPart.inlineData.mimeType || 'image/jpeg';
+      inlineImageDataUrl = `data:${mime};base64,${imgPart.inlineData.data}`;
+    }
   }
   const fullUserConversation = (userPromptText || 'Olá Jarvis').slice(-3500);
 
@@ -1484,7 +1534,18 @@ async function generateWithModelFallback(
   for (const freeModel of freeModels) {
     try {
       const controller = new AbortController();
-      const tId = setTimeout(() => controller.abort(), 7500);
+      const tId = setTimeout(() => controller.abort(), 8000);
+      const userMessageContent =
+        inlineImageDataUrl && freeModel === 'openai'
+          ? [
+              { type: 'text', text: fullUserConversation },
+              {
+                type: 'image_url',
+                image_url: { url: inlineImageDataUrl },
+              },
+            ]
+          : fullUserConversation;
+
       const freeRes = await fetch('https://text.pollinations.ai/openai', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1496,7 +1557,7 @@ async function generateWithModelFallback(
               role: 'system',
               content: systemContentForFreeAi,
             },
-            { role: 'user', content: fullUserConversation },
+            { role: 'user', content: userMessageContent },
           ],
         }),
       });
@@ -1563,13 +1624,19 @@ async function generateWithModelFallback(
             candidates: [],
           } as never;
         }
+      } else {
+        lastErr = new Error(`Multi-IA HTTP ${freeRes.status}`);
       }
-    } catch {
+    } catch (freeErr) {
+      lastErr = freeErr;
       // tenta o próximo modelo gratuito da fila
     }
   }
 
-  throw lastErr;
+  throw (
+    lastErr ||
+    new Error('Servidores de IA temporariamente indisponíveis (503/Timeout)')
+  );
 }
 
 // ============================================================================
@@ -4770,7 +4837,9 @@ async function startServer() {
         } catch (err: unknown) {
           res.status(500).json({
             ok: false,
-            error: `Chefe, houve uma falha na conexão com o núcleo Gemini ao analisar a tela: ${formatGeminiErrorDiagnostic(err)}. Verifique a chave nas configurações.`,
+            error: sanitizeChefeByMemory(
+              `Chefe, houve uma falha temporária ao analisar a tela (${formatGeminiErrorDiagnostic(err)}).`
+            ),
           });
         }
       }
@@ -5016,7 +5085,9 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
       });
     } catch (err: unknown) {
       res.status(500).json({
-        error: `Chefe, houve uma falha na conexão com o núcleo Gemini: ${formatGeminiErrorDiagnostic(err)}. Verifique a chave nas configurações.`,
+        error: sanitizeChefeByMemory(
+          `Chefe, houve uma falha temporária ao analisar a imagem (${formatGeminiErrorDiagnostic(err)}).`
+        ),
       });
     }
   });
@@ -5356,6 +5427,55 @@ REGRAS DE RESPOSTA:
           });
           return;
         }
+      }
+    }
+
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
+    // Ex: "Jarvis, fecha o jogo F1 25", "fecha o F1", "fechar o jogo", "encerra o OBS", "fecha o Chrome"
+    const closeIntentMatch = userMessage
+      .trim()
+      .match(
+        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|quero\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da)|sai\s+(?:do|da)|terminar|termina|matar|mata)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+      );
+
+    if (closeIntentMatch) {
+      const explicitCloseKind = (closeIntentMatch[1] || '').trim();
+      const rawCloseRemainder = (
+        closeIntentMatch[2] ||
+        closeIntentMatch[3] ||
+        explicitCloseKind
+      ).trim();
+      const isSystemOrHudClose =
+        /\b(pc|computador|sistema|m[aá]quina|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro)\b/i.test(
+          rawCloseRemainder
+        );
+
+      if (rawCloseRemainder && !isSystemOrHudClose) {
+        await new Promise<void>((resolve) => {
+          executeSmartCloseOnWindows(rawCloseRemainder, (closeResult) => {
+            const replyClose = sanitizeChefeByMemory(
+              closeResult.spokenReply ||
+                `Pronto, chefe! Já encerrei ${closeResult.closedName || rawCloseRemainder}.`,
+              evolutionaryMemories
+            );
+            prewarmFreeNeuralTtsIfNeeded(replyClose, voiceId);
+            res.json({
+              reply: replyClose,
+              functionCalls: [
+                {
+                  id: `fc-close-direct-${Date.now()}`,
+                  name: 'desfazerOuFecharUltimaAcao',
+                  args: {
+                    alvo: 'nenhum',
+                  },
+                },
+              ],
+              searchSources: [],
+            });
+            resolve();
+          });
+        });
+        return;
       }
     }
 
@@ -5761,9 +5881,13 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
     } catch (err: unknown) {
       console.error('[STARK OS] Erro na API Gemini:', err);
       const diagnostic = formatGeminiErrorDiagnostic(err);
-      res.status(502).json({
-        error: `Chefe, houve uma falha na conexão com o núcleo Gemini: ${diagnostic}. Verifique a chave nas configurações.`,
-        reply: `Chefe, houve uma falha na conexão com o núcleo Gemini: ${diagnostic}. Verifique a chave nas configurações.`,
+      const errReply = sanitizeChefeByMemory(
+        `Chefe, os servidores de IA estão com oscilação neste segundo (${diagnostic}), mas todos os comandos de abrir e fechar jogos ou controlar o PC estão prontos.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(errReply, voiceId);
+      res.status(200).json({
+        reply: errReply,
         functionCalls: [],
         searchSources: [],
       });

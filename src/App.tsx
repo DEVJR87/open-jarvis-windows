@@ -99,7 +99,7 @@ export default function App() {
     } catch {
       // ignore
     }
-    return false;
+    return true;
   });
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
@@ -2606,7 +2606,11 @@ export default function App() {
       return;
     }
 
-    if (alwaysListeningRef.current && voiceState === 'listening') {
+    if (
+      alwaysListeningRef.current &&
+      voiceState === 'listening' &&
+      isRecognitionRunningRef.current
+    ) {
       stopAudioAndVoiceEngine();
     } else {
       setAlwaysListening(true);
@@ -2615,10 +2619,9 @@ export default function App() {
     }
   }, [voiceState, stopAudioAndVoiceEngine, startAudioAndVoiceEngine]);
 
-  // Auto-Cura imediata ao voltar para a aba / janela do J.A.R.V.I.S.
+  // Auto-Cura imediata ao voltar para a aba / janela do J.A.R.V.I.S. + Watchdog de Microfone Ativo
   useEffect(() => {
     const healVoiceAndAudioOnWake = () => {
-      if (document.hidden) return;
       if (audioCtxRef.current && audioCtxRef.current.state === 'suspended') {
         audioCtxRef.current.resume().catch(() => {});
       }
@@ -2639,26 +2642,34 @@ export default function App() {
       if (
         alwaysListeningRef.current &&
         !isJarvisSpeakingRef.current &&
-        !isProcessingCommandRef.current
+        !isProcessingCommandRef.current &&
+        nowMs - lastSpeechEndMsRef.current >= 450
       ) {
         setVoiceState('listening');
         if (!isRecognitionRunningRef.current) {
-          try {
-            recognitionRef.current?.start();
-            isRecognitionRunningRef.current = true;
-          } catch {
-            // Já está rodando normalmente
+          if (!recognitionRef.current) {
+            startAudioAndVoiceEngine();
+          } else {
+            try {
+              recognitionRef.current.start();
+              isRecognitionRunningRef.current = true;
+            } catch {
+              startAudioAndVoiceEngine();
+            }
           }
         }
       }
     };
+
+    const watchdogInterval = window.setInterval(healVoiceAndAudioOnWake, 3500);
     window.addEventListener('focus', healVoiceAndAudioOnWake);
     document.addEventListener('visibilitychange', healVoiceAndAudioOnWake);
     return () => {
+      window.clearInterval(watchdogInterval);
       window.removeEventListener('focus', healVoiceAndAudioOnWake);
       document.removeEventListener('visibilitychange', healVoiceAndAudioOnWake);
     };
-  }, []);
+  }, [startAudioAndVoiceEngine]);
 
   const handleToggleAlwaysListening = () => {
     const next = !alwaysListeningRef.current;
@@ -2927,13 +2938,13 @@ export default function App() {
               onClick={handleToggleCoreListening}
               className={`p-2.5 rounded-full border transition-colors ${
                 voiceState === 'listening'
-                  ? 'bg-[#ff9900]/25 border-[#ff9900] text-[#ff9900]'
-                  : 'bg-[#040d1a]/90 border-[#00f3ff]/40 text-[#00f3ff] hover:bg-[#00f3ff] hover:text-[#02060d]'
+                  ? 'bg-[#00f3ff]/20 border-[#00f3ff] text-[#00f3ff] hover:bg-[#00f3ff] hover:text-[#02060d]'
+                  : 'bg-[#ff9900]/25 border-[#ff9900] text-[#ff9900] hover:bg-[#ff9900] hover:text-[#02060d]'
               }`}
               title={
                 voiceState === 'listening'
-                  ? 'Microfone Ativo (Clique para pausar ou Ctrl+Shift+J)'
-                  : 'Ativar Microfone (ou clique na Esfera / Ctrl+Shift+J)'
+                  ? 'Microfone Ativo em Escuta (Clique para pausar ou Ctrl+Shift+J)'
+                  : 'Microfone Pausado (Clique para ativar ou clique na Esfera / Ctrl+Shift+J)'
               }
             >
               {voiceState === 'listening' ? (
