@@ -36,16 +36,20 @@ function readKeyFromLocalEnvFiles(): string {
       if (fs.existsSync(filePath)) {
         const rawContent = fs.readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, '');
         const match = rawContent.match(
-          /^\s*(?:VITE_)?(?:GEMINI|GOOGLE)_API_KEY\s*=\s*([^\r\n#]+)/im
+          /^[ \t]*(?:VITE_)?(?:GEMINI|GOOGLE)_API_KEY[ \t]*=[ \t]*([^\r\n#]+)/im
         );
         if (match && match[1]) {
           const cleaned = match[1].replace(/["'\s\r\n\t]/g, '').trim();
-          if (cleaned && cleaned !== 'MY_GEMINI_API_KEY') {
+          if (
+            cleaned &&
+            cleaned !== 'MY_GEMINI_API_KEY' &&
+            !/^(?:APP_URL|VITE_|http)/i.test(cleaned)
+          ) {
             return cleaned;
           }
         }
-        // Caso o usuário tenha colado a chave AQ. ou AIza diretamente na primeira linha sem "GEMINI_API_KEY="
-        const directMatch = rawContent.match(/^\s*((?:AQ\.|AIza)[A-Za-z0-9._-]+)\s*$/m);
+        // Caso o usuário tenha colado a chave AQ. ou AIza diretamente na linha sem "GEMINI_API_KEY="
+        const directMatch = rawContent.match(/^[ \t]*((?:AQ\.|AIza)[A-Za-z0-9._-]+)[ \t]*$/m);
         if (directMatch && directMatch[1]) {
           return directMatch[1].trim();
         }
@@ -1421,6 +1425,27 @@ FERRAMENTAS DISPONÍVEIS PARA "functionCalls":
 11. "abrirPainelHolografico": {"modulo": "roteiro" | "codigo" | "nota" | "pesquisa", "titulo": "Título", "conteudo": "Markdown"}
 12. "executarRotinaPC": {"nomeRotina": "nome da rotina"}`;
 
+function normalizeGeminiContents(rawContents: unknown): unknown {
+  if (typeof rawContents === 'string') {
+    return [{ role: 'user', parts: [{ text: rawContents }] }];
+  }
+  if (Array.isArray(rawContents)) {
+    return rawContents.map((item) => {
+      if (item && typeof item === 'object' && !('role' in item)) {
+        return { role: 'user', ...(item as Record<string, unknown>) };
+      }
+      return item;
+    });
+  }
+  if (rawContents && typeof rawContents === 'object') {
+    const obj = rawContents as { role?: string; parts?: unknown[] };
+    if (Array.isArray(obj.parts)) {
+      return [{ role: obj.role || 'user', parts: obj.parts }];
+    }
+  }
+  return rawContents;
+}
+
 async function generateWithModelFallback(
   ai: GoogleGenAI,
   params: {
@@ -1432,17 +1457,19 @@ async function generateWithModelFallback(
   let lastErr: unknown = new Error(
     'Servidores Gemini temporariamente em Smart Cooldown (503/Timeout)'
   );
-  const isVisionRequest = hasInlineImageContent(params.contents);
+  let primaryGeminiErr: unknown = null;
+  const normalizedContents = normalizeGeminiContents(params.contents);
+  const isVisionRequest = hasInlineImageContent(normalizedContents);
   const modelsToTry = buildOrderedModelList(isVisionRequest);
-  const perModelTimeoutMs = isVisionRequest ? 10000 : 3500;
+  const perModelTimeoutMs = isVisionRequest ? 12000 : 3500;
 
-  // 1ª Camada: Modelos Oficiais Gemini 3 com Timeout Rápido (3.5s texto / 10s visão) e Passada Única
+  // 1ª Camada: Modelos Oficiais Gemini 3 com Timeout Rápido (3.5s texto / 12s visão) e Passada Única
   for (const modelName of modelsToTry) {
     try {
       const result = await callGeminiModelWithTimeout(
         ai.models.generateContent({
           model: modelName,
-          contents: params.contents as never,
+          contents: normalizedContents as never,
           config: {
             systemInstruction: params.systemInstruction,
             ...(supportsThinkingConfig(modelName)
@@ -1461,12 +1488,13 @@ async function generateWithModelFallback(
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      // Se a chave começar com "AQ." (formato Google Cloud / Vertex Express) e o endpoint padrão reclamar de chave/permissão,
+      primaryGeminiErr = err;
+      // Se a chave começar com "AQ." (formato Google Cloud / Vertex Express) e o endpoint padrão reclamar de autenticação/permissão,
       // ativa automaticamente o cliente Vertex Express para esta chave AQ. e tenta imediatamente!
       if (
         cachedApiKey?.startsWith('AQ.') &&
         !preferVertexForAqKey &&
-        /API_KEY_INVALID|invalid api key|400|401|403|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
+        /API_KEY_INVALID|invalid api key|401|403|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
           msg
         )
       ) {
@@ -1476,7 +1504,7 @@ async function generateWithModelFallback(
           const vertexResult = await callGeminiModelWithTimeout(
             vertexAiClient.models.generateContent({
               model: modelName,
-              contents: params.contents as never,
+              contents: normalizedContents as never,
               config: {
                 systemInstruction: params.systemInstruction,
                 ...(supportsThinkingConfig(modelName)
@@ -1494,6 +1522,7 @@ async function generateWithModelFallback(
           modelCooldownUntil.delete(modelName);
           return vertexResult;
         } catch (vertexErr) {
+          primaryGeminiErr = vertexErr;
           lastErr = vertexErr;
         }
       }
@@ -1511,7 +1540,7 @@ async function generateWithModelFallback(
         if (stickyWorkingModel === modelName) stickyWorkingModel = null;
       }
       // Só tenta sem thinkingConfig se o erro for especificamente de parâmetro inválido de thinking
-      if (/thinking|InvalidArgument/i.test(msg)) {
+      if (/thinking|InvalidArgument/i.test(msg) && !/valid role/i.test(msg)) {
         try {
           const activeClient =
             cachedApiKey?.startsWith('AQ.') && preferVertexForAqKey
@@ -1520,7 +1549,7 @@ async function generateWithModelFallback(
           const retryNoThinking = await callGeminiModelWithTimeout(
             activeClient.models.generateContent({
               model: modelName,
-              contents: params.contents as never,
+              contents: normalizedContents as never,
               config: {
                 systemInstruction: params.systemInstruction,
                 ...(params.tools && params.tools.length > 0
@@ -1535,13 +1564,13 @@ async function generateWithModelFallback(
           modelCooldownUntil.delete(modelName);
           return retryNoThinking;
         } catch (retryErr) {
-          modelCooldownUntil.set(modelName, Date.now() + 180000);
+          primaryGeminiErr = retryErr;
           lastErr = retryErr;
           continue;
         }
       }
       console.warn(
-        `[STARK OS] Modelo ${modelName} em Smart Cooldown (3m), avançando imediatamente:`,
+        `[STARK OS] Modelo ${modelName} indisponível nesta chamada, avançando imediatamente:`,
         msg
       );
       lastErr = err;
@@ -1549,56 +1578,51 @@ async function generateWithModelFallback(
   }
 
   // 2ª Camada: Multi-Cérebro Gratuito Sem Chave (GPT-4o-mini -> Qwen -> DeepSeek -> Mistral)
-  // Prioriza o modelo gratuito que respondeu mais rápido por último (stickyFreeModel)
-  const baseFreeModels = ['openai', 'qwen-coder', 'deepseek', 'mistral'];
-  const freeModels = stickyFreeModel
-    ? [stickyFreeModel, ...baseFreeModels.filter((m) => m !== stickyFreeModel)]
-    : baseFreeModels;
+  // Em pedidos de imagem (isVisionRequest), não dispara loop nos modelos puramente de texto (qwen/deepseek/mistral)
+  // para nunca acionar o bloqueio HTTP 402 (1 reply / 45s por IP) da Pollinations.
+  const baseFreeModels = isVisionRequest
+    ? ['openai']
+    : ['openai', 'qwen-coder', 'deepseek', 'mistral'];
+  const freeModels =
+    !isVisionRequest && stickyFreeModel
+      ? [stickyFreeModel, ...baseFreeModels.filter((m) => m !== stickyFreeModel)]
+      : baseFreeModels;
   const hasFunctionDeclarations = Boolean(
     params.tools?.some((t) => Array.isArray(t.functionDeclarations))
   );
   const fullSysText = String(
     params.systemInstruction ||
       'Você é o J.A.R.V.I.S., assistente inteligente e engenheiro de pista em português.'
-  ).slice(0, 6800);
+  ).slice(0, isVisionRequest ? 1200 : 6800);
 
   let userPromptText = '';
   let inlineImageDataUrl = '';
   if (typeof params.contents === 'string') {
     userPromptText = params.contents;
-  } else if (Array.isArray(params.contents)) {
-    userPromptText = params.contents
-      .map((c: { role?: string; parts?: Array<{ text?: string }> }) => {
-        const txt = Array.isArray(c?.parts)
-          ? c.parts.map((p) => p?.text || '').join('\n')
-          : '';
-        return txt
-          ? `${c.role === 'model' ? 'J.A.R.V.I.S.' : 'Usuário'}: ${txt}`
-          : '';
-      })
-      .filter(Boolean)
-      .join('\n');
-  } else if (
-    params.contents &&
-    typeof params.contents === 'object' &&
-    Array.isArray((params.contents as { parts?: unknown[] }).parts)
-  ) {
-    const partsArr = (
-      params.contents as {
-        parts: Array<{
-          text?: string;
-          inlineData?: { mimeType?: string; data?: string };
-        }>;
+  } else if (Array.isArray(normalizedContents)) {
+    for (const c of normalizedContents as Array<{
+      role?: string;
+      parts?: Array<{
+        text?: string;
+        inlineData?: { mimeType?: string; data?: string };
+      }>;
+    }>) {
+      if (Array.isArray(c?.parts)) {
+        const txt = c.parts
+          .map((p) => p?.text || '')
+          .filter(Boolean)
+          .join('\n');
+        if (txt) {
+          userPromptText += `${userPromptText ? '\n' : ''}${
+            c.role === 'model' ? 'J.A.R.V.I.S.' : 'Usuário'
+          }: ${txt}`;
+        }
+        const imgPart = c.parts.find((p) => p?.inlineData?.data);
+        if (imgPart?.inlineData?.data) {
+          const mime = imgPart.inlineData.mimeType || 'image/jpeg';
+          inlineImageDataUrl = `data:${mime};base64,${imgPart.inlineData.data}`;
+        }
       }
-    ).parts;
-    userPromptText = partsArr
-      .map((p) => p?.text || '')
-      .filter(Boolean)
-      .join('\n');
-    const imgPart = partsArr.find((p) => p?.inlineData?.data);
-    if (imgPart?.inlineData?.data) {
-      const mime = imgPart.inlineData.mimeType || 'image/jpeg';
-      inlineImageDataUrl = `data:${mime};base64,${imgPart.inlineData.data}`;
     }
   }
   const fullUserConversation = (userPromptText || 'Olá Jarvis').slice(-3500);
@@ -1701,15 +1725,16 @@ async function generateWithModelFallback(
           } as never;
         }
       } else {
-        lastErr = new Error(`Multi-IA HTTP ${freeRes.status}`);
+        lastErr = primaryGeminiErr || new Error(`Multi-IA HTTP ${freeRes.status}`);
       }
     } catch (freeErr) {
-      lastErr = freeErr;
+      lastErr = primaryGeminiErr || freeErr;
       // tenta o próximo modelo gratuito da fila
     }
   }
 
   throw (
+    primaryGeminiErr ||
     lastErr ||
     new Error('Servidores de IA temporariamente indisponíveis (503/Timeout)')
   );
@@ -4856,21 +4881,24 @@ async function startServer() {
             req.body?.geminiApiKey || req.headers['x-gemini-api-key']
           );
           const response = await generateWithModelFallback(ai, {
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: 'image/jpeg',
-                    data: base64Data,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: 'image/jpeg',
+                      data: base64Data,
+                    },
                   },
-                },
-                {
-                  text:
-                    userPrompt ||
-                    'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela. Se for o YouTube, diga quais vídeos estão aparecendo e pergunte qual quero assistir; se for um jogo (F1 25, ARC Raiders) ou programa, comente de forma inteligente e direta.',
-                },
-              ],
-            },
+                  {
+                    text:
+                      userPrompt ||
+                      'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela. Se for o YouTube, diga quais vídeos estão aparecendo e pergunte qual quero assistir; se for um jogo (F1 25, ARC Raiders) ou programa, comente de forma inteligente e direta.',
+                  },
+                ],
+              },
+            ],
             systemInstruction:
               'Você é o J.A.R.V.I.S., parceiro inteligente e engenheiro de pista sentado ao lado do usuário. REGRA DE OURO PARA O PRIMEIRO PARÁGRAFO (QUE SERÁ FALADO EM VOZ ALTA): Nunca faça introduções genéricas. Se houver uma corrida de F1 ou jogo na tela, ou se o usuário fez uma pergunta específica, diga IMEDIATAMENTE na PRIMEIRA FRASE a resposta exata com os números principais (ex: "Chefe, você está na 21ª posição de 22 carros, na volta 3 de 5, a 206 km/h!"). Depois, no segundo parágrafo em diante, traga o painel detalhado em Markdown.',
           });
@@ -5020,19 +5048,22 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
 {"foundOnScreen": false, "x_norm": 0, "y_norm": 0, "matchedTitle": "", "spokenReply": ""}`;
 
             const response = await generateWithModelFallback(ai, {
-              contents: {
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: 'image/jpeg',
-                      data: base64Data,
+              contents: [
+                {
+                  role: 'user',
+                  parts: [
+                    {
+                      inlineData: {
+                        mimeType: 'image/jpeg',
+                        data: base64Data,
+                      },
                     },
-                  },
-                  {
-                    text: visionPrompt,
-                  },
-                ],
-              },
+                    {
+                      text: visionPrompt,
+                    },
+                  ],
+                },
+              ],
               systemInstruction:
                 'Você é um sistema de visão computacional de precisão. Responda estritamente com um único JSON válido contendo foundOnScreen, x_norm (0-1000), y_norm (0-1000), matchedTitle e spokenReply.',
             });
@@ -5129,21 +5160,24 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
 
       const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
       const response = await generateWithModelFallback(ai, {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: 'image/jpeg',
-                data: base64Data,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                inlineData: {
+                  mimeType: 'image/jpeg',
+                  data: base64Data,
+                },
               },
-            },
-            {
-              text:
-                prompt ||
-                'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela.',
-            },
-          ],
-        },
+              {
+                text:
+                  prompt ||
+                  'Olhe para a tela do meu PC agora e me diga de forma super natural, como um amigo sentado ao meu lado, o que estou fazendo ou o que está aparecendo na minha tela.',
+              },
+            ],
+          },
+        ],
         systemInstruction:
           'Você é o J.A.R.V.I.S., um amigo e parceiro inteligente olhando para o monitor do usuário. Forneça primeiro um parágrafo inicial curto (2 frases naturais) para leitura em voz alta tratando o usuário como "chefe", seguido de uma análise em Markdown.',
       });
@@ -5474,6 +5508,37 @@ REGRAS DE RESPOSTA:
       res.json({
         reply: replyTime,
         functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ANÁLISE DE TELA / ECRÃ (< 5ms, ZERO CHAMADA DUPLA DE IA):
+    if (
+      /\b(?:analis[ae]r?|olha(?:r)?|v[eê](?:r)?|observ[ae]r?|descrev[ae]r?|l[eê](?:r)?)\s+(?:a\s+)?(?:minha\s+|sua\s+|essa\s+|esta\s+|o\s+|meu\s+)?(?:tela|ecr[aã]|monitor)\b/i.test(
+        cleanedUserCommand
+      ) ||
+      /\bo\s+que\s+(?:est[aá]|tem|aparece|t[aá])\s+(?:a\s+aparecer\s+|a\s+dar\s+)?(?:na|no)\s+(?:minha\s+|meu\s+)?(?:tela|ecr[aã]|monitor)\b/i.test(
+        cleanedUserCommand
+      )
+    ) {
+      const replyVision = sanitizeChefeByMemory(
+        'Analisando a tua tela agora, chefe.',
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyVision, voiceId);
+      res.json({
+        reply: replyVision,
+        functionCalls: [
+          {
+            name: 'analisarTelaWindows',
+            args: {
+              pergunta:
+                cleanedUserCommand ||
+                'Olhe para a tela do meu PC agora e me diga de forma natural e direta o que está aparecendo.',
+            },
+          },
+        ],
         searchSources: [],
       });
       return;
