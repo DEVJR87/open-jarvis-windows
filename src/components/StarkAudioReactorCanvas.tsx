@@ -185,10 +185,15 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       const isEco = ecoModeRef.current;
       const isRealTts = realTtsAudioActiveRef.current;
 
-      const targetIntervalMs =
-        state === 'speaking' || isRealTts || state === 'listening' || !isEco
-          ? 16
-          : 33;
+      // No modo ECO GPU, quando o microfone está em escuta mas o ambiente está em silêncio (smoothedEnergy < 0.08),
+      // mantém o Canvas em ~24 FPS (42ms) com 0% de peso na GPU durante o F1 25, e sobe instantaneamente para 60 FPS (16ms) ao detectar voz!
+      const isVoiceOrActionActive =
+        state === 'speaking' ||
+        isRealTts ||
+        state === 'processing' ||
+        state === 'critical' ||
+        smoothedEnergy >= 0.08;
+      const targetIntervalMs = !isEco || isVoiceOrActionActive ? 16 : 42;
 
       if (nowMs - lastFrameTime < targetIntervalMs) {
         return;

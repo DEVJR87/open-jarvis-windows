@@ -181,8 +181,37 @@ export default function App() {
   const [lastSpokenText, setLastSpokenText] = useState<string>('');
   const [commandInput, setCommandInput] = useState<string>('');
 
-  const [bridgeOnline, setBridgeOnline] = useState<boolean>(false);
   const [isBridgeModalOpen, setIsBridgeModalOpen] = useState<boolean>(false);
+  const [f1HudPinned, setF1HudPinned] = useState<boolean>(false);
+  const [f1Telemetry, setF1Telemetry] = useState<{
+    active: boolean;
+    position: number;
+    currentLap: number;
+    speedKmh: number;
+    gear: number;
+    engineRpm: number;
+    drsActive: boolean;
+    drsAllowed: boolean;
+    gapToCarAheadSec: number;
+    visualTyreCompound: string;
+    visualTyreLabelPt: string;
+    tyresAgeLaps: number;
+    tyresWear: { rl: number; rr: number; fl: number; fr: number };
+    maxTyreWear: number;
+    mostWornTyreLabelPt: string;
+    tyresSurfaceTempC: { rl: number; rr: number; fl: number; fr: number };
+    tyresInnerTempC: { rl: number; rr: number; fl: number; fr: number };
+    fuelInTankKg: number;
+    fuelRemainingLaps: number;
+    fuelMix: number;
+    ersBatteryPct: number;
+    ersDeployMode: number;
+    frontLeftWingDamage: number;
+    frontRightWingDamage: number;
+    rearWingDamage: number;
+    floorDamage: number;
+    alertsEnabled: boolean;
+  } | null>(null);
 
   // Singleton Refs para Áudio, Reconhecimento de Voz, Anti-Eco e Lock Anti-429
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -231,13 +260,16 @@ export default function App() {
   const processUserCommandRef = useRef<
     ((rawText: string, viaVoice?: boolean) => Promise<void>) | null
   >(null);
-  // Janela curta (14s) aberta EXCLUSIVAMENTE quando o próprio usuário acabou de falar "Jarvis"
-  // (nunca aberta pela saudação inicial nem pela TV!)
+  // Controle inteligente de janela pós-pergunta: só abre 9s sem precisar repetir "Jarvis"
+  // SE o próprio usuário iniciou por voz E o Jarvis terminou a resposta fazendo uma pergunta direta ("?")
   const activeConversationUntilRef = useRef<number>(0);
+  const expectingQuestionReplyRef = useRef<boolean>(false);
   const isRecognitionRunningRef = useRef<boolean>(false);
   const startAudioAndVoiceEngineRef = useRef<(() => Promise<void>) | null>(null);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
-  const pendingF1VoiceAlertRef = useRef<string | null>(null);
+  const pendingF1VoiceAlertsQueueRef = useRef<string[]>([]);
+  const liveTranscriptRef = useRef<string>('');
+  liveTranscriptRef.current = liveTranscript;
   const hasGreetedSessionRef = useRef<boolean>(false);
   const pendingStartupGreetingRef = useRef<string | null>(null);
 
@@ -245,10 +277,38 @@ export default function App() {
     const norm = text
       .toLowerCase()
       .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
-    return /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|carlos|chaves|jorge|jardim|sabes|ja vi)\b/.test(
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!norm) return false;
+    // 1. Pronúncias diretas de "Jarvis" em qualquer ponto do comando
+    if (
+      /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/.test(
+        norm
+      )
+    ) {
+      return true;
+    }
+    // 2. Homófonos do sotaque PT-PT no motor pt-BR ("carlos", "chaves", "jorge") APENAS como vocativo no início da frase!
+    // Impede que nomes ditos no meio de frases da televisão acionem o filtro.
+    return /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:carlos|chaves|jorge)\b/.test(
       norm
     );
+  }, []);
+
+  const stripLeadingWakeWord = useCallback((text: string): string => {
+    return text
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(
+        /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|carlos|chaves|jorge)[,.\s!]*/i,
+        ''
+      )
+      .replace(/[?!.,;:]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
   }, []);
 
   const isWakeWordOrFollowUpActive = useCallback(
@@ -413,6 +473,18 @@ export default function App() {
             ram: data.ramPct ?? prev.ram,
             isNativeWindows: Boolean(data.isNativeWindows),
           }));
+          setF1Telemetry((prevF1) => {
+            if (!data.f1Telemetry) {
+              return prevF1 === null ? null : null;
+            }
+            return data.f1Telemetry;
+          });
+          // Se houver alerta de rádio F1 na fila e o piloto NÃO estiver falando agora, reproduz!
+          const isUserSpeakingNow = Boolean(
+            liveTranscriptRef.current.trim() ||
+              accumulatedFinalRef.current.trim() ||
+              pendingInterimRef.current.trim()
+          );
           if (
             typeof data.f1VoiceAlert === 'string' &&
             data.f1VoiceAlert.trim()
@@ -427,10 +499,24 @@ export default function App() {
               },
               ...prev,
             ]);
-            if (!isJarvisSpeakingRef.current && !isProcessingCommandRef.current) {
+            if (
+              !isJarvisSpeakingRef.current &&
+              !isProcessingCommandRef.current &&
+              !isUserSpeakingNow
+            ) {
               speakWithJarvisRef.current?.(alertText);
-            } else {
-              pendingF1VoiceAlertRef.current = alertText;
+            } else if (!pendingF1VoiceAlertsQueueRef.current.includes(alertText)) {
+              pendingF1VoiceAlertsQueueRef.current.push(alertText);
+            }
+          } else if (
+            pendingF1VoiceAlertsQueueRef.current.length > 0 &&
+            !isJarvisSpeakingRef.current &&
+            !isProcessingCommandRef.current &&
+            !isUserSpeakingNow
+          ) {
+            const deferredAlert = pendingF1VoiceAlertsQueueRef.current.shift();
+            if (deferredAlert) {
+              speakWithJarvisRef.current?.(deferredAlert);
             }
           }
         }
@@ -649,32 +735,6 @@ export default function App() {
     []
   );
 
-  // Verifica se a Ponte 3001 está ativa (com timeout curto de 900ms)
-  const checkLocalBridge = useCallback(async () => {
-    const t0 = performance.now();
-    try {
-      const ctrl = new AbortController();
-      const timer = window.setTimeout(() => ctrl.abort(), 900);
-      const res = await fetch('http://localhost:3001/status', {
-        signal: ctrl.signal,
-      });
-      window.clearTimeout(timer);
-      if (res.ok) {
-        setBridgeOnline(true);
-        appendLog(
-          'BRIDGE',
-          'BRIDGE.HANDSHAKE(3001) -> ONLINE',
-          'Ponte Local Windows conectada na porta 3001.',
-          Math.round(performance.now() - t0)
-        );
-        return true;
-      }
-    } catch {
-      setBridgeOnline(false);
-    }
-    return false;
-  }, [appendLog]);
-
   // ============================================================================
   // MOTOR DE VOZ PRINCIPAL: ELEVENLABS NEURAL TTS (COM CACHE + ANALYSER REAL)
   // E FALLBACK AUTOMÁTICO PARA SPEECHSYNTHESIS CASO SEM CHAVE / SEM CRÉDITOS
@@ -750,17 +810,33 @@ export default function App() {
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
 
-        if (pendingF1VoiceAlertRef.current) {
-          const nextAlert = pendingF1VoiceAlertRef.current;
-          pendingF1VoiceAlertRef.current = null;
-          window.setTimeout(() => {
-            speakWithJarvisRef.current?.(nextAlert);
-          }, 250);
-          return;
+        const isUserSpeakingRightNow = Boolean(
+          liveTranscriptRef.current.trim() ||
+            accumulatedFinalRef.current.trim() ||
+            pendingInterimRef.current.trim()
+        );
+        if (
+          pendingF1VoiceAlertsQueueRef.current.length > 0 &&
+          !isUserSpeakingRightNow
+        ) {
+          const nextAlert = pendingF1VoiceAlertsQueueRef.current.shift();
+          if (nextAlert) {
+            window.setTimeout(() => {
+              speakWithJarvisRef.current?.(nextAlert);
+            }, 250);
+            return;
+          }
         }
 
-        // Nota: NÃO abrimos activeConversationUntilRef automaticamente após a fala do Jarvis
-        // para que a TV ou barulho no quarto NUNCA disparem um loop com o FILTRO "JARVIS": ON!
+        // Se o próprio usuário falou com o Jarvis e a resposta do Jarvis terminou com uma pergunta direta ("?"),
+        // abre uma janela curta de 9s após o término da fala para o usuário responder sem repetir "Jarvis".
+        // Caso contrário, mantém a janela fechada (0) para blindar 100% contra a televisão e conversas paralelas!
+        if (expectingQuestionReplyRef.current) {
+          expectingQuestionReplyRef.current = false;
+          activeConversationUntilRef.current = Date.now() + 9000;
+        } else {
+          activeConversationUntilRef.current = 0;
+        }
         triggerSubtitleBriefly(4000);
         if (alwaysListeningRef.current && recognitionRef.current) {
           if (restartTimeoutRef.current) {
@@ -885,13 +961,12 @@ export default function App() {
   );
   speakWithJarvisRef.current = speakWithJarvis;
 
-  // Executa comandos no Windows (sempre tenta primeiro o servidor local /api/jarvis/execute-native)
+  // Executa comandos no Windows diretamente pelo servidor nativo unificado na porta 3000 (/api/jarvis/execute-native)
   const executeOnWindows = useCallback(
     async (
       name: string,
       category: 'game' | 'app' | 'folder',
-      targetPath: string,
-      itemId?: string
+      targetPath: string
     ): Promise<FunctionCallRecord> => {
       const now = new Date().toTimeString().slice(0, 8);
       const t0 = performance.now();
@@ -927,46 +1002,13 @@ export default function App() {
           }
         }
       } catch {
-        // fallback para ponte 3001
+        // segue para modo simulação se rodar em preview cloud
       }
 
       const winCmd =
         category === 'folder'
           ? `explorer.exe "${targetPath}"`
           : `start "" "${targetPath}"`;
-
-      if (bridgeOnline) {
-        try {
-          const ctrl = new AbortController();
-          const timer = window.setTimeout(() => ctrl.abort(), 900);
-          const res = await fetch('http://localhost:3001/execute', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ itemId, name, category, targetPath }),
-            signal: ctrl.signal,
-          });
-          window.clearTimeout(timer);
-          if (res.ok) {
-            appendLog(
-              'BRIDGE',
-              winCmd,
-              `Executado via Ponte 3001: ${name}`,
-              Math.round(performance.now() - t0)
-            );
-            return {
-              id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-              name: 'executarComandoPC',
-              args: { alvo: name, tipo: category, caminho: targetPath },
-              windowsCommand: winCmd,
-              executionMode: 'bridge_real',
-              status: 'sucesso',
-              timestamp: now,
-            };
-          }
-        } catch {
-          setBridgeOnline(false);
-        }
-      }
 
       appendLog(
         'TOOL',
@@ -985,7 +1027,7 @@ export default function App() {
         timestamp: now,
       };
     },
-    [bridgeOnline, appendLog]
+    [appendLog]
   );
 
   // ============================================================================
@@ -996,17 +1038,7 @@ export default function App() {
   const tryLocalHudVisibilityOnly = useCallback(
     (rawText: string): boolean => {
       const now = new Date().toTimeString().slice(0, 8);
-      const norm = rawText
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(
-          /^(?:ei\s+|oi\s+|ola\s+|fala\s+|ok\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis)[,.\s!]*/i,
-          ''
-        )
-        .replace(/[?!.,;:]+/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+      const norm = stripLeadingWakeWord(rawText);
 
       const replyAndRecord = (reply: string) => {
         setMessages((prev) => [
@@ -1064,9 +1096,49 @@ export default function App() {
         return true;
       }
 
+      // 3. Mostrar Telemetria F1 25 ("mostrar telemetria", "abrir telemetria", "telemetria f1")
+      if (
+        /^(mostrar|mostra|abrir|abre|exibir|exibe|ativar|ativa)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria(\s+f1|\s+da\s+pista|\s+do\s+carro)?$/.test(
+          norm
+        ) ||
+        norm === 'mostrar telemetria' ||
+        norm === 'telemetria f1'
+      ) {
+        setHudVisible(true);
+        setF1HudPinned(true);
+        setOnDemandWing('none');
+        appendLog(
+          'INFO',
+          'HUD.F1_TELEMETRY("SHOW")',
+          'Painel Holográfico de Telemetria F1 25 exibido.',
+          1
+        );
+        replyAndRecord(
+          'Telemetria de pista F1 25 projetada no HUD! Pneus, combustível, bateria ERS e aerodinâmica visíveis.'
+        );
+        return true;
+      }
+
+      // 4. Ocultar Telemetria F1 25 ("ocultar telemetria", "fechar telemetria")
+      if (
+        /^(ocultar|oculta|esconder|esconde|fechar|fecha)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria(\s+f1)?$/.test(
+          norm
+        )
+      ) {
+        setF1HudPinned(false);
+        appendLog(
+          'INFO',
+          'HUD.F1_TELEMETRY("HIDE")',
+          'Painel de Telemetria F1 recolhido.',
+          1
+        );
+        replyAndRecord('Painel de telemetria recolhido.');
+        return true;
+      }
+
       return false;
     },
-    [appendLog, speakWithJarvis]
+    [appendLog, speakWithJarvis, stripLeadingWakeWord]
   );
 
   // Processa todas as conversas e ordens através do Cérebro Real do Gemini com Histórico e Function Calling
@@ -1079,8 +1151,11 @@ export default function App() {
         return;
       }
 
-      // Abre janela de 35s quando o próprio usuário falou com o Jarvis
-      activeConversationUntilRef.current = Date.now() + 35000;
+      // Fecha imediatamente a janela temporária de captura ao despachar o comando
+      // (só voltará a abrir por 9s se este comando foi por voz, continha a wake word e o Jarvis responder com uma pergunta "?")
+      const hadExplicitWakeWord = hasWakeWordPhonetic(cleanCmd);
+      activeConversationUntilRef.current = 0;
+      expectingQuestionReplyRef.current = false;
 
       const nowMs = Date.now();
       if (
@@ -1197,6 +1272,9 @@ export default function App() {
         let hasAlreadySpoken = false;
         if (!needsDeferredSpeech) {
           hasAlreadySpoken = true;
+          if (viaVoice && hadExplicitWakeWord && /\?\s*$/.test(initialReply)) {
+            expectingQuestionReplyRef.current = true;
+          }
           speakWithJarvis(initialReply);
         }
 
@@ -1472,8 +1550,7 @@ export default function App() {
                   const rec = await executeOnWindows(
                     found.name,
                     found.category,
-                    found.targetPath,
-                    found.id
+                    found.targetPath
                   );
                   executedCalls.push(rec);
                 }
@@ -1769,6 +1846,9 @@ export default function App() {
         ]);
 
         if (!hasAlreadySpoken) {
+          if (viaVoice && hadExplicitWakeWord && /\?\s*$/.test(reply)) {
+            expectingQuestionReplyRef.current = true;
+          }
           speakWithJarvis(reply);
         }
       } catch (err: unknown) {
@@ -2035,10 +2115,10 @@ export default function App() {
       if (!alwaysListeningRef.current) return;
       isRecognitionRunningRef.current = true;
 
-      // Auto-Cura: se isJarvisSpeakingRef ficou preso há mais de 10s, destrava na hora!
+      // Auto-Cura: respeita até 28s de fala longa do Jarvis para NUNCA destravar o microfone enquanto o Jarvis ainda está falando!
       if (
         isJarvisSpeakingRef.current &&
-        Date.now() - lastSpeechStartMsRef.current > 10000
+        Date.now() - lastSpeechStartMsRef.current > 28000
       ) {
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
@@ -2069,7 +2149,7 @@ export default function App() {
 
       // Acumula pedaços finalizados (isFinal) sem cortar a frase do usuário no meio!
       if (finalChunk.trim()) {
-        accumulatedFinalRef.current = [
+        const candidateAccumulated = [
           accumulatedFinalRef.current,
           finalChunk.trim(),
         ]
@@ -2077,6 +2157,21 @@ export default function App() {
           .join(' ')
           .replace(/\s+/g, ' ')
           .trim();
+
+        // BLINDAGEM ANTI-TV: Se o FILTRO "JARVIS" estiver ON e um bloco finalizado (isFinal) terminou
+        // SEM conter "Jarvis" (e fora de resposta a pergunta), descarta esse ruído de fundo imediatamente
+        // para que falas da televisão nunca fiquem acumuladas na memória e nunca se juntem ao próximo comando!
+        if (
+          wakeWordOnlyRef.current &&
+          !isWakeWordOrFollowUpActive(candidateAccumulated)
+        ) {
+          accumulatedFinalRef.current = '';
+          pendingInterimRef.current = '';
+          lastDraftTextRef.current = '';
+          setLiveTranscript('');
+          return;
+        }
+        accumulatedFinalRef.current = candidateAccumulated;
       }
 
       pendingInterimRef.current = interim.trim();
@@ -2092,12 +2187,21 @@ export default function App() {
 
       if (!fullDraft) return;
 
-      // Se o usuário falou "Jarvis" (ou variação fonética como "Carlos"/"Chaves"), abre 35s de conversa ativa!
-      if (hasWakeWordPhonetic(fullDraft)) {
-        activeConversationUntilRef.current = Date.now() + 35000;
+      const isAllowedByFilter = isWakeWordOrFollowUpActive(fullDraft);
+
+      // Se o FILTRO "JARVIS": ON estiver ativo e a fala parcial ainda não tiver "Jarvis",
+      // não polui a legenda central com falas da TV nem agenda disparo para a IA!
+      if (!isAllowedByFilter) {
+        setLiveTranscript('');
+        return;
       }
 
-      // Sempre exibe na legenda o que o microfone está ouvindo em tempo real!
+      // Mantém 6s de margem enquanto o usuário ainda está terminando a frase que começou com "Jarvis"
+      if (hasWakeWordPhonetic(fullDraft)) {
+        activeConversationUntilRef.current = Date.now() + 6000;
+      }
+
+      // Exibe na legenda o comando válido em tempo real!
       setLiveTranscript(fullDraft);
       triggerSubtitleBriefly(5500);
 
@@ -2125,7 +2229,11 @@ export default function App() {
       // Verifica se o usuário disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...")
       const wordsBeyondWakeWord = cleanAscii
         .replace(
-          /\b(ei|oi|ola|fala|ok|jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|carlos|chaves|jorge|jardim|sabes|ja vi)\b/gi,
+          /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|carlos|chaves|jorge)\b/i,
+          ''
+        )
+        .replace(
+          /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/gi,
           ''
         )
         .replace(/[^a-z0-9]/g, '')
@@ -2418,8 +2526,7 @@ export default function App() {
     const rec = await executeOnWindows(
       item.name,
       item.category,
-      item.targetPath,
-      item.id
+      item.targetPath
     );
     const spoken =
       item.category === 'folder'
@@ -2447,8 +2554,7 @@ export default function App() {
         const r = await executeOnWindows(
           target.name,
           target.category,
-          target.targetPath,
-          target.id
+          target.targetPath
         );
         recs.push(r);
       }
@@ -2474,7 +2580,7 @@ export default function App() {
     setCommandInput('');
   };
 
-  const isWindowsReady = telemetry.isNativeWindows || bridgeOnline;
+  const isWindowsReady = telemetry.isNativeWindows;
   const isElevenLabsConfigured =
     elevenLabsConfig.enabled && Boolean(elevenLabsConfig.apiKey.trim());
   const showActiveSubtitle =
@@ -2791,6 +2897,20 @@ export default function App() {
 
               <button
                 type="button"
+                onClick={() => setF1HudPinned((p) => !p)}
+                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                  f1Telemetry?.active || f1HudPinned
+                    ? 'bg-[#00f3ff]/20 text-[#00f3ff] border-[#00f3ff]/60'
+                    : 'bg-[#040d1a] text-cyan-300 border-[#00f3ff]/30 hover:border-[#00f3ff]'
+                }`}
+                title="Exibir/Ocultar Painel Holográfico de Telemetria F1 25 (ou diga 'Jarvis, mostrar telemetria')"
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span>TELEMETRIA F1 25</span>
+              </button>
+
+              <button
+                type="button"
                 onClick={handleToggleFullscreen}
                 className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#040d1a] hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/40 flex items-center gap-1.5 transition-colors"
                 title="Alternar Modo Tela Cheia (Sem Abas)"
@@ -2820,8 +2940,6 @@ export default function App() {
                   >
                     {telemetry.isNativeWindows
                       ? 'NATIVO (.BAT ATIVO)'
-                      : bridgeOnline
-                      ? 'PONTE 3001 ONLINE'
                       : 'SIMULAÇÃO PREVIEW'}
                   </div>
                 </div>
@@ -2925,6 +3043,217 @@ export default function App() {
                   onClickCore={handleToggleCoreListening}
                 />
               </div>
+
+              {/* PAINEL HOLOGRÁFICO DE TELEMETRIA F1 25 (Exibido no HUD quando o F1 25 está ativo ou fixado) */}
+              {(f1Telemetry?.active || f1HudPinned) && (() => {
+                const f1 = f1Telemetry || {
+                  active: false,
+                  position: 1,
+                  currentLap: 1,
+                  speedKmh: 0,
+                  gear: 1,
+                  engineRpm: 0,
+                  drsActive: false,
+                  drsAllowed: false,
+                  gapToCarAheadSec: 0,
+                  visualTyreCompound: 'SOFT',
+                  visualTyreLabelPt: 'Macio',
+                  tyresAgeLaps: 0,
+                  tyresWear: { rl: 0, rr: 0, fl: 0, fr: 0 },
+                  maxTyreWear: 0,
+                  mostWornTyreLabelPt: 'dianteiro esquerdo',
+                  tyresSurfaceTempC: { rl: 85, rr: 85, fl: 88, fr: 88 },
+                  tyresInnerTempC: { rl: 92, rr: 92, fl: 95, fr: 95 },
+                  fuelInTankKg: 15.0,
+                  fuelRemainingLaps: 1.5,
+                  fuelMix: 1,
+                  ersBatteryPct: 100,
+                  ersDeployMode: 1,
+                  frontLeftWingDamage: 0,
+                  frontRightWingDamage: 0,
+                  rearWingDamage: 0,
+                  floorDamage: 0,
+                  alertsEnabled: true,
+                };
+                const compoundBadgeStyle =
+                  f1.visualTyreCompound === 'SOFT'
+                    ? 'border-red-500 text-red-400 bg-red-500/15'
+                    : f1.visualTyreCompound === 'MEDIUM'
+                    ? 'border-yellow-400 text-yellow-300 bg-yellow-400/15'
+                    : f1.visualTyreCompound === 'HARD'
+                    ? 'border-slate-200 text-white bg-white/15'
+                    : f1.visualTyreCompound === 'INTER'
+                    ? 'border-emerald-400 text-emerald-300 bg-emerald-500/15'
+                    : 'border-sky-400 text-sky-300 bg-sky-500/15';
+                const wearColor = (w: number) =>
+                  w >= 70
+                    ? 'text-red-400 border-red-500/50 bg-red-500/15'
+                    : w >= 50
+                    ? 'text-[#ff9900] border-[#ff9900]/50 bg-[#ff9900]/15'
+                    : 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10';
+                const ersModeLabels = ['OFF', 'MÉDIO', 'HOTLAP', 'OVERTAKE'];
+                const ersModeText = ersModeLabels[f1.ersDeployMode] || 'MÉDIO';
+                const maxWingDmg = Math.max(
+                  f1.frontLeftWingDamage,
+                  f1.frontRightWingDamage,
+                  f1.rearWingDamage,
+                  f1.floorDamage
+                );
+
+                return (
+                  <div className="w-full max-w-xl mb-2 px-3.5 py-2.5 rounded-lg hud-panel border border-[#00f3ff]/35 space-y-2 animate-in fade-in duration-200">
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#00f3ff]/20 pb-1.5 font-mono text-[10px]">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`w-2 h-2 rounded-full ${
+                            f1.active
+                              ? 'bg-emerald-400 animate-pulse'
+                              : 'bg-[#ff9900]'
+                          }`}
+                        />
+                        <span className="font-bold tracking-wider text-[#00f3ff]">
+                          ENGENHEIRO DE PISTA F1 25 // UDP 20777
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-[#00f3ff]/15 text-cyan-100 font-bold">
+                          P{f1.position || '-'} · VOLTA {f1.currentLap || 0}
+                        </span>
+                        {f1.gapToCarAheadSec > 0 && (
+                          <span className="text-cyan-300">
+                            GAP +{f1.gapToCarAheadSec.toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`px-1.5 py-0.5 rounded border font-bold ${
+                            f1.drsActive
+                              ? 'border-emerald-400 bg-emerald-500/25 text-emerald-300'
+                              : f1.drsAllowed
+                              ? 'border-[#ff9900] bg-[#ff9900]/20 text-[#ff9900]'
+                              : 'border-cyan-800 text-cyan-500'
+                          }`}
+                        >
+                          {f1.drsActive
+                            ? 'DRS ON'
+                            : f1.drsAllowed
+                            ? 'DRS PRONTO'
+                            : 'DRS OFF'}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded border font-bold ${compoundBadgeStyle}`}
+                        >
+                          {f1.visualTyreCompound} ({f1.visualTyreLabelPt.toUpperCase()} · {f1.tyresAgeLaps}V)
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Grid de 4 Pneus + Combustível + Bateria ERS + Danos */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10px]">
+                      {/* Desgaste dos 4 Pneus */}
+                      <div className="col-span-2 grid grid-cols-4 gap-1.5">
+                        {[
+                          {
+                            code: 'FL',
+                            wear: f1.tyresWear.fl,
+                            temp: f1.tyresInnerTempC.fl,
+                          },
+                          {
+                            code: 'FR',
+                            wear: f1.tyresWear.fr,
+                            temp: f1.tyresInnerTempC.fr,
+                          },
+                          {
+                            code: 'RL',
+                            wear: f1.tyresWear.rl,
+                            temp: f1.tyresInnerTempC.rl,
+                          },
+                          {
+                            code: 'RR',
+                            wear: f1.tyresWear.rr,
+                            temp: f1.tyresInnerTempC.rr,
+                          },
+                        ].map((tyre) => (
+                          <div
+                            key={tyre.code}
+                            className={`px-2 py-1 rounded border text-center ${wearColor(
+                              tyre.wear
+                            )}`}
+                          >
+                            <div className="text-[9px] opacity-80 font-bold">
+                              PNEU {tyre.code}
+                            </div>
+                            <div className="text-xs font-extrabold tabular-nums">
+                              {tyre.wear}%
+                            </div>
+                            <div className="text-[9px] opacity-75 tabular-nums">
+                              {tyre.temp}°C
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      {/* Combustível Restante em Voltas */}
+                      <div
+                        className={`px-2.5 py-1 rounded border flex flex-col justify-between ${
+                          f1.fuelRemainingLaps < 0.4
+                            ? 'border-red-500/60 bg-red-500/15 text-red-300'
+                            : 'border-[#00f3ff]/25 bg-[#020813]/80 text-cyan-100'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between text-[9px] text-cyan-400/80">
+                          <span>COMBUSTÍVEL</span>
+                          <span>{f1.fuelInTankKg.toFixed(1)}kg</span>
+                        </div>
+                        <div className="text-xs font-extrabold tabular-nums">
+                          {f1.fuelRemainingLaps >= 0 ? '+' : ''}
+                          {f1.fuelRemainingLaps.toFixed(2)} VOLTAS
+                        </div>
+                        <div className="text-[9px] opacity-75">
+                          {f1.fuelRemainingLaps < 0.4
+                            ? 'LIFT & COAST!'
+                            : 'MARGEM OK'}
+                        </div>
+                      </div>
+
+                      {/* Bateria ERS + Danos de Asa */}
+                      <div className="px-2.5 py-1 rounded border border-[#00f3ff]/25 bg-[#020813]/80 flex flex-col justify-between">
+                        <div className="flex items-center justify-between text-[9px]">
+                          <span className="text-cyan-400/80">
+                            ERS ({ersModeText})
+                          </span>
+                          <span className="font-bold text-[#ff9900] tabular-nums">
+                            {f1.ersBatteryPct}%
+                          </span>
+                        </div>
+                        <div className="w-full h-1.5 rounded-full bg-cyan-950 overflow-hidden my-0.5">
+                          <div
+                            className={`h-full transition-all duration-200 ${
+                              f1.ersBatteryPct <= 15
+                                ? 'bg-red-500'
+                                : 'bg-[#ff9900]'
+                            }`}
+                            style={{ width: `${f1.ersBatteryPct}%` }}
+                          />
+                        </div>
+                        <div
+                          className={`text-[9px] font-bold truncate ${
+                            maxWingDmg >= 25
+                              ? 'text-red-400'
+                              : maxWingDmg > 0
+                              ? 'text-[#ff9900]'
+                              : 'text-emerald-400'
+                          }`}
+                        >
+                          {maxWingDmg > 0
+                            ? `DANO ASA E:${f1.frontLeftWingDamage}% D:${f1.frontRightWingDamage}% T:${f1.rearWingDamage}%`
+                            : 'AERODINÂMICA 100% OK'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div className="w-full max-w-xl px-4 py-2 rounded-lg hud-panel text-center space-y-1">
                 <div className="flex items-center justify-center gap-2 font-mono text-[10px] tracking-widest uppercase">
@@ -3137,9 +3466,9 @@ export default function App() {
         isOpen={isBridgeModalOpen}
         onClose={() => setIsBridgeModalOpen(false)}
         items={items}
-        bridgeOnline={bridgeOnline}
+        bridgeOnline={telemetry.isNativeWindows}
         isNativeWindowsServer={telemetry.isNativeWindows}
-        onCheckBridge={checkLocalBridge}
+        onCheckBridge={async () => telemetry.isNativeWindows}
         onSaveItem={(newItem) => setItems((prev) => [newItem, ...prev])}
         onDeleteItem={(id) =>
           setItems((prev) => prev.filter((item) => item.id !== id))
