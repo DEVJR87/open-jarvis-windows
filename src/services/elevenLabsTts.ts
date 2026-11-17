@@ -315,7 +315,7 @@ export async function playBlobThroughAnalyser(
   onEnded?: () => void
 ): Promise<AudioBufferSourceNode> {
   if (audioCtx.state === 'suspended') {
-    await audioCtx.resume();
+    await audioCtx.resume().catch(() => {});
   }
 
   const arrayBuffer = await blob.arrayBuffer();
@@ -330,7 +330,16 @@ export async function playBlobThroughAnalyser(
   source.connect(analyser);
   source.connect(audioCtx.destination);
 
-  source.onended = () => {
+  let hasFinished = false;
+  let durationSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const finalizePlayback = () => {
+    if (hasFinished) return;
+    hasFinished = true;
+    if (durationSafetyTimer !== null) {
+      clearTimeout(durationSafetyTimer);
+      durationSafetyTimer = null;
+    }
     try {
       source.disconnect();
     } catch {
@@ -339,7 +348,23 @@ export async function playBlobThroughAnalyser(
     if (onEnded) onEnded();
   };
 
+  source.onended = finalizePlayback;
+
+  // Timer de segurança baseado na duração real do áudio (audioBuffer.duration + 400ms):
+  // Garante que mesmo com a aba em segundo plano ou AudioContext suspenso pelo navegador,
+  // a esfera nunca fique presa na cor laranja ('speaking') e sempre retorne para 'listening'!
+  const durationMs = Math.max(
+    450,
+    Math.ceil((audioBuffer.duration || 2.5) * 1000) + 400
+  );
+  durationSafetyTimer = setTimeout(finalizePlayback, durationMs);
+
   if (onStart) onStart();
-  source.start(0);
+  try {
+    source.start(0);
+  } catch {
+    finalizePlayback();
+  }
   return source;
 }
+

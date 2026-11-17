@@ -234,8 +234,6 @@ export default function App() {
   alwaysListeningRef.current = alwaysListening;
   const wakeWordOnlyRef = useRef<boolean>(wakeWordOnly);
   wakeWordOnlyRef.current = wakeWordOnly;
-  const isNativeWindowsRef = useRef<boolean>(telemetry.isNativeWindows);
-  isNativeWindowsRef.current = telemetry.isNativeWindows;
   const hudVisibleRef = useRef<boolean>(hudVisible);
   hudVisibleRef.current = hudVisible;
   const elevenLabsConfigRef = useRef<ElevenLabsVoiceConfig>(elevenLabsConfig);
@@ -248,6 +246,8 @@ export default function App() {
   const speakingSafetyTimerRef = useRef<number | null>(null);
   const lastCommandStartMsRef = useRef<number>(0);
   const lastSpeechStartMsRef = useRef<number>(0);
+  const lastSpeechEndMsRef = useRef<number>(0);
+  const speechTailGuardTimerRef = useRef<number | null>(null);
   const speakWithJarvisRef = useRef<((text: string) => void) | null>(null);
   const messagesRef = useRef<ChatMessage[]>(messages);
   messagesRef.current = messages;
@@ -265,7 +265,6 @@ export default function App() {
   const activeConversationUntilRef = useRef<number>(0);
   const expectingQuestionReplyRef = useRef<boolean>(false);
   const isRecognitionRunningRef = useRef<boolean>(false);
-  const startAudioAndVoiceEngineRef = useRef<(() => Promise<void>) | null>(null);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
   const pendingF1VoiceAlertsQueueRef = useRef<string[]>([]);
   const liveTranscriptRef = useRef<string>('');
@@ -401,6 +400,9 @@ export default function App() {
     return () => {
       if (restartTimeoutRef.current) {
         window.clearTimeout(restartTimeoutRef.current);
+      }
+      if (speechTailGuardTimerRef.current) {
+        window.clearTimeout(speechTailGuardTimerRef.current);
       }
       if (subtitleTimeoutRef.current) {
         window.clearTimeout(subtitleTimeoutRef.current);
@@ -694,7 +696,6 @@ export default function App() {
           ? `Chefe, com licença! Já são ${first.targetTimeHHMM}, conforme você me pediu para avisar${cleanReason && cleanReason.toLowerCase() !== 'aviso agendado' ? `: ${cleanReason}` : ''}.`
           : `Chefe, com licença! O seu temporizador para ${cleanReason || first.label} acabou de terminar.`;
 
-        setVoiceState('critical');
         setMessages((prev) => [
           {
             id: `al-${Date.now()}`,
@@ -704,9 +705,36 @@ export default function App() {
           },
           ...prev,
         ]);
-        window.setTimeout(() => {
-          speakWithJarvisRef.current?.(spokenAlert);
-        }, 450);
+        const isUserSpeakingOnAlarm = Boolean(
+          liveTranscriptRef.current.trim() ||
+            accumulatedFinalRef.current.trim() ||
+            pendingInterimRef.current.trim()
+        );
+        if (
+          !isJarvisSpeakingRef.current &&
+          !isProcessingCommandRef.current &&
+          !isUserSpeakingOnAlarm
+        ) {
+          setVoiceState('critical');
+          window.setTimeout(() => {
+            const isSpeakingNow = Boolean(
+              liveTranscriptRef.current.trim() ||
+                accumulatedFinalRef.current.trim() ||
+                pendingInterimRef.current.trim()
+            );
+            if (
+              !isJarvisSpeakingRef.current &&
+              !isProcessingCommandRef.current &&
+              !isSpeakingNow
+            ) {
+              speakWithJarvisRef.current?.(spokenAlert);
+            } else {
+              pendingF1VoiceAlertsQueueRef.current.unshift(spokenAlert);
+            }
+          }, 450);
+        } else {
+          pendingF1VoiceAlertsQueueRef.current.unshift(spokenAlert);
+        }
       }
     }, 1000);
     return () => clearInterval(timerInterval);
@@ -752,11 +780,30 @@ export default function App() {
         return;
       }
 
-      // Trava Anti-Eco: Pausa o reconhecimento de voz antes de iniciar qualquer fala
+      // Trava Anti-Eco: Bloqueia qualquer transcrição enquanto o Jarvis fala e limpa buffers residuais.
+      // Se a aba estiver visível e em foco, pausa o motor SpeechRecognition; se estiver em outra aba/jogo (document.hidden ou sem foco),
+      // mantém a sessão aberta (ignorando onresult via isJarvisSpeakingRef + Tail Guard de 450ms) para que o Chrome nunca negue recognition.start() em segundo plano!
+      if (speechTailGuardTimerRef.current) {
+        window.clearTimeout(speechTailGuardTimerRef.current);
+        speechTailGuardTimerRef.current = null;
+      }
+      if (interimCommitTimerRef.current) {
+        window.clearTimeout(interimCommitTimerRef.current);
+        interimCommitTimerRef.current = null;
+      }
+      accumulatedFinalRef.current = '';
+      pendingInterimRef.current = '';
+      lastDraftTextRef.current = '';
+      setLiveTranscript('');
+
       isJarvisSpeakingRef.current = true;
-      isRecognitionRunningRef.current = false;
       lastSpeechStartMsRef.current = Date.now();
-      if (recognitionRef.current) {
+      const isTabInForeground =
+        typeof document !== 'undefined' &&
+        !document.hidden &&
+        (typeof document.hasFocus !== 'function' || document.hasFocus());
+      if (recognitionRef.current && isTabInForeground) {
+        isRecognitionRunningRef.current = false;
         try {
           recognitionRef.current.stop();
         } catch {
@@ -784,17 +831,22 @@ export default function App() {
         window.clearTimeout(speakingSafetyTimerRef.current);
       }
       const dynamicWatchdogMs = Math.max(
-        14000,
-        Math.min(28000, cleanText.length * 95)
+        10000,
+        Math.min(26000, cleanText.length * 90)
       );
       speakingSafetyTimerRef.current = window.setTimeout(() => {
         if (isJarvisSpeakingRef.current) {
+          accumulatedFinalRef.current = '';
+          pendingInterimRef.current = '';
+          lastDraftTextRef.current = '';
+          lastSpeechEndMsRef.current = Date.now();
           isJarvisSpeakingRef.current = false;
           setRealTtsAudioActive(false);
-          if (alwaysListeningRef.current && recognitionRef.current) {
+          setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
+          if (alwaysListeningRef.current && recognitionRef.current && !isRecognitionRunningRef.current) {
             try {
               recognitionRef.current.start();
-              setVoiceState('listening');
+              isRecognitionRunningRef.current = true;
             } catch {
               // ignore
             }
@@ -807,55 +859,103 @@ export default function App() {
           window.clearTimeout(speakingSafetyTimerRef.current);
           speakingSafetyTimerRef.current = null;
         }
-        isJarvisSpeakingRef.current = false;
+        if (speechTailGuardTimerRef.current) {
+          window.clearTimeout(speechTailGuardTimerRef.current);
+          speechTailGuardTimerRef.current = null;
+        }
+
+        // Limpa imediatamente qualquer rascunho captado das caixas de som durante a fala
+        accumulatedFinalRef.current = '';
+        pendingInterimRef.current = '';
+        lastDraftTextRef.current = '';
+        setLiveTranscript('');
+        lastSpeechEndMsRef.current = Date.now();
         setRealTtsAudioActive(false);
 
-        const isUserSpeakingRightNow = Boolean(
-          liveTranscriptRef.current.trim() ||
-            accumulatedFinalRef.current.trim() ||
-            pendingInterimRef.current.trim()
-        );
-        if (
-          pendingF1VoiceAlertsQueueRef.current.length > 0 &&
-          !isUserSpeakingRightNow
-        ) {
-          const nextAlert = pendingF1VoiceAlertsQueueRef.current.shift();
+        if (pendingF1VoiceAlertsQueueRef.current.length > 0) {
+          const nextAlert = pendingF1VoiceAlertsQueueRef.current.shift()?.trim();
           if (nextAlert) {
-            window.setTimeout(() => {
-              speakWithJarvisRef.current?.(nextAlert);
+            speechTailGuardTimerRef.current = window.setTimeout(() => {
+              speechTailGuardTimerRef.current = null;
+              const isUserSpeakingNow = Boolean(
+                liveTranscriptRef.current.trim() ||
+                  accumulatedFinalRef.current.trim() ||
+                  pendingInterimRef.current.trim()
+              );
+              if (!isUserSpeakingNow && !isProcessingCommandRef.current) {
+                speakWithJarvisRef.current?.(nextAlert);
+              } else {
+                pendingF1VoiceAlertsQueueRef.current.unshift(nextAlert);
+                isJarvisSpeakingRef.current = false;
+                setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
+              }
             }, 250);
             return;
           }
         }
 
-        // Se o próprio usuário falou com o Jarvis e a resposta do Jarvis terminou com uma pergunta direta ("?"),
-        // abre uma janela curta de 9s após o término da fala para o usuário responder sem repetir "Jarvis".
-        // Caso contrário, mantém a janela fechada (0) para blindar 100% contra a televisão e conversas paralelas!
-        if (expectingQuestionReplyRef.current) {
-          expectingQuestionReplyRef.current = false;
-          activeConversationUntilRef.current = Date.now() + 9000;
-        } else {
-          activeConversationUntilRef.current = 0;
-        }
+        const shouldOpenFollowUpWindow = expectingQuestionReplyRef.current;
+        expectingQuestionReplyRef.current = false;
         triggerSubtitleBriefly(4000);
-        if (alwaysListeningRef.current && recognitionRef.current) {
-          if (restartTimeoutRef.current) {
-            window.clearTimeout(restartTimeoutRef.current);
-          }
-          const resumeDelayMs = isProcessingCommandRef.current ? 320 : 90;
-          restartTimeoutRef.current = window.setTimeout(() => {
-            if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
-            try {
-              recognitionRef.current?.start();
-              isRecognitionRunningRef.current = true;
-              setVoiceState('listening');
-            } catch {
-              setVoiceState('listening');
-            }
-          }, resumeDelayMs);
+
+        if (alwaysListeningRef.current) {
+          // Restaura visualmente a esfera para CIANO ('listening') no mesmo instante,
+          // mas mantém a trava Anti-Eco (isJarvisSpeakingRef + Tail Guard de 450ms) para descartar pacotes atrasados do webkitSpeechRecognition!
+          setVoiceState('listening');
         } else {
           setVoiceState('idle');
         }
+
+        speechTailGuardTimerRef.current = window.setTimeout(() => {
+          speechTailGuardTimerRef.current = null;
+          accumulatedFinalRef.current = '';
+          pendingInterimRef.current = '';
+          lastDraftTextRef.current = '';
+          setLiveTranscript('');
+          lastSpeechEndMsRef.current = Date.now();
+          isJarvisSpeakingRef.current = false;
+
+          // Se chegou algum alerta de rádio F1 durante os 450ms de Tail Guard e o piloto não está falando,
+          // reproduz imediatamente sem esperar os 2,8s do próximo ciclo de polling!
+          const isUserSpeakingAfterTail = Boolean(
+            liveTranscriptRef.current.trim() ||
+              accumulatedFinalRef.current.trim() ||
+              pendingInterimRef.current.trim()
+          );
+          if (
+            pendingF1VoiceAlertsQueueRef.current.length > 0 &&
+            !isProcessingCommandRef.current &&
+            !isUserSpeakingAfterTail
+          ) {
+            const queuedAlert = pendingF1VoiceAlertsQueueRef.current
+              .shift()
+              ?.trim();
+            if (queuedAlert) {
+              speakWithJarvisRef.current?.(queuedAlert);
+              return;
+            }
+          }
+
+          if (shouldOpenFollowUpWindow) {
+            activeConversationUntilRef.current = Date.now() + 9000;
+          } else {
+            activeConversationUntilRef.current = 0;
+          }
+
+          if (alwaysListeningRef.current) {
+            if (!isRecognitionRunningRef.current) {
+              try {
+                recognitionRef.current?.start();
+                isRecognitionRunningRef.current = true;
+              } catch {
+                // Caso já esteja rodando em segundo plano, mantém 'listening'
+              }
+            }
+            setVoiceState('listening');
+          } else {
+            setVoiceState('idle');
+          }
+        }, 450);
       };
 
       const cfg = overrideConfig || elevenLabsConfigRef.current;
@@ -1235,6 +1335,8 @@ export default function App() {
             currentTasks: tasksRef.current,
             evolutionaryMemories: memoriesRef.current,
             recentMessages: previousHistory,
+            voiceId:
+              elevenLabsConfigRef.current?.voiceId || 'edge_antonio_neural',
           }),
         });
         window.clearTimeout(cmdTimeout);
@@ -1253,17 +1355,17 @@ export default function App() {
           : [];
         let overrideSpokenReply = '';
 
-        // Verifica se alguma tool precisa sobrescrever a fala depois de inspecionar o Windows
+        // Aguarda o resultado real do Windows antes de falar para ferramentas que retornam diagnóstico/relatório dinâmico
+        // (Visão da Tela, Clipboard, Relatório de Sistema, Fechar Programa, Último Download, Organizar Downloads e Engenheiro F1).
         const needsDeferredSpeech = rawCalls.some(
           (fc: { name?: string; args?: Record<string, unknown> }) =>
             fc.name === 'analisarTelaWindows' ||
             fc.name === 'processarAreaDeTransferencia' ||
             (fc.name === 'controlarSistemaWindows' &&
-              (fc.args?.operacao === 'fechar_programa' ||
-                fc.args?.operacao === 'relatorio_sistema' ||
+              (fc.args?.operacao === 'relatorio_sistema' ||
+                fc.args?.operacao === 'fechar_programa' ||
                 fc.args?.operacao === 'abrir_ultimo_download' ||
                 fc.args?.operacao === 'organizar_downloads' ||
-                fc.args?.operacao === 'digitar_texto_janela_ativa' ||
                 fc.args?.operacao === 'f1_engenheiro_pista'))
         );
 
@@ -1570,7 +1672,7 @@ export default function App() {
                   body: JSON.stringify({ query: parametro || 'programa' }),
                 });
                 const closeData = await closeRes.json();
-                if (closeData?.spokenReply && !closeData.actuallyClosed) {
+                if (closeData?.spokenReply) {
                   overrideSpokenReply = closeData.spokenReply;
                 }
                 executedCalls.push({
@@ -1957,7 +2059,7 @@ export default function App() {
       ]);
       speakWithJarvis(data.spokenSummary);
     } catch {
-      setVoiceState('idle');
+      setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
     }
   };
 
@@ -2123,7 +2225,17 @@ export default function App() {
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
       }
-      if (isJarvisSpeakingRef.current) return;
+      // Bloqueia 100% qualquer transcrição durante a fala do Jarvis E durante os 450ms de Tail Guard pós-fala,
+      // limpando os buffers para que a cauda acústica das caixas de som nunca fique guardada em segundo plano!
+      if (
+        isJarvisSpeakingRef.current ||
+        Date.now() - lastSpeechEndMsRef.current < 450
+      ) {
+        accumulatedFinalRef.current = '';
+        pendingInterimRef.current = '';
+        lastDraftTextRef.current = '';
+        return;
+      }
 
       const ev = event as {
         resultIndex: number;
@@ -2285,6 +2397,30 @@ export default function App() {
         errCode === 'service-not-allowed' ||
         errCode === 'audio-capture'
       ) {
+        // Se a escuta já estava ativa (ou a aba está em segundo plano / sem foco durante um jogo),
+        // NÃO desarma alwaysListening permanentemente! Mantém 'listening' e agenda reconexão suave.
+        const isBackgroundOrAlreadyAuthorized =
+          Boolean(micStreamRef.current) ||
+          (typeof document !== 'undefined' &&
+            (document.hidden ||
+              (typeof document.hasFocus === 'function' && !document.hasFocus())));
+        if (alwaysListeningRef.current && isBackgroundOrAlreadyAuthorized) {
+          setVoiceState('listening');
+          if (restartTimeoutRef.current) {
+            window.clearTimeout(restartTimeoutRef.current);
+          }
+          restartTimeoutRef.current = window.setTimeout(() => {
+            if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
+            try {
+              recognition.start();
+              isRecognitionRunningRef.current = true;
+              setVoiceState('listening');
+            } catch {
+              setVoiceState('listening');
+            }
+          }, 600);
+          return;
+        }
         alwaysListeningRef.current = false;
         setAlwaysListening(false);
         setVoiceState('idle');
@@ -2300,7 +2436,8 @@ export default function App() {
       if (
         !interimCommitTimerRef.current &&
         (accumulatedFinalRef.current.trim() || pendingInterimRef.current.trim()) &&
-        !isJarvisSpeakingRef.current
+        !isJarvisSpeakingRef.current &&
+        Date.now() - lastSpeechEndMsRef.current >= 450
       ) {
         const leftover = [
           accumulatedFinalRef.current,
@@ -2353,7 +2490,6 @@ export default function App() {
     isWakeWordOrFollowUpActive,
     triggerSubtitleBriefly,
   ]);
-  startAudioAndVoiceEngineRef.current = startAudioAndVoiceEngine;
 
   const stopAudioAndVoiceEngine = useCallback(() => {
     setAlwaysListening(false);
@@ -2373,6 +2509,10 @@ export default function App() {
     if (speakingSafetyTimerRef.current) {
       window.clearTimeout(speakingSafetyTimerRef.current);
       speakingSafetyTimerRef.current = null;
+    }
+    if (speechTailGuardTimerRef.current) {
+      window.clearTimeout(speechTailGuardTimerRef.current);
+      speechTailGuardTimerRef.current = null;
     }
 
     accumulatedFinalRef.current = '';
@@ -2426,11 +2566,47 @@ export default function App() {
     if (typeof document !== 'undefined' && !document.fullscreenElement) {
       document.documentElement.requestFullscreen?.().catch(() => {});
     }
+
+    // Se a esfera estiver LARANJA ('speaking', 'processing', 'critical') ou com fala presa ao clicar,
+    // interrompe a fala imediatamente e já restaura o modo 'listening' (Ciano) no MESMO clique!
     if (
-      alwaysListeningRef.current ||
-      voiceState === 'listening' ||
-      isJarvisSpeakingRef.current
+      isJarvisSpeakingRef.current ||
+      voiceState === 'speaking' ||
+      voiceState === 'processing' ||
+      voiceState === 'critical'
     ) {
+      if (speakingSafetyTimerRef.current) {
+        window.clearTimeout(speakingSafetyTimerRef.current);
+        speakingSafetyTimerRef.current = null;
+      }
+      if (speechTailGuardTimerRef.current) {
+        window.clearTimeout(speechTailGuardTimerRef.current);
+        speechTailGuardTimerRef.current = null;
+      }
+      if (activeTtsSourceRef.current) {
+        try {
+          activeTtsSourceRef.current.onended = null;
+          activeTtsSourceRef.current.stop();
+          activeTtsSourceRef.current.disconnect();
+        } catch {
+          // ignore
+        }
+        activeTtsSourceRef.current = null;
+      }
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+      isJarvisSpeakingRef.current = false;
+      isProcessingCommandRef.current = false;
+      setRealTtsAudioActive(false);
+      setAlwaysListening(true);
+      alwaysListeningRef.current = true;
+      setVoiceState('listening');
+      startAudioAndVoiceEngine();
+      return;
+    }
+
+    if (alwaysListeningRef.current && voiceState === 'listening') {
       stopAudioAndVoiceEngine();
     } else {
       setAlwaysListening(true);
@@ -2439,7 +2615,7 @@ export default function App() {
     }
   }, [voiceState, stopAudioAndVoiceEngine, startAudioAndVoiceEngine]);
 
-  // Auto-Cura ao voltar para o PC / acordar o Windows de suspensão (evita precisar apertar F5 de um dia para o outro)
+  // Auto-Cura imediata ao voltar para a aba / janela do J.A.R.V.I.S.
   useEffect(() => {
     const healVoiceAndAudioOnWake = () => {
       if (document.hidden) return;
@@ -2449,23 +2625,30 @@ export default function App() {
       const nowMs = Date.now();
       if (
         isJarvisSpeakingRef.current &&
-        nowMs - lastSpeechStartMsRef.current > 18000
+        nowMs - lastSpeechStartMsRef.current > 10000
       ) {
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
       }
       if (
         isProcessingCommandRef.current &&
-        nowMs - lastCommandStartMsRef.current > 30000
+        nowMs - lastCommandStartMsRef.current > 20000
       ) {
         isProcessingCommandRef.current = false;
       }
-      if (alwaysListeningRef.current && !isJarvisSpeakingRef.current) {
-        try {
-          recognitionRef.current?.start();
-          setVoiceState('listening');
-        } catch {
-          // Já está rodando normalmente
+      if (
+        alwaysListeningRef.current &&
+        !isJarvisSpeakingRef.current &&
+        !isProcessingCommandRef.current
+      ) {
+        setVoiceState('listening');
+        if (!isRecognitionRunningRef.current) {
+          try {
+            recognitionRef.current?.start();
+            isRecognitionRunningRef.current = true;
+          } catch {
+            // Já está rodando normalmente
+          }
         }
       }
     };

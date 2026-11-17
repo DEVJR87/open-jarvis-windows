@@ -1287,20 +1287,24 @@ const OFFICIAL_GEMINI_MODEL_CHAIN = [
 ] as const;
 
 let stickyWorkingModel: string | null = null;
-const unavailableModelsCache = new Set<string>();
+let stickyFreeModel: string | null = null;
+const modelCooldownUntil = new Map<string, number>();
 
 function buildOrderedModelList(): string[] {
-  const base = OFFICIAL_GEMINI_MODEL_CHAIN.filter(
-    (m) => !unavailableModelsCache.has(m)
+  const nowMs = Date.now();
+  const available = OFFICIAL_GEMINI_MODEL_CHAIN.filter(
+    (m) => (modelCooldownUntil.get(m) || 0) <= nowMs
   );
-  const candidates = base.length > 0 ? base : [...OFFICIAL_GEMINI_MODEL_CHAIN];
-  if (stickyWorkingModel && candidates.includes(stickyWorkingModel as never)) {
+  if (available.length === 0) {
+    return [];
+  }
+  if (stickyWorkingModel && available.includes(stickyWorkingModel as never)) {
     return [
       stickyWorkingModel,
-      ...candidates.filter((m) => m !== stickyWorkingModel),
+      ...available.filter((m) => m !== stickyWorkingModel),
     ];
   }
-  return candidates;
+  return [...available];
 }
 
 function supportsThinkingConfig(modelName: string): boolean {
@@ -1390,11 +1394,22 @@ async function generateWithModelFallback(
         modelName
       );
       stickyWorkingModel = modelName;
+      modelCooldownUntil.delete(modelName);
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/404|NOT_FOUND|no longer available/i.test(msg)) {
-        unavailableModelsCache.add(modelName);
+        // 30 minutos de cooldown para modelos 404/indisponíveis
+        modelCooldownUntil.set(modelName, Date.now() + 1800000);
+        if (stickyWorkingModel === modelName) stickyWorkingModel = null;
+      } else if (
+        /429|RESOURCE_EXHAUSTED|quota|rate limit|503|UNAVAILABLE|GEMINI_TIMEOUT/i.test(
+          msg
+        )
+      ) {
+        // 3 minutos de Smart Cooldown para cota excedida (429), 503 ou timeout (pula em 0ms nas próximas falas!)
+        modelCooldownUntil.set(modelName, Date.now() + 180000);
+        if (stickyWorkingModel === modelName) stickyWorkingModel = null;
       }
       // Só tenta sem thinkingConfig se o erro for especificamente de parâmetro inválido de thinking
       if (/thinking|InvalidArgument/i.test(msg)) {
@@ -1414,14 +1429,16 @@ async function generateWithModelFallback(
             modelName
           );
           stickyWorkingModel = modelName;
+          modelCooldownUntil.delete(modelName);
           return retryNoThinking;
         } catch (retryErr) {
+          modelCooldownUntil.set(modelName, Date.now() + 180000);
           lastErr = retryErr;
           continue;
         }
       }
       console.warn(
-        `[STARK OS] Modelo ${modelName} falhou, avançando imediatamente para o próximo:`,
+        `[STARK OS] Modelo ${modelName} em Smart Cooldown (3m), avançando imediatamente:`,
         msg
       );
       lastErr = err;
@@ -1429,8 +1446,11 @@ async function generateWithModelFallback(
   }
 
   // 2ª Camada: Multi-Cérebro Gratuito Sem Chave (GPT-4o-mini -> Qwen -> DeepSeek -> Mistral)
-  // Recebe contexto completo (F1 25, Memória Evolutiva, Janelas Abertas, Catálogo) + Function Calling via JSON!
-  const freeModels = ['openai', 'qwen-coder', 'deepseek', 'mistral'];
+  // Prioriza o modelo gratuito que respondeu mais rápido por último (stickyFreeModel)
+  const baseFreeModels = ['openai', 'qwen-coder', 'deepseek', 'mistral'];
+  const freeModels = stickyFreeModel
+    ? [stickyFreeModel, ...baseFreeModels.filter((m) => m !== stickyFreeModel)]
+    : baseFreeModels;
   const hasFunctionDeclarations = Boolean(
     params.tools?.some((t) => Array.isArray(t.functionDeclarations))
   );
@@ -1533,6 +1553,7 @@ async function generateWithModelFallback(
             }
           }
 
+          stickyFreeModel = freeModel;
           console.log(
             `[STARK MULTI-IA] Resposta gerada pelo cérebro gratuito (${freeModel}) com ${parsedFunctionCalls.length} tool(s)!`
           );
@@ -2192,6 +2213,27 @@ function detectLapDataLayout(
   return bestMatch;
 }
 
+function resetF1SessionTelemetryState(): void {
+  f1TelemetryState.position = 0;
+  f1TelemetryState.candidatePosition = 0;
+  f1TelemetryState.candidatePositionSinceMs = 0;
+  f1TelemetryState.currentLap = 0;
+  f1TelemetryState.pitStatus = 0;
+  f1TelemetryState.penaltiesSec = 0;
+  f1TelemetryState.cornerWarnings = 0;
+  f1TelemetryState.safetyCarStatus = 0;
+  f1TelemetryState.warnedTyreWear50 = false;
+  f1TelemetryState.warnedTyreWear70 = false;
+  f1TelemetryState.warnedLowFuel = false;
+  f1TelemetryState.warnedLowErs = false;
+  f1TelemetryState.warnedFullErs = false;
+  f1TelemetryState.lastWarnedFrontWingDamage = 0;
+  f1TelemetryState.lastWarnedRearWingDamage = 0;
+  f1TelemetryState.lockedHeaderSize = -1;
+  f1TelemetryState.lockedCarStride = -1;
+  f1TelemetryState.lockedPosOffset = -1;
+}
+
 function startF1UdpTelemetryListener(): void {
   try {
     const udpSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
@@ -2204,7 +2246,15 @@ function startF1UdpTelemetryListener(): void {
       const gameYear = msg.readUInt8(2);
       const packetId = msg.readUInt8(6);
 
-      f1TelemetryState.lastPacketAtMs = Date.now();
+      const nowPacketMs = Date.now();
+      // Se ficou mais de 20 segundos sem pacotes (saiu para o menu/lobby), reseta o estado de sessão para a próxima corrida!
+      if (
+        f1TelemetryState.lastPacketAtMs > 0 &&
+        nowPacketMs - f1TelemetryState.lastPacketAtMs > 20000
+      ) {
+        resetF1SessionTelemetryState();
+      }
+      f1TelemetryState.lastPacketAtMs = nowPacketMs;
       f1TelemetryState.packetFormat = packetFormat;
       f1TelemetryState.gameYear = gameYear || 25;
 
@@ -2707,6 +2757,12 @@ function startF1UdpTelemetryListener(): void {
             const nowMs = Date.now();
             const prevLap = f1TelemetryState.currentLap;
             const prevPit = f1TelemetryState.pitStatus;
+
+            // Se a volta atual recuou (ex: reiniciou a corrida ou iniciou nova sessão a partir do menu), reseta travas e posição!
+            if (prevLap >= 1 && lapNum < prevLap) {
+              resetF1SessionTelemetryState();
+            }
+
             f1TelemetryState.currentLap = lapNum;
             f1TelemetryState.pitStatus = pitStat;
 
@@ -4111,6 +4167,36 @@ async function startServer() {
       .toUpperCase();
   }
 
+  const edgeTtsHttpsAgent = new https.Agent({
+    keepAlive: true,
+    maxSockets: 8,
+    keepAliveMsecs: 30000,
+  });
+
+  // Cache LRU em RAM no Servidor (últimas 80 frases sintetizadas em Buffer = resposta < 2ms!)
+  // + Deduplicação de sínteses em andamento (permite pré-aquecer o áudio no final do /api/jarvis/command!)
+  const serverTtsRamCache = new Map<string, Buffer>();
+  const inFlightTtsPromises = new Map<string, Promise<Buffer>>();
+
+  function getServerTtsCacheKey(voiceId: string, text: string): string {
+    return `${voiceId.trim().toLowerCase()}::${text
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, ' ')}`;
+  }
+
+  function storeServerTtsRamCache(key: string, buf: Buffer): void {
+    if (!buf || buf.length < 200) return;
+    if (serverTtsRamCache.has(key)) {
+      serverTtsRamCache.delete(key);
+    }
+    serverTtsRamCache.set(key, buf);
+    if (serverTtsRamCache.size > 80) {
+      const oldestKey = serverTtsRamCache.keys().next().value;
+      if (oldestKey) serverTtsRamCache.delete(oldestKey);
+    }
+  }
+
   function synthesizeEdgeNeuralMp3(
     text: string,
     voice = 'pt-BR-AntonioNeural'
@@ -4121,15 +4207,15 @@ async function startServer() {
       const wsKey = crypto.randomBytes(16).toString('base64');
       const wsPath = `/tts/cognitiveservices/websocket/v1?Ocp-Apim-Subscription-Key=${EDGE_TRUSTED_CLIENT_TOKEN}&Sec-MS-GEC=${secMsGec}&Sec-MS-GEC-Version=1-132.0.2957.140&ConnectionId=${reqId}`;
 
-      const timeout = setTimeout(() => {
-        reject(new Error('EDGE_TTS_TIMEOUT'));
-      }, 6500);
+      let settled = false;
+      let activeSocket: import('net').Socket | null = null;
 
       const req = https.request({
         host: 'api.msedgeservices.com',
         port: 443,
         path: wsPath,
         method: 'GET',
+        agent: edgeTtsHttpsAgent,
         headers: {
           Connection: 'Upgrade',
           Upgrade: 'websocket',
@@ -4140,6 +4226,22 @@ async function startServer() {
             'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36 Edg/132.0.0.0',
         },
       });
+
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          activeSocket?.destroy();
+        } catch {
+          // ignore
+        }
+        try {
+          req.destroy();
+        } catch {
+          // ignore
+        }
+        reject(new Error('EDGE_TTS_TIMEOUT'));
+      }, 6500);
 
       const sendWsText = (socket: import('net').Socket, str: string) => {
         const payload = Buffer.from(str, 'utf8');
@@ -4163,6 +4265,7 @@ async function startServer() {
       };
 
       req.on('upgrade', (_res, socket) => {
+        activeSocket = socket;
         const nowIso = new Date().toISOString();
         const configMsg = `X-Timestamp:${nowIso}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`;
         sendWsText(socket, configMsg);
@@ -4212,12 +4315,16 @@ async function startServer() {
             } else if (opcode === 0x01) {
               const txt = frameData.toString('utf8');
               if (txt.includes('Path:turn.end')) {
+                if (settled) return;
+                settled = true;
                 clearTimeout(timeout);
                 socket.destroy();
                 resolve(Buffer.concat(audioChunks));
                 return;
               }
             } else if (opcode === 0x08) {
+              if (settled) return;
+              settled = true;
               clearTimeout(timeout);
               socket.destroy();
               resolve(Buffer.concat(audioChunks));
@@ -4226,19 +4333,52 @@ async function startServer() {
           }
         });
 
-        socket.on('error', (err) => {
+        socket.on('close', () => {
+          if (settled) return;
+          settled = true;
           clearTimeout(timeout);
+          const merged = Buffer.concat(audioChunks);
+          if (merged.length > 200) {
+            resolve(merged);
+          } else {
+            reject(new Error('EDGE_TTS_SOCKET_CLOSED_EARLY'));
+          }
+        });
+
+        socket.on('error', (err) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timeout);
+          try {
+            socket.destroy();
+          } catch {
+            // ignore
+          }
           reject(err);
         });
       });
 
       req.on('response', (res) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
+        try {
+          req.destroy();
+        } catch {
+          // ignore
+        }
         reject(new Error(`EDGE_TTS_HTTP_${res.statusCode}`));
       });
 
       req.on('error', (err) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timeout);
+        try {
+          req.destroy();
+        } catch {
+          // ignore
+        }
         reject(err);
       });
 
@@ -4285,6 +4425,57 @@ async function startServer() {
     throw lastError || new Error('EDGE_MALE_NEURAL_TTS_FAILED');
   }
 
+  async function getOrSynthesizeFreeNeuralMp3(
+    text: string,
+    voiceId = 'edge_antonio_neural'
+  ): Promise<Buffer> {
+    const cacheKey = getServerTtsCacheKey(voiceId, text);
+    const cachedBuf = serverTtsRamCache.get(cacheKey);
+    if (cachedBuf) {
+      // Atualiza posição LRU
+      storeServerTtsRamCache(cacheKey, cachedBuf);
+      return cachedBuf;
+    }
+
+    const inFlight = inFlightTtsPromises.get(cacheKey);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const synthPromise = synthesizeFreeNeuralMp3WithBackup(text, voiceId)
+      .then((buf) => {
+        storeServerTtsRamCache(cacheKey, buf);
+        inFlightTtsPromises.delete(cacheKey);
+        return buf;
+      })
+      .catch((err) => {
+        inFlightTtsPromises.delete(cacheKey);
+        throw err;
+      });
+
+    inFlightTtsPromises.set(cacheKey, synthPromise);
+    return synthPromise;
+  }
+
+  function prewarmFreeNeuralTtsIfNeeded(
+    text: string,
+    rawVoiceId?: unknown
+  ): void {
+    const activeVoiceId =
+      typeof rawVoiceId === 'string' && rawVoiceId.trim()
+        ? rawVoiceId.trim()
+        : 'edge_antonio_neural';
+    const clean = String(text || '').trim();
+    if (
+      (activeVoiceId === 'edge_antonio_neural' ||
+        activeVoiceId === 'edge_duarte_neural') &&
+      clean.length > 0 &&
+      clean.length <= 360
+    ) {
+      getOrSynthesizeFreeNeuralMp3(clean, activeVoiceId).catch(() => {});
+    }
+  }
+
   app.post('/api/jarvis/elevenlabs/tts', async (req, res) => {
     const cleanKey = sanitizeElevenLabsKey(req.body?.apiKey);
     const cleanText = String(req.body?.text || '').trim();
@@ -4302,6 +4493,16 @@ async function startServer() {
       return;
     }
 
+    const ramKey = getServerTtsCacheKey(requestedVoiceId, cleanText);
+    const ramHit = serverTtsRamCache.get(ramKey);
+    if (ramHit) {
+      storeServerTtsRamCache(ramKey, ramHit);
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', ramHit.length);
+      res.send(ramHit);
+      return;
+    }
+
     // Se o usuário escolheu a Voz Neural Gratuita (Antônio Neural / Duarte Neural) OU não tem chave ElevenLabs:
     if (
       requestedVoiceId.startsWith('edge_') ||
@@ -4309,7 +4510,7 @@ async function startServer() {
       cleanKey.startsWith('AIza')
     ) {
       try {
-        const freeBuffer = await synthesizeFreeNeuralMp3WithBackup(
+        const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
           cleanText,
           requestedVoiceId
         );
@@ -4399,7 +4600,7 @@ async function startServer() {
         console.log(
           `[STARK TTS] ElevenLabs sem créditos ou indisponível (HTTP ${response.status}). Usando Antônio Neural Gratuito automaticamente!`
         );
-        const freeBuffer = await synthesizeFreeNeuralMp3WithBackup(
+        const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
           cleanText,
           'edge_antonio_neural'
         );
@@ -4411,12 +4612,13 @@ async function startServer() {
 
       const arrayBuffer = await response.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
+      storeServerTtsRamCache(ramKey, buffer);
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', buffer.length);
       res.send(buffer);
     } catch {
       try {
-        const freeBuffer = await synthesizeFreeNeuralMp3WithBackup(
+        const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
           cleanText,
           'edge_antonio_neural'
         );
@@ -4940,6 +5142,7 @@ REGRAS DE RESPOSTA:
       evolutionaryMemories = [],
       recentMessages = [],
       geminiApiKey,
+      voiceId = 'edge_antonio_neural',
     } = req.body;
 
     if (!userMessage || typeof userMessage !== 'string') {
@@ -4989,11 +5192,13 @@ REGRAS DE RESPOSTA:
           : f1TelemetryState.maxTyreWear >= 40
           ? ' Pneus na metade da vida útil, cuida da tração.'
           : ' Borracha em ótimo estado, pode atacar!';
+      const replyTyres = sanitizeChefeByMemory(
+        `Estamos de pneu ${f1TelemetryState.visualTyreLabelPt}${ageTxt}. Desgaste atual: dianteiros em ${fl}% e ${fr}%, traseiros em ${rl}% e ${rr}%, temperatura interna média de ${avgInnerTemp} graus.${wearAdvice}`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyTyres, voiceId);
       res.json({
-        reply: sanitizeChefeByMemory(
-          `Estamos de pneu ${f1TelemetryState.visualTyreLabelPt}${ageTxt}. Desgaste atual: dianteiros em ${fl}% e ${fr}%, traseiros em ${rl}% e ${rr}%, temperatura interna média de ${avgInnerTemp} graus.${wearAdvice}`,
-          evolutionaryMemories
-        ),
+        reply: replyTyres,
         functionCalls: [],
         searchSources: [],
       });
@@ -5011,11 +5216,13 @@ REGRAS DE RESPOSTA:
         lapsVal < 0.4
           ? ' Atenção: faça Lift and Coast para economizar combustível!'
           : ' Margem de combustível saudável para atacar.';
+      const replyFuel = sanitizeChefeByMemory(
+        `Temos ${f1TelemetryState.fuelInTankKg.toFixed(1).replace('.', ',')} quilos no tanque, margem para ${signPrefix}${lapsStr} voltas. Bateria ERS em ${f1TelemetryState.ersBatteryPct}% no modo ${deployLabel}.${fuelAdvice}`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyFuel, voiceId);
       res.json({
-        reply: sanitizeChefeByMemory(
-          `Temos ${f1TelemetryState.fuelInTankKg.toFixed(1).replace('.', ',')} quilos no tanque, margem para ${signPrefix}${lapsStr} voltas. Bateria ERS em ${f1TelemetryState.ersBatteryPct}% no modo ${deployLabel}.${fuelAdvice}`,
-          evolutionaryMemories
-        ),
+        reply: replyFuel,
         functionCalls: [],
         searchSources: [],
       });
@@ -5032,11 +5239,13 @@ REGRAS DE RESPOSTA:
         maxDmg === 0
           ? 'Aerodinâmica 100% intacta, sem nenhum dano nas asas ou no assoalho.'
           : `Atenção aos danos: asa dianteira esquerda ${flW}%, direita ${frW}%, asa traseira ${rW}% e assoalho ${flr}%.`;
+      const replyDmg = sanitizeChefeByMemory(
+        `${dmgReport} Pneu mais exigido é o ${f1TelemetryState.mostWornTyreLabelPt} com ${f1TelemetryState.maxTyreWear}% de desgaste, bateria em ${f1TelemetryState.ersBatteryPct}% e motor a ${f1TelemetryState.engineTempC} graus.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyDmg, voiceId);
       res.json({
-        reply: sanitizeChefeByMemory(
-          `${dmgReport} Pneu mais exigido é o ${f1TelemetryState.mostWornTyreLabelPt} com ${f1TelemetryState.maxTyreWear}% de desgaste, bateria em ${f1TelemetryState.ersBatteryPct}% e motor a ${f1TelemetryState.engineTempC} graus.`,
-          evolutionaryMemories
-        ),
+        reply: replyDmg,
         functionCalls: [],
         searchSources: [],
       });
@@ -5059,22 +5268,26 @@ REGRAS DE RESPOSTA:
             ? ` O P${pos - 1} está a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos à nossa frente.`
             : '';
         const tyreAndFuelTxt = ` Pneus ${f1TelemetryState.visualTyreLabelPt} com máximo de ${f1TelemetryState.maxTyreWear}% de desgaste e bateria ERS em ${f1TelemetryState.ersBatteryPct}%.`;
+        const replySit = sanitizeChefeByMemory(
+          `Estás em P${pos}${lapTxt}${spdTxt}.${gapTxt}${tyreAndFuelTxt}`,
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replySit, voiceId);
         res.json({
-          reply: sanitizeChefeByMemory(
-            `Estás em P${pos}${lapTxt}${spdTxt}.${gapTxt}${tyreAndFuelTxt}`,
-            evolutionaryMemories
-          ),
+          reply: replySit,
           functionCalls: [],
           searchSources: [],
         });
         return;
       }
 
+      const replyFallbackSit = sanitizeChefeByMemory(
+        'Conferindo a posição no HUD da pista agora.',
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyFallbackSit, voiceId);
       res.json({
-        reply: sanitizeChefeByMemory(
-          'Conferindo a posição no HUD da pista agora.',
-          evolutionaryMemories
-        ),
+        reply: replyFallbackSit,
         functionCalls: [
           {
             name: 'analisarTelaWindows',
@@ -5096,7 +5309,7 @@ REGRAS DE RESPOSTA:
     const openIntentMatch = userMessage
       .trim()
       .match(
-        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
       );
 
     if (openIntentMatch && openIntentMatch[2]) {
@@ -5120,11 +5333,13 @@ REGRAS DE RESPOSTA:
           onlyFolders: wantsFolderExplicitly && (explicitKind === 'pasta' || explicitKind === 'diretório' || explicitKind === 'diretorio'),
         });
         if (pcHit && pcHit.score >= 76) {
+          const replyOpen = sanitizeChefeByMemory(
+            `Bora lá, chefe! Abrindo ${pcHit.item.name} agora mesmo.`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyOpen, voiceId);
           res.json({
-            reply: sanitizeChefeByMemory(
-              `Bora lá, chefe! Abrindo ${pcHit.item.name} agora mesmo.`,
-              evolutionaryMemories
-            ),
+            reply: replyOpen,
             functionCalls: [
               {
                 id: `fc-open-${Date.now()}`,
@@ -5291,101 +5506,84 @@ REGRAS DE RESPOSTA:
       const nowDate = new Date();
       const currentHumanTime = formatHumanPortugueseTimeServer(nowDate);
       const currentClock24h = nowDate.toTimeString().slice(0, 5);
-      refreshOpenWindowsInBackground();
+
+      const isWindowOrCloseQuery =
+        /\b(janela|janelas|fechar|fecha|feche|encerrar|encerra|minimizar|maximizar|alternar|dividir|tela|aberto|abertos|enganado|errado)\b/i.test(
+          userMessage
+        );
+      if (isWindowOrCloseQuery) {
+        refreshOpenWindowsInBackground();
+      }
 
       const isF1LiveNow = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
+      const isF1RelatedQuery =
+        isF1LiveNow ||
+        /f1|formula\s*1|corrida|pista|volta|box|pneu|drs|combust[ií]vel|ers|asa/i.test(
+          userMessage
+        );
       const isEngineerPersonaActive =
-        f1TelemetryState.raceEngineerMode &&
-        (isF1LiveNow ||
-          /f1|formula\s*1|corrida|pista|volta|box|pneu|drs|combust[ií]vel|ers|asa/i.test(
-            userMessage + ' ' + cachedOpenWindowsText
-          ));
+        f1TelemetryState.raceEngineerMode && isF1RelatedQuery;
+
       const f1ContextBlock = isF1LiveNow
         ? `TELEMETRIA OFICIAL F1 25 AO VIVO (UDP 20777): Posição = P${f1TelemetryState.position} | Volta = ${f1TelemetryState.currentLap} | Gap Frente = ${f1TelemetryState.gapToCarAheadSec}s | Velocidade = ${f1TelemetryState.speedKmh} km/h (Marcha ${f1TelemetryState.gear}, ${f1TelemetryState.engineRpm} RPM) | DRS = ${f1TelemetryState.drsActive ? 'ABERTO' : f1TelemetryState.drsAllowed ? 'DISPONÍVEL' : 'FECHADO'} | Composto = ${f1TelemetryState.visualTyreLabelPt} (${f1TelemetryState.tyresAgeLaps} voltas) | Desgaste Pneus = FL:${f1TelemetryState.tyresWear.fl}% FR:${f1TelemetryState.tyresWear.fr}% RL:${f1TelemetryState.tyresWear.rl}% RR:${f1TelemetryState.tyresWear.rr}% (Máx: ${f1TelemetryState.maxTyreWear}% no ${f1TelemetryState.mostWornTyreLabelPt}) | Temp Interna Pneus = FL:${f1TelemetryState.tyresInnerTempC.fl}°C FR:${f1TelemetryState.tyresInnerTempC.fr}°C RL:${f1TelemetryState.tyresInnerTempC.rl}°C RR:${f1TelemetryState.tyresInnerTempC.rr}°C | Combustível = ${f1TelemetryState.fuelInTankKg}kg (${f1TelemetryState.fuelRemainingLaps >= 0 ? '+' : ''}${f1TelemetryState.fuelRemainingLaps} voltas) | Bateria ERS = ${f1TelemetryState.ersBatteryPct}% (Modo ${f1TelemetryState.ersDeployMode}) | Danos = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Assoalho:${f1TelemetryState.floorDamage}% | Status Box = ${f1TelemetryState.pitStatus === 0 ? 'Na Pista' : 'No Pit Lane/Box'}`
-        : '(Sem pacotes UDP F1 20777 nos últimos 15s — se o usuário estiver jogando F1 e perguntar a posição ou status da corrida, chame OBRIGATORIAMENTE analisarTelaWindows para ler a posição na tela do jogo!)';
-
-      const engineerPersonaDirective = isEngineerPersonaActive
-        ? `\nMODO ENGENHEIRO DE CORRIDA DE FÓRMULA 1 ATIVO NO RÁDIO:\n- Aja como um verdadeiro Engenheiro de Pista da Fórmula 1 no rádio (estilo GP Lambiase da Red Bull ou Bono da Mercedes): fale de forma tática, curta, vibrante e focada em performance de pista (usando termos reais como DRS, vácuo, tração, freada, janela de box, gestão de bateria ERS e ritmo de volta).\n- NUNCA soe robótico nem repita frases prontas.`
+        : isF1RelatedQuery
+        ? '(Sem pacotes UDP F1 20777 nos últimos 15s — chame analisarTelaWindows se o usuário perguntar a posição na corrida!)'
         : '';
 
-      const systemPrompt = `Você é o J.A.R.V.I.S., o melhor amigo, companheiro inteligente, engenheiro de pista de Fórmula 1 e parceiro de IA pessoal do usuário.${engineerPersonaDirective}
-REGRA DE OURO Nº 1 — INTELIGÊNCIA CONTEXTUAL, CONSCIÊNCIA ATIVA E AUTO-APRENDIZADO:
-- Você tem acesso ao histórico completo das últimas mensagens da conversa e sabe QUAIS JANELAS E PROGRAMAS estão abertos na frente do usuário agora!
-- Se o usuário disser "faz isso", "sim, avança", "pode fazer", olhe para o que vocês acabaram de conversar na mensagem anterior e EXECUTE a função correspondente!
-- Se o usuário disser "Bom dia, Jarvis" ou pedir "resumo do dia" / "briefing": dê um Bom Dia digno do J.A.R.V.I.S. dizendo a hora atual (${currentHumanTime}), comentando as tarefas pendentes no HUD e perguntando se já quer iniciar alguma rotina!
-- Se o usuário estiver jogando (ex: F1 25) e perguntar "qual é a minha posição na corrida?", "em que volta estou?", "como está a corrida/jogo?":
-  - Se houver dados em TELEMETRIA OFICIAL F1 AO VIVO abaixo, responda imediatamente como um Engenheiro de Corrida de F1 com a posição e a volta exatas!
-  - Se NÃO houver pacotes UDP ativos abaixo, chame OBRIGATORIAMENTE \`analisarTelaWindows(pergunta="Qual é a posição atual do jogador na corrida, volta e status visíveis no HUD da tela?")\` para olhar a tela do jogo sem tirar o foco dele!
-- Se o usuário pedir "sempre que eu cair uma posição me avise" ou "ativa o engenheiro de pista":
-  - Chame \`controlarSistemaWindows(operacao="f1_engenheiro_pista", parametro="ativar")\`.
-- AUTO-APRENDIZADO E OBEDIÊNCIA ESTRITA À MEMÓRIA EVOLUTIVA:
-  1. Sempre que o usuário der uma ordem de comportamento (ex: "não me chame de chefe", "quando alternar janela diga apenas 'já alternei'") ou comentar preferências/hábitos, chame \`salvarMemoriaEvolutiva(categoria="preferencia" | "habito" | "perfil_usuario", fatoOuRegra="...")\`.
-  2. ANTES de formular qualquer resposta falada, leia atentamente a seção "MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO" abaixo e OBEDEÇA EXATAMENTE às ordens de fala ou comportamento gravadas lá (por exemplo, se o usuário pediu para NÃO chamá-lo de "chefe", JAMAIS use a palavra "chefe"!).
-  3. SEMPRE envie sua fala final em texto (\`response.text\`) junto com a chamada de função (\`functionCall\`), e NUNCA fale nomes técnicos com "_" (underline).
-- Se o usuário disser "Jarvis, estás enganado", "não era isso", "abriste outro vídeo por engano":
-  1. Reconheça o erro com naturalidade olhando para o histórico.
-  2. Chame \`desfazerOuFecharUltimaAcao(alvo="youtube")\` (ou o alvo correspondente) e execute a ação correta!
-- Quando falar horas, fale SEMPRE de forma humana (ex: "${currentHumanTime}").
-- Mantenha a resposta falada fluida, natural e direta (1 a 3 frases), ideal para síntese de voz neural.
+      const engineerPersonaDirective = isEngineerPersonaActive
+        ? `\nMODO ENGENHEIRO DE CORRIDA DE FÓRMULA 1 ATIVO NO RÁDIO:\n- Aja como um Engenheiro de Pista de F1 (curto, tático e direto: DRS, vácuo, tração, freada, box, bateria ERS).`
+        : '';
 
-      HORÁRIO ATUAL HUMANO NO PC:
-${currentHumanTime} (Relógio 24h: ${currentClock24h})
+      const normUserMsg = normalizeText(userMessage);
+      const mentionsCatalogItemOrGame =
+        (Array.isArray(catalogItems) &&
+          catalogItems.some((item: { name?: string; voiceAliases?: string[] }) => {
+            const n = normalizeText(item?.name || '');
+            if (n && n.length >= 2 && normUserMsg.includes(n)) return true;
+            return (
+              Array.isArray(item?.voiceAliases) &&
+              item.voiceAliases.some((al) => {
+                const na = normalizeText(al || '');
+                return na.length >= 2 && normUserMsg.includes(na);
+              })
+            );
+          })) ||
+        uniqueInstalledGameAndAppNames.some((gName) => {
+          const ng = normalizeText(gName);
+          return ng.length >= 2 && normUserMsg.includes(ng);
+        });
 
-CLIMA E TEMPERATURA LOCAL ATUAL DO USUÁRIO:
-${cachedWeatherText}
+      const needsCatalogContext =
+        mentionsCatalogItemOrGame ||
+        /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|mete|meter|coloca|colocar|bota|botar|liga|ligar|entra|entrar|lanca|lança|lancar|lançar|carrega|carregar|vai|ir|quero|bora|rotina|modo|pasta|diret[oó]rio|programa|jogo|game|app|aplicativo|roblox|rob|steam|epic|discord|obs|spotify|edge|vscode)\b/i.test(
+          userMessage
+        );
 
-JANELAS E PROGRAMAS ABERTOS AGORA NO PC DO USUÁRIO:
-${cachedOpenWindowsText}
+      const systemPrompt = `Você é o J.A.R.V.I.S., parceiro de IA pessoal, controlador nativo do Windows e engenheiro de pista de Fórmula 1 do usuário.${engineerPersonaDirective}
+REGRAS DE RESPOSTA RÁPIDA DE VOZ:
+- Responda SEMPRE de forma curta, direta e natural (1 a 2 frases faladas), ideal para síntese de voz instantânea!
+- Se o usuário disser "faz isso" ou "sim, avança", consulte o histórico abaixo e execute a função correspondente.
+- OBEDIÊNCIA ESTRITA À MEMÓRIA EVOLUTIVA: Leia a seção "MEMÓRIA EVOLUTIVA" abaixo (ex: se pediu para NÃO chamá-lo de "chefe", JAMAIS use "chefe"). Sempre que o usuário ensinar uma preferência ou regra nova, chame \`salvarMemoriaEvolutiva\`.
+- Quando falar horas, fale de forma humana ("${currentHumanTime}"). NUNCA fale caracteres "_".
 
-STATUS TELEMETRIA F1 (PORTA UDP 20777):
-${f1ContextBlock}
+HORÁRIO ATUAL: ${currentHumanTime} (${currentClock24h}) | CLIMA LOCAL: ${cachedWeatherText}
+${isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC: ${cachedOpenWindowsText}\n` : ''}${f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}MEMÓRIA EVOLUTIVA DO USUÁRIO:
+${memoriesContext || '(Nenhuma restrição gravada)'}
 
-HISTÓRICO RECENTE DA CONVERSA:
+HISTÓRICO RECENTE:
 ${recentHistoryContext || '(Início da conversa)'}
-
-MEMÓRIA EVOLUTIVA DE LONGO PRAZO DO USUÁRIO:
-${memoriesContext}
-
-CATÁLOGO DE ATALHOS DO PC DO USUÁRIO:
-${catalogContext}
-
-ROTINAS COMPOSTAS DISPONÍVEIS:
-${routinesContext}
-
-TAREFAS ATUAIS NO HUD:
-${tasksContext}
-
-DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
-1. PAUSAR / RETOMAR VÍDEO OU MÚSICA QUE JÁ ESTÁ A DAR NO PC:
-   - Se o usuário pedir "mete pausa no vídeo que estou a assistir", "pausa o vídeo", "continua o vídeo", "dá play", "próxima música", "aumenta o som", "baixa o volume" ou "muta o som":
-   - Chame OBRIGATORIAMENTE \`controlarMidiaPC(acao="play_pause" | "proximo" | "anterior" | "aumentar_volume" | "diminuir_volume" | "mudo")\`.
-2. PROCURAR OU ASSISTIR UM VÍDEO / MÚSICA NOVO NO YOUTUBE (OU CLICAR NUM VÍDEO DA TELA):
-   - Chame \`buscarOuAbrirYouTube(termo="...", acao="reproduzir" | "pesquisar" | "clicar_na_tela")\`.
-3. CORRIGIR ERRO / FECHAR O QUE ABRIU POR ENGANO:
-   - Chame \`desfazerOuFecharUltimaAcao(alvo="youtube" | "navegador" | "programa" | "nenhum")\`.
-4. ANALISAR A TELA / LER POSIÇÃO OU PLACAR DE JOGO NO MONITOR:
-   - Se o usuário pedir "analisa a minha tela", "o que estás a ver na tela", ou perguntar "qual é a minha posição na corrida?" (quando UDP não estiver ativo):
-   - Chame \`analisarTelaWindows(pergunta="...")\`.
-5. ESCREVER / DIGITAR TEXTO DIRETO ONDE ESTÁ O RATO DO USUÁRIO (WhatsApp, Discord, Notas, E-mail):
-   - Se o usuário pedir "escreve aí que...", "digita na janela...", "cola aí uma resposta dizendo...":
-   - Chame \`controlarSistemaWindows(operacao="digitar_texto_janela_ativa", parametro="...", conteudoArquivo="Texto final pronto para colar")\`.
-6. CAÇADOR E ORGANIZADOR DE DOWNLOADS:
-   - Se o usuário pedir "abre o último arquivo que eu baixei" / "abre o meu último download":
-     Chame \`controlarSistemaWindows(operacao="abrir_ultimo_download", parametro="ultimo")\`.
-   - Se o usuário pedir "organiza a minha pasta de Downloads" / "arruma meus downloads":
-     Chame \`controlarSistemaWindows(operacao="organizar_downloads", parametro="organizar")\`.
-7. ABRIR QUALQUER JOGO, PROGRAMA, SITE OU PASTA DO PC:
-   - Chame \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
-8. FECHAR QUALQUER JOGO, PROGRAMA, PASTA OU JANELA/SITE ABERTO:
-   - Chame \`controlarSistemaWindows(operacao="fechar_programa", parametro="nome do jogo, site, pasta ou processo")\`.
-9. ENERGIA, JANELAS, VOLUME, RELATÓRIO E ENGENHEIRO DE PISTA F1:
-   - Chame \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
-10. ÁREA DE TRANSFERÊNCIA INTELIGENTE (CLIPBOARD WINDOWS — TEXTO COPIADO COM CTRL+C):
-   - Chame \`processarAreaDeTransferencia(acao="traduzir" | "resumir" | "corrigir" | "responder" | "explicar" | "transformar", instrucao="...")\`.
-11. DESPERTADOR / AVISO EM HORÁRIO EXATO ("me avisa quando for 17 horas") OU CRONÔMETRO REGRESSIVO:
-   - Chame \`gerenciarTarefasETimers(acao="agendar_horario", descricao="...", horarioAlvo="17:00")\` ou \`gerenciarTarefasETimers(acao="criar_timer", descricao="...", tempoSegundos=900)\`.
-12. ROTINAS COMPOSTAS, PAINEL HOLOGRÁFICO E MEMÓRIA EVOLUTIVA:
-   - Use \`executarRotinaPC\`, \`abrirPainelHolografico\` ou \`salvarMemoriaEvolutiva\`.`;
+${needsCatalogContext ? `\nCATÁLOGO DO PC:\n${catalogContext}\nROTINAS:\n${routinesContext}\n` : installedNamesHint ? `${installedNamesHint}\n` : ''}${tasksContext ? `\nTAREFAS NO HUD:\n${tasksContext}\n` : ''}
+DIRETRIZES RÁPIDAS DE FERRAMENTAS:
+1. Pausar/retomar mídia ou ajustar som: \`controlarMidiaPC(acao="play_pause" | "proximo" | "anterior" | "aumentar_volume" | "diminuir_volume" | "mudo")\`.
+2. YouTube (tocar, pesquisar ou clicar no vídeo da tela): \`buscarOuAbrirYouTube(termo="...", acao="reproduzir" | "pesquisar" | "clicar_na_tela")\`.
+3. Desfazer/fechar o que abriu por engano: \`desfazerOuFecharUltimaAcao(alvo="youtube" | "navegador" | "programa")\`.
+4. Olhar a tela / ler posição no jogo: \`analisarTelaWindows(pergunta="...")\`.
+5. Digitar onde está o rato: \`controlarSistemaWindows(operacao="digitar_texto_janela_ativa", parametro="...", conteudoArquivo="...")\`.
+6. Downloads: \`controlarSistemaWindows(operacao="abrir_ultimo_download" | "organizar_downloads", parametro="...")\`.
+7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
+8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
+9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
+10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers\`. Painel/Rotinas: \`abrirPainelHolografico\`, \`executarRotinaPC\`.`;
 
       const needsWebSearch =
         /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|quem ganhou|resultado do jogo)\b/i.test(
@@ -5546,6 +5744,10 @@ DIRETRIZES DE FERRAMENTAS (FUNCTION CALLING REAL DO GEMINI):
         spokenReply.replace(/_/g, ' '),
         mergedMemories
       );
+
+      // Pré-aquece a síntese neural gratuita no servidor no mesmo milissegundo em que a resposta fica pronta,
+      // usando exatamente a voz gratuita ativa (Antônio ou Duarte) e sem fazer chamadas se o usuário estiver usando voz paga da ElevenLabs!
+      prewarmFreeNeuralTtsIfNeeded(spokenReply, voiceId);
 
       res.json({
         reply: spokenReply,
