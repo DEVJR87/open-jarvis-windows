@@ -101,6 +101,15 @@ export default function App() {
     }
     return true;
   });
+  const [speechLang, setSpeechLang] = useState<'pt-PT' | 'pt-BR'>(() => {
+    try {
+      const saved = localStorage.getItem('stark_hud_speech_lang_v1');
+      if (saved === 'pt-BR' || saved === 'pt-PT') return saved;
+    } catch {
+      // ignore
+    }
+    return 'pt-PT';
+  });
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const handleToggleFullscreen = useCallback(() => {
@@ -234,6 +243,9 @@ export default function App() {
   alwaysListeningRef.current = alwaysListening;
   const wakeWordOnlyRef = useRef<boolean>(wakeWordOnly);
   wakeWordOnlyRef.current = wakeWordOnly;
+  const speechLangRef = useRef<'pt-PT' | 'pt-BR'>(speechLang);
+  speechLangRef.current = speechLang;
+  const lastSpokenJarvisTextRef = useRef<string>('');
   const hudVisibleRef = useRef<boolean>(hudVisible);
   hudVisibleRef.current = hudVisible;
   const elevenLabsConfigRef = useRef<ElevenLabsVoiceConfig>(elevenLabsConfig);
@@ -289,9 +301,8 @@ export default function App() {
     ) {
       return true;
     }
-    // 2. Homófonos do sotaque PT-PT no motor pt-BR ("carlos", "chaves", "jorge") APENAS como vocativo no início da frase!
-    // Impede que nomes ditos no meio de frases da televisão acionem o filtro.
-    return /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:carlos|chaves|jorge)\b/.test(
+    // 2. Homófonos do sotaque PT-PT / PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "charles", "chaves", "carlos", "jorge") no início da frase
+    return /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:ja\s+lhe\s+disse|ja\s+lhe|ja\s+vi|ja\s+ves|charles|chaves|carlos|jorge)\b/.test(
       norm
     );
   }, []);
@@ -302,12 +313,50 @@ export default function App() {
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
       .replace(
-        /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|carlos|chaves|jorge)[,.\s!]*/i,
+        /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|ja\s+lhe\s+disse|ja\s+lhe|ja\s+vi|ja\s+ves|charles|carlos|chaves|jorge)[,.\s!]*/i,
         ''
       )
       .replace(/[?!.,;:]+/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+  }, []);
+
+  // Anti-Eco por Comparação de Texto: se nos primeiros 3,5 segundos após a fala do J.A.R.V.I.S.
+  // o microfone captar um texto idêntico ou que contenha >= 60% das palavras de lastSpokenJarvisTextRef, descarta na hora!
+  const isEchoFromJarvisSpeakers = useCallback((candidateText: string): boolean => {
+    const lastSpoken = lastSpokenJarvisTextRef.current;
+    if (!lastSpoken) return false;
+    const elapsedSinceSpeechEnd = Date.now() - lastSpeechEndMsRef.current;
+    if (!isJarvisSpeakingRef.current && elapsedSinceSpeechEnd > 3500) {
+      return false;
+    }
+    const normalizeWords = (s: string) =>
+      s
+        .toLowerCase()
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const normCandidate = normalizeWords(candidateText);
+    const normSpoken = normalizeWords(lastSpoken);
+    if (!normCandidate || !normSpoken) return false;
+
+    if (normCandidate === normSpoken || normSpoken.includes(normCandidate)) {
+      return true;
+    }
+
+    const spokenWords = normSpoken.split(' ').filter((w) => w.length >= 2);
+    const candidateWords = normCandidate.split(' ').filter((w) => w.length >= 2);
+    if (spokenWords.length === 0 || candidateWords.length === 0) return false;
+
+    const spokenSet = new Set(spokenWords);
+    const matchedInCandidate = candidateWords.filter((w) => spokenSet.has(w)).length;
+    const overlapRatioCandidate = matchedInCandidate / candidateWords.length;
+    const overlapRatioSpoken = matchedInCandidate / spokenWords.length;
+
+    return overlapRatioCandidate >= 0.6 || overlapRatioSpoken >= 0.6;
   }, []);
 
   const isWakeWordOrFollowUpActive = useCallback(
@@ -772,6 +821,7 @@ export default function App() {
       const cleanText = text.trim();
       if (!cleanText) return;
 
+      lastSpokenJarvisTextRef.current = cleanText;
       setLastSpokenText(cleanText);
       triggerSubtitleBriefly(7000);
 
@@ -955,7 +1005,7 @@ export default function App() {
           } else {
             setVoiceState('idle');
           }
-        }, 450);
+        }, 750);
       };
 
       const cfg = overrideConfig || elevenLabsConfigRef.current;
@@ -2209,7 +2259,7 @@ export default function App() {
     }
 
     const recognition = new SpeechCtor();
-    recognition.lang = 'pt-BR';
+    recognition.lang = speechLangRef.current;
     recognition.continuous = true;
     recognition.interimResults = true;
 
@@ -2225,15 +2275,16 @@ export default function App() {
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
       }
-      // Bloqueia 100% qualquer transcrição durante a fala do Jarvis E durante os 450ms de Tail Guard pós-fala,
+      // Bloqueia 100% qualquer transcrição durante a fala do Jarvis E durante os 750ms de Tail Guard pós-fala,
       // limpando os buffers para que a cauda acústica das caixas de som nunca fique guardada em segundo plano!
       if (
         isJarvisSpeakingRef.current ||
-        Date.now() - lastSpeechEndMsRef.current < 450
+        Date.now() - lastSpeechEndMsRef.current < 750
       ) {
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         lastDraftTextRef.current = '';
+        setLiveTranscript('');
         return;
       }
 
@@ -2261,6 +2312,15 @@ export default function App() {
 
       // Acumula pedaços finalizados (isFinal) sem cortar a frase do usuário no meio!
       if (finalChunk.trim()) {
+        // Anti-Eco Textual no bloco finalizado: descarta se for eco das caixas de som (>= 60% de palavras iguais nos primeiros 3,5s)
+        if (isEchoFromJarvisSpeakers(finalChunk)) {
+          accumulatedFinalRef.current = '';
+          pendingInterimRef.current = '';
+          lastDraftTextRef.current = '';
+          setLiveTranscript('');
+          return;
+        }
+
         const candidateAccumulated = [
           accumulatedFinalRef.current,
           finalChunk.trim(),
@@ -2298,6 +2358,16 @@ export default function App() {
         .trim();
 
       if (!fullDraft) return;
+
+      // Anti-Eco Textual: se nos primeiros 3,5s após a fala do J.A.R.V.I.S. o microfone captar um texto idêntico
+      // ou com >= 60% das palavras da resposta anterior, descarta imediatamente e limpa liveTranscript!
+      if (isEchoFromJarvisSpeakers(fullDraft)) {
+        accumulatedFinalRef.current = '';
+        pendingInterimRef.current = '';
+        lastDraftTextRef.current = '';
+        setLiveTranscript('');
+        return;
+      }
 
       const isAllowedByFilter = isWakeWordOrFollowUpActive(fullDraft);
 
@@ -2341,7 +2411,7 @@ export default function App() {
       // Verifica se o usuário disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...")
       const wordsBeyondWakeWord = cleanAscii
         .replace(
-          /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|carlos|chaves|jorge)\b/i,
+          /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|ja\s+lhe\s+disse|ja\s+lhe|ja\s+vi|ja\s+ves|charles|carlos|chaves|jorge)\b/i,
           ''
         )
         .replace(
@@ -2437,7 +2507,7 @@ export default function App() {
         !interimCommitTimerRef.current &&
         (accumulatedFinalRef.current.trim() || pendingInterimRef.current.trim()) &&
         !isJarvisSpeakingRef.current &&
-        Date.now() - lastSpeechEndMsRef.current >= 450
+        Date.now() - lastSpeechEndMsRef.current >= 750
       ) {
         const leftover = [
           accumulatedFinalRef.current,
@@ -2450,7 +2520,11 @@ export default function App() {
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         setLiveTranscript('');
-        if (leftover && isWakeWordOrFollowUpActive(leftover)) {
+        if (
+          leftover &&
+          !isEchoFromJarvisSpeakers(leftover) &&
+          isWakeWordOrFollowUpActive(leftover)
+        ) {
           processUserCommandRef.current?.(leftover, true);
         }
       }
@@ -2643,7 +2717,7 @@ export default function App() {
         alwaysListeningRef.current &&
         !isJarvisSpeakingRef.current &&
         !isProcessingCommandRef.current &&
-        nowMs - lastSpeechEndMsRef.current >= 450
+        nowMs - lastSpeechEndMsRef.current >= 750
       ) {
         setVoiceState('listening');
         if (!isRecognitionRunningRef.current) {
@@ -3530,7 +3604,7 @@ export default function App() {
                 ) : (
                   <>
                     <Mic className="w-4 h-4" />
-                    <span>FALAR (PT-BR)</span>
+                    <span>FALAR ({speechLang.toUpperCase()})</span>
                   </>
                 )}
               </button>
@@ -3553,6 +3627,27 @@ export default function App() {
                 <span className="hidden md:inline">
                   ESCUTA CONTÍNUA: {alwaysListening ? 'ON' : 'OFF'}
                 </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  const nextLang = speechLang === 'pt-PT' ? 'pt-BR' : 'pt-PT';
+                  setSpeechLang(nextLang);
+                  speechLangRef.current = nextLang;
+                  try {
+                    localStorage.setItem('stark_hud_speech_lang_v1', nextLang);
+                  } catch {
+                    // ignore
+                  }
+                  if (alwaysListeningRef.current) {
+                    startAudioAndVoiceEngine();
+                  }
+                }}
+                className="px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border bg-[#00f3ff]/15 text-cyan-200 border-[#00f3ff]/40 hover:bg-[#00f3ff]/25 hover:text-white flex items-center gap-1.5 transition-colors shrink-0"
+                title="Alternar motor de reconhecimento de voz entre Português de Portugal (PT-PT) e Português do Brasil (PT-BR)"
+              >
+                <span>IDIOMA: {speechLang.toUpperCase()}</span>
               </button>
 
               <button

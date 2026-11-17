@@ -19,25 +19,35 @@ import {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 dotenv.config({ path: path.join(__dirname, '.env') });
+dotenv.config({ path: path.join(__dirname, '.env.txt') });
 dotenv.config();
 
 const MEMORY_FILE_PATH = path.join(__dirname, 'jarvis-memory.json');
 
 let cachedGenClient: GoogleGenAI | null = null;
+let cachedVertexGenClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
+let preferVertexForAqKey = false;
 
 function readKeyFromLocalEnvFiles(): string {
   for (const filename of ['.env', '.env.txt']) {
     try {
       const filePath = path.join(__dirname, filename);
       if (fs.existsSync(filePath)) {
-        const content = fs.readFileSync(filePath, 'utf-8');
-        const match = content.match(/^\s*(?:VITE_)?GEMINI_API_KEY\s*=\s*([^\r\n#]+)/m);
+        const rawContent = fs.readFileSync(filePath, 'utf-8').replace(/^\uFEFF/, '');
+        const match = rawContent.match(
+          /^\s*(?:VITE_)?(?:GEMINI|GOOGLE)_API_KEY\s*=\s*([^\r\n#]+)/im
+        );
         if (match && match[1]) {
           const cleaned = match[1].replace(/["'\s\r\n\t]/g, '').trim();
           if (cleaned && cleaned !== 'MY_GEMINI_API_KEY') {
             return cleaned;
           }
+        }
+        // Caso o usuário tenha colado a chave AQ. ou AIza diretamente na primeira linha sem "GEMINI_API_KEY="
+        const directMatch = rawContent.match(/^\s*((?:AQ\.|AIza)[A-Za-z0-9._-]+)\s*$/m);
+        if (directMatch && directMatch[1]) {
+          return directMatch[1].trim();
         }
       }
     } catch {
@@ -47,7 +57,7 @@ function readKeyFromLocalEnvFiles(): string {
   return '';
 }
 
-function getGenClient(overrideKey?: unknown): GoogleGenAI {
+function resolveActiveGeminiApiKey(overrideKey?: unknown): string {
   const customStr = typeof overrideKey === 'string' ? overrideKey.trim() : '';
   const diskKey = readKeyFromLocalEnvFiles();
   const rawKey =
@@ -55,14 +65,41 @@ function getGenClient(overrideKey?: unknown): GoogleGenAI {
     diskKey ||
     process.env.GEMINI_API_KEY ||
     process.env.VITE_GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
     '';
-  const apiKey = rawKey.replace(/["'\s\r\n\t]/g, '').trim();
+  return rawKey.replace(/["'\s\r\n\t]/g, '').trim();
+}
+
+function getGenClient(overrideKey?: unknown, forceVertex = false): GoogleGenAI {
+  const apiKey = resolveActiveGeminiApiKey(overrideKey);
   if (!apiKey) {
     throw new Error(
       'Chave GEMINI_API_KEY ausente no arquivo .env ou nas configurações.'
     );
   }
-  if (!cachedGenClient || cachedApiKey !== apiKey) {
+  if (cachedApiKey !== apiKey) {
+    cachedGenClient = null;
+    cachedVertexGenClient = null;
+    cachedApiKey = apiKey;
+  }
+
+  const useVertex = forceVertex || (apiKey.startsWith('AQ.') && preferVertexForAqKey);
+  if (useVertex) {
+    if (!cachedVertexGenClient) {
+      cachedVertexGenClient = new GoogleGenAI({
+        vertexai: true,
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+    }
+    return cachedVertexGenClient;
+  }
+
+  if (!cachedGenClient) {
     cachedGenClient = new GoogleGenAI({
       apiKey,
       httpOptions: {
@@ -71,7 +108,6 @@ function getGenClient(overrideKey?: unknown): GoogleGenAI {
         },
       },
     });
-    cachedApiKey = apiKey;
   }
   return cachedGenClient;
 }
@@ -1425,6 +1461,42 @@ async function generateWithModelFallback(
       return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      // Se a chave começar com "AQ." (formato Google Cloud / Vertex Express) e o endpoint padrão reclamar de chave/permissão,
+      // ativa automaticamente o cliente Vertex Express para esta chave AQ. e tenta imediatamente!
+      if (
+        cachedApiKey?.startsWith('AQ.') &&
+        !preferVertexForAqKey &&
+        /API_KEY_INVALID|invalid api key|400|401|403|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
+          msg
+        )
+      ) {
+        preferVertexForAqKey = true;
+        try {
+          const vertexAiClient = getGenClient(cachedApiKey, true);
+          const vertexResult = await callGeminiModelWithTimeout(
+            vertexAiClient.models.generateContent({
+              model: modelName,
+              contents: params.contents as never,
+              config: {
+                systemInstruction: params.systemInstruction,
+                ...(supportsThinkingConfig(modelName)
+                  ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+                  : {}),
+                ...(params.tools && params.tools.length > 0
+                  ? { tools: params.tools as never }
+                  : {}),
+              },
+            }),
+            perModelTimeoutMs,
+            modelName
+          );
+          stickyWorkingModel = modelName;
+          modelCooldownUntil.delete(modelName);
+          return vertexResult;
+        } catch (vertexErr) {
+          lastErr = vertexErr;
+        }
+      }
       if (/404|NOT_FOUND|no longer available/i.test(msg)) {
         // 30 minutos de cooldown para modelos 404/indisponíveis
         modelCooldownUntil.set(modelName, Date.now() + 1800000);
@@ -1441,8 +1513,12 @@ async function generateWithModelFallback(
       // Só tenta sem thinkingConfig se o erro for especificamente de parâmetro inválido de thinking
       if (/thinking|InvalidArgument/i.test(msg)) {
         try {
+          const activeClient =
+            cachedApiKey?.startsWith('AQ.') && preferVertexForAqKey
+              ? getGenClient(cachedApiKey, true)
+              : ai;
           const retryNoThinking = await callGeminiModelWithTimeout(
-            ai.models.generateContent({
+            activeClient.models.generateContent({
               model: modelName,
               contents: params.contents as never,
               config: {
@@ -4153,10 +4229,10 @@ async function startServer() {
       return;
     }
 
-    if (cleanKey.startsWith('AIza')) {
+    if (cleanKey.startsWith('AIza') || cleanKey.startsWith('AQ.')) {
       res.status(400).json({
         error:
-          'Você colou uma chave do Google Gemini (AIza...). Aqui neste campo coloque a chave da ElevenLabs (que começa com sk_...).',
+          'Você colou uma chave do Google Gemini (AIza... / AQ...). Aqui neste campo coloque a chave da ElevenLabs (que começa com sk_...).',
       });
       return;
     }
@@ -4574,7 +4650,8 @@ async function startServer() {
     if (
       requestedVoiceId.startsWith('edge_') ||
       !cleanKey ||
-      cleanKey.startsWith('AIza')
+      cleanKey.startsWith('AIza') ||
+      cleanKey.startsWith('AQ.')
     ) {
       try {
         const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
@@ -5373,15 +5450,210 @@ REGRAS DE RESPOSTA:
       return;
     }
 
+    // Remove prefixos fonéticos de "Jarvis" em PT-PT e PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "charles", "chaves", "carlos", "jorge")
+    const cleanedUserCommand = userMessage
+      .trim()
+      .replace(
+        /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|carlos|jorge|j[aá]\s+lhe(?:\s+disse)?|j[aá]\s+vi|j[aá]\s+v[eê]s)\b[,.\s!:-]*/i,
+        ''
+      )
+      .trim();
+
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO DE HORAS (< 5ms, ZERO IA):
+    if (
+      /^(?:que\s+horas\s+s[aã]o|que\s+horas\s+temos|diz(?:-me)?\s+as\s+horas|me\s+diz\s+as\s+horas|horas\s+por\s+favor|qual\s+[eé]\s+a\s+hora)\??$/i.test(
+        cleanedUserCommand
+      )
+    ) {
+      const humanNow = formatHumanPortugueseTimeServer(new Date());
+      const replyTime = sanitizeChefeByMemory(
+        `Agora são ${humanNow}, chefe.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyTime, voiceId);
+      res.json({
+        reply: replyTime,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ALARMES POR HORÁRIO E TIMERS (< 10ms, ZERO DEPENDÊNCIA DE IA):
+    // Ex: "avisa quando forem 17 horas e 5", "me avisa às 17:05", "despertador para as 18 e 30", "daqui a 5 minutos", ou "175"
+    const hasAlarmOrTimerKeyword =
+      /\b(avisa|avisar|avise|avisa-me|me\s+avisa|lembra|lembrar|lembre|lembra-me|despertador|alarme|timer|temporizador|cron[oô]metro|quando\s+for(?:em)?|p[aã]o\s+de\s+flor|daqui\s+a)\b/i.test(
+        cleanedUserCommand
+      );
+
+    if (hasAlarmOrTimerKeyword) {
+      // Caso A: Timer relativo ("daqui a 5 minutos", "timer de 30 segundos", "avisa daqui a 2 horas")
+      const relMatch = cleanedUserCommand.match(
+        /\b(?:daqui\s+a|em|de|por)\s+(\d{1,3})\s*(segundos?|seg|s|minutos?|min|m|horas?|h)\b/i
+      );
+      if (
+        relMatch &&
+        !/\b(quando\s+for(?:em)?|[aà]s\s+\d{1,2})\b/i.test(cleanedUserCommand)
+      ) {
+        const amount = Math.max(1, parseInt(relMatch[1], 10));
+        const unitRaw = relMatch[2].toLowerCase();
+        const multiplier = unitRaw.startsWith('h')
+          ? 3600
+          : unitRaw.startsWith('s')
+          ? 1
+          : 60;
+        const totalSecs = amount * multiplier;
+        const unitLabel = unitRaw.startsWith('h')
+          ? amount === 1
+            ? 'hora'
+            : 'horas'
+          : unitRaw.startsWith('s')
+          ? amount === 1
+            ? 'segundo'
+            : 'segundos'
+          : amount === 1
+          ? 'minuto'
+          : 'minutos';
+
+        const replyTimer = sanitizeChefeByMemory(
+          `Combinado, chefe! Ativei um temporizador para daqui a ${amount} ${unitLabel}.`,
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyTimer, voiceId);
+        res.json({
+          reply: replyTimer,
+          functionCalls: [
+            {
+              id: `fc-timer-direct-${Date.now()}`,
+              name: 'gerenciarTarefasETimers',
+              args: {
+                acao: 'criar_timer',
+                descricao: `Timer de ${amount} ${unitLabel}`,
+                tempoSegundos: totalSecs,
+              },
+            },
+          ],
+          searchSources: [],
+        });
+        return;
+      }
+
+      // Caso B: Alarme por Horário Alvo ("às 17:05", "quando forem 17 e 5", "18 e meia", "17 horas", ou compacto "175" / "1705")
+      let targetH: number | null = null;
+      let targetM: number | null = null;
+
+      const explicitTimeMatch = cleanedUserCommand.match(
+        /\b([01]?\d|2[0-3])\s*(?:horas?\s+e\s+|horas?\s+|h\s*|:|\s+e\s+)\s*([0-5]?\d|meia)\b/i
+      );
+      if (explicitTimeMatch) {
+        targetH = parseInt(explicitTimeMatch[1], 10);
+        targetM =
+          explicitTimeMatch[2].toLowerCase() === 'meia'
+            ? 30
+            : parseInt(explicitTimeMatch[2], 10);
+      } else {
+        // Número compacto de 3 ou 4 dígitos (ex: "175" -> 17:05, "1730" -> 17:30, "915" -> 09:15)
+        const compactMatch = cleanedUserCommand.match(/\b(\d{3,4})\b/);
+        if (compactMatch) {
+          const digits = compactMatch[1];
+          if (digits.length === 4) {
+            const h4 = parseInt(digits.slice(0, 2), 10);
+            const m4 = parseInt(digits.slice(2, 4), 10);
+            if (h4 >= 0 && h4 <= 23 && m4 >= 0 && m4 <= 59) {
+              targetH = h4;
+              targetM = m4;
+            }
+          } else if (digits.length === 3) {
+            // Ex: "175" -> 17h05m (se os 2 primeiros dígitos formarem hora 10..23 e o último 0..9)
+            const h3Two = parseInt(digits.slice(0, 2), 10);
+            const m3One = parseInt(digits.slice(2, 3), 10);
+            const h3One = parseInt(digits.slice(0, 1), 10);
+            const m3Two = parseInt(digits.slice(1, 3), 10);
+            if (h3Two >= 10 && h3Two <= 23 && m3One >= 0 && m3One <= 9) {
+              targetH = h3Two;
+              targetM = m3One;
+            } else if (h3One >= 0 && h3One <= 9 && m3Two >= 0 && m3Two <= 59) {
+              targetH = h3One;
+              targetM = m3Two;
+            }
+          }
+        } else {
+          // Hora cheia: "às 17 horas", "quando forem 18h", "para as 19"
+          const hourOnlyMatch = cleanedUserCommand.match(
+            /\b(?:[aà]s|para\s+as|quando\s+for(?:em)?)\s+([01]?\d|2[0-3])(?:\s*horas?|\s*h)?\b/i
+          );
+          if (hourOnlyMatch) {
+            targetH = parseInt(hourOnlyMatch[1], 10);
+            targetM = 0;
+          }
+        }
+      }
+
+      if (
+        targetH !== null &&
+        targetM !== null &&
+        targetH >= 0 &&
+        targetH <= 23 &&
+        targetM >= 0 &&
+        targetM <= 59
+      ) {
+        const nowAlarm = new Date();
+        const targetDate = new Date(
+          nowAlarm.getFullYear(),
+          nowAlarm.getMonth(),
+          nowAlarm.getDate(),
+          targetH,
+          targetM,
+          0,
+          0
+        );
+        if (targetDate.getTime() <= nowAlarm.getTime()) {
+          targetDate.setDate(targetDate.getDate() + 1);
+        }
+        const secsUntil = Math.max(
+          5,
+          Math.round((targetDate.getTime() - nowAlarm.getTime()) / 1000)
+        );
+        const hhmm = `${String(targetH).padStart(2, '0')}:${String(targetM).padStart(2, '0')}`;
+        const spokenMinPart =
+          targetM === 0
+            ? `${targetH} horas em ponto`
+            : targetM === 30
+            ? `${targetH} e meia`
+            : `${targetH} e ${targetM}`;
+
+        const replyAlarm = sanitizeChefeByMemory(
+          `Combinado, chefe! Alarme agendado: vou avisar-te assim que forem ${spokenMinPart} (${hhmm}).`,
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyAlarm, voiceId);
+        res.json({
+          reply: replyAlarm,
+          functionCalls: [
+            {
+              id: `fc-alarm-direct-${Date.now()}`,
+              name: 'gerenciarTarefasETimers',
+              args: {
+                acao: 'agendar_horario',
+                descricao: 'Aviso Agendado',
+                horarioAlvo: hhmm,
+                tempoSegundos: secsUntil,
+              },
+            },
+          ],
+          searchSources: [],
+        });
+        return;
+      }
+    }
+
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
     // Quando o usuário pede "abrir o jogo rob run", "abre o rob run", "iniciar o jogo X",
     // se o scanner do PC encontrar o jogo com alta precisão (inclusive se o microfone escreveu "Roblox" para "Rob Run"),
     // executa em 5ms e PROÍBE abrir pastas (como "Pasta JOGOS GABRIEL") quando o pedido não for explicitamente "pasta"!
-    const openIntentMatch = userMessage
-      .trim()
-      .match(
-        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
-      );
+    const openIntentMatch = cleanedUserCommand.match(
+      /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+    );
 
     if (openIntentMatch && openIntentMatch[2]) {
       const explicitKind = (openIntentMatch[1] || '').toLowerCase();
@@ -5391,7 +5663,7 @@ REGRAS DE RESPOSTA:
         explicitKind === 'diretório' ||
         explicitKind === 'diretorio' ||
         /\b(pasta|diret[oó]rio|downloads|documentos|imagens|v[ií]deos|disco\s+[cd])\b/i.test(
-          userMessage
+          cleanedUserCommand
         );
       const isYoutubeOrWebOrSpecial =
         /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|painel|relat[oó]rio|engenheiro|hud|tela)\b/i.test(
@@ -5432,11 +5704,9 @@ REGRAS DE RESPOSTA:
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
     // Ex: "Jarvis, fecha o jogo F1 25", "fecha o F1", "fechar o jogo", "encerra o OBS", "fecha o Chrome"
-    const closeIntentMatch = userMessage
-      .trim()
-      .match(
-        /^(?:jarvis\s*,?\s*)?(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|quero\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da)|sai\s+(?:do|da)|terminar|termina|matar|mata)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
-      );
+    const closeIntentMatch = cleanedUserCommand.match(
+      /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|quero\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da)|sai\s+(?:do|da)|terminar|termina|matar|mata)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+    );
 
     if (closeIntentMatch) {
       const explicitCloseKind = (closeIntentMatch[1] || '').trim();
@@ -5909,6 +6179,19 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
   }
 
   app.listen(PORT, '0.0.0.0', () => {
+    const startupKey = resolveActiveGeminiApiKey();
+    if (startupKey && startupKey !== 'MY_GEMINI_API_KEY') {
+      const prefixPreview = startupKey.startsWith('AQ.')
+        ? `AQ.${startupKey.slice(3, 7)}...`
+        : `${startupKey.slice(0, 6)}...`;
+      console.log(
+        `[STARK OS] Chave Gemini carregada do .env com sucesso (prefixo: ${prefixPreview})`
+      );
+    } else {
+      console.warn(
+        '[STARK OS] AVISO: Chave GEMINI_API_KEY não encontrada no .env / .env.txt!'
+      );
+    }
     console.log(
       `[STARK OS] J.A.R.V.I.S. Unificado rodando em http://localhost:${PORT} (Plataforma: ${process.platform})`
     );

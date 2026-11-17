@@ -225,9 +225,9 @@ export async function fetchElevenLabsVoices(
     throw new Error('Informe sua ElevenLabs API Key (xi-api-key) primeiro.');
   }
 
-  if (cleanKey.startsWith('AIza')) {
+  if (cleanKey.startsWith('AIza') || cleanKey.startsWith('AQ.')) {
     throw new Error(
-      'Você colou uma chave do Google Gemini (AIza...). Cole aqui a chave da ElevenLabs (começa com sk_...).'
+      'Você colou uma chave do Google Gemini (AIza... / AQ...). Cole aqui a chave da ElevenLabs (começa com sk_...).'
     );
   }
 
