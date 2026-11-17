@@ -4,7 +4,6 @@ import {
   Gamepad2,
   AppWindow,
   FolderOpen,
-  Zap,
   Clock,
   CheckSquare,
   Square,
@@ -26,14 +25,17 @@ export type LeftWingTab = 'routines' | 'game' | 'app' | 'folder' | 'memory';
 
 interface LeftHudWingProps {
   items: QuickLaunchItem[];
-  routines: PcRoutine[];
+  routines?: PcRoutine[];
   timers: HudTimer[];
   tasks: HudTask[];
   memories: EvolutionaryMemoryItem[];
   activeTabOverride?: LeftWingTab;
   onCloseFloating?: () => void;
   onExecuteItem: (item: QuickLaunchItem) => void;
-  onExecuteRoutine: (routine: PcRoutine) => void;
+  onDeleteItem?: (id: string) => void;
+  onRescanPc?: () => void;
+  isScanningPc?: boolean;
+  onExecuteRoutine?: (routine: PcRoutine) => void;
   onAddTimer: (label: string, seconds: number) => void;
   onToggleTimer: (id: string) => void;
   onDeleteTimer: (id: string) => void;
@@ -46,14 +48,15 @@ interface LeftHudWingProps {
 
 export const LeftHudWing: React.FC<LeftHudWingProps> = ({
   items,
-  routines,
   timers,
   tasks,
   memories,
   activeTabOverride,
   onCloseFloating,
   onExecuteItem,
-  onExecuteRoutine,
+  onDeleteItem,
+  onRescanPc,
+  isScanningPc,
   onAddTimer,
   onToggleTimer,
   onDeleteTimer,
@@ -64,13 +67,15 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
   onDeleteMemory,
 }) => {
   const [filter, setFilter] = useState<LeftWingTab>(
-    activeTabOverride || 'routines'
+    activeTabOverride && activeTabOverride !== 'routines'
+      ? activeTabOverride
+      : 'game'
   );
   const [newTaskTitle, setNewTaskTitle] = useState<string>('');
   const [newMemoryText, setNewMemoryText] = useState<string>('');
 
   useEffect(() => {
-    if (activeTabOverride) {
+    if (activeTabOverride && activeTabOverride !== 'routines') {
       setFilter(activeTabOverride);
     }
   }, [activeTabOverride]);
@@ -107,9 +112,23 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
       <div className="flex-1 min-h-0 flex flex-col rounded-lg hud-panel overflow-hidden">
         <div className="px-3.5 py-2 border-b border-[#00f3ff]/25 flex items-center justify-between gap-2 bg-[#00f3ff]/5">
           <span className="font-display text-xs font-bold tracking-wider text-[#00f3ff] truncate">
-            VETORES &amp; MEMÓRIA EVOLUTIVA
+            CATÁLOGO REAL DO PC &amp; MEMÓRIA
           </span>
           <div className="flex items-center gap-2 shrink-0">
+            {onRescanPc && filter !== 'memory' && (
+              <button
+                type="button"
+                onClick={onRescanPc}
+                disabled={isScanningPc}
+                className="px-2 py-0.5 rounded bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/35 font-mono text-[10px] font-bold flex items-center gap-1 transition-colors disabled:opacity-50"
+                title="Atualizar jogos, aplicações e pastas reais instalados no seu PC Windows"
+              >
+                <RotateCcw
+                  className={`w-2.5 h-2.5 ${isScanningPc ? 'animate-spin' : ''}`}
+                />
+                <span>{isScanningPc ? 'A LER PC...' : 'LER PC'}</span>
+              </button>
+            )}
             <span className="font-mono text-[10px] text-cyan-300/70 tabular-nums">
               {memories.length} REGRAS
             </span>
@@ -127,11 +146,10 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
           </div>
         </div>
 
-        {/* Seletores Táticos (5 abas compactas) */}
-        <div className="grid grid-cols-5 gap-1 p-1.5 bg-[#02060d] border-b border-[#00f3ff]/15 font-mono text-[10px]">
+        {/* Seletores Táticos (4 abas reais: JOGOS, APPS, PASTAS, MEMÓRIA) */}
+        <div className="grid grid-cols-4 gap-1 p-1.5 bg-[#02060d] border-b border-[#00f3ff]/15 font-mono text-[10px]">
           {(
             [
-              { id: 'routines', label: 'ROTINAS' },
               { id: 'game', label: 'JOGOS' },
               { id: 'app', label: 'APPS' },
               { id: 'folder', label: 'PASTAS' },
@@ -174,59 +192,52 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                 </button>
               </form>
 
-              {memories.map((m) => (
-                <div
-                  key={m.id}
-                  className="p-2.5 rounded bg-[#02060d] border border-[#ff9900]/35 space-y-1"
-                >
-                  <div className="flex items-center justify-between text-[10px] font-mono text-[#ff9900]">
-                    <span className="flex items-center gap-1 font-bold">
-                      <Brain className="w-3 h-3" /> [{m.categoria.toUpperCase()}]
-                    </span>
-                    <div className="flex items-center gap-1.5">
-                      <span>{m.learnedAt}</span>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteMemory(m.id)}
-                        className="text-cyan-400/50 hover:text-red-400"
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    </div>
-                  </div>
-                  <p className="text-xs text-cyan-50 leading-snug">
-                    {m.fatoOuRegra}
-                  </p>
+              {memories.length === 0 ? (
+                <div className="p-3 rounded bg-[#02060d]/70 border border-[#00f3ff]/15 text-[11px] text-cyan-300/60 text-center">
+                  Nenhuma preferência gravada. Diga por voz: &ldquo;Jarvis, lembra-te que...&rdquo;
                 </div>
-              ))}
-            </div>
-          ) : filter === 'routines' ? (
-            routines.map((rt) => (
-              <div
-                key={rt.id}
-                className="p-2.5 rounded bg-[#02060d] border border-[#00f3ff]/20 hover:border-[#00f3ff]/60 transition-colors space-y-1.5"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 min-w-0">
-                    <Zap className="w-3.5 h-3.5 text-[#ff9900] shrink-0" />
-                    <span className="text-xs font-bold text-cyan-100 truncate">
-                      {rt.name}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onExecuteRoutine(rt)}
-                    className="px-2 py-0.5 rounded bg-[#ff9900]/20 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border border-[#ff9900]/50 font-mono text-[10px] font-bold flex items-center gap-1 transition-colors shrink-0"
+              ) : (
+                memories.map((m) => (
+                  <div
+                    key={m.id}
+                    className="p-2.5 rounded bg-[#02060d] border border-[#ff9900]/35 space-y-1"
                   >
-                    <Play className="w-2.5 h-2.5" />
-                    <span>ACIONAR</span>
-                  </button>
-                </div>
-                <p className="text-[11px] text-cyan-200/70 leading-tight">
-                  {rt.description}
-                </p>
-              </div>
-            ))
+                    <div className="flex items-center justify-between text-[10px] font-mono text-[#ff9900]">
+                      <span className="flex items-center gap-1 font-bold">
+                        <Brain className="w-3 h-3" /> [{m.categoria.toUpperCase()}]
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span>{m.learnedAt}</span>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteMemory(m.id)}
+                          className="text-cyan-400/50 hover:text-red-400 p-0.5"
+                          title="Apagar esta memória"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-cyan-50 leading-snug">
+                      {m.fatoOuRegra}
+                    </p>
+                  </div>
+                ))
+              )}
+            </div>
+          ) : filteredItems.length === 0 ? (
+            <div className="p-3.5 rounded bg-[#02060d]/70 border border-[#00f3ff]/15 text-center space-y-2">
+              <p className="text-xs text-cyan-200/80 font-medium">
+                {filter === 'game'
+                  ? 'Nenhum jogo detetado automaticamente nesta lista.'
+                  : filter === 'app'
+                  ? 'Nenhuma aplicação listada.'
+                  : 'Nenhuma pasta listada.'}
+              </p>
+              <p className="text-[11px] text-cyan-400/60 leading-relaxed">
+                Clique em <strong>LER PC</strong> no topo para procurar no seu Windows ou adicione manualmente em <strong>INSTALAR .BAT &amp; ATALHOS</strong>.
+              </p>
+            </div>
           ) : (
             filteredItems.map((item) => (
               <div
@@ -250,14 +261,26 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                     {item.targetPath}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onExecuteItem(item)}
-                  className="px-2.5 py-1 rounded bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/40 font-mono text-[10px] font-bold flex items-center gap-1 transition-colors shrink-0"
-                >
-                  <Play className="w-2.5 h-2.5" />
-                  <span>ABRIR</span>
-                </button>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => onExecuteItem(item)}
+                    className="px-2.5 py-1 rounded bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/40 font-mono text-[10px] font-bold flex items-center gap-1 transition-colors"
+                  >
+                    <Play className="w-2.5 h-2.5" />
+                    <span>ABRIR</span>
+                  </button>
+                  {onDeleteItem && (
+                    <button
+                      type="button"
+                      onClick={() => onDeleteItem(item.id)}
+                      className="p-1.5 rounded bg-red-500/10 hover:bg-red-500/25 text-cyan-500/50 hover:text-red-400 border border-transparent hover:border-red-500/30 transition-colors"
+                      title="Remover este item da lista"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))
           )}
@@ -346,40 +369,47 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
           </form>
 
           <div className="space-y-1">
-            {tasks.map((task) => (
-              <div
-                key={task.id}
-                className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#02060d] border border-[#00f3ff]/15 text-xs"
-              >
-                <button
-                  type="button"
-                  onClick={() => onToggleTask(task.id)}
-                  className="flex items-center gap-2 text-left min-w-0 flex-1"
-                >
-                  {task.done ? (
-                    <CheckSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                  ) : (
-                    <Square className="w-3.5 h-3.5 text-[#00f3ff] shrink-0" />
-                  )}
-                  <span
-                    className={`truncate ${
-                      task.done
-                        ? 'line-through text-cyan-500/50'
-                        : 'text-cyan-100'
-                    }`}
-                  >
-                    {task.title}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteTask(task.id)}
-                  className="text-cyan-500/50 hover:text-red-400 shrink-0"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
+            {timers.length === 0 && tasks.length === 0 ? (
+              <div className="p-2.5 rounded bg-[#02060d]/70 border border-[#00f3ff]/10 text-[11px] text-cyan-400/60 text-center leading-relaxed">
+                Sem alarmes ou lembretes ativos. Peça por voz: &ldquo;Jarvis, lembra-me de...&rdquo; ou &ldquo;Jarvis, avisa-me às 23h&rdquo;.
               </div>
-            ))}
+            ) : (
+              tasks.map((task) => (
+                <div
+                  key={task.id}
+                  className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[#02060d] border border-[#00f3ff]/15 text-xs"
+                >
+                  <button
+                    type="button"
+                    onClick={() => onToggleTask(task.id)}
+                    className="flex items-center gap-2 text-left min-w-0 flex-1"
+                  >
+                    {task.done ? (
+                      <CheckSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5 text-[#00f3ff] shrink-0" />
+                    )}
+                    <span
+                      className={`truncate ${
+                        task.done
+                          ? 'line-through text-cyan-500/50'
+                          : 'text-cyan-100'
+                      }`}
+                    >
+                      {task.title}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteTask(task.id)}
+                    className="text-cyan-500/50 hover:text-red-400 shrink-0"
+                    title="Apagar este lembrete"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              ))
+            )}
           </div>
         </div>
       </div>

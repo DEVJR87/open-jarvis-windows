@@ -151,6 +151,8 @@ interface DiscoveredPcItem {
   normName: string;
   category: 'game' | 'app' | 'folder';
   targetPath: string;
+  isFallbackOnly?: boolean;
+  isPrimaryFolder?: boolean;
 }
 
 let cachedPcItems: DiscoveredPcItem[] = [];
@@ -280,6 +282,51 @@ const KNOWN_GAMES_DB: Array<{
   },
 ];
 
+function isLikelyInstalledGameShortcut(
+  baseName: string,
+  fullPath: string,
+  targetUrlOrPath: string
+): boolean {
+  const cleanName = baseName.trim();
+  // Nunca classificar os launchers em si como jogos (ficam na aba APPS)
+  if (
+    /^(?:steam|epic\s*games(?:\s*launcher)?|riot\s*client|ea(?:\s*app)?|ubisoft\s*connect|battle\.?net|gog\s*galaxy|xbox|geforce\s*experience|nvidia\s*app|amd\s*software)$/i.test(
+      cleanName
+    )
+  ) {
+    return false;
+  }
+  if (
+    targetUrlOrPath.startsWith('steam://') ||
+    targetUrlOrPath.includes('epicgames') ||
+    targetUrlOrPath.startsWith('uplay://') ||
+    targetUrlOrPath.startsWith('battlenet://') ||
+    targetUrlOrPath.startsWith('origin://')
+  ) {
+    return true;
+  }
+  if (
+    /\\(?:Games|Jogos|Steam|Epic Games|Riot Games|EA Games|Ubisoft)\\/i.test(
+      fullPath
+    )
+  ) {
+    return true;
+  }
+  const norm = normalizeText(cleanName);
+  if (
+    KNOWN_GAMES_DB.some(
+      (g) =>
+        normalizeText(g.name) === norm ||
+        g.keywords.some((kw) => normalizeText(kw) === norm)
+    )
+  ) {
+    return true;
+  }
+  return /\b(?:rob\s*run|f1\s*2[0-9]|arc\s*raiders|ea\s*sports|fc\s*2[0-9]|fifa|forza|assetto\s*corsa|iracing|euro\s*truck|american\s*truck|minecraft|roblox|fortnite|valorant|league\s*of\s*legends|gta|grand\s*theft\s*auto|red\s*dead|cyberpunk|counter\s*strike|cs\s*2|dota|pubg|apex\s*legends|elden\s*ring|helldivers|marvel\s*rivals|call\s*of\s*duty|warzone|baldur|delta\s*force|path\s*of\s*exile|deadlock|football\s*manager|flight\s*simulator|the\s*sims|rocket\s*league|overwatch)\b/i.test(
+    norm
+  );
+}
+
 function walkShortcutsRecursive(
   dirPath: string,
   results: DiscoveredPcItem[],
@@ -307,7 +354,6 @@ function walkShortcutsRecursive(
             continue;
           }
           let target = fullPath;
-          let cat: 'game' | 'app' = 'app';
 
           // Se for .url (muito usado pela Steam e Epic na Área de Trabalho), lê a URL interna
           if (ext === '.url') {
@@ -318,10 +364,11 @@ function walkShortcutsRecursive(
                 const rawUrl = urlMatch[1].trim();
                 if (
                   rawUrl.startsWith('steam://') ||
-                  rawUrl.includes('epicgames')
+                  rawUrl.includes('epicgames') ||
+                  rawUrl.startsWith('uplay://') ||
+                  rawUrl.startsWith('com.epicgames')
                 ) {
                   target = rawUrl;
-                  cat = 'game';
                 }
               }
             } catch {
@@ -329,17 +376,73 @@ function walkShortcutsRecursive(
             }
           }
 
+          const cat: 'game' | 'app' = isLikelyInstalledGameShortcut(
+            baseName,
+            fullPath,
+            target
+          )
+            ? 'game'
+            : 'app';
+
           results.push({
             name: baseName,
             normName: normalizeText(baseName),
             category: cat,
             targetPath: target,
+            isFallbackOnly: false,
           });
         }
       }
     }
   } catch {
     // ignore permission errors
+  }
+}
+
+function scanEpicGamesManifests(results: DiscoveredPcItem[]) {
+  const epicManifestsDir =
+    'C:\\ProgramData\\Epic\\EpicGamesLauncher\\Data\\Manifests';
+  if (!fs.existsSync(epicManifestsDir)) return;
+  try {
+    const files = fs.readdirSync(epicManifestsDir);
+    for (const file of files) {
+      if (!file.endsWith('.item')) continue;
+      try {
+        const raw = fs.readFileSync(path.join(epicManifestsDir, file), 'utf-8');
+        const parsed = JSON.parse(raw);
+        const displayName = String(parsed?.DisplayName || '').trim();
+        const appName = String(parsed?.AppName || '').trim();
+        const installLoc = String(parsed?.InstallLocation || '').trim();
+        const launchExe = String(parsed?.LaunchExecutable || '').trim();
+        if (
+          !displayName ||
+          /unreal\s*engine|epic\s*games\s*launcher|directx|redist/i.test(
+            displayName
+          )
+        ) {
+          continue;
+        }
+        let targetPath = '';
+        if (installLoc && launchExe && fs.existsSync(path.join(installLoc, launchExe))) {
+          targetPath = path.join(installLoc, launchExe);
+        } else if (appName) {
+          targetPath = `com.epicgames.launcher://apps/${encodeURIComponent(appName)}?action=launch&silent=true`;
+        }
+        if (targetPath) {
+          results.push({
+            name: displayName,
+            normName: normalizeText(displayName),
+            category: 'game',
+            targetPath,
+            isFallbackOnly: false,
+          });
+        }
+      } catch {
+        // ignore malformed manifest
+      }
+    }
+  } catch {
+    // ignore
   }
 }
 
@@ -404,19 +507,16 @@ function scanSteamManifests(results: DiscoveredPcItem[]) {
   }
 }
 
+function resolveFirstExistingDir(candidates: string[]): string {
+  for (const c of candidates) {
+    if (c && fs.existsSync(c)) return c;
+  }
+  return candidates[0] || '';
+}
+
 function scanUserFolders(results: DiscoveredPcItem[]) {
   const home = os.homedir();
   const baseFolders: Array<{ aliases: string[]; label: string; dir: string }> = [
-    {
-      aliases: ['downloads', 'download', 'transferencias', 'baixados'],
-      label: 'Pasta Downloads',
-      dir: path.join(home, 'Downloads'),
-    },
-    {
-      aliases: ['documentos', 'documents', 'meus documentos'],
-      label: 'Pasta Documentos',
-      dir: path.join(home, 'Documents'),
-    },
     {
       aliases: [
         'area de trabalho',
@@ -425,22 +525,58 @@ function scanUserFolders(results: DiscoveredPcItem[]) {
         'ecra principal',
       ],
       label: 'Área de Trabalho',
-      dir: path.join(home, 'Desktop'),
+      dir: resolveFirstExistingDir([
+        path.join(home, 'OneDrive', 'Ambiente de Trabalho'),
+        path.join(home, 'OneDrive', 'Área de Trabalho'),
+        path.join(home, 'OneDrive', 'Desktop'),
+        path.join(home, 'Ambiente de Trabalho'),
+        path.join(home, 'Área de Trabalho'),
+        path.join(home, 'Desktop'),
+      ]),
+    },
+    {
+      aliases: ['downloads', 'download', 'transferencias', 'baixados'],
+      label: 'Pasta Downloads',
+      dir: resolveFirstExistingDir([
+        path.join(home, 'Downloads'),
+        path.join(home, 'Transferências'),
+      ]),
+    },
+    {
+      aliases: ['documentos', 'documents', 'meus documentos'],
+      label: 'Pasta Documentos',
+      dir: resolveFirstExistingDir([
+        path.join(home, 'OneDrive', 'Documentos'),
+        path.join(home, 'OneDrive', 'Documents'),
+        path.join(home, 'Documentos'),
+        path.join(home, 'Documents'),
+      ]),
     },
     {
       aliases: ['videos', 'meus videos', 'gravacoes', 'clips'],
       label: 'Pasta Vídeos',
-      dir: path.join(home, 'Videos'),
+      dir: resolveFirstExistingDir([
+        path.join(home, 'Videos'),
+        path.join(home, 'Vídeos'),
+      ]),
     },
     {
       aliases: ['imagens', 'pictures', 'fotos', 'prints', 'capturas'],
       label: 'Pasta Imagens',
-      dir: path.join(home, 'Pictures'),
+      dir: resolveFirstExistingDir([
+        path.join(home, 'OneDrive', 'Imagens'),
+        path.join(home, 'OneDrive', 'Pictures'),
+        path.join(home, 'Pictures'),
+        path.join(home, 'Imagens'),
+      ]),
     },
     {
       aliases: ['musicas', 'music', 'audios'],
       label: 'Pasta Músicas',
-      dir: path.join(home, 'Music'),
+      dir: resolveFirstExistingDir([
+        path.join(home, 'Music'),
+        path.join(home, 'Música'),
+      ]),
     },
     {
       aliases: ['disco c', 'drive c', 'unidade c'],
@@ -462,9 +598,11 @@ function scanUserFolders(results: DiscoveredPcItem[]) {
           normName: normalizeText(alias),
           category: 'folder',
           targetPath: bf.dir,
+          isFallbackOnly: false,
+          isPrimaryFolder: true,
         });
       }
-      // Também indexa as subpastas diretas dentro de Desktop, Documents, Downloads e Videos
+      // Também indexa as subpastas diretas dentro de Desktop, Documents, Downloads e Videos para comandos de voz
       try {
         const subEntries = fs.readdirSync(bf.dir, { withFileTypes: true });
         for (const sub of subEntries) {
@@ -474,6 +612,8 @@ function scanUserFolders(results: DiscoveredPcItem[]) {
               normName: normalizeText(sub.name),
               category: 'folder',
               targetPath: path.join(bf.dir, sub.name),
+              isFallbackOnly: false,
+              isPrimaryFolder: false,
             });
           }
         }
@@ -611,6 +751,7 @@ function buildScannedPcItemsSync(): DiscoveredPcItem[] {
     }
     scanRealWindowsPrograms(results);
     scanSteamManifests(results);
+    scanEpicGamesManifests(results);
     scanUserFolders(results);
   }
 
@@ -621,6 +762,7 @@ function buildScannedPcItemsSync(): DiscoveredPcItem[] {
         normName: normalizeText(kw),
         category: 'game',
         targetPath: game.targetPath,
+        isFallbackOnly: true,
       });
     }
   }
@@ -648,6 +790,189 @@ function getScannedPcItems(forceRefresh = false): DiscoveredPcItem[] {
     });
   }
   return cachedPcItems;
+}
+
+const NOISY_SYSTEM_SHORTCUT_REGEX =
+  /^(?:command\s*prompt|prompt\s*de\s*comando|windows\s*powershell.*|powershell.*|character\s*map|mapa\s*de\s*caracteres|run|executar|task\s*manager|gestor\s*de\s*tarefas|gerenciador\s*de\s*tarefas|control\s*panel|painel\s*de\s*controlo|painel\s*de\s*controle|administrative\s*tools|ferramentas\s*administrativas|windows\s*tools|event\s*viewer|visualizador\s*de\s*eventos|registry\s*editor|editor\s*de\s*registo|system\s*configuration|system\s*information|disk\s*cleanup|limpeza\s*de\s*disco|defragment.*|odbc.*|iscsi.*|recovery\s*drive|resource\s*monitor|performance\s*monitor|computer\s*management|services|servicos|steps\s*recorder|magnifier|lupa|narrator|narrador|on-screen\s*keyboard|teclado\s*no\s*ecra|wordpad|windows\s*fax.*|windows\s*media\s*player\s*legacy|live\s*captions|voice\s*access|git\s*(?:bash|cmd|faqs|gui|release\s*notes)|node\.?js.*|python\s*\d.*|idle\s*\(python.*|manual.*|documentation.*|license.*|about.*|diagnostics.*|repair.*)$/i;
+
+function buildRealUiCatalogItems(forceRefresh = false) {
+  const rawItems = getScannedPcItems(forceRefresh).filter(
+    (item) => !item.isFallbackOnly
+  );
+
+  const uiItems: Array<{
+    id: string;
+    name: string;
+    category: 'game' | 'app' | 'folder';
+    targetPath: string;
+    platformOrType: string;
+    voiceAliases: string[];
+    executionCount: number;
+  }> = [];
+
+  // 1. JOGOS REAIS INSTALADOS NO PC DO UTILIZADOR (Steam manifests, Epic manifests e atalhos reais de jogos)
+  const gameMap = new Map<
+    string,
+    { name: string; targetPath: string; aliases: Set<string> }
+  >();
+  for (const item of rawItems) {
+    if (item.category !== 'game') continue;
+    const key = normalizeText(item.name);
+    if (!key) continue;
+    const existing = gameMap.get(key);
+    if (!existing) {
+      gameMap.set(key, {
+        name: item.name.trim(),
+        targetPath: item.targetPath,
+        aliases: new Set([item.normName]),
+      });
+    } else {
+      existing.aliases.add(item.normName);
+      // Prefere URI direta steam:// ou epicgames quando disponível
+      if (
+        (item.targetPath.startsWith('steam://') ||
+          item.targetPath.includes('epicgames')) &&
+        !existing.targetPath.startsWith('steam://')
+      ) {
+        existing.targetPath = item.targetPath;
+      }
+    }
+  }
+  for (const [key, g] of gameMap.entries()) {
+    uiItems.push({
+      id: `pc-game-${key.replace(/\s+/g, '-')}`,
+      name: g.name,
+      category: 'game',
+      targetPath: g.targetPath,
+      platformOrType: g.targetPath.startsWith('steam://')
+        ? 'Steam Instalado'
+        : g.targetPath.includes('epicgames')
+        ? 'Epic Games'
+        : 'Atalho do PC',
+      voiceAliases: Array.from(g.aliases),
+      executionCount: 1,
+    });
+  }
+
+  // 2. APLICAÇÕES REAIS DO PC DO UTILIZADOR (Edge + programas instalados + atalhos reais sem utilitários de sistema ruidosos)
+  uiItems.push({
+    id: 'app-edge-google',
+    name: 'Microsoft Edge (Google)',
+    category: 'app',
+    targetPath: 'microsoft-edge:https://www.google.com',
+    platformOrType: 'Protocolo Windows',
+    voiceAliases: ['edge no google', 'microsoft edge', 'edge', 'navegador'],
+    executionCount: 1,
+  });
+
+  const appMap = new Map<
+    string,
+    { name: string; targetPath: string; aliases: Set<string> }
+  >();
+  for (const item of rawItems) {
+    if (item.category !== 'app') continue;
+    const cleanName = item.name.trim();
+    if (NOISY_SYSTEM_SHORTCUT_REGEX.test(cleanName)) continue;
+    const key = normalizeText(cleanName);
+    if (!key || key === 'microsoft edge') continue;
+    const existing = appMap.get(key);
+    if (!existing) {
+      appMap.set(key, {
+        name: cleanName,
+        targetPath: item.targetPath,
+        aliases: new Set([item.normName]),
+      });
+    } else {
+      existing.aliases.add(item.normName);
+    }
+  }
+  for (const [key, a] of Array.from(appMap.entries()).slice(0, 30)) {
+    uiItems.push({
+      id: `pc-app-${key.replace(/\s+/g, '-')}`,
+      name: a.name,
+      category: 'app',
+      targetPath: a.targetPath,
+      platformOrType: a.targetPath.toLowerCase().endsWith('.exe')
+        ? 'Executável .exe'
+        : 'Atalho Windows',
+      voiceAliases: Array.from(a.aliases),
+      executionCount: 1,
+    });
+  }
+
+  // 3. PASTAS REAIS DO UTILIZADOR
+  const folderMap = new Map<
+    string,
+    { name: string; targetPath: string; aliases: Set<string> }
+  >();
+  for (const item of rawItems) {
+    if (item.category !== 'folder' || !item.isPrimaryFolder) continue;
+    const key = item.targetPath.toLowerCase();
+    const existing = folderMap.get(key);
+    if (!existing) {
+      folderMap.set(key, {
+        name: item.name,
+        targetPath: item.targetPath,
+        aliases: new Set([item.normName]),
+      });
+    } else {
+      existing.aliases.add(item.normName);
+    }
+  }
+  if (folderMap.size === 0) {
+    const defaultFolders = [
+      {
+        id: 'folder-desktop',
+        name: 'Área de Trabalho',
+        targetPath: '%USERPROFILE%\\Desktop',
+        aliases: ['área de trabalho', 'ambiente de trabalho', 'desktop'],
+      },
+      {
+        id: 'folder-downloads',
+        name: 'Pasta Downloads',
+        targetPath: '%USERPROFILE%\\Downloads',
+        aliases: ['downloads', 'transferências'],
+      },
+      {
+        id: 'folder-documentos',
+        name: 'Pasta Documentos',
+        targetPath: '%USERPROFILE%\\Documents',
+        aliases: ['documentos', 'meus documentos'],
+      },
+      {
+        id: 'folder-videos',
+        name: 'Pasta Vídeos',
+        targetPath: '%USERPROFILE%\\Videos',
+        aliases: ['vídeos', 'gravações'],
+      },
+    ];
+    for (const df of defaultFolders) {
+      uiItems.push({
+        id: df.id,
+        name: df.name,
+        category: 'folder',
+        targetPath: df.targetPath,
+        platformOrType: 'Windows Explorer',
+        voiceAliases: df.aliases,
+        executionCount: 1,
+      });
+    }
+  } else {
+    for (const f of folderMap.values()) {
+      const slug = normalizeText(f.name).replace(/\s+/g, '-');
+      uiItems.push({
+        id: `pc-folder-${slug}`,
+        name: f.name,
+        category: 'folder',
+        targetPath: f.targetPath,
+        platformOrType: 'Windows Explorer',
+        voiceAliases: Array.from(f.aliases),
+        executionCount: 1,
+      });
+    }
+  }
+
+  return uiItems;
 }
 
 const PC_QUERY_STOPWORDS = new Set([
@@ -1274,8 +1599,8 @@ function formatHumanPortugueseTimeServer(date = new Date()): string {
     12: 'doze',
   };
 
-  if (h === 0 && m === 0) return 'É meia-noite em ponto, chefe.';
-  if (h === 12 && m === 0) return 'É meio-dia em ponto, chefe.';
+  if (h === 0 && m === 0) return 'É meia-noite em ponto';
+  if (h === 12 && m === 0) return 'É meio-dia em ponto';
 
   const verbo = hora12 === 1 || h === 0 || h === 12 ? 'É' : 'São';
   const nomeH =
@@ -1297,9 +1622,9 @@ function formatHumanPortugueseTimeServer(date = new Date()): string {
       : ` e ${m}`;
 
   if (h === 0 || h === 12) {
-    return `${verbo} ${nomeH}${minTexto}, chefe.`;
+    return `${verbo} ${nomeH}${minTexto}`;
   }
-  return `${verbo} ${nomeH}${minTexto} ${periodo}, chefe.`;
+  return `${verbo} ${nomeH}${minTexto} ${periodo}`;
 }
 
 function formatGeminiErrorDiagnostic(err: unknown): string {
@@ -1864,6 +2189,45 @@ interface PersistedDiskState {
 
 let ramDiskStateCache: PersistedDiskState | null = null;
 
+function isLegacyFactoryChefeRule(ruleText: string): boolean {
+  const norm = String(ruleText || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return (
+    norm.includes('tratando o operador como "chefe"') ||
+    norm.includes("tratando o operador como 'chefe'") ||
+    norm.includes('(cs2 / cyberpunk 2077)')
+  );
+}
+
+function isLegacyFactoryTask(task: unknown): boolean {
+  if (!task || typeof task !== 'object') return false;
+  const t = task as { id?: string; title?: string };
+  const id = String(t.id || '').trim();
+  const title = String(t.title || '').toLowerCase();
+  return (
+    id === 'task-1' ||
+    id === 'task-2' ||
+    title.includes('testar iniciar-jarvis.bat') ||
+    title.includes('ensinar uma preferência nova') ||
+    title.includes('ensinar uma preferencia nova')
+  );
+}
+
+function isLegacyFactoryCatalogItem(item: unknown): boolean {
+  if (!item || typeof item !== 'object') return false;
+  const it = item as { id?: string; name?: string };
+  const id = String(it.id || '').trim();
+  return (
+    id === 'game-cs2' ||
+    id === 'game-cyberpunk' ||
+    id === 'app-obs' ||
+    id === 'app-discord' ||
+    id === 'app-vscode'
+  );
+}
+
 function getRamDiskState(): PersistedDiskState {
   if (ramDiskStateCache !== null) {
     return ramDiskStateCache;
@@ -1871,8 +2235,23 @@ function getRamDiskState(): PersistedDiskState {
   try {
     if (fs.existsSync(MEMORY_FILE_PATH)) {
       const parsed = JSON.parse(fs.readFileSync(MEMORY_FILE_PATH, 'utf-8'));
-      ramDiskStateCache = parsed && typeof parsed === 'object' ? parsed : {};
-      return ramDiskStateCache!;
+      const stateObj: PersistedDiskState =
+        parsed && typeof parsed === 'object' ? parsed : {};
+      if (Array.isArray(stateObj.memories)) {
+        stateObj.memories = stateObj.memories.filter(
+          (m) => !isLegacyFactoryChefeRule(m?.fatoOuRegra || '')
+        );
+      }
+      if (Array.isArray(stateObj.tasks)) {
+        stateObj.tasks = stateObj.tasks.filter((t) => !isLegacyFactoryTask(t));
+      }
+      if (Array.isArray(stateObj.items)) {
+        stateObj.items = stateObj.items.filter(
+          (i) => !isLegacyFactoryCatalogItem(i)
+        );
+      }
+      ramDiskStateCache = stateObj;
+      return ramDiskStateCache;
     }
   } catch {
     // ignore
@@ -1882,6 +2261,19 @@ function getRamDiskState(): PersistedDiskState {
 }
 
 function updateRamAndSaveDiskState(nextState: PersistedDiskState): void {
+  if (Array.isArray(nextState.memories)) {
+    nextState.memories = nextState.memories.filter(
+      (m) => !isLegacyFactoryChefeRule(m?.fatoOuRegra || '')
+    );
+  }
+  if (Array.isArray(nextState.tasks)) {
+    nextState.tasks = nextState.tasks.filter((t) => !isLegacyFactoryTask(t));
+  }
+  if (Array.isArray(nextState.items)) {
+    nextState.items = nextState.items.filter(
+      (i) => !isLegacyFactoryCatalogItem(i)
+    );
+  }
   ramDiskStateCache = nextState;
   try {
     fs.writeFileSync(
@@ -1892,6 +2284,49 @@ function updateRamAndSaveDiskState(nextState: PersistedDiskState): void {
   } catch {
     // ignore
   }
+}
+
+function persistNewMemoryRuleOnServer(
+  categoria: string,
+  fatoOuRegra: string
+): { id: string; categoria: string; fatoOuRegra: string; learnedAt: string } {
+  const cleanRule = fatoOuRegra.trim();
+  const cleanCat = (categoria || 'perfil_usuario').trim();
+  const existing = getRamDiskState();
+  const prevList = Array.isArray(existing.memories) ? existing.memories : [];
+  const normNew = cleanRule
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  const isNewAntiChefe = /chefe/.test(normNew);
+
+  const filteredPrev = prevList.filter((m) => {
+    const r = String(m?.fatoOuRegra || '').trim();
+    if (!r || isLegacyFactoryChefeRule(r)) return false;
+    const nr = r
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (nr === normNew) return false;
+    // Se a nova regra fala sobre "chefe", substitui regras antigas sobre "chefe" para nunca haver contradição
+    if (isNewAntiChefe && /\bchefe\b/.test(nr)) return false;
+    return true;
+  });
+
+  const newMem = {
+    id: `mem-${Date.now()}`,
+    categoria: cleanCat,
+    fatoOuRegra: cleanRule,
+    learnedAt: new Date().toTimeString().slice(0, 5),
+  };
+
+  updateRamAndSaveDiskState({
+    ...existing,
+    updatedAt: new Date().toISOString(),
+    memories: [newMem, ...filteredPrev],
+  });
+
+  return newMem;
 }
 
 // ============================================================================
@@ -2037,31 +2472,101 @@ const f1TelemetryState: F1LiveTelemetryState = {
   lastEnqueuedAlertAtMs: 0,
 };
 
+function collectAllMemoryRulesText(
+  extraMemories?: Array<{ fatoOuRegra?: string }>
+): string[] {
+  const rules: string[] = [];
+  if (Array.isArray(extraMemories)) {
+    for (const m of extraMemories) {
+      if (m?.fatoOuRegra && !isLegacyFactoryChefeRule(m.fatoOuRegra)) {
+        rules.push(String(m.fatoOuRegra));
+      }
+    }
+  }
+  const diskCached = getRamDiskState();
+  if (Array.isArray(diskCached?.memories)) {
+    for (const m of diskCached.memories) {
+      if (m?.fatoOuRegra && !isLegacyFactoryChefeRule(m.fatoOuRegra)) {
+        rules.push(String(m.fatoOuRegra));
+      }
+    }
+  }
+  return rules;
+}
+
+function extractPreferredUserName(
+  extraMemories?: Array<{ fatoOuRegra?: string }>
+): string {
+  try {
+    const rules = collectAllMemoryRulesText(extraMemories);
+    for (const rawRule of rules) {
+      const m = rawRule.match(
+        /(?:cham(?:a-me|e-me|ar-me|ar|e|a)\s+(?:apenas\s+)?(?:de\s+|por\s+)?|tratar\s+(?:o\s+(?:utilizador|usu[aá]rio|operador)\s+)?(?:apenas\s+)?(?:como|por)\s+|meu\s+nome\s+[eé]\s+|prefere\s+ser\s+chamado\s+de\s+)["']?([A-Za-zÀ-ÿ]{2,20})["']?/i
+      );
+      if (m && m[1]) {
+        const candidate = m[1].trim();
+        const normCand = candidate
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        if (
+          ![
+            'chefe',
+            'mim',
+            'assim',
+            'isso',
+            'mais',
+            'nunca',
+            'sempre',
+            'pelo',
+            'pela',
+            'meu',
+            'nome',
+            'utilizador',
+            'usuario',
+            'operador',
+          ].includes(normCand)
+        ) {
+          return candidate.charAt(0).toUpperCase() + candidate.slice(1);
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
 // Lê as memórias diretamente da RAM (0ms, zero I/O de disco durante a corrida!)
 function shouldAvoidCallingChefe(
   extraMemories?: Array<{ fatoOuRegra?: string }>
 ): boolean {
   try {
-    const rules: string[] = [];
-    if (Array.isArray(extraMemories)) {
-      for (const m of extraMemories) {
-        if (m?.fatoOuRegra) rules.push(String(m.fatoOuRegra));
-      }
-    }
-    const diskCached = getRamDiskState();
-    if (Array.isArray(diskCached?.memories)) {
-      for (const m of diskCached.memories) {
-        if (m?.fatoOuRegra) rules.push(String(m.fatoOuRegra));
-      }
-    }
+    const rules = collectAllMemoryRulesText(extraMemories);
+    if (rules.length === 0) return false;
     const combined = rules
       .join(' | ')
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '');
-    return /(nao\s+(?:me\s+)?cham(?:e|ar|es)\s+(?:mais\s+)?(?:de\s+)?chefe|sem\s+(?:dizer|falar|chamar)\s+chefe|pare\s+de\s+(?:me\s+)?chamar\s+(?:de\s+)?chefe|nunca\s+(?:me\s+)?chame\s+(?:de\s+)?chefe)/.test(
-      combined
-    );
+
+    // Reconhece tanto 1ª pessoa ("não me chames de chefe") quanto 3ª pessoa gerada pela IA ("evitar chamar o utilizador de chefe", "proibido usar chefe", "sem tratar por chefe")
+    if (
+      /(?:nao|nunca|jamais|evit(?:e|ar|ando)|par(?:e|ar|ou)|deix(?:e|ar)\s+de|sem|proibid[oa])[^|.;]{0,45}\bchefe\b/.test(
+        combined
+      ) ||
+      /\bchefe\b[^|.;]{0,35}(?:proibid[oa]|banid[oa]|nunca|nao\s+usar|evitar)/.test(
+        combined
+      )
+    ) {
+      return true;
+    }
+
+    // Se o utilizador definiu um nome preferido explícito (ex: "chama-me Júnior"), evita "chefe" automaticamente
+    if (extractPreferredUserName(extraMemories)) {
+      return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -2072,11 +2577,21 @@ function sanitizeChefeByMemory(
   extraMemories?: Array<{ fatoOuRegra?: string }>
 ): string {
   if (!shouldAvoidCallingChefe(extraMemories)) return text;
+  const preferredName = extractPreferredUserName(extraMemories);
+  if (preferredName) {
+    return text
+      .replace(/^chefe,\s*/i, `${preferredName}, `)
+      .replace(/,\s*chefe([!?.])/gi, `, ${preferredName}$1`)
+      .replace(/,\s*chefe,\s*/gi, `, ${preferredName}, `)
+      .replace(/\s+chefe([!?.])/gi, ` ${preferredName}$1`)
+      .trim();
+  }
   return text
-    .replace(/^chefe,\s*/i, '')
+    .replace(/^chefe[,!\s]+/i, '')
     .replace(/,\s*chefe([!?.])/gi, '$1')
     .replace(/,\s*chefe,\s*/gi, ', ')
     .replace(/\s+chefe([!?.])/gi, '$1')
+    .replace(/\bchefe,\s*/gi, '')
     .replace(/^([a-záéíóúâêôãõç])/, (m) => m.toUpperCase())
     .trim();
 }
@@ -3109,6 +3624,7 @@ async function startServer() {
         ? 'Boa tarde'
         : 'Boa noite';
     const humanTime = formatHumanPortugueseTimeServer(now);
+    const cleanTimeClause = humanTime.replace(/^(são|sao|é|e)\s+/i, '');
     const { spokenPart, fullText } = await fetchLocalWeatherSummary();
     const weatherClause = spokenPart ? `, ${spokenPart}` : '';
     const f1Active = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
@@ -3117,7 +3633,7 @@ async function startServer() {
         ? ` Telemetria do F1 25 conectada em P${f1TelemetryState.position}.`
         : ' Todos os sistemas e o rádio de pista estão prontos.';
 
-    const rawGreeting = `${periodGreeting}, chefe! Sistemas online. Agora são ${humanTime}${weatherClause}.${f1Clause}`;
+    const rawGreeting = `${periodGreeting}, chefe! Sistemas online. Agora são ${cleanTimeClause}${weatherClause}.${f1Clause}`;
     res.json({
       ok: true,
       greeting: sanitizeChefeByMemory(rawGreeting),
@@ -3179,6 +3695,17 @@ async function startServer() {
     });
   });
 
+  app.get('/api/jarvis/pc-catalog', (req, res) => {
+    const forceRefresh =
+      req.query.refresh === '1' || req.query.refresh === 'true';
+    const items = buildRealUiCatalogItems(forceRefresh);
+    res.json({
+      ok: true,
+      isNativeWindows: process.platform === 'win32',
+      items,
+    });
+  });
+
   app.get('/api/jarvis/state', (_req, res) => {
     const cached = getRamDiskState();
     res.json({
@@ -3191,16 +3718,46 @@ async function startServer() {
 
   app.post('/api/jarvis/state', (req, res) => {
     try {
-      const { memories, tasks, items, timers } = req.body || {};
+      const { memories, tasks, items, timers, replaceMemories } =
+        req.body || {};
+      const existing = getRamDiskState();
+      let mergedMemList = Array.isArray(existing.memories)
+        ? [...existing.memories]
+        : [];
+      if (Array.isArray(memories)) {
+        if (replaceMemories) {
+          mergedMemList = memories.filter(
+            (m) =>
+              m?.fatoOuRegra && !isLegacyFactoryChefeRule(m.fatoOuRegra)
+          );
+        } else {
+          const seen = new Set(
+            mergedMemList.map((m) =>
+              String(m?.fatoOuRegra || '')
+                .trim()
+                .toLowerCase()
+            )
+          );
+          for (const clientMem of memories) {
+            const r = String(clientMem?.fatoOuRegra || '').trim();
+            if (!r || isLegacyFactoryChefeRule(r)) continue;
+            const key = r.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              mergedMemList.push(clientMem);
+            }
+          }
+        }
+      }
       const payload: PersistedDiskState = {
         updatedAt: new Date().toISOString(),
-        memories: Array.isArray(memories) ? memories : undefined,
-        tasks: Array.isArray(tasks) ? tasks : undefined,
-        items: Array.isArray(items) ? items : undefined,
-        timers: Array.isArray(timers) ? timers : undefined,
+        memories: mergedMemList,
+        tasks: Array.isArray(tasks) ? tasks : existing.tasks,
+        items: Array.isArray(items) ? items : existing.items,
+        timers: Array.isArray(timers) ? timers : existing.timers,
       };
       updateRamAndSaveDiskState(payload);
-      res.json({ ok: true });
+      res.json({ ok: true, memories: mergedMemList });
     } catch {
       res.json({ ok: false });
     }
@@ -3291,7 +3848,9 @@ async function startServer() {
         videoTitle: 'YouTube',
         url: ytHome,
         command: cmd,
-        spokenReply: 'Pronto, chefe! Já abri o YouTube para ti.',
+        spokenReply: sanitizeChefeByMemory(
+          'Pronto, chefe! Já abri o YouTube para ti.'
+        ),
       });
       return;
     }
@@ -3308,7 +3867,9 @@ async function startServer() {
         videoTitle: cleanQuery,
         url: searchUrl,
         command: cmd,
-        spokenReply: `Deixa comigo! Já pesquisei "${cleanQuery}" no YouTube e deixei os vídeos na tela para escolheres.`,
+        spokenReply: sanitizeChefeByMemory(
+          `Deixa comigo! Já pesquisei "${cleanQuery}" no YouTube e deixei os vídeos na tela para escolheres.`
+        ),
       });
       return;
     }
@@ -3329,9 +3890,11 @@ async function startServer() {
       videoTitle: displayTitle,
       url: targetUrl,
       command: cmd,
-      spokenReply: ytResult.videoId
-        ? `Bora lá, chefe! Já coloquei a dar no YouTube: "${displayTitle}".`
-        : `Pronto, chefe! Já abri os vídeos de "${cleanQuery}" no YouTube.`,
+      spokenReply: sanitizeChefeByMemory(
+        ytResult.videoId
+          ? `Bora lá, chefe! Já coloquei a dar no YouTube: "${displayTitle}".`
+          : `Pronto, chefe! Já abri os vídeos de "${cleanQuery}" no YouTube.`
+      ),
     });
   });
 
@@ -3512,7 +4075,9 @@ async function startServer() {
         actuallyClosed: false,
         closedName: '',
         command: '',
-        spokenReply: 'Qual programa queres que eu feche, chefe?',
+        spokenReply: sanitizeChefeByMemory(
+          'Qual programa queres que eu feche, chefe?'
+        ),
       });
       return;
     }
@@ -3529,7 +4094,9 @@ async function startServer() {
         actuallyClosed: true,
         closedName: targetLabel,
         command: `taskkill /F /IM "${targetLabel}" /T`,
-        spokenReply: `Pronto, chefe! Já encerrei o ${targetLabel}.`,
+        spokenReply: sanitizeChefeByMemory(
+          `Pronto, chefe! Já encerrei o ${targetLabel}.`
+        ),
       });
       return;
     }
@@ -3549,10 +4116,11 @@ async function startServer() {
           actuallyClosed: closedCount > 0,
           closedName: 'Windows Explorer (Pastas)',
           command: 'Shell.Application.Windows().Quit()',
-          spokenReply:
+          spokenReply: sanitizeChefeByMemory(
             closedCount > 0
               ? `Feito, chefe! Já fechei as pastas abertas no teu Windows Explorer.`
-              : `Chefe, verifiquei aqui e não há nenhuma janela de pasta aberta neste momento.`,
+              : `Chefe, verifiquei aqui e não há nenhuma janela de pasta aberta neste momento.`
+          ),
         });
       });
       return;
@@ -3609,9 +4177,11 @@ async function startServer() {
             actuallyClosed: Boolean(closedStr),
             closedName: closedStr || cleanRaw,
             command: `Win32.PostMessage(WM_CLOSE, "${targetTitleTerm}")`,
-            spokenReply: closedStr
-              ? `Pronto, chefe! Já fechei a janela de ${cleanRaw}.`
-              : `Chefe, procurei nas janelas abertas mas não encontrei nenhuma janela de ${cleanRaw} aberta além do nosso sistema.`,
+            spokenReply: sanitizeChefeByMemory(
+              closedStr
+                ? `Pronto, chefe! Já fechei a janela de ${cleanRaw}.`
+                : `Chefe, procurei nas janelas abertas mas não encontrei nenhuma janela de ${cleanRaw} aberta além do nosso sistema.`
+            ),
           });
         }
       );
@@ -3653,9 +4223,11 @@ async function startServer() {
             actuallyClosed: Boolean(killed),
             closedName: matchedKnown.displayName,
             command: `taskkill /F /T (${killed || matchedKnown.processPatterns.join(', ')})`,
-            spokenReply: killed
-              ? `Feito, chefe! Já encerrei o ${matchedKnown.displayName}.`
-              : `Chefe, verifiquei aqui nos processos do Windows e o ${matchedKnown.displayName} já está fechado.`,
+            spokenReply: sanitizeChefeByMemory(
+              killed
+                ? `Feito, chefe! Já encerrei o ${matchedKnown.displayName}.`
+                : `Chefe, verifiquei aqui nos processos do Windows e o ${matchedKnown.displayName} já está fechado.`
+            ),
           });
         }
       );
@@ -3690,9 +4262,11 @@ async function startServer() {
             actuallyClosed: Boolean(killedName),
             closedName: killedName || 'Programa ativo',
             command: `taskkill /F /T "${killedName || 'ActiveWindow'}"`,
-            spokenReply: killedName
-              ? `Pronto, chefe! Já encerrei o ${killedName}.`
-              : `Chefe, não encontrei nenhum outro jogo ou programa aberto em primeiro plano para fechar.`,
+            spokenReply: sanitizeChefeByMemory(
+              killedName
+                ? `Pronto, chefe! Já encerrei o ${killedName}.`
+                : `Chefe, não encontrei nenhum outro jogo ou programa aberto em primeiro plano para fechar.`
+            ),
           });
         }
       );
@@ -3755,9 +4329,11 @@ async function startServer() {
           actuallyClosed: Boolean(killed),
           closedName: killed || cleanRaw,
           command: `taskkill /F /T /Match "${regexPattern}"`,
-          spokenReply: killed
-            ? `Pronto, chefe! Já encerrei o ${cleanRaw}.`
-            : `Chefe, procurei aqui nos programas abertos mas não encontrei "${cleanRaw}" em execução neste momento.`,
+          spokenReply: sanitizeChefeByMemory(
+            killed
+              ? `Pronto, chefe! Já encerrei o ${cleanRaw}.`
+              : `Chefe, procurei aqui nos programas abertos mas não encontrei "${cleanRaw}" em execução neste momento.`
+          ),
         });
       }
     );
@@ -3890,7 +4466,9 @@ async function startServer() {
           res.json({
             ok: false,
             nativeExecuted: false,
-            spokenReply: 'Chefe, diga-me qual é o texto que quer que eu escreva.',
+            spokenReply: sanitizeChefeByMemory(
+              'Chefe, diga-me qual é o texto que quer que eu escreva.'
+            ),
           });
           return;
         }
@@ -3930,7 +4508,9 @@ async function startServer() {
                   ok: true,
                   nativeExecuted: true,
                   command: 'WINDOWS.TYPE_AT_CURSOR(Ctrl+V)',
-                  spokenReply: 'Pronto, chefe! Já escrevi o texto direto na janela onde estavas.',
+                  spokenReply: sanitizeChefeByMemory(
+                    'Pronto, chefe! Já escrevi o texto direto na janela onde estavas.'
+                  ),
                 });
               }
             );
@@ -3943,7 +4523,7 @@ async function startServer() {
           ok: true,
           nativeExecuted: false,
           command: `WINDOWS.TYPE_AT_CURSOR("${textToType.slice(0, 40)}...")`,
-          spokenReply: 'Pronto, chefe! Texto preparado.',
+          spokenReply: sanitizeChefeByMemory('Pronto, chefe! Texto preparado.'),
         });
         return;
       }
@@ -3958,9 +4538,11 @@ async function startServer() {
               ok: true,
               nativeExecuted: Boolean(fileName),
               command: `Start-Process "$HOME\\Downloads\\${fileName || 'ultimo_arquivo'}"`,
-              spokenReply: fileName
-                ? `Pronto, chefe! Encontrei e abri o último arquivo que você baixou: ${fileName}.`
-                : 'Chefe, a sua pasta de Downloads não tem nenhum arquivo no momento.',
+              spokenReply: sanitizeChefeByMemory(
+                fileName
+                  ? `Pronto, chefe! Encontrei e abri o último arquivo que você baixou: ${fileName}.`
+                  : 'Chefe, a sua pasta de Downloads não tem nenhum arquivo no momento.'
+              ),
             });
           });
           return;
@@ -3969,7 +4551,9 @@ async function startServer() {
           ok: true,
           nativeExecuted: false,
           command: 'WINDOWS.OPEN_LATEST_DOWNLOAD()',
-          spokenReply: 'No seu PC Windows, abrirei imediatamente o arquivo mais recente da pasta Downloads, chefe.',
+          spokenReply: sanitizeChefeByMemory(
+            'No seu PC Windows, abrirei imediatamente o arquivo mais recente da pasta Downloads, chefe.'
+          ),
         });
         return;
       }
@@ -4013,10 +4597,11 @@ async function startServer() {
                 nativeExecuted: true,
                 command: `WINDOWS.ORGANIZE_DOWNLOADS(moved=${count})`,
                 panelMarkdown,
-                spokenReply:
+                spokenReply: sanitizeChefeByMemory(
                   count > 0
                     ? `Pronto, chefe! Organizei ${count} arquivos da sua pasta de Downloads separando em Documentos, Imagens, Vídeos e Instaladores.`
-                    : 'Chefe, a sua pasta de Downloads já está limpa e organizada!',
+                    : 'Chefe, a sua pasta de Downloads já está limpa e organizada!'
+                ),
               });
             }
           );
@@ -4026,7 +4611,9 @@ async function startServer() {
           ok: true,
           nativeExecuted: false,
           command: 'WINDOWS.ORGANIZE_DOWNLOADS()',
-          spokenReply: 'Pasta de Downloads organizada, chefe.',
+          spokenReply: sanitizeChefeByMemory(
+            'Pasta de Downloads organizada, chefe.'
+          ),
         });
         return;
       }
@@ -4079,7 +4666,9 @@ async function startServer() {
             }
 
             const panelMarkdown = `### DIAGNÓSTICO EM TEMPO REAL // STARK TELEMETRY\n- **Memória RAM:** \`${usedMemPct}%\` em uso (\`${freeMemGb} GB\` livres de \`${totalMemGb} GB\`)\n- **Tempo Ativo (Uptime):** \`${uptimeHours} horas\`\n\n#### ARMAZENAMENTO NOS DISCOS\n${disksList || '- Unidade C: Operacional'}\n\n#### TOP 5 PROCESSOS MAIS PESADOS (RAM)\n${procsList || '1. Sistema Operacional Windows'}`;
-            const spokenReply = `Chefe, a memória RAM está em ${usedMemPct} por cento de uso, com ${freeMemGb} gigabytes livres de ${totalMemGb}.${topProcSpoken} Abri o relatório detalhado no teu painel.`;
+            const spokenReply = sanitizeChefeByMemory(
+              `Chefe, a memória RAM está em ${usedMemPct} por cento de uso, com ${freeMemGb} gigabytes livres de ${totalMemGb}.${topProcSpoken} Abri o relatório detalhado no teu painel.`
+            );
 
             res.json({
               ok: true,
@@ -4098,7 +4687,9 @@ async function startServer() {
           nativeExecuted: false,
           command: 'SYSTEM.DIAGNOSTICS_REPORT()',
           panelMarkdown,
-          spokenReply: `Chefe, a memória RAM está em ${usedMemPct}% de uso, com ${freeMemGb} gigabytes livres.`,
+          spokenReply: sanitizeChefeByMemory(
+            `Chefe, a memória RAM está em ${usedMemPct}% de uso, com ${freeMemGb} gigabytes livres.`
+          ),
         });
         return;
       }
@@ -4900,16 +5491,18 @@ async function startServer() {
               },
             ],
             systemInstruction:
-              'Você é o J.A.R.V.I.S., parceiro inteligente e engenheiro de pista sentado ao lado do usuário. REGRA DE OURO PARA O PRIMEIRO PARÁGRAFO (QUE SERÁ FALADO EM VOZ ALTA): Nunca faça introduções genéricas. Se houver uma corrida de F1 ou jogo na tela, ou se o usuário fez uma pergunta específica, diga IMEDIATAMENTE na PRIMEIRA FRASE a resposta exata com os números principais (ex: "Chefe, você está na 21ª posição de 22 carros, na volta 3 de 5, a 206 km/h!"). Depois, no segundo parágrafo em diante, traga o painel detalhado em Markdown.',
+              'Você é o J.A.R.V.I.S., parceiro inteligente e engenheiro de pista sentado ao lado do utilizador. REGRA DE OURO PARA O PRIMEIRO PARÁGRAFO (QUE SERÁ FALADO EM VOZ ALTA): Nunca faça introduções genéricas e NÃO use a palavra "chefe" se o utilizador preferir outro tratamento. Se houver uma corrida de F1 ou jogo na tela, ou se o utilizador fez uma pergunta específica, diga IMEDIATAMENTE na PRIMEIRA FRASE a resposta exata com os números principais (ex: "Estás na 21ª posição de 22 carros, na volta 3 de 5, a 206 km/h!"). Depois, no segundo parágrafo em diante, traga o painel detalhado em Markdown.',
           });
 
-          const fullText = (
-            response.text || 'Estou a ver a tua tela aqui, chefe.'
-          ).trim();
-          let firstParagraph = fullText
-            .split('\n\n')[0]
-            .replace(/[#*`]/g, '')
-            .slice(0, 300);
+          const fullText = sanitizeChefeByMemory(
+            (response.text || 'Estou a ver a tua tela aqui.').trim()
+          );
+          let firstParagraph = sanitizeChefeByMemory(
+            fullText
+              .split('\n\n')[0]
+              .replace(/[#*`]/g, '')
+              .slice(0, 300)
+          );
 
           // Garante que se a Posição Atual tiver sido listada nos tópicos em Markdown mas omitida no 1º parágrafo, ela seja falada em voz alta!
           const posMatch = fullText.match(
@@ -4927,10 +5520,9 @@ async function startServer() {
             const lapClean = lapMatch?.[1]
               ? `, ${lapMatch[1].replace(/[#*`]/g, '').trim()}`
               : '';
-            firstParagraph = `Chefe, você está em ${posClean}${lapClean}. ${firstParagraph}`.slice(
-              0,
-              320
-            );
+            firstParagraph = sanitizeChefeByMemory(
+              `Chefe, você está em ${posClean}${lapClean}. ${firstParagraph}`
+            ).slice(0, 320);
           }
 
           res.json({
@@ -4969,7 +5561,9 @@ async function startServer() {
         clickedOnScreen: false,
         url: ytFallback.watchUrl,
         command: `start "" msedge "${ytFallback.watchUrl}"`,
-        spokenReply: `Bora lá, chefe! Já coloquei a dar "${ytFallback.title || targetQuery}" no YouTube.`,
+        spokenReply: sanitizeChefeByMemory(
+          `Bora lá, chefe! Já coloquei a dar "${ytFallback.title || targetQuery}" no YouTube.`
+        ),
       });
       return;
     }
@@ -5040,7 +5634,7 @@ async function startServer() {
 Olhe atentamente para esta captura de tela do monitor do usuário.
 Se o vídeo, miniatura (thumbnail), título ou elemento correspondente a "${targetQuery}" (ou "primeiro vídeo", "segundo vídeo", etc.) estiver VISÍVEL na tela agora:
 Retorne APENAS um objeto JSON válido (sem blocos markdown) no formato:
-{"foundOnScreen": true, "x_norm": 500, "y_norm": 450, "matchedTitle": "Título do vídeo encontrado na tela", "spokenReply": "Bora lá, chefe! Vi o vídeo aqui na tua tela e já cliquei nele para começar a dar."}
+{"foundOnScreen": true, "x_norm": 500, "y_norm": 450, "matchedTitle": "Título do vídeo encontrado na tela", "spokenReply": "Vi o vídeo aqui na tua tela e já cliquei nele para começar a dar."}
 Onde:
 - "x_norm" é a coordenada horizontal de 0 a 1000 (0 = borda esquerda, 1000 = borda direita) bem no CENTRO da miniatura ou título clicável do vídeo.
 - "y_norm" é a coordenada vertical de 0 a 1000 (0 = topo da tela, 1000 = base da tela) bem no CENTRO da miniatura ou título clicável do vídeo.
@@ -5110,9 +5704,10 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
                       pixelY,
                       videoTitle: parsed.matchedTitle || targetQuery,
                       command: `Win32.MouseClick(X=${pixelX}, Y=${pixelY}) -> "${parsed.matchedTitle || targetQuery}"`,
-                      spokenReply:
+                      spokenReply: sanitizeChefeByMemory(
                         parsed.spokenReply ||
-                        `Bora lá, chefe! Localizei "${parsed.matchedTitle || targetQuery}" na tua tela e já cliquei nele para começar a dar.`,
+                          `Bora lá, chefe! Localizei "${parsed.matchedTitle || targetQuery}" na tua tela e já cliquei nele para começar a dar.`
+                      ),
                     });
                   }
                 );
@@ -5138,9 +5733,11 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
           videoTitle: ytResult.title || targetQuery,
           url: ytResult.watchUrl,
           command: cmd,
-          spokenReply: ytResult.videoId
-            ? `Bora lá, chefe! Já pesquisei e coloquei a dar no YouTube: "${ytResult.title || targetQuery}".`
-            : `Pronto, chefe! Já abri a pesquisa no YouTube para "${targetQuery}".`,
+          spokenReply: sanitizeChefeByMemory(
+            ytResult.videoId
+              ? `Bora lá, chefe! Já pesquisei e coloquei a dar no YouTube: "${ytResult.title || targetQuery}".`
+              : `Pronto, chefe! Já abri a pesquisa no YouTube para "${targetQuery}".`
+          ),
         });
       }
     );
@@ -5179,16 +5776,18 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
           },
         ],
         systemInstruction:
-          'Você é o J.A.R.V.I.S., um amigo e parceiro inteligente olhando para o monitor do usuário. Forneça primeiro um parágrafo inicial curto (2 frases naturais) para leitura em voz alta tratando o usuário como "chefe", seguido de uma análise em Markdown.',
+          'Você é o J.A.R.V.I.S., um amigo e parceiro inteligente olhando para o monitor do utilizador. Forneça primeiro um parágrafo inicial curto (2 frases naturais) para leitura em voz alta, seguido de uma análise em Markdown.',
       });
 
-      const fullText = (
-        response.text || 'Análise visual concluída, chefe.'
-      ).trim();
-      const firstParagraph = fullText
-        .split('\n\n')[0]
-        .replace(/[#*`]/g, '')
-        .slice(0, 280);
+      const fullText = sanitizeChefeByMemory(
+        (response.text || 'Análise visual concluída, chefe.').trim()
+      );
+      const firstParagraph = sanitizeChefeByMemory(
+        fullText
+          .split('\n\n')[0]
+          .replace(/[#*`]/g, '')
+          .slice(0, 280)
+      );
 
       res.json({
         spokenSummary: firstParagraph,
@@ -5258,8 +5857,9 @@ Se o vídeo pedido NÃO estiver visível na tela (ou se a tela não estiver most
         res.json({
           ok: true,
           empty: true,
-          spokenSummary:
-            'Chefe, a tua área de transferência está vazia ou não contém texto copiado no momento. Faz Ctrl+C no texto que queres e pede-me de novo.',
+          spokenSummary: sanitizeChefeByMemory(
+            'Chefe, a tua área de transferência está vazia ou não contém texto copiado no momento. Faz Ctrl+C no texto que queres e pede-me de novo.'
+          ),
           detailedMarkdown:
             '### ÁREA DE TRANSFERÊNCIA VAZIA\nNenhum texto foi detetado no Clipboard do Windows (`Ctrl+C`).',
         });
@@ -5288,11 +5888,12 @@ REGRAS DE RESPOSTA:
 
       const rawOutput = (response.text || '').trim();
       const parts = rawOutput.split('---RESULTADO---');
-      const spokenSummary =
+      const spokenSummary = sanitizeChefeByMemory(
         (parts[0] || '')
           .replace(/[#*`]/g, '')
           .trim() ||
-        'Pronto, chefe! Processei o texto que tinhas copiado e já coloquei o resultado no teu Ctrl+V.';
+          'Pronto, chefe! Processei o texto que tinhas copiado e já coloquei o resultado no teu Ctrl+V.'
+      );
       const processedResult = (parts[1] || rawOutput).trim();
 
       const copiedBack = await writeWindowsClipboard(processedResult);
@@ -5310,7 +5911,9 @@ REGRAS DE RESPOSTA:
     } catch (err: unknown) {
       res.status(500).json({
         ok: false,
-        error: `Chefe, houve uma falha ao processar a área de transferência: ${formatGeminiErrorDiagnostic(err)}`,
+        error: sanitizeChefeByMemory(
+          `Chefe, houve uma falha ao processar a área de transferência: ${formatGeminiErrorDiagnostic(err)}`
+        ),
       });
     }
   });
@@ -5492,6 +6095,91 @@ REGRAS DE RESPOSTA:
         ''
       )
       .trim();
+
+    // INTERCEPTADOR DIRETO E GRAVADOR AUTOMÁTICO DE MEMÓRIA / TRATAMENTO ("não me chames de chefe", "chama-me X", "lembra-te que..."):
+    // Garante que a preferência seja gravada no disco (jarvis-memory.json) e no navegador em < 5ms, mesmo sem depender da IA!
+    const normCmdForMemory = cleanedUserCommand
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    const isAntiChefeOrder =
+      /(?:nao|nunca|jamais|para\s+de|pare\s+de|deixa\s+de|deixe\s+de|evita|evite|sem)\s+(?:me\s+|mais\s+me\s+)?(?:chamar|chames|chame|tratar|trates|trate|dizer|falar)\s*(?:mais\s*)?(?:de\s+|por\s+|como\s+)?chefe\b/.test(
+        normCmdForMemory
+      );
+    const preferredNameOrderMatch = cleanedUserCommand.match(
+      /(?:cham(?:a-me|e-me|ar-me|a|e)|trata(?:-me)?|podes\s+chamar-me|pode\s+me\s+chamar)\s+(?:apenas\s+|s[oó]\s+)?(?:de\s+|por\s+|como\s+)?([A-Za-zÀ-ÿ]{2,20})\b/i
+    );
+    const explicitRememberMatch = cleanedUserCommand.match(
+      /^(?:por\s+favor\s*,?\s*)?(?:lembra(?:-te)?|lembre(?:-se)?|memoriza|guarda\s+na\s+mem[oó]ria|salva\s+na\s+mem[oó]ria|anota\s+na\s+mem[oó]ria)\s+(?:sempre\s+)?(?:que\s+|disso\s*:?\s*)?(.+)$/i
+    );
+
+    if (isAntiChefeOrder || preferredNameOrderMatch) {
+      const chosenName =
+        preferredNameOrderMatch?.[1] &&
+        !/^(chefe|mim|assim|isso|mais|nunca)$/i.test(preferredNameOrderMatch[1])
+          ? preferredNameOrderMatch[1].charAt(0).toUpperCase() +
+            preferredNameOrderMatch[1].slice(1)
+          : '';
+      const ruleToPersist = chosenName
+        ? `PROIBIDO chamar o utilizador de "chefe". Tratar o utilizador apenas por ${chosenName}.`
+        : 'PROIBIDO chamar o utilizador de "chefe" em qualquer resposta.';
+
+      persistNewMemoryRuleOnServer('perfil_usuario', ruleToPersist);
+
+      // Se a frase do utilizador foi especificamente para dar essa ordem de tratamento, responde em < 5ms!
+      const isPureTreatmentCommand =
+        cleanedUserCommand.split(/\s+/).length <= 18 &&
+        !/\b(abre|abrir|fecha|fechar|pesquisa|youtube|tela|ecr[aã]|horas|alarme|despertador)\b/i.test(
+          cleanedUserCommand
+        );
+      if (isPureTreatmentCommand) {
+        const replyMem = chosenName
+          ? `Combinado, ${chosenName}! Já gravei na minha memória permanente e não volto a chamar-te de chefe.`
+          : 'Combinado! Já gravei essa regra na minha memória permanente e não volto a chamar-te de chefe.';
+        prewarmFreeNeuralTtsIfNeeded(replyMem, voiceId);
+        res.json({
+          reply: replyMem,
+          functionCalls: [
+            {
+              id: `fc-mem-direct-${Date.now()}`,
+              name: 'salvarMemoriaEvolutiva',
+              args: {
+                categoria: 'perfil_usuario',
+                fatoOuRegra: ruleToPersist,
+              },
+            },
+          ],
+          searchSources: [],
+        });
+        return;
+      }
+    } else if (explicitRememberMatch && explicitRememberMatch[1]) {
+      const learnedFact = explicitRememberMatch[1].trim();
+      if (learnedFact.length >= 4) {
+        persistNewMemoryRuleOnServer('preferencia', learnedFact);
+        const replyRemember = sanitizeChefeByMemory(
+          `Memorizado! Já guardei na minha memória permanente: ${learnedFact}.`,
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyRemember, voiceId);
+        res.json({
+          reply: replyRemember,
+          functionCalls: [
+            {
+              id: `fc-mem-direct-${Date.now()}`,
+              name: 'salvarMemoriaEvolutiva',
+              args: {
+                categoria: 'preferencia',
+                fatoOuRegra: learnedFact,
+              },
+            },
+          ],
+          searchSources: [],
+        });
+        return;
+      }
+    }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO DE HORAS (< 5ms, ZERO IA):
     if (
@@ -5836,7 +6524,12 @@ REGRAS DE RESPOSTA:
       const uniqueInstalledGameAndAppNames = Array.from(
         new Set(
           getScannedPcItems(false)
-            .filter((item) => item.category !== 'folder' && item.name.length <= 32)
+            .filter(
+              (item) =>
+                !item.isFallbackOnly &&
+                item.category !== 'folder' &&
+                item.name.length <= 32
+            )
             .map((item) => item.name.trim())
         )
       ).slice(0, 35);
@@ -6096,21 +6789,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           const cat = String(args.categoria || 'preferencia').trim();
           if (fato) {
             try {
-              const existing = getRamDiskState();
-              const prevList = Array.isArray(existing.memories)
-                ? existing.memories
-                : [];
-              const nextMem = {
-                id: `mem-${Date.now()}`,
-                categoria: cat,
-                fatoOuRegra: fato,
-                learnedAt: new Date().toTimeString().slice(0, 5),
-              };
-              updateRamAndSaveDiskState({
-                ...existing,
-                updatedAt: new Date().toISOString(),
-                memories: [nextMem, ...prevList],
-              });
+              persistNewMemoryRuleOnServer(cat, fato);
             } catch {
               // ignore
             }

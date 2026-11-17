@@ -65,8 +65,38 @@ interface SpeechRecognitionInstance {
   onend: (() => void) | null;
 }
 
-const STORAGE_KEY_CATALOG = 'stark_hud_catalog_v3';
+const STORAGE_KEY_CATALOG = 'stark_hud_catalog_real_v4';
 const STORAGE_KEY_MEMORIES = 'stark_hud_evolutionary_memory_v1';
+const STORAGE_KEY_DELETED_PC_ITEMS = 'stark_hud_deleted_pc_items_v1';
+
+const LEGACY_FACTORY_ITEM_IDS = new Set([
+  'game-cs2',
+  'game-cyberpunk',
+  'app-obs',
+  'app-discord',
+  'app-vscode',
+]);
+
+function isLegacyDemoTaskClient(t: HudTask): boolean {
+  const id = String(t?.id || '').trim();
+  const title = String(t?.title || '').toLowerCase();
+  return (
+    id === 'task-1' ||
+    id === 'task-2' ||
+    title.includes('testar iniciar-jarvis.bat') ||
+    title.includes('ensinar uma preferência nova') ||
+    title.includes('ensinar uma preferencia nova')
+  );
+}
+
+function isLegacyDemoMemoryClient(m: EvolutionaryMemoryItem): boolean {
+  const r = String(m?.fatoOuRegra || '').toLowerCase();
+  return (
+    r.includes('tratando o operador como "chefe"') ||
+    r.includes("tratando o operador como 'chefe'") ||
+    r.includes('(cs2 / cyberpunk 2077)')
+  );
+}
 
 export default function App() {
   // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO)
@@ -154,17 +184,35 @@ export default function App() {
   const [items, setItems] = useState<QuickLaunchItem[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_CATALOG);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          const filtered = parsed.filter(
+            (it: QuickLaunchItem) =>
+              it?.id && !LEGACY_FACTORY_ITEM_IDS.has(it.id)
+          );
+          if (filtered.length > 0) return filtered;
+        }
+      }
     } catch {
       // ignore
     }
     return INITIAL_QUICK_LAUNCH_ITEMS;
   });
+  const [isScanningPc, setIsScanningPc] = useState<boolean>(false);
   const [routines] = useState<PcRoutine[]>(INITIAL_ROUTINES);
   const [memories, setMemories] = useState<EvolutionaryMemoryItem[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_MEMORIES);
-      if (saved) return JSON.parse(saved);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed.filter(
+            (m: EvolutionaryMemoryItem) => !isLegacyDemoMemoryClient(m)
+          );
+          if (cleaned.length > 0) return cleaned;
+        }
+      }
     } catch {
       // ignore
     }
@@ -391,42 +439,237 @@ export default function App() {
     }, durationMs);
   }, []);
 
-  // Carrega estado persistido em disco (jarvis-memory.json) ao iniciar
+  const hasLoadedDiskStateRef = useRef<boolean>(false);
+
+  const sanitizeChefeTextClient = useCallback((rawText: string): string => {
+    const list = memoriesRef.current || [];
+    const rules = list
+      .map((m) => String(m?.fatoOuRegra || ''))
+      .filter(
+        (r) =>
+          r && !r.toLowerCase().includes('tratando o operador como "chefe"')
+      );
+    if (rules.length === 0) return rawText;
+
+    let preferredName = '';
+    for (const r of rules) {
+      const m = r.match(
+        /(?:cham(?:a-me|e-me|ar-me|ar|e|a)\s+(?:apenas\s+)?(?:de\s+|por\s+)?|tratar\s+(?:o\s+(?:utilizador|usu[aá]rio|operador)\s+)?(?:apenas\s+)?(?:como|por)\s+|meu\s+nome\s+[eé]\s+|prefere\s+ser\s+chamado\s+de\s+)["']?([A-Za-zÀ-ÿ]{2,20})["']?/i
+      );
+      if (
+        m?.[1] &&
+        !/^(chefe|mim|assim|isso|mais|nunca|sempre|pelo|pela|meu|nome|utilizador|usuario|operador)$/i.test(
+          m[1]
+        )
+      ) {
+        preferredName =
+          m[1].charAt(0).toUpperCase() + m[1].slice(1);
+        break;
+      }
+    }
+
+    const combined = rules
+      .join(' | ')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+
+    const avoidChefe =
+      Boolean(preferredName) ||
+      /(?:nao|nunca|jamais|evit(?:e|ar|ando)|par(?:e|ar|ou)|deix(?:e|ar)\s+de|sem|proibid[oa])[^|.;]{0,45}\bchefe\b/.test(
+        combined
+      ) ||
+      /\bchefe\b[^|.;]{0,35}(?:proibid[oa]|banid[oa]|nunca|nao\s+usar|evitar)/.test(
+        combined
+      );
+
+    if (!avoidChefe) return rawText;
+
+    if (preferredName) {
+      return rawText
+        .replace(/^chefe,\s*/i, `${preferredName}, `)
+        .replace(/,\s*chefe([!?.])/gi, `, ${preferredName}$1`)
+        .replace(/,\s*chefe,\s*/gi, `, ${preferredName}, `)
+        .replace(/\s+chefe([!?.])/gi, ` ${preferredName}$1`)
+        .trim();
+    }
+    return rawText
+      .replace(/^chefe[,!\s]+/i, '')
+      .replace(/,\s*chefe([!?.])/gi, '$1')
+      .replace(/,\s*chefe,\s*/gi, ', ')
+      .replace(/\s+chefe([!?.])/gi, '$1')
+      .replace(/\bchefe,\s*/gi, '')
+      .replace(/^([a-záéíóúâêôãõç])/, (c) => c.toUpperCase())
+      .trim();
+  }, []);
+
+  const syncRealPcCatalog = useCallback(async (forceRefresh = false) => {
+    setIsScanningPc(true);
+    try {
+      const res = await fetch(
+        forceRefresh
+          ? '/api/jarvis/pc-catalog?refresh=1'
+          : '/api/jarvis/pc-catalog'
+      );
+      if (res.ok) {
+        const data = await res.json();
+        if (Array.isArray(data?.items)) {
+          let deletedIds = new Set<string>();
+          try {
+            const rawDel = localStorage.getItem(STORAGE_KEY_DELETED_PC_ITEMS);
+            if (rawDel) {
+              const arr = JSON.parse(rawDel);
+              if (Array.isArray(arr)) deletedIds = new Set(arr);
+            }
+          } catch {
+            // ignore
+          }
+          // Se o utilizador clicou explicitamente em "LER PC" (forceRefresh), limpa os ocultos para reexibir tudo o que está no PC
+          if (forceRefresh) {
+            deletedIds.clear();
+            try {
+              localStorage.removeItem(STORAGE_KEY_DELETED_PC_ITEMS);
+            } catch {
+              // ignore
+            }
+          }
+          setItems((prev) => {
+            const customUserItems = prev.filter(
+              (it) =>
+                it?.id &&
+                !LEGACY_FACTORY_ITEM_IDS.has(it.id) &&
+                !it.id.startsWith('pc-') &&
+                !it.id.startsWith('folder-') &&
+                it.id !== 'app-edge-google' &&
+                !deletedIds.has(it.id)
+            );
+            const scannedItems = (data.items as QuickLaunchItem[]).filter(
+              (it) =>
+                it?.id &&
+                !LEGACY_FACTORY_ITEM_IDS.has(it.id) &&
+                !deletedIds.has(it.id)
+            );
+            const seenKeys = new Set<string>();
+            const combined: QuickLaunchItem[] = [];
+            for (const item of [...customUserItems, ...scannedItems]) {
+              const key = `${item.category}:${item.name.trim().toLowerCase()}`;
+              if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                combined.push(item);
+              }
+            }
+            itemsRef.current = combined;
+            return combined;
+          });
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsScanningPc(false);
+    }
+  }, []);
+
+  const handleDeleteCatalogItem = useCallback((id: string) => {
+    try {
+      const rawDel = localStorage.getItem(STORAGE_KEY_DELETED_PC_ITEMS);
+      const list: string[] = rawDel ? JSON.parse(rawDel) : [];
+      if (!list.includes(id)) {
+        list.push(id);
+        localStorage.setItem(STORAGE_KEY_DELETED_PC_ITEMS, JSON.stringify(list));
+      }
+    } catch {
+      // ignore
+    }
+    setItems((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      itemsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleDeleteMemoryRule = useCallback((id: string) => {
+    setMemories((prev) => {
+      const next = prev.filter((m) => m.id !== id);
+      memoriesRef.current = next;
+      try {
+        localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      fetch('/api/jarvis/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          memories: next,
+          tasks: tasksRef.current,
+          items: itemsRef.current,
+          timers: timersRef.current,
+          replaceMemories: true,
+        }),
+      }).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  // Carrega estado persistido em disco (jarvis-memory.json) + sincroniza catálogo real do PC ao iniciar
   useEffect(() => {
     fetch('/api/jarvis/state')
       .then((r) => (r.ok ? r.json() : null))
       .then((disk) => {
-        if (!disk) return;
-        if (Array.isArray(disk.memories) && disk.memories.length > 0) {
-          setMemories(disk.memories);
-        }
-        if (Array.isArray(disk.tasks) && disk.tasks.length > 0) {
-          setTasks(disk.tasks);
-        }
-        if (Array.isArray(disk.items) && disk.items.length > 0) {
-          setItems(disk.items);
-        }
-        if (Array.isArray(disk.timers) && disk.timers.length > 0) {
-          const nowMs = Date.now();
-          const restoredTimers: HudTimer[] = disk.timers
-            .map((tm: HudTimer) => {
-              if (tm.running && !tm.completed && tm.targetTimestampMs) {
-                const rem = Math.max(
-                  1,
-                  Math.round((tm.targetTimestampMs - nowMs) / 1000)
-                );
-                return { ...tm, remainingSeconds: rem };
+        if (disk) {
+          if (Array.isArray(disk.memories) && disk.memories.length > 0) {
+            setMemories((prev) => {
+              const merged: EvolutionaryMemoryItem[] = [];
+              const seen = new Set<string>();
+              for (const m of [...disk.memories, ...prev]) {
+                const rule = String(m?.fatoOuRegra || '').trim();
+                if (!rule || isLegacyDemoMemoryClient(m)) {
+                  continue;
+                }
+                const key = rule.toLowerCase();
+                if (!seen.has(key)) {
+                  seen.add(key);
+                  merged.push(m);
+                }
               }
-              return tm;
-            })
-            .filter((tm: HudTimer) => !tm.completed);
-          setTimers(restoredTimers);
+              memoriesRef.current = merged;
+              return merged;
+            });
+          }
+          if (Array.isArray(disk.tasks)) {
+            const realTasks = (disk.tasks as HudTask[]).filter(
+              (t) => !isLegacyDemoTaskClient(t)
+            );
+            setTasks(realTasks);
+          }
+          if (Array.isArray(disk.timers) && disk.timers.length > 0) {
+            const nowMs = Date.now();
+            const restoredTimers: HudTimer[] = disk.timers
+              .map((tm: HudTimer) => {
+                if (tm.running && !tm.completed && tm.targetTimestampMs) {
+                  const rem = Math.max(
+                    1,
+                    Math.round((tm.targetTimestampMs - nowMs) / 1000)
+                  );
+                  return { ...tm, remainingSeconds: rem };
+                }
+                return tm;
+              })
+              .filter((tm: HudTimer) => !tm.completed);
+            setTimers(restoredTimers);
+          }
         }
+        hasLoadedDiskStateRef.current = true;
+        syncRealPcCatalog(false);
       })
-      .catch(() => {});
-  }, []);
+      .catch(() => {
+        hasLoadedDiskStateRef.current = true;
+        syncRealPcCatalog(false);
+      });
+  }, [syncRealPcCatalog]);
 
-  // Salva no localStorage + sincroniza com arquivo local jarvis-memory.json
+  // Salva no localStorage + sincroniza com arquivo local jarvis-memory.json (após carregar do disco)
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(items));
@@ -435,6 +678,7 @@ export default function App() {
       // ignore
     }
     const syncTimer = window.setTimeout(() => {
+      if (!hasLoadedDiskStateRef.current) return;
       fetch('/api/jarvis/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -741,9 +985,10 @@ export default function App() {
         const cleanReason = first.label
           .replace(/^\d{1,2}:\d{2}\s*[—-]\s*/, '')
           .trim();
-        const spokenAlert = first.targetTimeHHMM
+        const rawSpokenAlert = first.targetTimeHHMM
           ? `Chefe, com licença! Já são ${first.targetTimeHHMM}, conforme você me pediu para avisar${cleanReason && cleanReason.toLowerCase() !== 'aviso agendado' ? `: ${cleanReason}` : ''}.`
           : `Chefe, com licença! O seu temporizador para ${cleanReason || first.label} acabou de terminar.`;
+        const spokenAlert = sanitizeChefeTextClient(rawSpokenAlert);
 
         setMessages((prev) => [
           {
@@ -787,7 +1032,7 @@ export default function App() {
       }
     }, 1000);
     return () => clearInterval(timerInterval);
-  }, [playStarkAlarm]);
+  }, [playStarkAlarm, sanitizeChefeTextClient]);
 
   const appendLog = useCallback(
     (
@@ -818,7 +1063,7 @@ export default function App() {
   // ============================================================================
   const speakWithJarvis = useCallback(
     async (text: string, overrideConfig?: ElevenLabsVoiceConfig) => {
-      const cleanText = text.trim();
+      const cleanText = sanitizeChefeTextClient(text.trim());
       if (!cleanText) return;
 
       lastSpokenJarvisTextRef.current = cleanText;
@@ -1785,7 +2030,7 @@ export default function App() {
               const catRaw = String(
                 args.categoria || 'preferencia'
               ) as EvolutionaryMemoryItem['categoria'];
-              const fato = String(args.fatoOuRegra || '');
+              const fato = String(args.fatoOuRegra || '').trim();
               if (fato) {
                 const newMem: EvolutionaryMemoryItem = {
                   id: `mem-${Date.now()}`,
@@ -1793,9 +2038,34 @@ export default function App() {
                   fatoOuRegra: fato,
                   learnedAt: now.slice(0, 5),
                 };
+                const normNew = fato
+                  .toLowerCase()
+                  .normalize('NFD')
+                  .replace(/[\u0300-\u036f]/g, '');
+                const isNewChefeRule = /\bchefe\b/.test(normNew);
+
                 setMemories((prev) => {
-                  const next = [newMem, ...prev];
+                  const filtered = prev.filter((m) => {
+                    const r = String(m?.fatoOuRegra || '').trim();
+                    if (!r) return false;
+                    const nr = r
+                      .toLowerCase()
+                      .normalize('NFD')
+                      .replace(/[\u0300-\u036f]/g, '');
+                    if (nr === normNew) return false;
+                    if (isNewChefeRule && /\bchefe\b/.test(nr)) return false;
+                    return true;
+                  });
+                  const next = [newMem, ...filtered];
                   memoriesRef.current = next;
+                  try {
+                    localStorage.setItem(
+                      STORAGE_KEY_MEMORIES,
+                      JSON.stringify(next)
+                    );
+                  } catch {
+                    // ignore
+                  }
                   return next;
                 });
                 appendLog(
@@ -2924,6 +3194,9 @@ export default function App() {
                 memories={memories}
                 onCloseFloating={() => setOnDemandWing('none')}
                 onExecuteItem={handleQuickItem}
+                onDeleteItem={handleDeleteCatalogItem}
+                onRescanPc={() => syncRealPcCatalog(true)}
+                isScanningPc={isScanningPc}
                 onExecuteRoutine={handleQuickRoutine}
                 onAddTimer={(label, secs) =>
                   setTimers((prev) => [
@@ -2982,9 +3255,7 @@ export default function App() {
                     ...prev,
                   ])
                 }
-                onDeleteMemory={(id) =>
-                  setMemories((prev) => prev.filter((m) => m.id !== id))
-                }
+                onDeleteMemory={handleDeleteMemoryRule}
               />
             </div>
           )}
@@ -3234,6 +3505,9 @@ export default function App() {
                 tasks={tasks}
                 memories={memories}
                 onExecuteItem={handleQuickItem}
+                onDeleteItem={handleDeleteCatalogItem}
+                onRescanPc={() => syncRealPcCatalog(true)}
+                isScanningPc={isScanningPc}
                 onExecuteRoutine={handleQuickRoutine}
                 onAddTimer={(label, secs) =>
                   setTimers((prev) => [
@@ -3292,9 +3566,7 @@ export default function App() {
                     ...prev,
                   ])
                 }
-                onDeleteMemory={(id) =>
-                  setMemories((prev) => prev.filter((m) => m.id !== id))
-                }
+                onDeleteMemory={handleDeleteMemoryRule}
               />
             </div>
 

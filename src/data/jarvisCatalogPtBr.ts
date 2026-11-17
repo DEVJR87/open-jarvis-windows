@@ -17,65 +17,8 @@ export const INITIAL_QUICK_LAUNCH_ITEMS: QuickLaunchItem[] = [
     targetPath: 'microsoft-edge:https://www.google.com',
     platformOrType: 'Protocolo Windows',
     voiceAliases: ['edge no google', 'microsoft edge', 'edge', 'navegador'],
-    executionCount: 18,
+    executionCount: 1,
     lastExecutedAt: 'Agora',
-  },
-  {
-    id: 'game-cs2',
-    name: 'Counter-Strike 2',
-    category: 'game',
-    targetPath: 'steam://rungameid/730',
-    platformOrType: 'Steam URI',
-    voiceAliases: ['cs2', 'counter strike', 'counter-strike', 'cs'],
-    executionCount: 34,
-    lastExecutedAt: '11:40',
-  },
-  {
-    id: 'game-cyberpunk',
-    name: 'Cyberpunk 2077',
-    category: 'game',
-    targetPath: 'steam://rungameid/1091500',
-    platformOrType: 'Steam URI',
-    voiceAliases: ['cyberpunk', 'cyberpunk 2077'],
-    executionCount: 19,
-    lastExecutedAt: 'Ontem',
-  },
-  {
-    id: 'app-obs',
-    name: 'OBS Studio (64-bit)',
-    category: 'app',
-    targetPath: 'C:\\Program Files\\obs-studio\\bin\\64bit\\obs64.exe',
-    platformOrType: 'Executável .exe',
-    voiceAliases: ['obs', 'obs studio', 'gravador'],
-    executionCount: 52,
-    lastExecutedAt: '12:10',
-  },
-  {
-    id: 'app-discord',
-    name: 'Discord',
-    category: 'app',
-    targetPath: '%LOCALAPPDATA%\\Discord\\Update.exe --processStart Discord.exe',
-    platformOrType: 'Executável .exe',
-    voiceAliases: ['discord', 'voz'],
-    executionCount: 61,
-  },
-  {
-    id: 'app-vscode',
-    name: 'Visual Studio Code',
-    category: 'app',
-    targetPath: '%LOCALAPPDATA%\\Programs\\Microsoft VS Code\\Code.exe',
-    platformOrType: 'Executável .exe',
-    voiceAliases: ['vscode', 'vs code', 'editor'],
-    executionCount: 74,
-  },
-  {
-    id: 'folder-videos',
-    name: 'Pasta Vídeos',
-    category: 'folder',
-    targetPath: '%USERPROFILE%\\Videos',
-    platformOrType: 'Windows Explorer',
-    voiceAliases: ['vídeos do canal', 'pasta do canal', 'vídeos'],
-    executionCount: 41,
   },
   {
     id: 'folder-desktop',
@@ -84,73 +27,53 @@ export const INITIAL_QUICK_LAUNCH_ITEMS: QuickLaunchItem[] = [
     targetPath: '%USERPROFILE%\\Desktop',
     platformOrType: 'Windows Explorer',
     voiceAliases: ['área de trabalho', 'ambiente de trabalho', 'desktop'],
-    executionCount: 28,
+    executionCount: 1,
   },
   {
     id: 'folder-downloads',
-    name: 'Downloads',
+    name: 'Pasta Downloads',
     category: 'folder',
     targetPath: '%USERPROFILE%\\Downloads',
     platformOrType: 'Windows Explorer',
     voiceAliases: ['downloads', 'pasta de downloads', 'transferências'],
-    executionCount: 49,
+    executionCount: 1,
   },
   {
     id: 'folder-documentos',
-    name: 'Meus Documentos',
+    name: 'Pasta Documentos',
     category: 'folder',
     targetPath: '%USERPROFILE%\\Documents',
     platformOrType: 'Windows Explorer',
-    voiceAliases: ['documentos', 'pasta de documentos'],
-    executionCount: 37,
+    voiceAliases: ['documentos', 'pasta de documentos', 'meus documentos'],
+    executionCount: 1,
+  },
+  {
+    id: 'folder-videos',
+    name: 'Pasta Vídeos',
+    category: 'folder',
+    targetPath: '%USERPROFILE%\\Videos',
+    platformOrType: 'Windows Explorer',
+    voiceAliases: ['vídeos', 'pasta de vídeos', 'gravações'],
+    executionCount: 1,
   },
 ];
 
-export const INITIAL_ROUTINES: PcRoutine[] = [
-  {
-    id: 'routine-live',
-    name: 'Modo Live / Gravação',
-    description: 'Inicia OBS Studio, Discord e abre a pasta de Vídeos.',
-    triggerPhrase: 'Jarvis, prepara o PC para a live',
-    itemIds: ['app-obs', 'app-discord', 'folder-videos'],
-  },
-  {
-    id: 'routine-work',
-    name: 'Modo Trabalho & Dev',
-    description: 'Abre Visual Studio Code, Microsoft Edge e pasta de Documentos.',
-    triggerPhrase: 'Jarvis, ativa o modo trabalho',
-    itemIds: ['app-vscode', 'app-edge-google', 'folder-documentos'],
-  },
-  {
-    id: 'routine-gameplay',
-    name: 'Modo Gameplay Competitivo',
-    description: 'Inicia Counter-Strike 2 via Steam, abre o Discord e prepara o OBS Studio.',
-    triggerPhrase: 'Jarvis, ativa o modo gameplay',
-    itemIds: ['game-cs2', 'app-discord', 'app-obs'],
-  },
-];
+export const INITIAL_ROUTINES: PcRoutine[] = [];
 
 export const INITIAL_EVOLUTIONARY_MEMORIES: EvolutionaryMemoryItem[] = [
   {
     id: 'mem-1',
     categoria: 'preferencia',
     fatoOuRegra:
-      'O navegador preferido do operador para abrir pesquisas rápidas e painéis é o Microsoft Edge (protocolo microsoft-edge:).',
-    learnedAt: '13:10',
-  },
-  {
-    id: 'mem-2',
-    categoria: 'regra_sistema',
-    fatoOuRegra:
-      'Manter o Modo Eco GPU ativo durante sessões de jogos pesados (CS2 / Cyberpunk 2077) e transmissões no OBS Studio.',
-    learnedAt: '13:20',
+      'O navegador preferido para abrir pesquisas rápidas e painéis é o Microsoft Edge (protocolo microsoft-edge:).',
+    learnedAt: 'Sistema',
   },
   {
     id: 'mem-3',
     categoria: 'perfil_usuario',
     fatoOuRegra:
-      'Respostas verbais devem ser diretas, em Português, tratando o operador como "chefe".',
-    learnedAt: '13:25',
+      'Respostas verbais devem ser curtas, diretas e naturais em Português, respeitando sempre a forma de tratamento preferida pelo utilizador.',
+    learnedAt: 'Sistema',
   },
 ];
 
@@ -159,49 +82,29 @@ export const INITIAL_HOLOGRAPHIC_PANEL: HolographicPanelData = {
   modulo: 'roteiro',
   titulo: 'STARK OS // NÚCLEO EVOLUTIVO & ECO GPU ATIVO',
   linguagem: 'markdown',
-  timestamp: '13:35',
+  timestamp: 'Ativo',
   conteudo: `# J.A.R.V.I.S. // SUPERPODERES ATIVOS NO SEU PC
 
-1. **Controle Físico do Windows:**
-   - *"Jarvis, abre o Edge na página do Google"*
-   - *"Jarvis, cria um arquivo roteiro.txt na minha Área de Trabalho"*
-   - *"Jarvis, aumenta o volume do PC"* ou *"Fecha o Notepad"*
-2. **Memória Evolutiva (Aprende com o Tempo):**
-   - *"Jarvis, lembra que minhas lives começam às 20h e meu jogo principal é CS2"*
+1. **Controlo Físico Real do Windows:**
+   - *"Jarvis, abre o F1 25"* ou qualquer jogo/app real instalado no seu PC
+   - *"Jarvis, cria um ficheiro notas.txt no Ambiente de Trabalho"*
+   - *"Jarvis, aumenta o volume do PC"* ou *"Fecha o Bloco de Notas"*
+2. **Memória Evolutiva Permanente:**
+   - *"Jarvis, lembra-te desta preferência..."* (fica gravado em disco no seu PC)
 3. **Pesquisa Google em Tempo Real + Visão da Tela:**
-   - Pergunte qualquer notícia/cotação atual ou clique em **"ANALISAR TELA"** no topo do reator para o J.A.R.V.I.S. enxergar a sua tela!`,
+   - Pergunte qualquer notícia/cotação atual ou diga **"Jarvis, analisa a minha tela"**!`,
 };
 
 export const INITIAL_TIMERS: HudTimer[] = [];
 
-export const INITIAL_TASKS: HudTask[] = [
-  {
-    id: 'task-1',
-    title: 'Testar Iniciar-Jarvis.bat com abertura automática no Edge App',
-    done: false,
-    createdAt: '13:30',
-  },
-  {
-    id: 'task-2',
-    title: 'Ensinar uma preferência nova para a Memória Evolutiva do Jarvis',
-    done: false,
-    createdAt: '13:32',
-  },
-];
+export const INITIAL_TASKS: HudTask[] = [];
 
-export const INITIAL_CHAT_HISTORY: ChatMessage[] = [
-  {
-    id: 'msg-welcome',
-    sender: 'jarvis',
-    text: 'Sistemas atualizados com Modo Eco GPU, Memória Evolutiva de Longo Prazo, Pesquisa Google em tempo real e Visão de Tela, chefe. Estou consumindo menos de 1% de recursos para não afetar seus jogos.',
-    timestamp: '13:36:00',
-  },
-];
+export const INITIAL_CHAT_HISTORY: ChatMessage[] = [];
 
 export const INITIAL_SYSTEM_LOGS: SystemLogEntry[] = [
   {
     id: 'log-1',
-    timestamp: '13:36:02',
+    timestamp: 'ATIVO',
     level: 'INFO',
     command: 'GPU.ECO_THROTTLE(ACTIVE)',
     detail: 'Pausa automática em segundo plano (0% GPU quando minimizado) ativada.',
@@ -209,18 +112,19 @@ export const INITIAL_SYSTEM_LOGS: SystemLogEntry[] = [
   },
   {
     id: 'log-2',
-    timestamp: '13:36:01',
+    timestamp: 'ATIVO',
     level: 'MEMORY',
-    command: 'MEMORY.LOAD(3 rules)',
-    detail: 'Memória evolutiva de longo prazo carregada no contexto neural.',
-    latencyMs: 5,
+    command: 'MEMORY.SYNC(READY)',
+    detail: 'Memória evolutiva permanente sincronizada com jarvis-memory.json.',
+    latencyMs: 3,
   },
 ];
 
 export const HOLOGRAPHIC_VOICE_PROMPTS: string[] = [
-  'Jarvis, abre o Edge na página do Google',
-  'Jarvis, prepara o PC para a live',
-  'Jarvis, lembra que meu jogo favorito é Counter-Strike 2',
-  'Jarvis, cria um arquivo ideias.txt na Área de Trabalho',
-  'Jarvis, pesquisa no Google as novidades de IA de hoje',
+  'Jarvis, analisa a minha tela',
+  'Jarvis, que horas são e como está o tempo?',
+  'Jarvis, avisa-me daqui a 10 minutos',
+  'Jarvis, abre a pasta de Transferências',
+  'Jarvis, pesquisa no Google as notícias de hoje',
 ];
+
