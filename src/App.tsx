@@ -16,6 +16,7 @@ import {
   Sparkles,
   Maximize2,
   Minimize2,
+  Keyboard,
 } from 'lucide-react';
 import {
   INITIAL_QUICK_LAUNCH_ITEMS,
@@ -51,7 +52,10 @@ import { StarkAudioReactorCanvas } from './components/StarkAudioReactorCanvas';
 import { LeftHudWing } from './components/LeftHudWing';
 import { RightHudWing } from './components/RightHudWing';
 import { LocalBridgeModal } from './components/LocalBridgeModal';
-import { ElevenLabsVoiceModal } from './components/ElevenLabsVoiceModal';
+import {
+  ElevenLabsVoiceModal,
+  MicDeviceOption,
+} from './components/ElevenLabsVoiceModal';
 import {
   F1TelemetryHudPanel,
   F1ClientTelemetryData,
@@ -139,6 +143,44 @@ export default function App() {
     }
     return 'pt-PT';
   });
+  const [pushToTalkMode, setPushToTalkMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('stark_hud_ptt_mode_v1');
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+  const [pttKeyCode, setPttKeyCode] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('stark_hud_ptt_key_code_v1');
+      if (saved) return saved;
+    } catch {
+      // ignore
+    }
+    return 'Space';
+  });
+  const [pttKeyLabel, setPttKeyLabel] = useState<string>(() => {
+    try {
+      const saved = localStorage.getItem('stark_hud_ptt_key_label_v1');
+      if (saved) return saved;
+    } catch {
+      // ignore
+    }
+    return 'ESPAÇO';
+  });
+  const [isPttKeyPressed, setIsPttKeyPressed] = useState<boolean>(false);
+  const [selectedMicDeviceId, setSelectedMicDeviceId] = useState<string>(() => {
+    try {
+      return localStorage.getItem('stark_hud_mic_device_id_v1') || '';
+    } catch {
+      return '';
+    }
+  });
+  const [availableMicDevices, setAvailableMicDevices] = useState<
+    MicDeviceOption[]
+  >([]);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
 
   const handleToggleFullscreen = useCallback(() => {
@@ -262,6 +304,12 @@ export default function App() {
   wakeWordOnlyRef.current = wakeWordOnly;
   const speechLangRef = useRef<'pt-PT' | 'pt-BR'>(speechLang);
   speechLangRef.current = speechLang;
+  const pushToTalkModeRef = useRef<boolean>(pushToTalkMode);
+  pushToTalkModeRef.current = pushToTalkMode;
+  const isPttKeyPressedRef = useRef<boolean>(isPttKeyPressed);
+  isPttKeyPressedRef.current = isPttKeyPressed;
+  const selectedMicDeviceIdRef = useRef<string>(selectedMicDeviceId);
+  selectedMicDeviceIdRef.current = selectedMicDeviceId;
   const lastSpokenJarvisTextRef = useRef<string>('');
   const hudVisibleRef = useRef<boolean>(hudVisible);
   hudVisibleRef.current = hudVisible;
@@ -359,6 +407,22 @@ export default function App() {
     });
   }, []);
 
+  const refreshAvailableMicDevices = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return;
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || `Microfone #${idx + 1}`,
+        }));
+      setAvailableMicDevices(mics);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const {
     recognitionRef,
     isRecognitionRunningRef,
@@ -371,6 +435,8 @@ export default function App() {
     isWakeWordOrFollowUpActive,
     startAudioAndVoiceEngine,
     stopAudioAndVoiceEngine,
+    startPttHold,
+    stopPttHoldAndCommit,
     handleToggleCoreListening,
     handleToggleAlwaysListening,
     handleVolumeLevelUpdate,
@@ -388,6 +454,11 @@ export default function App() {
     alwaysListeningRef,
     wakeWordOnlyRef,
     speechLangRef,
+    pushToTalkModeRef,
+    isPttKeyPressedRef,
+    setIsPttKeyPressed,
+    selectedMicDeviceIdRef,
+    onMicPermissionGranted: refreshAvailableMicDevices,
     isJarvisSpeakingRef,
     isProcessingCommandRef,
     lastSpokenJarvisTextRef,
@@ -404,6 +475,63 @@ export default function App() {
     getOrCreateAnalyser,
     triggerSubtitleBriefly,
   });
+
+  useEffect(() => {
+    refreshAvailableMicDevices();
+    navigator.mediaDevices?.addEventListener?.(
+      'devicechange',
+      refreshAvailableMicDevices
+    );
+    return () => {
+      navigator.mediaDevices?.removeEventListener?.(
+        'devicechange',
+        refreshAvailableMicDevices
+      );
+    };
+  }, [refreshAvailableMicDevices]);
+
+  const handleTogglePushToTalkMode = useCallback(
+    (enabled: boolean) => {
+      setPushToTalkMode(enabled);
+      pushToTalkModeRef.current = enabled;
+      try {
+        localStorage.setItem('stark_hud_ptt_mode_v1', String(enabled));
+      } catch {
+        // ignore
+      }
+      if (enabled) {
+        stopAudioAndVoiceEngine();
+      }
+    },
+    [stopAudioAndVoiceEngine]
+  );
+
+  const handleChangePttKey = useCallback((code: string, label: string) => {
+    setPttKeyCode(code);
+    setPttKeyLabel(label);
+    try {
+      localStorage.setItem('stark_hud_ptt_key_code_v1', code);
+      localStorage.setItem('stark_hud_ptt_key_label_v1', label);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const handleSelectMicDevice = useCallback(
+    (deviceId: string) => {
+      setSelectedMicDeviceId(deviceId);
+      selectedMicDeviceIdRef.current = deviceId;
+      try {
+        localStorage.setItem('stark_hud_mic_device_id_v1', deviceId);
+      } catch {
+        // ignore
+      }
+      if (alwaysListeningRef.current) {
+        startAudioAndVoiceEngine();
+      }
+    },
+    [startAudioAndVoiceEngine]
+  );
 
   const hasLoadedDiskStateRef = useRef<boolean>(false);
 
@@ -2420,7 +2548,7 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
-  // Atalhos globais de teclado (Ctrl+Shift+J = Microfone | Alt+H = Alternar HUD | Esc = Fechar painel / Modo Furtivo)
+  // Atalhos globais de teclado + Push-to-Talk (Premir para Falar: segurar tecla liga o micro, mal solta para na hora!)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -2438,29 +2566,89 @@ export default function App() {
         return;
       }
 
-      if (
-        (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') ||
-        (e.ctrlKey && e.code === 'Space')
-      ) {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         handleToggleCoreListening();
-      } else if (e.altKey && e.key.toLowerCase() === 'h') {
+        return;
+      }
+
+      if (e.altKey && e.key.toLowerCase() === 'h') {
         e.preventDefault();
         setHudVisible((prev) => !prev);
         setOnDemandWing('none');
-      } else if (e.key === 'Escape') {
-        if (isVoiceModalOpen) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (isPttKeyPressedRef.current) {
+          stopPttHoldAndCommit();
+        } else if (isVoiceModalOpen) {
           setIsVoiceModalOpen(false);
         } else if (onDemandWing !== 'none') {
           setOnDemandWing('none');
         } else if (hudVisible) {
           setHudVisible(false);
         }
+        return;
+      }
+
+      // Push-to-Talk (Premir para Falar): ativa ao segurar a tecla configurada (predefinida: Espaço)
+      if (
+        pushToTalkMode &&
+        !isVoiceModalOpen &&
+        !isBridgeModalOpen &&
+        e.code === pttKeyCode
+      ) {
+        // Impede que segurar Espaço clique em botões focados ou faça scroll
+        e.preventDefault();
+        if (!e.repeat) {
+          startPttHold();
+        }
+        return;
+      }
+
+      if (!pushToTalkMode && e.ctrlKey && e.code === 'Space') {
+        e.preventDefault();
+        handleToggleCoreListening();
       }
     };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (
+        pushToTalkMode &&
+        e.code === pttKeyCode &&
+        isPttKeyPressedRef.current
+      ) {
+        e.preventDefault();
+        stopPttHoldAndCommit();
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (isPttKeyPressedRef.current) {
+        stopPttHoldAndCommit();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleToggleCoreListening, onDemandWing, hudVisible, isVoiceModalOpen]);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
+    };
+  }, [
+    handleToggleCoreListening,
+    onDemandWing,
+    hudVisible,
+    isVoiceModalOpen,
+    isBridgeModalOpen,
+    pushToTalkMode,
+    pttKeyCode,
+    startPttHold,
+    stopPttHoldAndCommit,
+  ]);
 
   const handleQuickItem = async (item: QuickLaunchItem) => {
     setVoiceState('critical');
@@ -2573,7 +2761,8 @@ export default function App() {
             <div
               className={`mt-3 max-w-2xl px-6 py-3 rounded-2xl border border-[#00f3ff]/20 bg-[#030b17]/75 text-center transition-all duration-500 ${
                 (showActiveSubtitle && (liveTranscript || lastSpokenText)) ||
-                filteredPreviewText
+                filteredPreviewText ||
+                isPttKeyPressed
                   ? 'opacity-100 translate-y-0'
                   : 'opacity-0 translate-y-2 pointer-events-none'
               }`}
@@ -2582,6 +2771,10 @@ export default function App() {
                 {liveTranscript ? (
                   <span className="text-[#ff9900] font-semibold">
                     &ldquo;{liveTranscript}...&rdquo;
+                  </span>
+                ) : isPttKeyPressed ? (
+                  <span className="text-xs sm:text-sm font-mono text-[#00f3ff] animate-pulse">
+                    A OUVIR — SOLTE [{pttKeyLabel}] PARA ENVIAR...
                   </span>
                 ) : filteredPreviewText ? (
                   <span className="text-xs font-mono text-cyan-300/70">
@@ -2699,7 +2892,9 @@ export default function App() {
                   : 'bg-[#ff9900]/25 border-[#ff9900] text-[#ff9900] hover:bg-[#ff9900] hover:text-[#02060d]'
               }`}
               title={
-                voiceState === 'listening'
+                pushToTalkMode
+                  ? `Premir para Falar Ativo: segure [${pttKeyLabel}] para falar (ou clique para alternar)`
+                  : voiceState === 'listening'
                   ? 'Microfone Ativo em Escuta (Clique para pausar ou Ctrl+Shift+J)'
                   : 'Microfone Pausado (Clique para ativar ou clique na Esfera / Ctrl+Shift+J)'
               }
@@ -2719,7 +2914,7 @@ export default function App() {
                   ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-300 hover:bg-emerald-400 hover:text-[#02060d]'
                   : 'bg-[#040d1a]/90 border-[#ff9900]/50 text-[#ff9900] hover:bg-[#ff9900] hover:text-[#02060d]'
               }`}
-              title="Configurar Voz Neural ElevenLabs (Timbre Realista PT-BR)"
+              title="Configurar Microfone, Tecla Push-to-Talk (Espaço) e Voz Neural"
             >
               <Sparkles className="w-4 h-4" />
             </button>
@@ -2814,13 +3009,13 @@ export default function App() {
                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50 hover:bg-emerald-400 hover:text-[#02060d]'
                     : 'bg-[#040d1a] text-[#ff9900] border-[#ff9900]/50 hover:bg-[#ff9900] hover:text-[#02060d]'
                 }`}
-                title="Configurar API Key e Voice ID da ElevenLabs"
+                title="Configurar Tecla Push-to-Talk, Microfone e Voz Neural"
               >
                 <Sparkles className="w-3.5 h-3.5" />
                 <span>
-                  {isElevenLabsConfigured
-                    ? `VOZ ELEVENLABS: ${elevenLabsConfig.voiceName.split(' ')[0].toUpperCase()}`
-                    : 'CONFIGURAR VOZ ELEVENLABS'}
+                  {pushToTalkMode
+                    ? `TECLA [${pttKeyLabel}], MIC & VOZ`
+                    : 'MIC, TECLA & VOZ'}
                 </span>
               </button>
 
@@ -3017,7 +3212,9 @@ export default function App() {
                     }`}
                   />
                   <span className="text-[#00f3ff] font-bold">
-                    {voiceState === 'listening'
+                    {isPttKeyPressed
+                      ? `PUSH-TO-TALK ATIVO — SOLTE [${pttKeyLabel}] PARA ENVIAR`
+                      : voiceState === 'listening'
                       ? 'CAPTANDO COMANDO DE VOZ EM PORTUGUÊS...'
                       : voiceState === 'speaking'
                       ? realTtsAudioActive
@@ -3025,6 +3222,8 @@ export default function App() {
                         : 'SÍNTESE VOCAL J.A.R.V.I.S. EM TRANSMISSÃO'
                       : voiceState === 'processing'
                       ? 'PROCESSANDO SINAPSE GEMINI...'
+                      : pushToTalkMode
+                      ? `SEGURE [${pttKeyLabel}] PARA FALAR • MAL SOLTA O MICRO PARA`
                       : 'DIGA "OCULTAR HUD" PARA VOLTAR AO MODO FURTIVO'}
                   </span>
                 </div>
@@ -3073,48 +3272,97 @@ export default function App() {
             </div>
 
             <div className="p-2 rounded-xl hud-panel flex flex-wrap sm:flex-nowrap items-center gap-2">
-              <button
-                type="button"
-                data-jarvis-mic-trigger="true"
-                onClick={handleToggleCoreListening}
-                className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
-                  voiceState === 'listening'
-                    ? 'bg-[#ff9900] text-[#02060d]'
-                    : 'bg-[#00f3ff] text-[#02060d] hover:bg-cyan-300'
-                }`}
-              >
-                {voiceState === 'listening' ? (
-                  <>
-                    <MicOff className="w-4 h-4" />
-                    <span>PAUSAR VOZ</span>
-                  </>
-                ) : (
-                  <>
-                    <Mic className="w-4 h-4" />
-                    <span>FALAR ({speechLang.toUpperCase()})</span>
-                  </>
-                )}
-              </button>
+              {pushToTalkMode ? (
+                <button
+                  type="button"
+                  data-jarvis-mic-trigger="true"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    startPttHold();
+                  }}
+                  onPointerUp={() => stopPttHoldAndCommit()}
+                  onPointerLeave={() => {
+                    if (isPttKeyPressedRef.current) stopPttHoldAndCommit();
+                  }}
+                  onPointerCancel={() => {
+                    if (isPttKeyPressedRef.current) stopPttHoldAndCommit();
+                  }}
+                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
+                    isPttKeyPressed
+                      ? 'bg-[#ff9900] text-[#02060d] animate-pulse'
+                      : 'bg-[#00f3ff] text-[#02060d] hover:bg-cyan-300'
+                  }`}
+                  title={`Segure [${pttKeyLabel}] (ou segure este botão) para falar; mal solta, o microfone para e envia`}
+                >
+                  <Mic className="w-4 h-4" />
+                  <span>
+                    {isPttKeyPressed
+                      ? `A OUVIR [${pttKeyLabel}]`
+                      : `PREMIR [${pttKeyLabel}]`}
+                  </span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  data-jarvis-mic-trigger="true"
+                  onClick={handleToggleCoreListening}
+                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
+                    voiceState === 'listening'
+                      ? 'bg-[#ff9900] text-[#02060d]'
+                      : 'bg-[#00f3ff] text-[#02060d] hover:bg-cyan-300'
+                  }`}
+                >
+                  {voiceState === 'listening' ? (
+                    <>
+                      <MicOff className="w-4 h-4" />
+                      <span>PAUSAR VOZ</span>
+                    </>
+                  ) : (
+                    <>
+                      <Mic className="w-4 h-4" />
+                      <span>FALAR ({speechLang.toUpperCase()})</span>
+                    </>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"
-                onClick={handleToggleAlwaysListening}
+                onClick={() => handleTogglePushToTalkMode(!pushToTalkMode)}
                 className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
-                  alwaysListening
+                  pushToTalkMode
                     ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
                     : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
                 }`}
-                title="Mantém o microfone sempre ouvindo continuamente"
+                title="Alternar entre Premir para Falar (Push-to-Talk) e Escuta Contínua Mãos-Livres"
               >
-                <Radio
-                  className={`w-3.5 h-3.5 ${
-                    alwaysListening ? 'animate-pulse text-emerald-400' : ''
-                  }`}
-                />
+                <Keyboard className="w-3.5 h-3.5" />
                 <span className="hidden md:inline">
-                  ESCUTA CONTÍNUA: {alwaysListening ? 'ON' : 'OFF'}
+                  {pushToTalkMode ? `PTT: [${pttKeyLabel}]` : 'PTT: OFF'}
                 </span>
               </button>
+
+              {!pushToTalkMode && (
+                <button
+                  type="button"
+                  onClick={handleToggleAlwaysListening}
+                  className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                    alwaysListening
+                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
+                      : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                  }`}
+                  title="Mantém o microfone sempre ouvindo continuamente"
+                >
+                  <Radio
+                    className={`w-3.5 h-3.5 ${
+                      alwaysListening ? 'animate-pulse text-emerald-400' : ''
+                    }`}
+                  />
+                  <span className="hidden md:inline">
+                    ESCUTA CONTÍNUA: {alwaysListening ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )}
 
               <button
                 type="button"
@@ -3137,37 +3385,39 @@ export default function App() {
                 <span>IDIOMA: {speechLang.toUpperCase()}</span>
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  const next = !wakeWordOnly;
-                  setWakeWordOnly(next);
-                  wakeWordOnlyRef.current = next;
-                  activeConversationUntilRef.current = 0;
-                  accumulatedFinalRef.current = '';
-                  pendingInterimRef.current = '';
-                  setLiveTranscript('');
-                  try {
-                    localStorage.setItem(
-                      'stark_hud_wake_word_only_v1',
-                      String(next)
-                    );
-                  } catch {
-                    // ignore
-                  }
-                }}
-                className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
-                  wakeWordOnly
-                    ? 'bg-[#ff9900]/20 text-[#ff9900] border-[#ff9900]/50'
-                    : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
-                }`}
-                title="Quando ativo, na escuta por voz o assistente só executa frases que contiverem a palavra 'Jarvis'"
-              >
-                <Filter className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">
-                  FILTRO &ldquo;JARVIS&rdquo;: {wakeWordOnly ? 'ON' : 'OFF'}
-                </span>
-              </button>
+              {!pushToTalkMode && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !wakeWordOnly;
+                    setWakeWordOnly(next);
+                    wakeWordOnlyRef.current = next;
+                    activeConversationUntilRef.current = 0;
+                    accumulatedFinalRef.current = '';
+                    pendingInterimRef.current = '';
+                    setLiveTranscript('');
+                    try {
+                      localStorage.setItem(
+                        'stark_hud_wake_word_only_v1',
+                        String(next)
+                      );
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                    wakeWordOnly
+                      ? 'bg-[#ff9900]/20 text-[#ff9900] border-[#ff9900]/50'
+                      : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                  }`}
+                  title="Quando ativo, na escuta por voz o assistente só executa frases que contiverem a palavra 'Jarvis'"
+                >
+                  <Filter className="w-3.5 h-3.5" />
+                  <span className="hidden md:inline">
+                    FILTRO &ldquo;JARVIS&rdquo;: {wakeWordOnly ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              )}
 
               <form
                 onSubmit={handleManualSubmit}
@@ -3198,7 +3448,7 @@ export default function App() {
                     ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
                     : 'bg-[#ff9900]/15 border-[#ff9900]/40 text-[#ff9900]'
                 }`}
-                title="Configurar Voz Neural ElevenLabs"
+                title="Configurar Microfone, Tecla Push-to-Talk (Espaço) e Voz Neural"
               >
                 <Sparkles className="w-4 h-4" />
               </button>
@@ -3228,13 +3478,22 @@ export default function App() {
         </>
       )}
 
-      {/* Modal de Configuração de Voz Neural ElevenLabs */}
+      {/* Modal de Configuração de Microfone, Tecla Push-to-Talk e Voz Neural ElevenLabs */}
       <ElevenLabsVoiceModal
         isOpen={isVoiceModalOpen}
         onClose={() => setIsVoiceModalOpen(false)}
         config={elevenLabsConfig}
         onSaveConfig={handleSaveElevenLabsConfig}
         onTestVoice={(testCfg, phrase) => speakWithJarvis(phrase, testCfg)}
+        pushToTalkMode={pushToTalkMode}
+        onTogglePushToTalkMode={handleTogglePushToTalkMode}
+        pttKeyCode={pttKeyCode}
+        pttKeyLabel={pttKeyLabel}
+        onChangePttKey={handleChangePttKey}
+        selectedMicDeviceId={selectedMicDeviceId}
+        availableMicDevices={availableMicDevices}
+        onSelectMicDevice={handleSelectMicDevice}
+        onRefreshMicDevices={refreshAvailableMicDevices}
       />
 
       {/* Modal de Configuração de Atalhos e Instalador .BAT */}

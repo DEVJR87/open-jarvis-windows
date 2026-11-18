@@ -35,6 +35,11 @@ export interface UseJarvisMicrophoneParams {
   alwaysListeningRef: React.MutableRefObject<boolean>;
   wakeWordOnlyRef: React.MutableRefObject<boolean>;
   speechLangRef: React.MutableRefObject<'pt-PT' | 'pt-BR'>;
+  pushToTalkModeRef: React.MutableRefObject<boolean>;
+  isPttKeyPressedRef: React.MutableRefObject<boolean>;
+  setIsPttKeyPressed: React.Dispatch<React.SetStateAction<boolean>>;
+  selectedMicDeviceIdRef: React.MutableRefObject<string>;
+  onMicPermissionGranted?: () => void;
   isJarvisSpeakingRef: React.MutableRefObject<boolean>;
   isProcessingCommandRef: React.MutableRefObject<boolean>;
   lastSpokenJarvisTextRef: React.MutableRefObject<string>;
@@ -74,6 +79,11 @@ export function useJarvisMicrophone({
   alwaysListeningRef,
   wakeWordOnlyRef,
   speechLangRef,
+  pushToTalkModeRef,
+  isPttKeyPressedRef,
+  setIsPttKeyPressed,
+  selectedMicDeviceIdRef,
+  onMicPermissionGranted,
   isJarvisSpeakingRef,
   isProcessingCommandRef,
   lastSpokenJarvisTextRef,
@@ -92,10 +102,13 @@ export function useJarvisMicrophone({
 }: UseJarvisMicrophoneParams) {
   const micStreamRef = useRef<MediaStream | null>(null);
   const micSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const currentStreamDeviceIdRef = useRef<string>('');
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const restartTimeoutRef = useRef<number | null>(null);
   const interimCommitTimerRef = useRef<number | null>(null);
   const maxCommandCommitTimerRef = useRef<number | null>(null);
+  const pttReleaseFlushTimerRef = useRef<number | null>(null);
+  const isFlushingPttReleaseRef = useRef<boolean>(false);
   const pendingInterimRef = useRef<string>('');
   const accumulatedFinalRef = useRef<string>('');
   const lastDraftTextRef = useRef<string>('');
@@ -117,6 +130,8 @@ export function useJarvisMicrophone({
   triggerSubtitleBrieflyRef.current = triggerSubtitleBriefly;
   const setTelemetryMicAmpRef = useRef(setTelemetryMicAmp);
   setTelemetryMicAmpRef.current = setTelemetryMicAmp;
+  const onMicPermissionGrantedRef = useRef(onMicPermissionGranted);
+  onMicPermissionGrantedRef.current = onMicPermissionGranted;
 
   const isEchoFromJarvisSpeakers = useCallback(
     (candidateText: string): boolean => {
@@ -132,26 +147,142 @@ export function useJarvisMicrophone({
 
   const isWakeWordOrFollowUpActive = useCallback(
     (text: string): boolean => {
+      if (pushToTalkModeRef.current) return true;
       if (!wakeWordOnlyRef.current) return true;
       if (hasWakeWordPhonetic(text)) return true;
       if (Date.now() < activeConversationUntilRef.current) return true;
       return false;
     },
-    [wakeWordOnlyRef]
+    [pushToTalkModeRef, wakeWordOnlyRef]
   );
 
-  // Inicializa Microfone (Singleton AudioContext/AnalyserNode) + Reconhecimento de Voz Contínuo Seguro
+  // Finaliza imediatamente a captura Push-to-Talk ao soltar a tecla:
+  // Desliga fisicamente o microfone, encerra o SpeechRecognition e envia o comando falado!
+  const finalizePttReleaseAndSend = useCallback(() => {
+    if (pttReleaseFlushTimerRef.current) {
+      window.clearTimeout(pttReleaseFlushTimerRef.current);
+      pttReleaseFlushTimerRef.current = null;
+    }
+    isFlushingPttReleaseRef.current = false;
+    isRecognitionRunningRef.current = false;
+
+    if (interimCommitTimerRef.current) {
+      window.clearTimeout(interimCommitTimerRef.current);
+      interimCommitTimerRef.current = null;
+    }
+    if (maxCommandCommitTimerRef.current) {
+      window.clearTimeout(maxCommandCommitTimerRef.current);
+      maxCommandCommitTimerRef.current = null;
+    }
+
+    if (recognitionRef.current) {
+      recognitionRef.current.onresult = null;
+      recognitionRef.current.onerror = null;
+      recognitionRef.current.onend = null;
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+      recognitionRef.current = null;
+    }
+
+    if (micStreamRef.current) {
+      micStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = false;
+      });
+    }
+    setMicStreamActive(false);
+
+    const spokenWhileHeld = [
+      accumulatedFinalRef.current,
+      pendingInterimRef.current,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    accumulatedFinalRef.current = '';
+    pendingInterimRef.current = '';
+    lastDraftTextRef.current = '';
+    activeConversationUntilRef.current = 0;
+    setLiveTranscript('');
+
+    if (spokenWhileHeld && !isJarvisSpeakingRef.current) {
+      const normalized = normalizeWakeWordCommand(spokenWhileHeld);
+      processUserCommandRef.current?.(normalized, true);
+    } else if (!isJarvisSpeakingRef.current && !isProcessingCommandRef.current) {
+      setVoiceState('idle');
+    }
+  }, [
+    isJarvisSpeakingRef,
+    isProcessingCommandRef,
+    processUserCommandRef,
+    setLiveTranscript,
+    setMicStreamActive,
+    setVoiceState,
+  ]);
+
+  // Inicializa Microfone (Singleton AudioContext/AnalyserNode + DeviceId selecionado) + Reconhecimento de Voz
   const startAudioAndVoiceEngine = useCallback(async () => {
+    const preferredDeviceId = selectedMicDeviceIdRef.current || '';
+
+    // Se o utilizador trocou de microfone no menu, fecha a stream anterior para abrir o microfone escolhido
+    if (
+      micStreamRef.current &&
+      currentStreamDeviceIdRef.current !== preferredDeviceId
+    ) {
+      try {
+        micSourceRef.current?.disconnect();
+      } catch {
+        // ignore
+      }
+      micSourceRef.current = null;
+      micStreamRef.current.getTracks().forEach((track) => track.stop());
+      micStreamRef.current = null;
+    }
+
     if (!micStreamRef.current && navigator.mediaDevices?.getUserMedia) {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
+        const audioConstraints: MediaTrackConstraints = {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+          ...(preferredDeviceId
+            ? { deviceId: { exact: preferredDeviceId } }
+            : {}),
+        };
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: audioConstraints,
+          });
+        } catch {
+          // Fallback para o microfone padrão caso o deviceId antigo tenha sido desconectado
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+            },
+          });
+        }
         micStreamRef.current = stream;
+        currentStreamDeviceIdRef.current = preferredDeviceId;
+        // Atualiza a lista de microfones assim que a permissão é concedida (para exibir os nomes reais dos dispositivos)
+        onMicPermissionGrantedRef.current?.();
+        // Proteção contra soltar a tecla Push-to-Talk antes de o getUserMedia terminar:
+        if (
+          !alwaysListeningRef.current ||
+          (pushToTalkModeRef.current && !isPttKeyPressedRef.current)
+        ) {
+          stream.getAudioTracks().forEach((track) => {
+            track.enabled = false;
+          });
+          setMicStreamActive(false);
+          return;
+        }
         setMicStreamActive(true);
       } catch {
         // fallback para animação harmônica caso sem microfone físico
@@ -269,6 +400,12 @@ export function useJarvisMicrophone({
 
       if (!rawCombined || isJarvisSpeakingRef.current) return;
 
+      if (pushToTalkModeRef.current) {
+        const normalizedSentence = normalizeWakeWordCommand(rawCombined);
+        processUserCommandRef.current?.(normalizedSentence, true);
+        return;
+      }
+
       const slicedFromWakeWord = hasWakeWordPhonetic(rawCombined)
         ? extractCommandFromLastWakeWord(rawCombined) || rawCombined
         : rawCombined;
@@ -288,7 +425,19 @@ export function useJarvisMicrophone({
     };
 
     recognition.onresult = (event: unknown) => {
-      if (!alwaysListeningRef.current) return;
+      // No modo Push-to-Talk (Premir para Falar), só aceita áudio enquanto a tecla está premida
+      // ou durante os ~280ms de flush imediato ao soltar a tecla!
+      if (pushToTalkModeRef.current) {
+        if (!isPttKeyPressedRef.current && !isFlushingPttReleaseRef.current) {
+          accumulatedFinalRef.current = '';
+          pendingInterimRef.current = '';
+          setLiveTranscript('');
+          return;
+        }
+      } else if (!alwaysListeningRef.current) {
+        return;
+      }
+
       isRecognitionRunningRef.current = true;
       lastRecognitionEventMsRef.current = Date.now();
 
@@ -300,11 +449,11 @@ export function useJarvisMicrophone({
         isJarvisSpeakingRef.current = false;
         setRealTtsAudioActive(false);
       }
-      // Bloqueia 100% qualquer transcrição durante a fala do Jarvis E durante os 750ms de Tail Guard pós-fala,
-      // limpando os buffers para que a cauda acústica das caixas de som nunca fique guardada em segundo plano!
+      // Bloqueia 100% qualquer transcrição durante a fala do Jarvis E durante os 750ms de Tail Guard pós-fala (no modo mãos-livres)
       if (
-        isJarvisSpeakingRef.current ||
-        Date.now() - lastSpeechEndMsRef.current < 750
+        !pushToTalkModeRef.current &&
+        (isJarvisSpeakingRef.current ||
+          Date.now() - lastSpeechEndMsRef.current < 750)
       ) {
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
@@ -336,9 +485,48 @@ export function useJarvisMicrophone({
         }
       }
 
+      // ====================================================================
+      // FLUXO DIRETO PUSH-TO-TALK (PREMIR PARA FALAR):
+      // Enquanto segura a tecla, capta tudo sem exigir "Jarvis"; mal solta, para o micro e envia!
+      // ====================================================================
+      if (pushToTalkModeRef.current) {
+        if (finalChunk.trim()) {
+          accumulatedFinalRef.current = [
+            accumulatedFinalRef.current,
+            finalChunk.trim(),
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+        }
+        pendingInterimRef.current = interim.trim();
+
+        const pttDraft = [
+          accumulatedFinalRef.current,
+          pendingInterimRef.current,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        setFilteredPreviewText('');
+        if (pttDraft) {
+          setLiveTranscript(normalizeWakeWordCommand(pttDraft));
+          triggerSubtitleBrieflyRef.current(6000);
+        }
+
+        // Se o utilizador já soltou a tecla e o navegador acabou de entregar o bloco final, envia na hora!
+        if (isFlushingPttReleaseRef.current && finalChunk.trim()) {
+          finalizePttReleaseAndSend();
+        }
+        return;
+      }
+
       const nowChunkMs = Date.now();
 
-      // Tratamento cirúrgico de blocos finalizados (isFinal):
+      // Tratamento cirúrgico de blocos finalizados (isFinal) no Modo Mãos-Livres:
       // NUNCA acumula conversa de TV/ambiente sem "Jarvis", evitando o parágrafo infinito de 100+ palavras!
       if (finalChunk.trim()) {
         if (isEchoFromJarvisSpeakers(finalChunk)) {
@@ -559,6 +747,15 @@ export function useJarvisMicrophone({
     recognition.onerror = (event: unknown) => {
       isRecognitionRunningRef.current = false;
       lastRecognitionEndMsRef.current = Date.now();
+      if (pushToTalkModeRef.current && !isPttKeyPressedRef.current) {
+        if (isFlushingPttReleaseRef.current) {
+          finalizePttReleaseAndSend();
+        } else {
+          setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
+        }
+        return;
+      }
+
       const errCode = (event as { error?: string })?.error;
       if (
         errCode === 'not-allowed' ||
@@ -644,6 +841,25 @@ export function useJarvisMicrophone({
     recognition.onend = () => {
       isRecognitionRunningRef.current = false;
       lastRecognitionEndMsRef.current = Date.now();
+
+      // Se estamos no modo Push-to-Talk (Premir para Falar):
+      if (pushToTalkModeRef.current) {
+        // Se o utilizador acabou de soltar a tecla, envia imediatamente o que foi dito e NÃO reinicia o microfone!
+        if (isFlushingPttReleaseRef.current || !isPttKeyPressedRef.current) {
+          finalizePttReleaseAndSend();
+          return;
+        }
+        // Se o utilizador AINDA está a segurar a tecla e o navegador fechou um bloco longo, reinicia imediatamente sem apagar o texto acumulado!
+        try {
+          recognition.start();
+          isRecognitionRunningRef.current = true;
+          setVoiceState('listening');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
       if (
         !interimCommitTimerRef.current &&
         (accumulatedFinalRef.current.trim() ||
@@ -762,13 +978,17 @@ export function useJarvisMicrophone({
     }
   }, [
     alwaysListeningRef,
+    finalizePttReleaseAndSend,
     isEchoFromJarvisSpeakers,
     isJarvisSpeakingRef,
+    isPttKeyPressedRef,
     isProcessingCommandRef,
     isWakeWordOrFollowUpActive,
     lastSpeechEndMsRef,
     lastSpeechStartMsRef,
     processUserCommandRef,
+    pushToTalkModeRef,
+    selectedMicDeviceIdRef,
     setAlwaysListening,
     setFilteredPreviewText,
     setLiveTranscript,
@@ -786,6 +1006,9 @@ export function useJarvisMicrophone({
     setAlwaysListening(false);
     alwaysListeningRef.current = false;
     isRecognitionRunningRef.current = false;
+    isPttKeyPressedRef.current = false;
+    setIsPttKeyPressed(false);
+    isFlushingPttReleaseRef.current = false;
     activeConversationUntilRef.current = 0;
     queuedVoiceCommandRef.current = null;
 
@@ -800,6 +1023,10 @@ export function useJarvisMicrophone({
     if (maxCommandCommitTimerRef.current) {
       window.clearTimeout(maxCommandCommitTimerRef.current);
       maxCommandCommitTimerRef.current = null;
+    }
+    if (pttReleaseFlushTimerRef.current) {
+      window.clearTimeout(pttReleaseFlushTimerRef.current);
+      pttReleaseFlushTimerRef.current = null;
     }
     if (speakingSafetyTimerRef.current) {
       window.clearTimeout(speakingSafetyTimerRef.current);
@@ -858,9 +1085,11 @@ export function useJarvisMicrophone({
     activeTtsSourceRef,
     alwaysListeningRef,
     isJarvisSpeakingRef,
+    isPttKeyPressedRef,
     pendingStartupGreetingRef,
     queuedVoiceCommandRef,
     setAlwaysListening,
+    setIsPttKeyPressed,
     setLiveTranscript,
     setMicStreamActive,
     setRealTtsAudioActive,
@@ -870,12 +1099,125 @@ export function useJarvisMicrophone({
     speechTailGuardTimerRef,
   ]);
 
+  // ============================================================================
+  // PREMIR PARA FALAR (PUSH-TO-TALK):
+  // - startPttHold: liga o microfone no instante em que a tecla é premida
+  // - stopPttHoldAndCommit: mal solta a tecla, desliga o microfone e envia a ordem!
+  // ============================================================================
+  const startPttHold = useCallback(() => {
+    if (isPttKeyPressedRef.current) return;
+    if (pttReleaseFlushTimerRef.current) {
+      window.clearTimeout(pttReleaseFlushTimerRef.current);
+      pttReleaseFlushTimerRef.current = null;
+    }
+    isFlushingPttReleaseRef.current = false;
+    isPttKeyPressedRef.current = true;
+    setIsPttKeyPressed(true);
+
+    // Se o J.A.R.V.I.S. estiver a falar, cala-o imediatamente para ouvir o utilizador
+    speechGenerationIdRef.current += 1;
+    pendingStartupGreetingRef.current = null;
+    if (speakingSafetyTimerRef.current) {
+      window.clearTimeout(speakingSafetyTimerRef.current);
+      speakingSafetyTimerRef.current = null;
+    }
+    if (speechTailGuardTimerRef.current) {
+      window.clearTimeout(speechTailGuardTimerRef.current);
+      speechTailGuardTimerRef.current = null;
+    }
+    if (activeTtsSourceRef.current) {
+      try {
+        activeTtsSourceRef.current.onended = null;
+        activeTtsSourceRef.current.stop();
+        activeTtsSourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      activeTtsSourceRef.current = null;
+    }
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      window.speechSynthesis.cancel();
+    }
+    isJarvisSpeakingRef.current = false;
+    isProcessingCommandRef.current = false;
+    setRealTtsAudioActive(false);
+
+    accumulatedFinalRef.current = '';
+    pendingInterimRef.current = '';
+    lastDraftTextRef.current = '';
+    setLiveTranscript('');
+    setFilteredPreviewText('');
+
+    alwaysListeningRef.current = true;
+    setAlwaysListening(true);
+    setVoiceState('listening');
+    triggerSubtitleBrieflyRef.current(8000);
+    startAudioAndVoiceEngine();
+  }, [
+    activeTtsSourceRef,
+    alwaysListeningRef,
+    isJarvisSpeakingRef,
+    isProcessingCommandRef,
+    isPttKeyPressedRef,
+    pendingStartupGreetingRef,
+    setAlwaysListening,
+    setFilteredPreviewText,
+    setIsPttKeyPressed,
+    setLiveTranscript,
+    setRealTtsAudioActive,
+    setVoiceState,
+    speakingSafetyTimerRef,
+    speechGenerationIdRef,
+    speechTailGuardTimerRef,
+    startAudioAndVoiceEngine,
+  ]);
+
+  const stopPttHoldAndCommit = useCallback(() => {
+    if (!isPttKeyPressedRef.current) return;
+    isPttKeyPressedRef.current = false;
+    setIsPttKeyPressed(false);
+    alwaysListeningRef.current = false;
+    setAlwaysListening(false);
+
+    // Desativa fisicamente a faixa de áudio do microfone no exato milissegundo em que solta a tecla
+    if (micStreamRef.current) {
+      micStreamRef.current.getAudioTracks().forEach((track) => {
+        track.enabled = false;
+      });
+    }
+    setMicStreamActive(false);
+
+    // Pede ao SpeechRecognition para parar e descarregar a última palavra falada antes de fechar
+    isFlushingPttReleaseRef.current = true;
+    if (recognitionRef.current) {
+      try {
+        recognitionRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (pttReleaseFlushTimerRef.current) {
+      window.clearTimeout(pttReleaseFlushTimerRef.current);
+    }
+    pttReleaseFlushTimerRef.current = window.setTimeout(() => {
+      finalizePttReleaseAndSend();
+    }, 280);
+  }, [
+    alwaysListeningRef,
+    finalizePttReleaseAndSend,
+    isPttKeyPressedRef,
+    setAlwaysListening,
+    setIsPttKeyPressed,
+    setMicStreamActive,
+  ]);
+
   const handleToggleCoreListening = useCallback(() => {
     speechGenerationIdRef.current += 1;
     pendingStartupGreetingRef.current = null;
 
     // Se a esfera estiver LARANJA ('speaking', 'processing', 'critical') ou com fala presa ao clicar,
-    // interrompe a fala imediatamente e já restaura o modo 'listening' (Ciano) no MESMO clique!
+    // interrompe a fala imediatamente!
     if (
       isJarvisSpeakingRef.current ||
       voiceState === 'speaking' ||
@@ -906,10 +1248,23 @@ export function useJarvisMicrophone({
       isJarvisSpeakingRef.current = false;
       isProcessingCommandRef.current = false;
       setRealTtsAudioActive(false);
+      if (pushToTalkModeRef.current) {
+        setVoiceState('idle');
+        return;
+      }
       setAlwaysListening(true);
       alwaysListeningRef.current = true;
       setVoiceState('listening');
       startAudioAndVoiceEngine();
+      return;
+    }
+
+    if (pushToTalkModeRef.current) {
+      if (isPttKeyPressedRef.current) {
+        stopPttHoldAndCommit();
+      } else {
+        startPttHold();
+      }
       return;
     }
 
@@ -929,7 +1284,9 @@ export function useJarvisMicrophone({
     alwaysListeningRef,
     isJarvisSpeakingRef,
     isProcessingCommandRef,
+    isPttKeyPressedRef,
     pendingStartupGreetingRef,
+    pushToTalkModeRef,
     setAlwaysListening,
     setRealTtsAudioActive,
     setVoiceState,
@@ -937,7 +1294,9 @@ export function useJarvisMicrophone({
     speechGenerationIdRef,
     speechTailGuardTimerRef,
     startAudioAndVoiceEngine,
+    startPttHold,
     stopAudioAndVoiceEngine,
+    stopPttHoldAndCommit,
     voiceState,
   ]);
 
@@ -996,6 +1355,10 @@ export function useJarvisMicrophone({
         nowMs - lastCommandStartMsRef.current > 20000
       ) {
         isProcessingCommandRef.current = false;
+      }
+      // Se estiver em Modo Push-to-Talk e a tecla NÃO estiver premida, garante que o microfone permanece parado!
+      if (pushToTalkModeRef.current && !isPttKeyPressedRef.current) {
+        return;
       }
       if (
         alwaysListeningRef.current &&
@@ -1057,10 +1420,12 @@ export function useJarvisMicrophone({
     audioCtxRef,
     isJarvisSpeakingRef,
     isProcessingCommandRef,
+    isPttKeyPressedRef,
     lastCommandStartMsRef,
     lastSpeechEndMsRef,
     lastSpeechStartMsRef,
     liveTranscriptRef,
+    pushToTalkModeRef,
     setRealTtsAudioActive,
     setVoiceState,
     startAudioAndVoiceEngine,
@@ -1080,6 +1445,9 @@ export function useJarvisMicrophone({
       }
       if (maxCommandCommitTimerRef.current) {
         window.clearTimeout(maxCommandCommitTimerRef.current);
+      }
+      if (pttReleaseFlushTimerRef.current) {
+        window.clearTimeout(pttReleaseFlushTimerRef.current);
       }
       if (recognitionRef.current) {
         recognitionRef.current.onresult = null;
@@ -1117,6 +1485,8 @@ export function useJarvisMicrophone({
     isWakeWordOrFollowUpActive,
     startAudioAndVoiceEngine,
     stopAudioAndVoiceEngine,
+    startPttHold,
+    stopPttHoldAndCommit,
     handleToggleCoreListening,
     handleToggleAlwaysListening,
     handleVolumeLevelUpdate,

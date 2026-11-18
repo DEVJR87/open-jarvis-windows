@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Volume2,
@@ -11,6 +11,8 @@ import {
   Radio,
   Eye,
   EyeOff,
+  Mic,
+  Keyboard,
 } from 'lucide-react';
 import {
   ElevenLabsVoiceConfig,
@@ -24,12 +26,43 @@ import {
   sanitizeElevenLabsApiKey,
 } from '../services/elevenLabsTts';
 
+export interface MicDeviceOption {
+  deviceId: string;
+  label: string;
+}
+
+export function formatPttKeyLabel(code: string, key: string): string {
+  if (code === 'Space' || key === ' ') return 'ESPAÇO';
+  if (code === 'ControlLeft') return 'CTRL ESQ';
+  if (code === 'ControlRight') return 'CTRL DIR';
+  if (code === 'AltLeft') return 'ALT ESQ';
+  if (code === 'AltRight') return 'ALT GR';
+  if (code === 'ShiftLeft') return 'SHIFT ESQ';
+  if (code === 'ShiftRight') return 'SHIFT DIR';
+  if (code === 'CapsLock') return 'CAPS LOCK';
+  if (code === 'Tab') return 'TAB';
+  if (code === 'Backquote') return 'TECLA `';
+  if (code.startsWith('Key')) return code.slice(3).toUpperCase();
+  if (code.startsWith('Digit')) return code.slice(5);
+  if (code.startsWith('Numpad')) return `NUM ${code.slice(6).toUpperCase()}`;
+  return (key || code || 'ESPAÇO').toUpperCase();
+}
+
 interface ElevenLabsVoiceModalProps {
   isOpen: boolean;
   onClose: () => void;
   config: ElevenLabsVoiceConfig;
   onSaveConfig: (next: ElevenLabsVoiceConfig) => void;
   onTestVoice: (testConfig: ElevenLabsVoiceConfig, sampleText: string) => void;
+  pushToTalkMode?: boolean;
+  onTogglePushToTalkMode?: (enabled: boolean) => void;
+  pttKeyCode?: string;
+  pttKeyLabel?: string;
+  onChangePttKey?: (code: string, label: string) => void;
+  selectedMicDeviceId?: string;
+  availableMicDevices?: MicDeviceOption[];
+  onSelectMicDevice?: (deviceId: string) => void;
+  onRefreshMicDevices?: () => void;
 }
 
 export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
@@ -38,9 +71,20 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   config,
   onSaveConfig,
   onTestVoice,
+  pushToTalkMode = true,
+  onTogglePushToTalkMode,
+  pttKeyCode = 'Space',
+  pttKeyLabel = 'ESPAÇO',
+  onChangePttKey,
+  selectedMicDeviceId = '',
+  availableMicDevices = [],
+  onSelectMicDevice,
+  onRefreshMicDevices,
 }) => {
   const [draft, setDraft] = useState<ElevenLabsVoiceConfig>(config);
   const [showKey, setShowKey] = useState<boolean>(false);
+  const [isBindingKey, setIsBindingKey] = useState<boolean>(false);
+  const [keySavedFlash, setKeySavedFlash] = useState<boolean>(false);
   const [accountVoices, setAccountVoices] = useState<ElevenLabsRemoteVoice[]>(
     []
   );
@@ -58,6 +102,36 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   const [samplePhrase, setSamplePhrase] = useState<string>(
     'Sistemas da Stark Industries online, chefe. Minha modulação neural está sincronizada em tempo real com o reator central.'
   );
+
+  useEffect(() => {
+    if (!isOpen) {
+      setIsBindingKey(false);
+    }
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !isBindingKey) return;
+    const handleBindKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.key === 'Escape') {
+        setIsBindingKey(false);
+        return;
+      }
+      const code = e.code || 'Space';
+      const label = formatPttKeyLabel(code, e.key);
+      onChangePttKey?.(code, label);
+      setIsBindingKey(false);
+      setKeySavedFlash(true);
+      window.setTimeout(() => setKeySavedFlash(false), 2200);
+    };
+    window.addEventListener('keydown', handleBindKeyDown, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', handleBindKeyDown, {
+        capture: true,
+      });
+    };
+  }, [isOpen, isBindingKey, onChangePttKey]);
 
   if (!isOpen) return null;
 
@@ -156,11 +230,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
             <Sparkles className="w-5 h-5 text-[#ff9900]" />
             <div>
               <h2 className="font-display text-sm sm:text-base font-bold tracking-wider text-[#00f3ff]">
-                CONFIGURAÇÃO DE VOZ NEURAL // ELEVENLABS TTS
+                MICROFONE, TECLA PUSH-TO-TALK &amp; VOZ NEURAL
               </h2>
               <p className="font-mono text-[11px] text-cyan-300/75">
-                Voz ultra-realista em PT-BR com sincronização real de ondas na
-                Esfera Central
+                Escolha o seu microfone, a tecla Premir para Falar (Espaço) e o
+                timbre do J.A.R.V.I.S.
               </p>
             </div>
           </div>
@@ -175,6 +249,129 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
 
         {/* Corpo do Modal */}
         <div className="flex-1 overflow-y-auto hud-scroll p-5 space-y-5">
+          {/* 0. MICROFONE DE ENTRADA & SISTEMA PUSH-TO-TALK (PREMIR PARA FALAR) */}
+          <div className="p-4 rounded-xl bg-[#02060d] border-2 border-[#00f3ff]/50 space-y-4 shadow-[0_0_25px_rgba(0,243,255,0.12)]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-4 h-4 text-[#ff9900]" />
+                <span className="font-display text-xs sm:text-sm font-bold text-[#00f3ff] tracking-wider">
+                  0. SISTEMA PUSH-TO-TALK (PREMIR PARA FALAR) &amp; MICROFONE
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => onTogglePushToTalkMode?.(!pushToTalkMode)}
+                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border transition-colors ${
+                  pushToTalkMode
+                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60'
+                    : 'bg-[#040d1a] text-cyan-300 border-[#00f3ff]/30 hover:text-white'
+                }`}
+              >
+                {pushToTalkMode
+                  ? '● PREMIR PARA FALAR: ATIVO'
+                  : '○ MODO MÃOS-LIVRES ("JARVIS")'}
+              </button>
+            </div>
+
+            <p className="font-mono text-[11px] text-cyan-200/80 leading-relaxed">
+              No modo{' '}
+              <strong className="text-[#00f3ff]">Premir para Falar</strong>, o
+              microfone fica 100% desligado para o barulho da TV/sala. Enquanto{' '}
+              <strong className="text-[#ff9900]">
+                segurar a tecla definida
+              </strong>
+              , o J.A.R.V.I.S. ouve a sua ordem;{' '}
+              <strong className="text-emerald-300">
+                mal solta a tecla, o microfone para na hora
+              </strong>{' '}
+              e executa!
+            </p>
+
+            {/* Configurador da Tecla Push-to-Talk */}
+            <div className="p-3 rounded-lg bg-[#040d1a] border border-[#00f3ff]/30 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="font-mono text-[11px] text-cyan-300/75">
+                  TECLA DEFINIDA PARA FALAR (SEGURAR E SOLTAR):
+                </div>
+                <div className="mt-1 flex items-center gap-2">
+                  <span className="px-3 py-1 rounded bg-[#00f3ff]/20 border border-[#00f3ff] font-display text-xs sm:text-sm font-bold text-[#00f3ff] tracking-widest">
+                    [ {pttKeyLabel} ]
+                  </span>
+                  {keySavedFlash && (
+                    <span className="font-mono text-xs text-emerald-400 font-bold">
+                      ✓ Tecla alterada!
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setIsBindingKey((prev) => !prev)}
+                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold border transition-all ${
+                    isBindingKey
+                      ? 'bg-[#ff9900] text-[#02060d] border-[#ff9900] animate-pulse'
+                      : 'bg-[#00f3ff]/20 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/50'
+                  }`}
+                >
+                  {isBindingKey ? 'PRIMA QUALQUER TECLA...' : 'ALTERAR TECLA'}
+                </button>
+                {pttKeyCode !== 'Space' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangePttKey?.('Space', 'ESPAÇO');
+                      setIsBindingKey(false);
+                    }}
+                    className="px-2.5 py-2 rounded-lg bg-[#02060d] hover:bg-cyan-950 text-cyan-300 border border-[#00f3ff]/30 font-mono text-[11px]"
+                    title="Voltar para a Tecla de Espaço predefinida"
+                  >
+                    Repor Espaço
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Seletor do Microfone Físico */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between">
+                <label className="font-mono text-[11px] font-bold text-cyan-200 flex items-center gap-1.5">
+                  <Mic className="w-3.5 h-3.5 text-[#00f3ff]" />
+                  <span>MICROFONE QUE EU USO (DISPOSITIVO DE ENTRADA):</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={onRefreshMicDevices}
+                  className="px-2 py-1 rounded bg-[#040d1a] hover:bg-[#00f3ff]/20 border border-[#00f3ff]/30 font-mono text-[10px] text-cyan-300 flex items-center gap-1"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Atualizar Microfones</span>
+                </button>
+              </div>
+              <select
+                value={selectedMicDeviceId}
+                onChange={(e) => onSelectMicDevice?.(e.target.value)}
+                className="w-full rounded-lg bg-[#040d1a] border border-[#00f3ff]/40 px-3 py-2 font-mono text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
+              >
+                <option value="">
+                  Microfone Padrão do Windows (Default System Mic)
+                </option>
+                {availableMicDevices.map((mic, idx) => (
+                  <option key={mic.deviceId || idx} value={mic.deviceId}>
+                    {mic.label || `Microfone #${idx + 1}`}
+                  </option>
+                ))}
+              </select>
+              <p className="font-mono text-[10px] text-cyan-300/60 leading-relaxed">
+                Dica: Para o reconhecimento de voz do Chrome/Edge ouvir apenas o
+                seu headset (e não a webcam), garanta que este mesmo microfone
+                também está selecionado no ícone de microfone/cadeado da barra
+                do navegador ou como Padrão no Windows.
+              </p>
+            </div>
+          </div>
+
           {/* Chave da API ElevenLabs + Status */}
           <div className="p-3.5 rounded-lg bg-[#02060d] border border-[#00f3ff]/25 space-y-3">
             <div className="flex items-center justify-between">
