@@ -52,6 +52,17 @@ import { LeftHudWing } from './components/LeftHudWing';
 import { RightHudWing } from './components/RightHudWing';
 import { LocalBridgeModal } from './components/LocalBridgeModal';
 import { ElevenLabsVoiceModal } from './components/ElevenLabsVoiceModal';
+import {
+  F1TelemetryHudPanel,
+  F1ClientTelemetryData,
+} from './components/F1TelemetryHudPanel';
+import {
+  hasWakeWordPhonetic,
+  stripLeadingWakeWord,
+  normalizeWakeWordCommand,
+  checkIsEchoFromJarvisSpeakers,
+  sanitizeChefeTextWithMemories,
+} from './voice/wakeWordFilter';
 
 interface SpeechRecognitionInstance {
   lang: string;
@@ -98,32 +109,6 @@ function isLegacyDemoMemoryClient(m: EvolutionaryMemoryItem): boolean {
     r.includes('(cs2 / cyberpunk 2077)')
   );
 }
-
-// ============================================================================
-// REGEXES GLOBAIS DE WAKE WORD ("JARVIS" + HOMÓFONOS REAIS PT-PT / PT-BR)
-// Declaradas no escopo do módulo para nunca recriarem a cada 1s do relógio!
-// ============================================================================
-const DIRECT_JARVIS_REGEX =
-  /\b(jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/i;
-
-const PT_HOMOPHONE_PHRASE_ASCII =
-  'ja\\s+lhe\\s+disse|ja\\s+lhe|ja\\s+vens|ja\\s+vais|ja\\s+vi|ja\\s+ves|ja\\s+diz|ja\\s+fez|ja\\s+fiz|chaves';
-
-const LEADING_HOMOPHONE_ASCII_REGEX = new RegExp(
-  `^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\\s+dia|boa\\s+tarde|boa\\s+noite)\\s+)?(?:${PT_HOMOPHONE_PHRASE_ASCII})\\b`,
-  'i'
-);
-
-const TRAILING_HOMOPHONE_ASCII_REGEX = new RegExp(
-  `\\b(?:${PT_HOMOPHONE_PHRASE_ASCII})$`,
-  'i'
-);
-
-const LEADING_WAKE_ORIGINAL_REGEX =
-  /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i;
-
-const TRAILING_WAKE_ORIGINAL_REGEX =
-  /[,.\s!:-]*\b(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i;
 
 export default function App() {
   // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO)
@@ -268,35 +253,8 @@ export default function App() {
 
   const [isBridgeModalOpen, setIsBridgeModalOpen] = useState<boolean>(false);
   const [f1HudPinned, setF1HudPinned] = useState<boolean>(false);
-  const [f1Telemetry, setF1Telemetry] = useState<{
-    active: boolean;
-    position: number;
-    currentLap: number;
-    speedKmh: number;
-    gear: number;
-    engineRpm: number;
-    drsActive: boolean;
-    drsAllowed: boolean;
-    gapToCarAheadSec: number;
-    visualTyreCompound: string;
-    visualTyreLabelPt: string;
-    tyresAgeLaps: number;
-    tyresWear: { rl: number; rr: number; fl: number; fr: number };
-    maxTyreWear: number;
-    mostWornTyreLabelPt: string;
-    tyresSurfaceTempC: { rl: number; rr: number; fl: number; fr: number };
-    tyresInnerTempC: { rl: number; rr: number; fl: number; fr: number };
-    fuelInTankKg: number;
-    fuelRemainingLaps: number;
-    fuelMix: number;
-    ersBatteryPct: number;
-    ersDeployMode: number;
-    frontLeftWingDamage: number;
-    frontRightWingDamage: number;
-    rearWingDamage: number;
-    floorDamage: number;
-    alertsEnabled: boolean;
-  } | null>(null);
+  const [f1Telemetry, setF1Telemetry] =
+    useState<F1ClientTelemetryData | null>(null);
 
   // Singleton Refs para Áudio, Reconhecimento de Voz, Anti-Eco e Lock Anti-429
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -366,137 +324,23 @@ export default function App() {
   const lastRecognitionEndMsRef = useRef<number>(0);
   const lastAccumulatedChunkMsRef = useRef<number>(0);
   const lastAudibleMicMsRef = useRef<number>(0);
+  const lastMicAmpUiUpdateMsRef = useRef<number>(0);
 
-  const hasWakeWordPhonetic = useCallback((text: string): boolean => {
-    const norm = text
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (!norm) return false;
-    // 1. Pronúncias diretas de "Jarvis" em qualquer ponto do comando
-    if (DIRECT_JARVIS_REGEX.test(norm)) {
-      return true;
-    }
-    // 2. Homófonos reais do sotaque PT-PT / PT-BR no início OU no fim da frase
-    // (ex: "já lhe...", "já vi...", "já vês...", "chaves...")
-    return (
-      LEADING_HOMOPHONE_ASCII_REGEX.test(norm) ||
-      TRAILING_HOMOPHONE_ASCII_REGEX.test(norm)
-    );
-  }, []);
-
-  // Remove APENAS o prefixo/sufixo da wake word no texto original, PRESERVANDO 100% dos acentos (ã, õ, ç, é),
-  // maiúsculas e pontuações (como ':' em '17:30' e '.' em 'notas.txt')!
-  const stripLeadingWakeWord = useCallback((text: string): string => {
-    return text
-      .trim()
-      .replace(LEADING_WAKE_ORIGINAL_REGEX, '')
-      .replace(TRAILING_WAKE_ORIGINAL_REGEX, '')
-      .trim();
-  }, []);
-
-  const normalizeWakeWordCommand = useCallback((rawText: string): string => {
-    const trimmed = rawText.trim();
-    if (!trimmed) return '';
-    const ascii = trimmed
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-      .replace(/[^a-z0-9\s]/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    // Se a palavra "Jarvis" (ou variante direta) já está no texto, apenas padroniza o nome para "Jarvis"
-    // preservando 100% dos acentos, maiúsculas e pontuações do resto da frase.
-    if (DIRECT_JARVIS_REGEX.test(ascii)) {
-      return trimmed.replace(
-        /\b(jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/gi,
-        'Jarvis'
-      );
-    }
-
-    // Se o reconhecedor PT-PT trocou "Jarvis" no início/fim por "Já lhe", "Já vi", "Já vês", "Chaves", etc.,
-    // substitui apenas o homófono por "Jarvis" mantendo o comando original intacto!
-    if (
-      LEADING_HOMOPHONE_ASCII_REGEX.test(ascii) ||
-      TRAILING_HOMOPHONE_ASCII_REGEX.test(ascii)
-    ) {
-      const stripped = stripLeadingWakeWord(trimmed);
-      if (!stripped) {
-        return 'Jarvis';
-      }
-      if (LEADING_HOMOPHONE_ASCII_REGEX.test(ascii)) {
-        return `Jarvis, ${stripped}`;
-      }
-      return `${stripped}, Jarvis`;
-    }
-
-    return trimmed;
-  }, [stripLeadingWakeWord]);
-
-  // Anti-Eco por Comparação de Texto: se nos primeiros 3,5 segundos após a fala do J.A.R.V.I.S.
-  // o microfone captar um texto idêntico ou que contenha >= 60% das palavras de lastSpokenJarvisTextRef, descarta na hora!
   const isEchoFromJarvisSpeakers = useCallback((candidateText: string): boolean => {
-    const lastSpoken = lastSpokenJarvisTextRef.current;
-    if (!lastSpoken) return false;
-    const elapsedSinceSpeechEnd = Date.now() - lastSpeechEndMsRef.current;
-    if (!isJarvisSpeakingRef.current && elapsedSinceSpeechEnd > 3500) {
-      return false;
-    }
-    const normalizeWords = (s: string) =>
-      s
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9\s]/g, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const normCandidate = normalizeWords(candidateText);
-    const normSpoken = normalizeWords(lastSpoken);
-    if (!normCandidate || !normSpoken) return false;
-
-    if (normCandidate === normSpoken) {
-      return true;
-    }
-
-    const spokenWords = normSpoken.split(' ').filter((w) => w.length >= 2);
-    const candidateWords = normCandidate.split(' ').filter((w) => w.length >= 2);
-    if (spokenWords.length === 0 || candidateWords.length === 0) return false;
-
-    // Nunca descarta comandos curtos do utilizador (1 a 3 palavras como "jarvis", "sim", "agora", "abrir", "tela")
-    // só porque essas palavras apareceram dentro de uma frase longa anterior do J.A.R.V.I.S.
-    if (candidateWords.length >= 4 && normSpoken.includes(normCandidate)) {
-      return true;
-    }
-
-    if (candidateWords.length < 3) {
-      return false;
-    }
-
-    const spokenSet = new Set(spokenWords);
-    const matchedInCandidate = candidateWords.filter((w) => spokenSet.has(w)).length;
-    const overlapRatioCandidate = matchedInCandidate / candidateWords.length;
-    const overlapRatioSpoken = matchedInCandidate / spokenWords.length;
-
-    return (
-      overlapRatioCandidate >= 0.65 ||
-      (matchedInCandidate >= 3 && overlapRatioSpoken >= 0.6)
+    return checkIsEchoFromJarvisSpeakers(
+      candidateText,
+      lastSpokenJarvisTextRef.current,
+      isJarvisSpeakingRef.current,
+      lastSpeechEndMsRef.current
     );
   }, []);
 
-  const isWakeWordOrFollowUpActive = useCallback(
-    (text: string): boolean => {
-      if (!wakeWordOnlyRef.current) return true;
-      if (hasWakeWordPhonetic(text)) return true;
-      if (Date.now() < activeConversationUntilRef.current) return true;
-      return false;
-    },
-    [hasWakeWordPhonetic]
-  );
+  const isWakeWordOrFollowUpActive = useCallback((text: string): boolean => {
+    if (!wakeWordOnlyRef.current) return true;
+    if (hasWakeWordPhonetic(text)) return true;
+    if (Date.now() < activeConversationUntilRef.current) return true;
+    return false;
+  }, []);
 
   const handleSaveElevenLabsConfig = useCallback(
     (next: ElevenLabsVoiceConfig) => {
@@ -523,65 +367,7 @@ export default function App() {
   const hasLoadedDiskStateRef = useRef<boolean>(false);
 
   const sanitizeChefeTextClient = useCallback((rawText: string): string => {
-    const list = memoriesRef.current || [];
-    const rules = list
-      .map((m) => String(m?.fatoOuRegra || ''))
-      .filter(
-        (r) =>
-          r && !r.toLowerCase().includes('tratando o operador como "chefe"')
-      );
-    if (rules.length === 0) return rawText;
-
-    let preferredName = '';
-    for (const r of rules) {
-      const m = r.match(
-        /(?:cham(?:a-me|e-me|ar-me|ar|e|a)\s+(?:apenas\s+)?(?:de\s+|por\s+)?|tratar\s+(?:o\s+(?:utilizador|usu[aá]rio|operador)\s+)?(?:apenas\s+)?(?:como|por)\s+|meu\s+nome\s+[eé]\s+|prefere\s+ser\s+chamado\s+de\s+)["']?([A-Za-zÀ-ÿ]{2,20})["']?/i
-      );
-      if (
-        m?.[1] &&
-        !/^(chefe|mim|assim|isso|mais|nunca|sempre|pelo|pela|meu|nome|utilizador|usuario|operador)$/i.test(
-          m[1]
-        )
-      ) {
-        preferredName =
-          m[1].charAt(0).toUpperCase() + m[1].slice(1);
-        break;
-      }
-    }
-
-    const combined = rules
-      .join(' | ')
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '');
-
-    const avoidChefe =
-      Boolean(preferredName) ||
-      /(?:nao|nunca|jamais|evit(?:e|ar|ando)|par(?:e|ar|ou)|deix(?:e|ar)\s+de|sem|proibid[oa])[^|.;]{0,45}\bchefe\b/.test(
-        combined
-      ) ||
-      /\bchefe\b[^|.;]{0,35}(?:proibid[oa]|banid[oa]|nunca|nao\s+usar|evitar)/.test(
-        combined
-      );
-
-    if (!avoidChefe) return rawText;
-
-    if (preferredName) {
-      return rawText
-        .replace(/^chefe,\s*/i, `${preferredName}, `)
-        .replace(/,\s*chefe([!?.])/gi, `, ${preferredName}$1`)
-        .replace(/,\s*chefe,\s*/gi, `, ${preferredName}, `)
-        .replace(/\s+chefe([!?.])/gi, ` ${preferredName}$1`)
-        .trim();
-    }
-    return rawText
-      .replace(/^chefe[,!\s]+/i, '')
-      .replace(/,\s*chefe([!?.])/gi, '$1')
-      .replace(/,\s*chefe,\s*/gi, ', ')
-      .replace(/\s+chefe([!?.])/gi, '$1')
-      .replace(/\bchefe,\s*/gi, '')
-      .replace(/^([a-záéíóúâêôãõç])/, (c) => c.toUpperCase())
-      .trim();
+    return sanitizeChefeTextWithMemories(rawText, memoriesRef.current || []);
   }, []);
 
   const syncRealPcCatalog = useCallback(async (forceRefresh = false) => {
@@ -1674,7 +1460,7 @@ export default function App() {
 
       return false;
     },
-    [appendLog, speakWithJarvis, stripLeadingWakeWord]
+    [appendLog, speakWithJarvis]
   );
 
   // Processa todas as conversas e ordens através do Cérebro Real do Gemini com Histórico e Function Calling
@@ -3167,11 +2953,8 @@ export default function App() {
     }
   }, [
     getOrCreateAnalyser,
-    hasWakeWordPhonetic,
     isEchoFromJarvisSpeakers,
     isWakeWordOrFollowUpActive,
-    normalizeWakeWordCommand,
-    stripLeadingWakeWord,
     triggerSubtitleBriefly,
   ]);
   startVoiceEngineRef.current = startAudioAndVoiceEngine;
@@ -3251,10 +3034,6 @@ export default function App() {
   const handleToggleCoreListening = useCallback(() => {
     speechGenerationIdRef.current += 1;
     pendingStartupGreetingRef.current = null;
-    // Ao clicar na Esfera para ativar a voz, garante que entre em Tela Cheia (sem abas) automaticamente!
-    if (typeof document !== 'undefined' && !document.fullscreenElement) {
-      document.documentElement.requestFullscreen?.().catch(() => {});
-    }
 
     // Se a esfera estiver LARANJA ('speaking', 'processing', 'critical') ou com fala presa ao clicar,
     // interrompe a fala imediatamente e já restaura o modo 'listening' (Ciano) no MESMO clique!
@@ -3397,6 +3176,21 @@ export default function App() {
   // Atalhos globais de teclado (Ctrl+Shift+J = Microfone | Alt+H = Alternar HUD | Esc = Fechar painel / Modo Furtivo)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTypingInInput =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (isTypingInInput) {
+        if (e.key === 'Escape') {
+          target.blur();
+        }
+        return;
+      }
+
       if (
         (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'j') ||
         (e.ctrlKey && e.code === 'Space')
@@ -3422,17 +3216,24 @@ export default function App() {
   }, [handleToggleCoreListening, onDemandWing, hudVisible, isVoiceModalOpen]);
 
   const handleVolumeLevelUpdate = useCallback((amp: number) => {
+    const nowMs = Date.now();
     if (
       amp >= 14 &&
       alwaysListeningRef.current &&
       !isJarvisSpeakingRef.current &&
       !isProcessingCommandRef.current
     ) {
-      lastAudibleMicMsRef.current = Date.now();
+      lastAudibleMicMsRef.current = nowMs;
     }
-    setTelemetry((prev) =>
-      prev.micAmp === amp ? prev : { ...prev, micAmp: amp }
-    );
+    if (amp > 0 && nowMs - lastMicAmpUiUpdateMsRef.current < 250) {
+      return;
+    }
+    lastMicAmpUiUpdateMsRef.current = nowMs;
+    setTelemetry((prev) => {
+      if (prev.micAmp === amp) return prev;
+      if (amp > 0 && Math.abs(prev.micAmp - amp) < 6) return prev;
+      return { ...prev, micAmp: amp };
+    });
   }, []);
 
   const handleQuickItem = async (item: QuickLaunchItem) => {
@@ -3973,215 +3774,10 @@ export default function App() {
               </div>
 
               {/* PAINEL HOLOGRÁFICO DE TELEMETRIA F1 25 (Exibido no HUD quando o F1 25 está ativo ou fixado) */}
-              {(f1Telemetry?.active || f1HudPinned) && (() => {
-                const f1 = f1Telemetry || {
-                  active: false,
-                  position: 1,
-                  currentLap: 1,
-                  speedKmh: 0,
-                  gear: 1,
-                  engineRpm: 0,
-                  drsActive: false,
-                  drsAllowed: false,
-                  gapToCarAheadSec: 0,
-                  visualTyreCompound: 'SOFT',
-                  visualTyreLabelPt: 'Macio',
-                  tyresAgeLaps: 0,
-                  tyresWear: { rl: 0, rr: 0, fl: 0, fr: 0 },
-                  maxTyreWear: 0,
-                  mostWornTyreLabelPt: 'dianteiro esquerdo',
-                  tyresSurfaceTempC: { rl: 85, rr: 85, fl: 88, fr: 88 },
-                  tyresInnerTempC: { rl: 92, rr: 92, fl: 95, fr: 95 },
-                  fuelInTankKg: 15.0,
-                  fuelRemainingLaps: 1.5,
-                  fuelMix: 1,
-                  ersBatteryPct: 100,
-                  ersDeployMode: 1,
-                  frontLeftWingDamage: 0,
-                  frontRightWingDamage: 0,
-                  rearWingDamage: 0,
-                  floorDamage: 0,
-                  alertsEnabled: true,
-                };
-                const compoundBadgeStyle =
-                  f1.visualTyreCompound === 'SOFT'
-                    ? 'border-red-500 text-red-400 bg-red-500/15'
-                    : f1.visualTyreCompound === 'MEDIUM'
-                    ? 'border-yellow-400 text-yellow-300 bg-yellow-400/15'
-                    : f1.visualTyreCompound === 'HARD'
-                    ? 'border-slate-200 text-white bg-white/15'
-                    : f1.visualTyreCompound === 'INTER'
-                    ? 'border-emerald-400 text-emerald-300 bg-emerald-500/15'
-                    : 'border-sky-400 text-sky-300 bg-sky-500/15';
-                const wearColor = (w: number) =>
-                  w >= 70
-                    ? 'text-red-400 border-red-500/50 bg-red-500/15'
-                    : w >= 50
-                    ? 'text-[#ff9900] border-[#ff9900]/50 bg-[#ff9900]/15'
-                    : 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10';
-                const ersModeLabels = ['OFF', 'MÉDIO', 'HOTLAP', 'OVERTAKE'];
-                const ersModeText = ersModeLabels[f1.ersDeployMode] || 'MÉDIO';
-                const maxWingDmg = Math.max(
-                  f1.frontLeftWingDamage,
-                  f1.frontRightWingDamage,
-                  f1.rearWingDamage,
-                  f1.floorDamage
-                );
-
-                return (
-                  <div className="w-full max-w-xl mb-2 px-3.5 py-2.5 rounded-lg hud-panel border border-[#00f3ff]/35 space-y-2 animate-in fade-in duration-200">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#00f3ff]/20 pb-1.5 font-mono text-[10px]">
-                      <div className="flex items-center gap-2">
-                        <span
-                          className={`w-2 h-2 rounded-full ${
-                            f1.active
-                              ? 'bg-emerald-400 animate-pulse'
-                              : 'bg-[#ff9900]'
-                          }`}
-                        />
-                        <span className="font-bold tracking-wider text-[#00f3ff]">
-                          ENGENHEIRO DE PISTA F1 25 // UDP 20777
-                        </span>
-                        <span className="px-1.5 py-0.5 rounded bg-[#00f3ff]/15 text-cyan-100 font-bold">
-                          P{f1.position || '-'} · VOLTA {f1.currentLap || 0}
-                        </span>
-                        {f1.gapToCarAheadSec > 0 && (
-                          <span className="text-cyan-300">
-                            GAP +{f1.gapToCarAheadSec.toFixed(1)}s
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className={`px-1.5 py-0.5 rounded border font-bold ${
-                            f1.drsActive
-                              ? 'border-emerald-400 bg-emerald-500/25 text-emerald-300'
-                              : f1.drsAllowed
-                              ? 'border-[#ff9900] bg-[#ff9900]/20 text-[#ff9900]'
-                              : 'border-cyan-800 text-cyan-500'
-                          }`}
-                        >
-                          {f1.drsActive
-                            ? 'DRS ON'
-                            : f1.drsAllowed
-                            ? 'DRS PRONTO'
-                            : 'DRS OFF'}
-                        </span>
-                        <span
-                          className={`px-2 py-0.5 rounded border font-bold ${compoundBadgeStyle}`}
-                        >
-                          {f1.visualTyreCompound} ({f1.visualTyreLabelPt.toUpperCase()} · {f1.tyresAgeLaps}V)
-                        </span>
-                      </div>
-                    </div>
-
-                    {/* Grid de 4 Pneus + Combustível + Bateria ERS + Danos */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10px]">
-                      {/* Desgaste dos 4 Pneus */}
-                      <div className="col-span-2 grid grid-cols-4 gap-1.5">
-                        {[
-                          {
-                            code: 'FL',
-                            wear: f1.tyresWear.fl,
-                            temp: f1.tyresInnerTempC.fl,
-                          },
-                          {
-                            code: 'FR',
-                            wear: f1.tyresWear.fr,
-                            temp: f1.tyresInnerTempC.fr,
-                          },
-                          {
-                            code: 'RL',
-                            wear: f1.tyresWear.rl,
-                            temp: f1.tyresInnerTempC.rl,
-                          },
-                          {
-                            code: 'RR',
-                            wear: f1.tyresWear.rr,
-                            temp: f1.tyresInnerTempC.rr,
-                          },
-                        ].map((tyre) => (
-                          <div
-                            key={tyre.code}
-                            className={`px-2 py-1 rounded border text-center ${wearColor(
-                              tyre.wear
-                            )}`}
-                          >
-                            <div className="text-[9px] opacity-80 font-bold">
-                              PNEU {tyre.code}
-                            </div>
-                            <div className="text-xs font-extrabold tabular-nums">
-                              {tyre.wear}%
-                            </div>
-                            <div className="text-[9px] opacity-75 tabular-nums">
-                              {tyre.temp}°C
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-
-                      {/* Combustível Restante em Voltas */}
-                      <div
-                        className={`px-2.5 py-1 rounded border flex flex-col justify-between ${
-                          f1.fuelRemainingLaps < 0.4
-                            ? 'border-red-500/60 bg-red-500/15 text-red-300'
-                            : 'border-[#00f3ff]/25 bg-[#020813]/80 text-cyan-100'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between text-[9px] text-cyan-400/80">
-                          <span>COMBUSTÍVEL</span>
-                          <span>{f1.fuelInTankKg.toFixed(1)}kg</span>
-                        </div>
-                        <div className="text-xs font-extrabold tabular-nums">
-                          {f1.fuelRemainingLaps >= 0 ? '+' : ''}
-                          {f1.fuelRemainingLaps.toFixed(2)} VOLTAS
-                        </div>
-                        <div className="text-[9px] opacity-75">
-                          {f1.fuelRemainingLaps < 0.4
-                            ? 'LIFT & COAST!'
-                            : 'MARGEM OK'}
-                        </div>
-                      </div>
-
-                      {/* Bateria ERS + Danos de Asa */}
-                      <div className="px-2.5 py-1 rounded border border-[#00f3ff]/25 bg-[#020813]/80 flex flex-col justify-between">
-                        <div className="flex items-center justify-between text-[9px]">
-                          <span className="text-cyan-400/80">
-                            ERS ({ersModeText})
-                          </span>
-                          <span className="font-bold text-[#ff9900] tabular-nums">
-                            {f1.ersBatteryPct}%
-                          </span>
-                        </div>
-                        <div className="w-full h-1.5 rounded-full bg-cyan-950 overflow-hidden my-0.5">
-                          <div
-                            className={`h-full transition-all duration-200 ${
-                              f1.ersBatteryPct <= 15
-                                ? 'bg-red-500'
-                                : 'bg-[#ff9900]'
-                            }`}
-                            style={{ width: `${f1.ersBatteryPct}%` }}
-                          />
-                        </div>
-                        <div
-                          className={`text-[9px] font-bold truncate ${
-                            maxWingDmg >= 25
-                              ? 'text-red-400'
-                              : maxWingDmg > 0
-                              ? 'text-[#ff9900]'
-                              : 'text-emerald-400'
-                          }`}
-                        >
-                          {maxWingDmg > 0
-                            ? `DANO ASA E:${f1.frontLeftWingDamage}% D:${f1.frontRightWingDamage}% T:${f1.rearWingDamage}%`
-                            : 'AERODINÂMICA 100% OK'}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
+              <F1TelemetryHudPanel
+                f1Telemetry={f1Telemetry}
+                f1HudPinned={f1HudPinned}
+              />
 
               <div className="w-full max-w-xl px-4 py-2 rounded-lg hud-panel text-center space-y-1">
                 <div className="flex items-center justify-center gap-2 font-mono text-[10px] tracking-widest uppercase">
