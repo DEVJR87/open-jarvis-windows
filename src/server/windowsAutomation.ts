@@ -686,13 +686,27 @@ export function getScannedPcItems(forceRefresh = false): ScannedPcItem[] {
     for (const sc of shortcuts) {
       const norm = normalizeText(sc.name);
       if (!norm || seenNames.has(norm)) continue;
+      let resolvedShortcutTarget = sc.fullPath;
+      if (sc.fullPath.toLowerCase().endsWith('.url')) {
+        try {
+          const urlContent = fs.readFileSync(sc.fullPath, 'utf8');
+          const protoMatch = urlContent.match(
+            /^[ \t]*URL[ \t]*=[ \t]*((?:steam:\/\/rungameid\/\d+|com\.epicgames\.launcher:\/\/[^\r\n]+))/im
+          );
+          if (protoMatch && protoMatch[1]) {
+            resolvedShortcutTarget = protoMatch[1].trim();
+          }
+        } catch {
+          // ignore read error
+        }
+      }
       seenNames.add(norm);
       collected.push({
         id: `pc-lnk-${norm.replace(/\s+/g, '-')}`,
         name: sc.name,
         normalizedName: norm,
         category: classifyShortcutCategory(sc.name, sc.fullPath),
-        targetPath: sc.fullPath,
+        targetPath: resolvedShortcutTarget,
         source: sc.source,
       });
     }
@@ -801,7 +815,22 @@ export function findBestPcMatchWithScore(
       ? Boolean(options.onlyFolders)
       : preferredType === 'folder';
 
-  const normQuery = normalizeText(query)
+  const rawTrimmedQuery = String(query || '').trim();
+  // Nunca faz busca difusa em strings que já são protocolos diretos (ex: steam://rungameid/...),
+  // evitando que o token "steam" dê match no atalho Steam.lnk do Menu Iniciar!
+  if (
+    /^(steam|com\.epicgames\.launcher|spotify|discord|ms-settings|xbox|https?|nvidia|system):/i.test(
+      rawTrimmedQuery
+    )
+  ) {
+    const exactProtoItem =
+      getScannedPcItems(false).find(
+        (it) => it.targetPath.toLowerCase() === rawTrimmedQuery.toLowerCase()
+      ) || null;
+    return exactProtoItem ? { item: exactProtoItem, score: 120 } : null;
+  }
+
+  const normQuery = normalizeText(rawTrimmedQuery)
     .replace(
       /\b(abrir|abre|iniciar|inicia|executar|executa|jogar|joga|explorar|explora|pasta|diretorio|aplicativo|programa|jogo|game|app|folder|no|na|do|da|de|dos|das|o|a|os|as|meu|minha|por|favor)\b/g,
       ' '
@@ -882,6 +911,15 @@ export function findBestPcMatchWithScore(
 
     if (preferredType && item.category === preferredType && score > 0) {
       score += 18;
+    }
+    // Prioridade para protocolos diretos de lançamento de jogos (steam://rungameid/... ou Epic) sobre atalhos .lnk do Menu Iniciar
+    if (
+      score > 0 &&
+      /^(steam:\/\/rungameid\/|com\.epicgames\.launcher:\/\/)/i.test(
+        item.targetPath
+      )
+    ) {
+      score += 16;
     }
     if (
       preferredType &&
@@ -967,28 +1005,42 @@ export function buildWindowsNativeCommand(params: {
     return 'powershell -NoProfile -WindowStyle Hidden -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"';
   }
 
-  // 1. Se o caminho já é um arquivo/pasta real existente no disco (.lnk, .url, .exe ou diretório)
-  const unquoted = rawPath.replace(/^"|"$/g, '');
+  // 1. Protocolos diretos de jogos ou apps (steam://rungameid/..., com.epicgames.launcher://, spotify:, discord:)
+  // Têm prioridade MÁXIMA para nunca serem substituídos por atalhos .lnk do Menu Iniciar!
+  const unquoted = rawPath.replace(/^"|"$/g, '').trim();
+  if (
+    /^(steam|com\.epicgames\.launcher|spotify|discord|ms-settings|xbox):/i.test(
+      unquoted
+    )
+  ) {
+    return `cmd /c start "" "${unquoted}"`;
+  }
+
+  // 2. Se o caminho já é um arquivo/pasta real existente no disco (.lnk, .url, .exe ou diretório)
   if (fs.existsSync(unquoted)) {
     const stat = fs.statSync(unquoted);
     if (stat.isDirectory() || targetType === 'folder') {
       return `explorer.exe "${unquoted}"`;
     }
+    if (unquoted.toLowerCase().endsWith('.url')) {
+      try {
+        const urlContent = fs.readFileSync(unquoted, 'utf8');
+        const protoMatch = urlContent.match(
+          /^[ \t]*URL[ \t]*=[ \t]*((?:steam:\/\/rungameid\/\d+|com\.epicgames\.launcher:\/\/[^\r\n]+))/im
+        );
+        if (protoMatch && protoMatch[1]) {
+          return `cmd /c start "" "${protoMatch[1].trim()}"`;
+        }
+      } catch {
+        // fallback para abrir o .url diretamente
+      }
+    }
     return `cmd /c start "" "${unquoted}"`;
   }
 
-  // 2. Protocolos diretos de jogos ou apps (steam://, com.epicgames.launcher://, spotify:, discord:)
-  if (
-    /^(steam|com\.epicgames\.launcher|spotify|discord|ms-settings|xbox):/i.test(
-      rawPath
-    )
-  ) {
-    return `cmd /c start "" "${rawPath}"`;
-  }
-
   // 3. Se for URL web explícita (https://...), abre no navegador padrão ou Edge sem quebrar "&"
-  if (/^https?:\/\//i.test(rawPath)) {
-    return `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '${rawPath.replace(/'/g, "''")}'"`;
+  if (/^https?:\/\//i.test(unquoted)) {
+    return `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '${unquoted.replace(/'/g, "''")}'"`;
   }
 
   // 4. Tenta encontrar automaticamente no Scanner do PC pelo nome do alvo ou caminho
@@ -1361,22 +1413,30 @@ if ($closed.Count -gt 0) {
 export function executeOnWindows(
   body: {
     action?: string;
+    acao?: string;
     target?: string;
+    name?: string;
+    alvo?: string;
     targetType?: string;
+    category?: string;
+    tipo?: string;
     targetPath?: string;
+    caminho?: string;
   },
   sanitizeFn: (text: string) => string,
   sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
 ) {
-  const {
-    action = 'abrir',
-    target = '',
-    targetType = 'app',
-    targetPath = '',
-  } = body || {};
+  const action = String(body?.action || body?.acao || 'abrir').trim();
+  const target = String(
+    body?.target || body?.name || body?.alvo || ''
+  ).trim();
+  const targetType = String(
+    body?.targetType || body?.category || body?.tipo || 'app'
+  ).trim();
+  const targetPath = String(body?.targetPath || body?.caminho || '').trim();
 
   // Se a ação for "fechar" ou "encerrar", redireciona automaticamente para o Smart Close
-  if (/^(fechar|encerrar|sair|matar|desligar)$/i.test(String(action).trim())) {
+  if (/^(fechar|encerrar|sair|matar|desligar)$/i.test(action)) {
     executeSmartCloseOnWindows(
       target || targetPath,
       (result) => {
@@ -1387,14 +1447,37 @@ export function executeOnWindows(
     return;
   }
 
-  const matchedItem =
-    findBestPcMatch(target, targetType) ||
-    findBestPcMatch(targetPath, targetType);
+  const isExplicitDirectProtocol =
+    /^(steam|com\.epicgames\.launcher|spotify|discord|ms-settings|xbox|https?|nvidia|system):/i.test(
+      targetPath
+    );
+
+  const matchedItem = isExplicitDirectProtocol
+    ? findBestPcMatch(target, targetType)
+    : findBestPcMatch(target, targetType) ||
+      findBestPcMatch(targetPath, targetType);
+
+  // Se o targetPath já for um protocolo direto (ex: steam://rungameid/...), NUNCA o substitui por um atalho .lnk do Menu Iniciar!
+  // E se o utilizador pediu por voz (sem targetPath de protocolo), usa o matchedItem (que dá prioridade a steam://rungameid/...).
+  const resolvedTargetPath = isExplicitDirectProtocol
+    ? targetPath
+    : matchedItem?.targetPath &&
+      /^(steam:\/\/rungameid\/|com\.epicgames\.launcher:\/\/)/i.test(
+        matchedItem.targetPath
+      )
+    ? matchedItem.targetPath
+    : targetPath && fs.existsSync(targetPath.replace(/^"|"$/g, ''))
+    ? targetPath
+    : matchedItem?.targetPath || targetPath;
+
+  const resolvedCategory = isExplicitDirectProtocol
+    ? targetType || matchedItem?.category || 'game'
+    : matchedItem?.category || targetType;
 
   const cmd = buildWindowsNativeCommand({
     target,
-    targetType: matchedItem?.category || targetType,
-    targetPath: matchedItem?.targetPath || targetPath,
+    targetType: resolvedCategory,
+    targetPath: resolvedTargetPath,
   });
 
   const isWin = process.platform === 'win32';
@@ -1404,6 +1487,7 @@ export function executeOnWindows(
       nativeExecuted: false,
       platform: process.platform,
       command: cmd,
+      resolvedPath: resolvedTargetPath,
       matchedItem,
       message:
         'Servidor atual está rodando em container Linux (Cloud Preview). Para abrir programas direto no seu Windows sem a Ponte Local, rode "npm run dev" no terminal do seu PC.',
@@ -1417,6 +1501,7 @@ export function executeOnWindows(
         ok: false,
         nativeExecuted: false,
         command: cmd,
+        resolvedPath: resolvedTargetPath,
         matchedItem,
         error: error.message,
       });
@@ -1426,6 +1511,7 @@ export function executeOnWindows(
       ok: true,
       nativeExecuted: true,
       command: cmd,
+      resolvedPath: resolvedTargetPath,
       matchedItem,
     });
   });

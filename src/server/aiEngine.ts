@@ -10,7 +10,7 @@ const PROJECT_ROOT_DIR = path.resolve(__dirname, '../..');
 let cachedGenClient: GoogleGenAI | null = null;
 let cachedVertexGenClient: GoogleGenAI | null = null;
 let cachedApiKey: string | undefined;
-let preferVertexForAqKey = false;
+let preferVertexForAqKey = true;
 
 export function readKeyFromLocalEnvFiles(): string {
   for (const filename of ['.env', '.env.txt']) {
@@ -78,7 +78,7 @@ export function getGenClient(
   }
 
   const useVertex =
-    forceVertex || (apiKey.startsWith('AQ.') && preferVertexForAqKey);
+    forceVertex || apiKey.startsWith('AQ.') || preferVertexForAqKey && apiKey.startsWith('AQ.');
   if (useVertex) {
     if (!cachedVertexGenClient) {
       cachedVertexGenClient = new GoogleGenAI({
@@ -266,11 +266,16 @@ export async function generateWithModelFallback(
   const modelsToTry = buildOrderedModelList(isVisionRequest);
   const perModelTimeoutMs = isVisionRequest ? 12000 : 7500;
 
-  // 1ª Camada: Modelos Oficiais Gemini 3 (SDK @google/genai + suporte nativo a chaves AQ. e AIza)
+  // 1ª Camada: Modelos Oficiais Gemini 3 (SDK @google/genai + suporte nativo a chaves AQ. com Vertex Express e AIza)
+  const activeKeyForSdk = cachedApiKey || resolveActiveGeminiApiKey();
+  let sdkClient: GoogleGenAI = activeKeyForSdk.startsWith('AQ.')
+    ? getGenClient(activeKeyForSdk, true)
+    : ai;
+
   for (const modelName of modelsToTry) {
     try {
       const result = await callGeminiModelWithTimeout(
-        ai.models.generateContent({
+        sdkClient.models.generateContent({
           model: modelName,
           contents: normalizedContents as never,
           config: {
@@ -292,20 +297,18 @@ export async function generateWithModelFallback(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       primaryGeminiErr = err;
-      // Se a chave começar com "AQ." (formato Google Cloud / Vertex Express) e o endpoint padrão reclamar de autenticação/permissão,
-      // ativa automaticamente o cliente Vertex Express para esta chave AQ. e tenta imediatamente!
+      // Caso uma chave AQ. tenha sido passada num cliente antigo não-Vertex, força imediatamente o cliente Vertex Express para todos os modelos seguintes
       if (
         cachedApiKey?.startsWith('AQ.') &&
-        !preferVertexForAqKey &&
-        /API_KEY_INVALID|invalid api key|401|403|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
+        /API_KEY_SERVICE_BLOCKED|generativelanguage\.googleapis\.com|API_KEY_INVALID|invalid api key|401|403|PERMISSION_DENIED|UNAUTHENTICATED/i.test(
           msg
         )
       ) {
         preferVertexForAqKey = true;
         try {
-          const vertexAiClient = getGenClient(cachedApiKey, true);
+          sdkClient = getGenClient(cachedApiKey, true);
           const vertexResult = await callGeminiModelWithTimeout(
-            vertexAiClient.models.generateContent({
+            sdkClient.models.generateContent({
               model: modelName,
               contents: normalizedContents as never,
               config: {
@@ -345,12 +348,8 @@ export async function generateWithModelFallback(
       // Só tenta sem thinkingConfig se o erro for especificamente de parâmetro inválido de thinking
       if (/thinking|InvalidArgument/i.test(msg) && !/valid role/i.test(msg)) {
         try {
-          const activeClient =
-            cachedApiKey?.startsWith('AQ.') && preferVertexForAqKey
-              ? getGenClient(cachedApiKey, true)
-              : ai;
           const retryNoThinking = await callGeminiModelWithTimeout(
-            activeClient.models.generateContent({
+            sdkClient.models.generateContent({
               model: modelName,
               contents: normalizedContents as never,
               config: {
@@ -380,16 +379,18 @@ export async function generateWithModelFallback(
     }
   }
 
-  // 1.5ª Camada: Fallback REST Direto para Chaves AQ. (Vertex AI Express) e AIza (Generative Language REST)
+  // 1.5ª Camada: Fallback REST Direto para Chaves AQ. (Exclusivamente Vertex AI Express aiplatform.googleapis.com) e AIza (Generative Language REST)
   // EXCLUSIVAMENTE modelos da família Gemini 3 — ZERO modelos 2.5 ou 2.0!
   const activeRestKey = resolveActiveGeminiApiKey();
   if (activeRestKey && !isVisionRequest) {
     const restEndpoints = activeRestKey.startsWith('AQ.')
       ? [
+          `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-flash-lite-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-3.1-pro-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
           `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
           `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.1-flash-lite-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
-          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.1-pro-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
         ]
       : [
           `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
