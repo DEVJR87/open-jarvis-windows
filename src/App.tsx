@@ -99,6 +99,32 @@ function isLegacyDemoMemoryClient(m: EvolutionaryMemoryItem): boolean {
   );
 }
 
+// ============================================================================
+// REGEXES GLOBAIS DE WAKE WORD ("JARVIS" + HOMÓFONOS REAIS PT-PT / PT-BR)
+// Declaradas no escopo do módulo para nunca recriarem a cada 1s do relógio!
+// ============================================================================
+const DIRECT_JARVIS_REGEX =
+  /\b(jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/i;
+
+const PT_HOMOPHONE_PHRASE_ASCII =
+  'ja\\s+lhe\\s+disse|ja\\s+lhe|ja\\s+vens|ja\\s+vais|ja\\s+vi|ja\\s+ves|ja\\s+diz|ja\\s+fez|ja\\s+fiz|chaves';
+
+const LEADING_HOMOPHONE_ASCII_REGEX = new RegExp(
+  `^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\\s+dia|boa\\s+tarde|boa\\s+noite)\\s+)?(?:${PT_HOMOPHONE_PHRASE_ASCII})\\b`,
+  'i'
+);
+
+const TRAILING_HOMOPHONE_ASCII_REGEX = new RegExp(
+  `\\b(?:${PT_HOMOPHONE_PHRASE_ASCII})$`,
+  'i'
+);
+
+const LEADING_WAKE_ORIGINAL_REGEX =
+  /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i;
+
+const TRAILING_WAKE_ORIGINAL_REGEX =
+  /[,.\s!:-]*\b(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i;
+
 export default function App() {
   // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO)
   const [hudVisible, setHudVisible] = useState<boolean>(false);
@@ -236,6 +262,7 @@ export default function App() {
   const [micStreamActive, setMicStreamActive] = useState<boolean>(false);
   const [ttsEnabled, setTtsEnabled] = useState<boolean>(true);
   const [liveTranscript, setLiveTranscript] = useState<string>('');
+  const [filteredPreviewText, setFilteredPreviewText] = useState<string>('');
   const [lastSpokenText, setLastSpokenText] = useState<string>('');
   const [commandInput, setCommandInput] = useState<string>('');
 
@@ -334,6 +361,11 @@ export default function App() {
   const pendingStartupGreetingRef = useRef<string | null>(null);
   const speechGenerationIdRef = useRef<number>(0);
   const startVoiceEngineRef = useRef<(() => void) | null>(null);
+  const filteredPreviewTimerRef = useRef<number | null>(null);
+  const lastRecognitionEventMsRef = useRef<number>(0);
+  const lastRecognitionEndMsRef = useRef<number>(0);
+  const lastAccumulatedChunkMsRef = useRef<number>(0);
+  const lastAudibleMicMsRef = useRef<number>(0);
 
   const hasWakeWordPhonetic = useCallback((text: string): boolean => {
     const norm = text
@@ -345,32 +377,65 @@ export default function App() {
       .trim();
     if (!norm) return false;
     // 1. Pronúncias diretas de "Jarvis" em qualquer ponto do comando
-    if (
-      /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/.test(
-        norm
-      )
-    ) {
+    if (DIRECT_JARVIS_REGEX.test(norm)) {
       return true;
     }
-    // 2. Homófonos do sotaque PT-PT / PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "charles", "chaves", "carlos", "jorge") no início da frase
-    return /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:ja\s+lhe\s+disse|ja\s+lhe|ja\s+vi|ja\s+ves|charles|chaves|carlos|jorge)\b/.test(
-      norm
+    // 2. Homófonos reais do sotaque PT-PT / PT-BR no início OU no fim da frase
+    // (ex: "já lhe...", "já vi...", "já vês...", "chaves...")
+    return (
+      LEADING_HOMOPHONE_ASCII_REGEX.test(norm) ||
+      TRAILING_HOMOPHONE_ASCII_REGEX.test(norm)
     );
   }, []);
 
+  // Remove APENAS o prefixo/sufixo da wake word no texto original, PRESERVANDO 100% dos acentos (ã, õ, ç, é),
+  // maiúsculas e pontuações (como ':' em '17:30' e '.' em 'notas.txt')!
   const stripLeadingWakeWord = useCallback((text: string): string => {
     return text
+      .trim()
+      .replace(LEADING_WAKE_ORIGINAL_REGEX, '')
+      .replace(TRAILING_WAKE_ORIGINAL_REGEX, '')
+      .trim();
+  }, []);
+
+  const normalizeWakeWordCommand = useCallback((rawText: string): string => {
+    const trimmed = rawText.trim();
+    if (!trimmed) return '';
+    const ascii = trimmed
       .toLowerCase()
       .normalize('NFD')
       .replace(/[\u0300-\u036f]/g, '')
-      .replace(
-        /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|ja\s+lhe\s+disse|ja\s+lhe|ja\s+vi|ja\s+ves|charles|carlos|chaves|jorge)[,.\s!]*/i,
-        ''
-      )
-      .replace(/[?!.,;:]+/g, ' ')
+      .replace(/[^a-z0-9\s]/g, ' ')
       .replace(/\s+/g, ' ')
       .trim();
-  }, []);
+
+    // Se a palavra "Jarvis" (ou variante direta) já está no texto, apenas padroniza o nome para "Jarvis"
+    // preservando 100% dos acentos, maiúsculas e pontuações do resto da frase.
+    if (DIRECT_JARVIS_REGEX.test(ascii)) {
+      return trimmed.replace(
+        /\b(jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/gi,
+        'Jarvis'
+      );
+    }
+
+    // Se o reconhecedor PT-PT trocou "Jarvis" no início/fim por "Já lhe", "Já vi", "Já vês", "Chaves", etc.,
+    // substitui apenas o homófono por "Jarvis" mantendo o comando original intacto!
+    if (
+      LEADING_HOMOPHONE_ASCII_REGEX.test(ascii) ||
+      TRAILING_HOMOPHONE_ASCII_REGEX.test(ascii)
+    ) {
+      const stripped = stripLeadingWakeWord(trimmed);
+      if (!stripped) {
+        return 'Jarvis';
+      }
+      if (LEADING_HOMOPHONE_ASCII_REGEX.test(ascii)) {
+        return `Jarvis, ${stripped}`;
+      }
+      return `${stripped}, Jarvis`;
+    }
+
+    return trimmed;
+  }, [stripLeadingWakeWord]);
 
   // Anti-Eco por Comparação de Texto: se nos primeiros 3,5 segundos após a fala do J.A.R.V.I.S.
   // o microfone captar um texto idêntico ou que contenha >= 60% das palavras de lastSpokenJarvisTextRef, descarta na hora!
@@ -715,6 +780,9 @@ export default function App() {
       }
       if (subtitleTimeoutRef.current) {
         window.clearTimeout(subtitleTimeoutRef.current);
+      }
+      if (filteredPreviewTimerRef.current) {
+        window.clearTimeout(filteredPreviewTimerRef.current);
       }
       if (activeTtsSourceRef.current) {
         try {
@@ -1612,16 +1680,19 @@ export default function App() {
   // Processa todas as conversas e ordens através do Cérebro Real do Gemini com Histórico e Function Calling
   const processUserCommand = useCallback(
     async (rawCommand: string, viaVoice = false) => {
-      const cleanCmd = rawCommand.trim();
-      if (!cleanCmd) return;
+      const trimmedCmd = rawCommand.trim();
+      if (!trimmedCmd) return;
 
-      if (viaVoice && !isWakeWordOrFollowUpActive(cleanCmd)) {
+      if (viaVoice && !isWakeWordOrFollowUpActive(trimmedCmd)) {
         return;
       }
 
       // Fecha imediatamente a janela temporária de captura ao despachar o comando
       // (só voltará a abrir por 9s se este comando foi por voz, continha a wake word e o Jarvis responder com uma pergunta "?")
-      const hadExplicitWakeWord = hasWakeWordPhonetic(cleanCmd);
+      const hadExplicitWakeWord = hasWakeWordPhonetic(trimmedCmd);
+      const cleanCmd = viaVoice
+        ? normalizeWakeWordCommand(trimmedCmd)
+        : trimmedCmd;
       activeConversationUntilRef.current = 0;
       expectingQuestionReplyRef.current = false;
 
@@ -1637,6 +1708,36 @@ export default function App() {
 
       const now = new Date().toTimeString().slice(0, 8);
       triggerSubtitleBriefly(6500);
+
+      // Se o utilizador disse apenas o chamado ("Jarvis" / homófono sem ordem após),
+      // responde rápido e abre 9s de escuta contínua para a ordem seguinte sem poluir o Gemini com "vagas"/"Carlos"!
+      if (
+        viaVoice &&
+        hadExplicitWakeWord &&
+        stripLeadingWakeWord(cleanCmd).length === 0
+      ) {
+        const wakeAck = sanitizeChefeTextClient('Sim, chefe? Estou às ordens.');
+        expectingQuestionReplyRef.current = true;
+        setMessages((prev) => [
+          {
+            id: `j-wake-${Date.now()}`,
+            sender: 'jarvis',
+            text: wakeAck,
+            timestamp: now,
+            functionCalls: [],
+          },
+          {
+            id: `u-wake-${Date.now()}`,
+            sender: 'user',
+            text: 'Jarvis',
+            timestamp: now,
+            viaVoice: true,
+          },
+          ...prev,
+        ]);
+        speakWithJarvis(wakeAck);
+        return;
+      }
 
       // Única exceção local permitida: "mostrar hud", "ocultar hud", "limpar tela"
       if (tryLocalHudVisibilityOnly(cleanCmd)) {
@@ -2023,15 +2124,17 @@ export default function App() {
                     nomeRotina.toLowerCase().includes(r.name.toLowerCase())
                 ) || routines[0];
 
-              for (const itemId of matched.itemIds) {
-                const found = items.find((i) => i.id === itemId);
-                if (found) {
-                  const rec = await executeOnWindows(
-                    found.name,
-                    found.category,
-                    found.targetPath
-                  );
-                  executedCalls.push(rec);
+              if (matched && Array.isArray(matched.itemIds)) {
+                for (const itemId of matched.itemIds) {
+                  const found = items.find((i) => i.id === itemId);
+                  if (found) {
+                    const rec = await executeOnWindows(
+                      found.name,
+                      found.category,
+                      found.targetPath
+                    );
+                    executedCalls.push(rec);
+                  }
                 }
               }
               break;
@@ -2622,6 +2725,7 @@ export default function App() {
 
     recognition.onstart = () => {
       isRecognitionRunningRef.current = true;
+      lastRecognitionEventMsRef.current = Date.now();
       if (
         alwaysListeningRef.current &&
         !isJarvisSpeakingRef.current &&
@@ -2634,6 +2738,7 @@ export default function App() {
     recognition.onresult = (event: unknown) => {
       if (!alwaysListeningRef.current) return;
       isRecognitionRunningRef.current = true;
+      lastRecognitionEventMsRef.current = Date.now();
 
       // Auto-Cura: respeita até 28s de fala longa do Jarvis para NUNCA destravar o microfone enquanto o Jarvis ainda está falando!
       if (
@@ -2678,6 +2783,16 @@ export default function App() {
         }
       }
 
+      // Assim que "Jarvis" (ou variação fonética válida) for detectado em qualquer bloco interim ou final,
+      // abre imediatamente uma janela de escuta ativa de 8 segundos para que blocos seguintes da mesma frase
+      // no motor pt-PT nunca sejam descartados se vierem separados!
+      if (hasWakeWordPhonetic(finalChunk) || hasWakeWordPhonetic(interim)) {
+        activeConversationUntilRef.current = Math.max(
+          activeConversationUntilRef.current,
+          Date.now() + 8000
+        );
+      }
+
       // Acumula pedaços finalizados (isFinal) sem cortar a frase do usuário no meio!
       if (finalChunk.trim()) {
         // Anti-Eco Textual no bloco finalizado: descarta se for eco das caixas de som (>= 60% de palavras iguais nos primeiros 3,5s)
@@ -2689,6 +2804,16 @@ export default function App() {
           return;
         }
 
+        const nowChunkMs = Date.now();
+        // Se havia um resíduo antigo (> 4s atrás) que não tinha wake word, limpa antes de juntar a nova fala
+        if (
+          accumulatedFinalRef.current &&
+          nowChunkMs - lastAccumulatedChunkMsRef.current > 4000 &&
+          !isWakeWordOrFollowUpActive(accumulatedFinalRef.current)
+        ) {
+          accumulatedFinalRef.current = '';
+        }
+
         const candidateAccumulated = [
           accumulatedFinalRef.current,
           finalChunk.trim(),
@@ -2698,20 +2823,15 @@ export default function App() {
           .replace(/\s+/g, ' ')
           .trim();
 
-        // BLINDAGEM ANTI-TV: Se o FILTRO "JARVIS" estiver ON e um bloco finalizado (isFinal) terminou
-        // SEM conter "Jarvis" (e fora de resposta a pergunta), descarta esse ruído de fundo imediatamente
-        // para que falas da televisão nunca fiquem acumuladas na memória e nunca se juntem ao próximo comando!
-        if (
-          wakeWordOnlyRef.current &&
-          !isWakeWordOrFollowUpActive(candidateAccumulated)
-        ) {
-          accumulatedFinalRef.current = '';
-          pendingInterimRef.current = '';
-          lastDraftTextRef.current = '';
-          setLiveTranscript('');
-          return;
-        }
         accumulatedFinalRef.current = candidateAccumulated;
+        lastAccumulatedChunkMsRef.current = nowChunkMs;
+
+        if (hasWakeWordPhonetic(candidateAccumulated)) {
+          activeConversationUntilRef.current = Math.max(
+            activeConversationUntilRef.current,
+            nowChunkMs + 8000
+          );
+        }
       }
 
       pendingInterimRef.current = interim.trim();
@@ -2737,22 +2857,49 @@ export default function App() {
         return;
       }
 
+      if (hasWakeWordPhonetic(fullDraft)) {
+        activeConversationUntilRef.current = Math.max(
+          activeConversationUntilRef.current,
+          Date.now() + 8000
+        );
+      }
+
       const isAllowedByFilter = isWakeWordOrFollowUpActive(fullDraft);
 
-      // Se o FILTRO "JARVIS": ON estiver ativo e a fala parcial ainda não tiver "Jarvis",
-      // não polui a legenda central com falas da TV nem agenda disparo para a IA!
+      // Se o FILTRO "JARVIS": ON estiver ativo e a fala ainda não tiver "Jarvis" / homófono,
+      // limpa qualquer timer pendente para nunca ocorrer commit fantasma e mostra aviso discreto por ~2,2s!
       if (!isAllowedByFilter) {
+        if (interimCommitTimerRef.current) {
+          window.clearTimeout(interimCommitTimerRef.current);
+          interimCommitTimerRef.current = null;
+        }
+        lastDraftTextRef.current = '';
         setLiveTranscript('');
+        setFilteredPreviewText(fullDraft);
+        if (filteredPreviewTimerRef.current) {
+          window.clearTimeout(filteredPreviewTimerRef.current);
+        }
+        filteredPreviewTimerRef.current = window.setTimeout(() => {
+          setFilteredPreviewText('');
+          if (
+            wakeWordOnlyRef.current &&
+            !isWakeWordOrFollowUpActive(accumulatedFinalRef.current)
+          ) {
+            accumulatedFinalRef.current = '';
+          }
+        }, 2200);
         return;
       }
 
-      // Mantém 6s de margem enquanto o usuário ainda está terminando a frase que começou com "Jarvis"
-      if (hasWakeWordPhonetic(fullDraft)) {
-        activeConversationUntilRef.current = Date.now() + 6000;
+      if (filteredPreviewTimerRef.current) {
+        window.clearTimeout(filteredPreviewTimerRef.current);
+        filteredPreviewTimerRef.current = null;
       }
+      setFilteredPreviewText('');
 
-      // Exibe na legenda o comando válido em tempo real!
-      setLiveTranscript(fullDraft);
+      // Exibe na legenda o comando válido em tempo real (normalizando homófonos PT-PT para "Jarvis")
+      const displayDraft = normalizeWakeWordCommand(fullDraft);
+      setLiveTranscript(displayDraft);
       triggerSubtitleBriefly(5500);
 
       const normDraft = fullDraft.toLowerCase();
@@ -2777,17 +2924,10 @@ export default function App() {
         .trim();
 
       // Verifica se o usuário disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...")
-      const wordsBeyondWakeWord = cleanAscii
-        .replace(
-          /^(?:(?:ei|oi|ola|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|ja\s+lhe\s+disse|ja\s+lhe|ja\s+vi|ja\s+ves|charles|carlos|chaves|jorge)\b/i,
-          ''
-        )
-        .replace(
-          /\b(jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles)\b/gi,
-          ''
-        )
-        .replace(/[^a-z0-9]/g, '')
-        .trim();
+      const wordsBeyondWakeWord = stripLeadingWakeWord(fullDraft).replace(
+        /[^a-zA-ZÀ-ÿ0-9]/g,
+        ''
+      );
 
       const isIncompleteCommandTail =
         /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|fechar|fecha)(?:\s+(?:o|a|os|as|um|uma|meu|minha))?(?:\s+(?:jogo|game|programa|aplicativo|app|pasta))?$/i.test(
@@ -2822,13 +2962,15 @@ export default function App() {
           !isJarvisSpeakingRef.current &&
           isWakeWordOrFollowUpActive(completeSentence)
         ) {
-          processUserCommandRef.current?.(completeSentence, true);
+          const normalizedSentence = normalizeWakeWordCommand(completeSentence);
+          processUserCommandRef.current?.(normalizedSentence, true);
         }
       }, silenceWaitMs);
     };
 
     recognition.onerror = (event: unknown) => {
       isRecognitionRunningRef.current = false;
+      lastRecognitionEndMsRef.current = Date.now();
       const errCode = (event as { error?: string })?.error;
       if (
         errCode === 'not-allowed' ||
@@ -2904,6 +3046,7 @@ export default function App() {
 
     recognition.onend = () => {
       isRecognitionRunningRef.current = false;
+      lastRecognitionEndMsRef.current = Date.now();
       if (
         !interimCommitTimerRef.current &&
         (accumulatedFinalRef.current.trim() || pendingInterimRef.current.trim()) &&
@@ -2926,7 +3069,10 @@ export default function App() {
           !isEchoFromJarvisSpeakers(leftover) &&
           isWakeWordOrFollowUpActive(leftover)
         ) {
-          processUserCommandRef.current?.(leftover, true);
+          processUserCommandRef.current?.(
+            normalizeWakeWordCommand(leftover),
+            true
+          );
         }
       }
 
@@ -2995,6 +3141,8 @@ export default function App() {
     hasWakeWordPhonetic,
     isEchoFromJarvisSpeakers,
     isWakeWordOrFollowUpActive,
+    normalizeWakeWordCommand,
+    stripLeadingWakeWord,
     triggerSubtitleBriefly,
   ]);
   startVoiceEngineRef.current = startAudioAndVoiceEngine;
@@ -3158,15 +3306,23 @@ export default function App() {
         nowMs - lastSpeechEndMsRef.current >= 750
       ) {
         setVoiceState('listening');
-        if (!isRecognitionRunningRef.current) {
+        if (
+          !isRecognitionRunningRef.current &&
+          nowMs - lastRecognitionEndMsRef.current > 1200
+        ) {
           if (!recognitionRef.current) {
             startAudioAndVoiceEngine();
           } else {
             try {
               recognitionRef.current.start();
               isRecognitionRunningRef.current = true;
-            } catch {
-              startAudioAndVoiceEngine();
+            } catch (err: unknown) {
+              const errMsg = err instanceof Error ? err.message : String(err || '');
+              if (/already started/i.test(errMsg)) {
+                isRecognitionRunningRef.current = true;
+              } else {
+                startAudioAndVoiceEngine();
+              }
             }
           }
         }
@@ -3222,6 +3378,14 @@ export default function App() {
   }, [handleToggleCoreListening, onDemandWing, hudVisible, isVoiceModalOpen]);
 
   const handleVolumeLevelUpdate = useCallback((amp: number) => {
+    if (
+      amp >= 14 &&
+      alwaysListeningRef.current &&
+      !isJarvisSpeakingRef.current &&
+      !isProcessingCommandRef.current
+    ) {
+      lastAudibleMicMsRef.current = Date.now();
+    }
     setTelemetry((prev) =>
       prev.micAmp === amp ? prev : { ...prev, micAmp: amp }
     );
@@ -3337,7 +3501,8 @@ export default function App() {
             {/* Legenda Holográfica Translúcida */}
             <div
               className={`mt-3 max-w-2xl px-6 py-3 rounded-2xl border border-[#00f3ff]/20 bg-[#030b17]/75 text-center transition-all duration-500 ${
-                showActiveSubtitle && (liveTranscript || lastSpokenText)
+                (showActiveSubtitle && (liveTranscript || lastSpokenText)) ||
+                filteredPreviewText
                   ? 'opacity-100 translate-y-0'
                   : 'opacity-0 translate-y-2 pointer-events-none'
               }`}
@@ -3346,6 +3511,10 @@ export default function App() {
                 {liveTranscript ? (
                   <span className="text-[#ff9900] font-semibold">
                     &ldquo;{liveTranscript}...&rdquo;
+                  </span>
+                ) : filteredPreviewText ? (
+                  <span className="text-xs font-mono text-cyan-300/70">
+                    Ignorado (diga &ldquo;Jarvis&rdquo;): &ldquo;{filteredPreviewText}&rdquo;
                   </span>
                 ) : (
                   lastSpokenText
@@ -3997,6 +4166,10 @@ export default function App() {
                   {liveTranscript ? (
                     <span className="text-[#ff9900] font-semibold">
                       &ldquo;{liveTranscript}...&rdquo;
+                    </span>
+                  ) : filteredPreviewText ? (
+                    <span className="text-[11px] font-mono text-cyan-300/70">
+                      Ignorado (diga &ldquo;Jarvis&rdquo;): &ldquo;{filteredPreviewText}&rdquo;
                     </span>
                   ) : (
                     lastSpokenText || 'Pronto para ordens de voz ou texto, chefe.'

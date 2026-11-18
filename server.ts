@@ -6082,11 +6082,15 @@ REGRAS DE RESPOSTA:
       return;
     }
 
-    // Remove prefixos fonéticos de "Jarvis" em PT-PT e PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "charles", "chaves", "carlos", "jorge")
+    // Remove prefixos fonéticos de "Jarvis" em PT-PT e PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "já vens", "já vais", "já diz", "já fez", "já fiz", "charles", "chaves")
     const cleanedUserCommand = userMessage
       .trim()
       .replace(
-        /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)?(?:jarvis|jarves|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|carlos|jorge|j[aá]\s+lhe(?:\s+disse)?|j[aá]\s+vi|j[aá]\s+v[eê]s)\b[,.\s!:-]*/i,
+        /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i,
+        ''
+      )
+      .replace(
+        /[,.\s!:-]*\b(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i,
         ''
       )
       .trim();
@@ -6400,28 +6404,30 @@ REGRAS DE RESPOSTA:
     // se o scanner do PC encontrar o jogo com alta precisão (inclusive se o microfone escreveu "Roblox" para "Rob Run"),
     // executa em 5ms e PROÍBE abrir pastas (como "Pasta JOGOS GABRIEL") quando o pedido não for explicitamente "pasta"!
     const openIntentMatch = cleanedUserCommand.match(
-      /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+      /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
     );
 
     if (openIntentMatch && openIntentMatch[2]) {
       const explicitKind = (openIntentMatch[1] || '').toLowerCase();
-      const rawTarget = openIntentMatch[2].trim();
+      const rawTarget = openIntentMatch[2]
+        .replace(/^(?:de|do|da|dos|das)\s+/i, '')
+        .trim();
       const wantsFolderExplicitly =
         explicitKind === 'pasta' ||
         explicitKind === 'diretório' ||
         explicitKind === 'diretorio' ||
-        /\b(pasta|diret[oó]rio|downloads|documentos|imagens|v[ií]deos|disco\s+[cd])\b/i.test(
+        /\b(pasta|diret[oó]rio|downloads|transfer[eê]ncias|ambiente\s+de\s+trabalho|[aá]rea\s+de\s+trabalho|documentos|imagens|v[ií]deos|m[uú]sicas|disco\s+[cd])\b/i.test(
           cleanedUserCommand
         );
       const isYoutubeOrWebOrSpecial =
-        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|painel|relat[oó]rio|engenheiro|hud|tela)\b/i.test(
+        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|[uú]ltimo\s+ficheiro|painel|relat[oó]rio|engenheiro|hud|tela|ecr[aã])\b/i.test(
           rawTarget
         );
 
       if (!isYoutubeOrWebOrSpecial) {
         const pcHit = findBestPcMatchWithScore(rawTarget, {
           excludeFolders: !wantsFolderExplicitly,
-          onlyFolders: wantsFolderExplicitly && (explicitKind === 'pasta' || explicitKind === 'diretório' || explicitKind === 'diretorio'),
+          onlyFolders: wantsFolderExplicitly,
         });
         if (pcHit && pcHit.score >= 76) {
           const replyOpen = sanitizeChefeByMemory(
