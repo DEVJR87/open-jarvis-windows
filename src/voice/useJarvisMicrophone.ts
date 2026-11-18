@@ -4,6 +4,7 @@ import {
   hasWakeWordPhonetic,
   stripLeadingWakeWord,
   normalizeWakeWordCommand,
+  extractCommandFromLastWakeWord,
   checkIsEchoFromJarvisSpeakers,
 } from './wakeWordFilter';
 
@@ -94,6 +95,7 @@ export function useJarvisMicrophone({
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const restartTimeoutRef = useRef<number | null>(null);
   const interimCommitTimerRef = useRef<number | null>(null);
+  const maxCommandCommitTimerRef = useRef<number | null>(null);
   const pendingInterimRef = useRef<string>('');
   const accumulatedFinalRef = useRef<string>('');
   const lastDraftTextRef = useRef<string>('');
@@ -101,6 +103,7 @@ export function useJarvisMicrophone({
   const isRecognitionRunningRef = useRef<boolean>(false);
   const startVoiceEngineRef = useRef<(() => void) | null>(null);
   const filteredPreviewTimerRef = useRef<number | null>(null);
+  const lastFilteredPreviewUpdateMsRef = useRef<number>(0);
   const lastRecognitionEventMsRef = useRef<number>(0);
   const lastRecognitionEndMsRef = useRef<number>(0);
   const lastAccumulatedChunkMsRef = useRef<number>(0);
@@ -238,6 +241,52 @@ export function useJarvisMicrophone({
       }
     };
 
+    const commitActiveVoiceCommand = () => {
+      if (interimCommitTimerRef.current) {
+        window.clearTimeout(interimCommitTimerRef.current);
+        interimCommitTimerRef.current = null;
+      }
+      if (maxCommandCommitTimerRef.current) {
+        window.clearTimeout(maxCommandCommitTimerRef.current);
+        maxCommandCommitTimerRef.current = null;
+      }
+
+      const rawCombined = [
+        accumulatedFinalRef.current,
+        pendingInterimRef.current,
+      ]
+        .filter(Boolean)
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+      accumulatedFinalRef.current = '';
+      pendingInterimRef.current = '';
+      lastDraftTextRef.current = '';
+      // Fecha imediatamente a janela pós-wake-word ao despachar o comando para a TV nunca sequestrar a escuta seguinte!
+      activeConversationUntilRef.current = 0;
+      setLiveTranscript('');
+
+      if (!rawCombined || isJarvisSpeakingRef.current) return;
+
+      const slicedFromWakeWord = hasWakeWordPhonetic(rawCombined)
+        ? extractCommandFromLastWakeWord(rawCombined) || rawCombined
+        : rawCombined;
+
+      if (
+        slicedFromWakeWord &&
+        (!wakeWordOnlyRef.current || hasWakeWordPhonetic(slicedFromWakeWord))
+      ) {
+        const normalizedSentence = normalizeWakeWordCommand(slicedFromWakeWord);
+        // Limita a no máximo 18 palavras para cortar eventual cauda da TV em ambiente ruidoso
+        const cappedSentence = normalizedSentence
+          .split(/\s+/)
+          .slice(0, 18)
+          .join(' ');
+        processUserCommandRef.current?.(cappedSentence, true);
+      }
+    };
+
     recognition.onresult = (event: unknown) => {
       if (!alwaysListeningRef.current) return;
       isRecognitionRunningRef.current = true;
@@ -260,6 +309,7 @@ export function useJarvisMicrophone({
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         lastDraftTextRef.current = '';
+        activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         return;
       }
@@ -286,60 +336,77 @@ export function useJarvisMicrophone({
         }
       }
 
-      // Assim que "Jarvis" (ou variação fonética válida) for detectado em qualquer bloco interim ou final,
-      // abre imediatamente uma janela de escuta ativa de 8 segundos para que blocos seguintes da mesma frase
-      // no motor pt-PT nunca sejam descartados se vierem separados!
-      if (hasWakeWordPhonetic(finalChunk) || hasWakeWordPhonetic(interim)) {
-        activeConversationUntilRef.current = Math.max(
-          activeConversationUntilRef.current,
-          Date.now() + 8000
-        );
-      }
+      const nowChunkMs = Date.now();
 
-      // Acumula pedaços finalizados (isFinal) sem cortar a frase do usuário no meio!
+      // Tratamento cirúrgico de blocos finalizados (isFinal):
+      // NUNCA acumula conversa de TV/ambiente sem "Jarvis", evitando o parágrafo infinito de 100+ palavras!
       if (finalChunk.trim()) {
-        // Anti-Eco Textual no bloco finalizado: descarta se for eco das caixas de som (>= 60% de palavras iguais nos primeiros 3,5s)
         if (isEchoFromJarvisSpeakers(finalChunk)) {
           accumulatedFinalRef.current = '';
           pendingInterimRef.current = '';
           lastDraftTextRef.current = '';
+          activeConversationUntilRef.current = 0;
           setLiveTranscript('');
           return;
         }
 
-        const nowChunkMs = Date.now();
-        // Se havia um resíduo antigo (> 4s atrás) que não tinha wake word, limpa antes de juntar a nova fala
-        if (
-          accumulatedFinalRef.current &&
-          nowChunkMs - lastAccumulatedChunkMsRef.current > 4000 &&
-          !isWakeWordOrFollowUpActive(accumulatedFinalRef.current)
-        ) {
-          accumulatedFinalRef.current = '';
-        }
-
-        const candidateAccumulated = [
-          accumulatedFinalRef.current,
-          finalChunk.trim(),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-        accumulatedFinalRef.current = candidateAccumulated;
-        lastAccumulatedChunkMsRef.current = nowChunkMs;
-
-        if (hasWakeWordPhonetic(candidateAccumulated)) {
+        if (hasWakeWordPhonetic(finalChunk)) {
+          // Corta 100% do que a TV falou ANTES da última ocorrência de "Jarvis" (ou homófono PT-PT)!
+          const slicedFinal =
+            extractCommandFromLastWakeWord(finalChunk) || finalChunk.trim();
+          accumulatedFinalRef.current = slicedFinal;
+          lastAccumulatedChunkMsRef.current = nowChunkMs;
           activeConversationUntilRef.current = Math.max(
             activeConversationUntilRef.current,
-            nowChunkMs + 8000
+            nowChunkMs + 4500
           );
+        } else if (
+          !wakeWordOnlyRef.current ||
+          hasWakeWordPhonetic(accumulatedFinalRef.current) ||
+          nowChunkMs < activeConversationUntilRef.current
+        ) {
+          // O utilizador disse "Jarvis" há menos de 4,5s e agora completou a frase no bloco seguinte
+          const basePrefix =
+            accumulatedFinalRef.current ||
+            (wakeWordOnlyRef.current ? 'Jarvis' : '');
+          const combinedWords = [basePrefix, finalChunk.trim()]
+            .filter(Boolean)
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim()
+            .split(/\s+/)
+            .slice(0, 18)
+            .join(' ');
+          accumulatedFinalRef.current = combinedWords;
+          lastAccumulatedChunkMsRef.current = nowChunkMs;
+        } else {
+          // Fala de fundo / TV sem wake word: descarta imediatamente do acumulador!
+          accumulatedFinalRef.current = '';
         }
       }
 
-      pendingInterimRef.current = interim.trim();
+      // Tratamento cirúrgico do bloco interim: se "Jarvis" apareceu no meio da fala da TV,
+      // corta tudo o que veio antes de "Jarvis" imediatamente!
+      if (interim.trim()) {
+        if (hasWakeWordPhonetic(interim)) {
+          const slicedInterim =
+            extractCommandFromLastWakeWord(interim) || interim.trim();
+          if (!hasWakeWordPhonetic(accumulatedFinalRef.current)) {
+            accumulatedFinalRef.current = '';
+          }
+          pendingInterimRef.current = slicedInterim;
+          activeConversationUntilRef.current = Math.max(
+            activeConversationUntilRef.current,
+            nowChunkMs + 4500
+          );
+        } else {
+          pendingInterimRef.current = interim.trim();
+        }
+      } else {
+        pendingInterimRef.current = '';
+      }
 
-      const fullDraft = [
+      const rawCombinedDraft = [
         accumulatedFinalRef.current,
         pendingInterimRef.current,
       ]
@@ -348,37 +415,50 @@ export function useJarvisMicrophone({
         .replace(/\s+/g, ' ')
         .trim();
 
-      if (!fullDraft) return;
+      const rawPreviewForIgnored = rawCombinedDraft || finalChunk.trim();
+      if (!rawPreviewForIgnored) return;
 
       // Anti-Eco Textual: se nos primeiros 3,5s após a fala do J.A.R.V.I.S. o microfone captar um texto idêntico
       // ou com >= 60% das palavras da resposta anterior, descarta imediatamente e limpa liveTranscript!
-      if (isEchoFromJarvisSpeakers(fullDraft)) {
+      if (isEchoFromJarvisSpeakers(rawPreviewForIgnored)) {
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         lastDraftTextRef.current = '';
+        activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         return;
       }
 
-      if (hasWakeWordPhonetic(fullDraft)) {
-        activeConversationUntilRef.current = Math.max(
-          activeConversationUntilRef.current,
-          Date.now() + 8000
-        );
-      }
+      const isAllowedByFilter =
+        Boolean(rawCombinedDraft) &&
+        isWakeWordOrFollowUpActive(rawCombinedDraft);
 
-      const isAllowedByFilter = isWakeWordOrFollowUpActive(fullDraft);
-
-      // Se o FILTRO "JARVIS": ON estiver ativo e a fala ainda não tiver "Jarvis" / homófono,
-      // limpa qualquer timer pendente para nunca ocorrer commit fantasma e mostra aviso discreto por ~2,2s!
+      // Se o FILTRO "JARVIS": ON estiver ativo e a fala for apenas conversa de fundo / TV:
+      // 1. Limpa timers pendentes e garante acumulador zero.
+      // 2. Faz throttle de 650ms e trunca para as últimas 9 palavras para NUNCA causar re-renderizações em massa nem travar o teclado!
       if (!isAllowedByFilter) {
         if (interimCommitTimerRef.current) {
           window.clearTimeout(interimCommitTimerRef.current);
           interimCommitTimerRef.current = null;
         }
+        if (maxCommandCommitTimerRef.current) {
+          window.clearTimeout(maxCommandCommitTimerRef.current);
+          maxCommandCommitTimerRef.current = null;
+        }
+        accumulatedFinalRef.current = '';
         lastDraftTextRef.current = '';
         setLiveTranscript('');
-        setFilteredPreviewText(fullDraft);
+
+        if (nowChunkMs - lastFilteredPreviewUpdateMsRef.current >= 650) {
+          const previewWords = rawPreviewForIgnored.split(/\s+/);
+          const shortPreview =
+            previewWords.length > 9
+              ? `... ${previewWords.slice(-9).join(' ')}`
+              : rawPreviewForIgnored;
+          setFilteredPreviewText(shortPreview);
+          lastFilteredPreviewUpdateMsRef.current = nowChunkMs;
+        }
+
         if (filteredPreviewTimerRef.current) {
           window.clearTimeout(filteredPreviewTimerRef.current);
         }
@@ -399,6 +479,11 @@ export function useJarvisMicrophone({
         filteredPreviewTimerRef.current = null;
       }
       setFilteredPreviewText('');
+
+      // Isola sempre a partir da última wake word ("Jarvis" ou homófono PT-PT)
+      const fullDraft = hasWakeWordPhonetic(rawCombinedDraft)
+        ? extractCommandFromLastWakeWord(rawCombinedDraft) || rawCombinedDraft
+        : rawCombinedDraft;
 
       // Exibe na legenda o comando válido em tempo real (normalizando homófonos PT-PT para "Jarvis")
       const displayDraft = normalizeWakeWordCommand(fullDraft);
@@ -426,7 +511,7 @@ export function useJarvisMicrophone({
         .replace(/[\u0300-\u036f]/g, '')
         .trim();
 
-      // Verifica se o usuário disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...")
+      // Verifica se o utilizador disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...")
       const wordsBeyondWakeWord = stripLeadingWakeWord(fullDraft).replace(
         /[^a-zA-ZÀ-ÿ0-9]/g,
         ''
@@ -437,37 +522,37 @@ export function useJarvisMicrophone({
           cleanAscii
         );
 
-      const silenceWaitMs =
-        wordsBeyondWakeWord.length === 0 || isIncompleteCommandTail
-          ? 2700
-          : pendingInterimRef.current.length > 0
-          ? 1450
-          : 1100;
+      const hasCompleteCommandAfterWakeWord =
+        wordsBeyondWakeWord.length >= 2 && !isIncompleteCommandTail;
+
+      // Se o navegador já entregou um bloco final (isFinal) com comando completo após "Jarvis",
+      // dispara em apenas 450ms para a TV não ter tempo de colar palavras depois!
+      const silenceWaitMs = !hasCompleteCommandAfterWakeWord
+        ? 2400
+        : finalChunk.trim().length > 0 && pendingInterimRef.current.length === 0
+        ? 450
+        : 1050;
+
+      // Hard Deadline Anti-TV (3200ms): assim que existe um comando válido após "Jarvis",
+      // garante que mesmo se a TV continuar a falar sem pausa no fundo, o comando do utilizador é enviado em no máximo 3,2s!
+      if (
+        hasCompleteCommandAfterWakeWord &&
+        maxCommandCommitTimerRef.current === null
+      ) {
+        maxCommandCommitTimerRef.current = window.setTimeout(() => {
+          maxCommandCommitTimerRef.current = null;
+          commitActiveVoiceCommand();
+        }, 3200);
+      } else if (
+        !hasCompleteCommandAfterWakeWord &&
+        maxCommandCommitTimerRef.current !== null
+      ) {
+        window.clearTimeout(maxCommandCommitTimerRef.current);
+        maxCommandCommitTimerRef.current = null;
+      }
 
       interimCommitTimerRef.current = window.setTimeout(() => {
-        const completeSentence = [
-          accumulatedFinalRef.current,
-          pendingInterimRef.current,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-        accumulatedFinalRef.current = '';
-        pendingInterimRef.current = '';
-        lastDraftTextRef.current = '';
-        interimCommitTimerRef.current = null;
-        setLiveTranscript('');
-
-        if (
-          completeSentence &&
-          !isJarvisSpeakingRef.current &&
-          isWakeWordOrFollowUpActive(completeSentence)
-        ) {
-          const normalizedSentence = normalizeWakeWordCommand(completeSentence);
-          processUserCommandRef.current?.(normalizedSentence, true);
-        }
+        commitActiveVoiceCommand();
       }, silenceWaitMs);
     };
 
@@ -576,16 +661,24 @@ export function useJarvisMicrophone({
           .trim();
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
+        activeConversationUntilRef.current = 0;
         setLiveTranscript('');
-        if (
-          leftover &&
-          !isEchoFromJarvisSpeakers(leftover) &&
-          isWakeWordOrFollowUpActive(leftover)
-        ) {
-          processUserCommandRef.current?.(
-            normalizeWakeWordCommand(leftover),
-            true
-          );
+        if (leftover && !isEchoFromJarvisSpeakers(leftover)) {
+          const slicedLeftover = hasWakeWordPhonetic(leftover)
+            ? extractCommandFromLastWakeWord(leftover) || leftover
+            : leftover;
+          if (
+            slicedLeftover &&
+            (!wakeWordOnlyRef.current || hasWakeWordPhonetic(slicedLeftover))
+          ) {
+            processUserCommandRef.current?.(
+              normalizeWakeWordCommand(slicedLeftover)
+                .split(/\s+/)
+                .slice(0, 18)
+                .join(' '),
+              true
+            );
+          }
         }
       }
 
@@ -703,6 +796,10 @@ export function useJarvisMicrophone({
     if (interimCommitTimerRef.current) {
       window.clearTimeout(interimCommitTimerRef.current);
       interimCommitTimerRef.current = null;
+    }
+    if (maxCommandCommitTimerRef.current) {
+      window.clearTimeout(maxCommandCommitTimerRef.current);
+      maxCommandCommitTimerRef.current = null;
     }
     if (speakingSafetyTimerRef.current) {
       window.clearTimeout(speakingSafetyTimerRef.current);
@@ -980,6 +1077,9 @@ export function useJarvisMicrophone({
       }
       if (interimCommitTimerRef.current) {
         window.clearTimeout(interimCommitTimerRef.current);
+      }
+      if (maxCommandCommitTimerRef.current) {
+        window.clearTimeout(maxCommandCommitTimerRef.current);
       }
       if (recognitionRef.current) {
         recognitionRef.current.onresult = null;
