@@ -60,6 +60,7 @@ interface SpeechRecognitionInstance {
   start: () => void;
   stop: () => void;
   abort?: () => void;
+  onstart?: (() => void) | null;
   onresult: ((event: unknown) => void) | null;
   onerror: ((event: unknown) => void) | null;
   onend: (() => void) | null;
@@ -331,6 +332,8 @@ export default function App() {
   liveTranscriptRef.current = liveTranscript;
   const hasGreetedSessionRef = useRef<boolean>(false);
   const pendingStartupGreetingRef = useRef<string | null>(null);
+  const speechGenerationIdRef = useRef<number>(0);
+  const startVoiceEngineRef = useRef<(() => void) | null>(null);
 
   const hasWakeWordPhonetic = useCallback((text: string): boolean => {
     const norm = text
@@ -391,7 +394,7 @@ export default function App() {
     const normSpoken = normalizeWords(lastSpoken);
     if (!normCandidate || !normSpoken) return false;
 
-    if (normCandidate === normSpoken || normSpoken.includes(normCandidate)) {
+    if (normCandidate === normSpoken) {
       return true;
     }
 
@@ -399,12 +402,25 @@ export default function App() {
     const candidateWords = normCandidate.split(' ').filter((w) => w.length >= 2);
     if (spokenWords.length === 0 || candidateWords.length === 0) return false;
 
+    // Nunca descarta comandos curtos do utilizador (1 a 3 palavras como "jarvis", "sim", "agora", "abrir", "tela")
+    // só porque essas palavras apareceram dentro de uma frase longa anterior do J.A.R.V.I.S.
+    if (candidateWords.length >= 4 && normSpoken.includes(normCandidate)) {
+      return true;
+    }
+
+    if (candidateWords.length < 3) {
+      return false;
+    }
+
     const spokenSet = new Set(spokenWords);
     const matchedInCandidate = candidateWords.filter((w) => spokenSet.has(w)).length;
     const overlapRatioCandidate = matchedInCandidate / candidateWords.length;
     const overlapRatioSpoken = matchedInCandidate / spokenWords.length;
 
-    return overlapRatioCandidate >= 0.6 || overlapRatioSpoken >= 0.6;
+    return (
+      overlapRatioCandidate >= 0.65 ||
+      (matchedInCandidate >= 3 && overlapRatioSpoken >= 0.6)
+    );
   }, []);
 
   const isWakeWordOrFollowUpActive = useCallback(
@@ -843,7 +859,8 @@ export default function App() {
             ]);
             setLastSpokenText(greetTxt);
             triggerSubtitleBriefly(9000);
-            // Tenta falar imediatamente; se o navegador exigir 1º clique na tela para liberar o som, guarda para falar no clique!
+            // Só fala imediatamente se o AudioContext já estiver desbloqueado;
+            // caso contrário guarda para a primeira interação sem travar o motor de voz antecipadamente!
             if (
               audioCtxRef.current &&
               audioCtxRef.current.state === 'running'
@@ -851,7 +868,6 @@ export default function App() {
               speakWithJarvisRef.current?.(greetTxt);
             } else {
               pendingStartupGreetingRef.current = greetTxt;
-              speakWithJarvisRef.current?.(greetTxt);
             }
           }
         }
@@ -861,8 +877,18 @@ export default function App() {
     };
     const greetTimer = window.setTimeout(fetchInitialGreeting, 700);
 
-    const playPendingGreetingOnFirstInteraction = () => {
-      if (pendingStartupGreetingRef.current && !isJarvisSpeakingRef.current) {
+    const playPendingGreetingOnFirstInteraction = (ev: PointerEvent) => {
+      const target = ev.target as HTMLElement | null;
+      // Se o primeiro clique já foi na Esfera ou botão de microfone, prioriza a escuta sem interromper com a saudação!
+      if (target?.closest('[data-jarvis-mic-trigger="true"]')) {
+        pendingStartupGreetingRef.current = null;
+        return;
+      }
+      if (
+        pendingStartupGreetingRef.current &&
+        !isJarvisSpeakingRef.current &&
+        !alwaysListeningRef.current
+      ) {
         const txt = pendingStartupGreetingRef.current;
         pendingStartupGreetingRef.current = null;
         speakWithJarvisRef.current?.(txt);
@@ -1066,6 +1092,8 @@ export default function App() {
       const cleanText = sanitizeChefeTextClient(text.trim());
       if (!cleanText) return;
 
+      const mySpeechGen = ++speechGenerationIdRef.current;
+
       lastSpokenJarvisTextRef.current = cleanText;
       setLastSpokenText(cleanText);
       triggerSubtitleBriefly(7000);
@@ -1138,18 +1166,32 @@ export default function App() {
           isJarvisSpeakingRef.current = false;
           setRealTtsAudioActive(false);
           setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
-          if (alwaysListeningRef.current && recognitionRef.current && !isRecognitionRunningRef.current) {
-            try {
-              recognitionRef.current.start();
-              isRecognitionRunningRef.current = true;
-            } catch {
-              // ignore
+          if (alwaysListeningRef.current && !isRecognitionRunningRef.current) {
+            if (recognitionRef.current) {
+              try {
+                recognitionRef.current.start();
+                isRecognitionRunningRef.current = true;
+              } catch (err: unknown) {
+                const errMsg = err instanceof Error ? err.message : String(err || '');
+                if (/already started/i.test(errMsg)) {
+                  isRecognitionRunningRef.current = true;
+                } else {
+                  isRecognitionRunningRef.current = false;
+                  recognitionRef.current = null;
+                  startVoiceEngineRef.current?.();
+                }
+              }
+            } else {
+              startVoiceEngineRef.current?.();
             }
           }
         }
       }, dynamicWatchdogMs);
 
       const resumeListeningAfterSpeech = () => {
+        if (mySpeechGen !== speechGenerationIdRef.current) {
+          return;
+        }
         if (speakingSafetyTimerRef.current) {
           window.clearTimeout(speakingSafetyTimerRef.current);
           speakingSafetyTimerRef.current = null;
@@ -1239,11 +1281,22 @@ export default function App() {
 
           if (alwaysListeningRef.current) {
             if (!isRecognitionRunningRef.current) {
-              try {
-                recognitionRef.current?.start();
-                isRecognitionRunningRef.current = true;
-              } catch {
-                // Caso já esteja rodando em segundo plano, mantém 'listening'
+              if (recognitionRef.current) {
+                try {
+                  recognitionRef.current.start();
+                  isRecognitionRunningRef.current = true;
+                } catch (err: unknown) {
+                  const errMsg = err instanceof Error ? err.message : String(err || '');
+                  if (/already started/i.test(errMsg)) {
+                    isRecognitionRunningRef.current = true;
+                  } else {
+                    isRecognitionRunningRef.current = false;
+                    recognitionRef.current = null;
+                    startVoiceEngineRef.current?.();
+                  }
+                }
+              } else {
+                startVoiceEngineRef.current?.();
               }
             }
             setVoiceState('listening');
@@ -1263,6 +1316,9 @@ export default function App() {
             cleanText,
             cfg
           );
+          if (mySpeechGen !== speechGenerationIdRef.current) {
+            return;
+          }
           const audioNodes = getOrCreateAnalyser();
           if (audioNodes) {
             appendLog(
@@ -1291,10 +1347,23 @@ export default function App() {
                 resumeListeningAfterSpeech();
               }
             );
+            if (mySpeechGen !== speechGenerationIdRef.current) {
+              try {
+                sourceNode.onended = null;
+                sourceNode.stop();
+                sourceNode.disconnect();
+              } catch {
+                // ignore
+              }
+              return;
+            }
             activeTtsSourceRef.current = sourceNode;
             return;
           }
         } catch (err: unknown) {
+          if (mySpeechGen !== speechGenerationIdRef.current) {
+            return;
+          }
           const errMsg =
             err instanceof Error ? err.message : 'Erro ElevenLabs TTS';
           appendLog(
@@ -1304,6 +1373,10 @@ export default function App() {
             12
           );
         }
+      }
+
+      if (mySpeechGen !== speechGenerationIdRef.current) {
+        return;
       }
 
       // 2. Fallback Automático: Sintetizador Nativo do Navegador (window.speechSynthesis)
@@ -1625,7 +1698,16 @@ export default function App() {
           signal: cmdAbort.signal,
           body: JSON.stringify({
             userMessage: cleanCmd,
-            catalogItems: itemsRef.current,
+            catalogItems: itemsRef.current.slice(0, 45).map((item) => {
+              const isAutoScanned =
+                item.id.startsWith('pc-') || item.id.startsWith('folder-');
+              return {
+                id: item.id,
+                name: item.name,
+                category: item.category,
+                ...(isAutoScanned ? {} : { targetPath: item.targetPath }),
+              };
+            }),
             routines,
             currentTasks: tasksRef.current,
             evolutionaryMemories: memoriesRef.current,
@@ -2508,6 +2590,8 @@ export default function App() {
       }
     }
 
+    if (!alwaysListeningRef.current) return;
+
     const SpeechCtor =
       ((window as unknown as Record<string, unknown>).SpeechRecognition ||
         (window as unknown as Record<string, unknown>)
@@ -2518,20 +2602,34 @@ export default function App() {
     if (!SpeechCtor) return;
 
     if (recognitionRef.current) {
+      recognitionRef.current.onstart = null;
       recognitionRef.current.onresult = null;
       recognitionRef.current.onerror = null;
       recognitionRef.current.onend = null;
       try {
+        recognitionRef.current.abort?.();
         recognitionRef.current.stop();
       } catch {
         // ignore
       }
+      recognitionRef.current = null;
     }
 
     const recognition = new SpeechCtor();
     recognition.lang = speechLangRef.current;
     recognition.continuous = true;
     recognition.interimResults = true;
+
+    recognition.onstart = () => {
+      isRecognitionRunningRef.current = true;
+      if (
+        alwaysListeningRef.current &&
+        !isJarvisSpeakingRef.current &&
+        !isProcessingCommandRef.current
+      ) {
+        setVoiceState('listening');
+      }
+    };
 
     recognition.onresult = (event: unknown) => {
       if (!alwaysListeningRef.current) return;
@@ -2738,14 +2836,13 @@ export default function App() {
         errCode === 'audio-capture'
       ) {
         // Se a escuta já estava ativa (ou a aba está em segundo plano / sem foco durante um jogo),
-        // NÃO desarma alwaysListening permanentemente! Mantém 'listening' e agenda reconexão suave.
+        // tenta reconstruir a sessão suavemente ao invés de mascarar erro com motor morto.
         const isBackgroundOrAlreadyAuthorized =
           Boolean(micStreamRef.current) ||
           (typeof document !== 'undefined' &&
             (document.hidden ||
               (typeof document.hasFocus === 'function' && !document.hasFocus())));
         if (alwaysListeningRef.current && isBackgroundOrAlreadyAuthorized) {
-          setVoiceState('listening');
           if (restartTimeoutRef.current) {
             window.clearTimeout(restartTimeoutRef.current);
           }
@@ -2755,10 +2852,18 @@ export default function App() {
               recognition.start();
               isRecognitionRunningRef.current = true;
               setVoiceState('listening');
-            } catch {
-              setVoiceState('listening');
+            } catch (err: unknown) {
+              const errMsg = err instanceof Error ? err.message : String(err || '');
+              if (/already started/i.test(errMsg)) {
+                isRecognitionRunningRef.current = true;
+                setVoiceState('listening');
+              } else {
+                isRecognitionRunningRef.current = false;
+                recognitionRef.current = null;
+                startVoiceEngineRef.current?.();
+              }
             }
-          }, 600);
+          }, 650);
           return;
         }
         alwaysListeningRef.current = false;
@@ -2766,6 +2871,32 @@ export default function App() {
         setVoiceState('idle');
         return;
       }
+
+      if (alwaysListeningRef.current && !isJarvisSpeakingRef.current) {
+        if (restartTimeoutRef.current) {
+          window.clearTimeout(restartTimeoutRef.current);
+        }
+        restartTimeoutRef.current = window.setTimeout(() => {
+          if (!alwaysListeningRef.current || isJarvisSpeakingRef.current || isRecognitionRunningRef.current) return;
+          try {
+            recognition.start();
+            isRecognitionRunningRef.current = true;
+            setVoiceState('listening');
+          } catch (err: unknown) {
+            const errMsg = err instanceof Error ? err.message : String(err || '');
+            if (/already started/i.test(errMsg)) {
+              isRecognitionRunningRef.current = true;
+              setVoiceState('listening');
+            } else {
+              isRecognitionRunningRef.current = false;
+              recognitionRef.current = null;
+              startVoiceEngineRef.current?.();
+            }
+          }
+        }, 350);
+        return;
+      }
+
       if (!alwaysListeningRef.current) {
         setVoiceState('idle');
       }
@@ -2810,10 +2941,23 @@ export default function App() {
             recognition.start();
             isRecognitionRunningRef.current = true;
             setVoiceState('listening');
-          } catch {
-            setVoiceState('listening');
+          } catch (err: unknown) {
+            const errMsg = err instanceof Error ? err.message : String(err || '');
+            if (/already started/i.test(errMsg)) {
+              isRecognitionRunningRef.current = true;
+              setVoiceState('listening');
+            } else {
+              isRecognitionRunningRef.current = false;
+              recognitionRef.current = null;
+              // Recria uma instância limpa caso o navegador tenha descartado a anterior
+              restartTimeoutRef.current = window.setTimeout(() => {
+                if (alwaysListeningRef.current && !isJarvisSpeakingRef.current && !isRecognitionRunningRef.current) {
+                  startVoiceEngineRef.current?.();
+                }
+              }, 300);
+            }
           }
-        }, 80);
+        }, 140);
       } else {
         setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
       }
@@ -2824,18 +2968,40 @@ export default function App() {
       recognition.start();
       isRecognitionRunningRef.current = true;
       setVoiceState('listening');
-    } catch {
-      isRecognitionRunningRef.current = false;
-      setVoiceState('idle');
+    } catch (err: unknown) {
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      if (/already started/i.test(errMsg)) {
+        isRecognitionRunningRef.current = true;
+        setVoiceState('listening');
+      } else {
+        isRecognitionRunningRef.current = false;
+        recognitionRef.current = null;
+        if (alwaysListeningRef.current) {
+          if (restartTimeoutRef.current) {
+            window.clearTimeout(restartTimeoutRef.current);
+          }
+          restartTimeoutRef.current = window.setTimeout(() => {
+            if (alwaysListeningRef.current && !isJarvisSpeakingRef.current && !isRecognitionRunningRef.current) {
+              startVoiceEngineRef.current?.();
+            }
+          }, 450);
+        } else {
+          setVoiceState('idle');
+        }
+      }
     }
   }, [
     getOrCreateAnalyser,
     hasWakeWordPhonetic,
+    isEchoFromJarvisSpeakers,
     isWakeWordOrFollowUpActive,
     triggerSubtitleBriefly,
   ]);
+  startVoiceEngineRef.current = startAudioAndVoiceEngine;
 
   const stopAudioAndVoiceEngine = useCallback(() => {
+    speechGenerationIdRef.current += 1;
+    pendingStartupGreetingRef.current = null;
     setAlwaysListening(false);
     alwaysListeningRef.current = false;
     isRecognitionRunningRef.current = false;
@@ -2906,6 +3072,8 @@ export default function App() {
   }, []);
 
   const handleToggleCoreListening = useCallback(() => {
+    speechGenerationIdRef.current += 1;
+    pendingStartupGreetingRef.current = null;
     // Ao clicar na Esfera para ativar a voz, garante que entre em Tela Cheia (sem abas) automaticamente!
     if (typeof document !== 'undefined' && !document.fullscreenElement) {
       document.documentElement.requestFullscreen?.().catch(() => {});
@@ -3151,7 +3319,10 @@ export default function App() {
       {/* =================================================================== */}
       {!hudVisible && (
         <div className="relative w-full h-full flex flex-col items-center justify-center">
-          <div className="relative flex flex-col items-center justify-center">
+          <div
+            data-jarvis-mic-trigger="true"
+            className="relative flex flex-col items-center justify-center"
+          >
             <StarkAudioReactorCanvas
               voiceState={voiceState}
               analyserRef={analyserRef}
@@ -3280,6 +3451,7 @@ export default function App() {
           <div className="fixed bottom-4 right-4 z-40 flex items-center gap-2 opacity-20 hover:opacity-100 transition-opacity duration-300">
             <button
               type="button"
+              data-jarvis-mic-trigger="true"
               onClick={handleToggleCoreListening}
               className={`p-2.5 rounded-full border transition-colors ${
                 voiceState === 'listening'
@@ -3571,7 +3743,10 @@ export default function App() {
             </div>
 
             <div className="col-span-1 lg:col-span-6 h-full min-h-0 flex flex-col items-center justify-center relative">
-              <div className="flex-1 min-h-0 flex items-center justify-center w-full">
+              <div
+                data-jarvis-mic-trigger="true"
+                className="flex-1 min-h-0 flex items-center justify-center w-full"
+              >
                 <StarkAudioReactorCanvas
                   voiceState={voiceState}
                   analyserRef={analyserRef}
@@ -3861,6 +4036,7 @@ export default function App() {
             <div className="p-2 rounded-xl hud-panel flex flex-wrap sm:flex-nowrap items-center gap-2">
               <button
                 type="button"
+                data-jarvis-mic-trigger="true"
                 onClick={handleToggleCoreListening}
                 className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
                   voiceState === 'listening'

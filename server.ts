@@ -3605,13 +3605,8 @@ async function startServer() {
 
   app.use(express.json({ limit: '6mb' }));
 
-  // Inicia o receptor de Telemetria UDP F1 (porta 20777), clima local e pré-carrega o catálogo do PC
+  // Inicia o receptor de Telemetria UDP F1 (porta 20777); o scan de disco do PC e clima rodam logo após abrir a porta 3000
   startF1UdpTelemetryListener();
-  setTimeout(() => {
-    getScannedPcItems(true);
-    refreshOpenWindowsInBackground();
-    fetchLocalWeatherSummary().catch(() => {});
-  }, 500);
 
   // Endpoint de Saudação Automática Inicial com Hora Humana + Temperatura Local Real
   app.get('/api/jarvis/greeting', async (_req, res) => {
@@ -6505,22 +6500,46 @@ REGRAS DE RESPOSTA:
     try {
       const ai = getGenClient(geminiApiKey || req.headers['x-gemini-api-key']);
 
-      const baseCatalog = Array.isArray(catalogItems)
-        ? catalogItems
-            .map(
-              (i: {
-                name: string;
-                category: string;
-                targetPath: string;
-                voiceAliases?: string[];
-              }) =>
-                `- [${i.category.toUpperCase()}] "${i.name}" | Caminho: "${i.targetPath}" | Apelidos: ${(i.voiceAliases || []).join(', ')}`
-            )
-            .join('\n')
-        : '';
+      const seenCatalogKeys = new Set<string>();
+      const seenCatalogNames = new Set<string>();
+      const compactCatalogLines: string[] = [];
 
-      // Adiciona APENAS os nomes curtos (sem caminhos longos!) dos jogos/apps reais descobertos no PC (~150 bytes)
-      // para que a IA saiba que "Rob Run" existe no PC sem pesar o prompt!
+      if (Array.isArray(catalogItems)) {
+        for (const i of catalogItems as Array<{
+          id?: string;
+          name?: string;
+          category?: string;
+          targetPath?: string;
+        }>) {
+          const itemName = String(i?.name || '').trim();
+          const itemCat = String(i?.category || 'app').trim().toUpperCase();
+          if (!itemName) continue;
+          const dedupKey = `${itemCat}:${itemName.toLowerCase()}`;
+          if (seenCatalogKeys.has(dedupKey)) continue;
+          seenCatalogKeys.add(dedupKey);
+          seenCatalogNames.add(itemName.toLowerCase());
+
+          const isAutoScanned =
+            String(i?.id || '').startsWith('pc-') ||
+            String(i?.id || '').startsWith('folder-');
+          const rawPath = String(i?.targetPath || '').trim();
+
+          // Itens do Windows são resolvidos pelo findBestPcMatch() no servidor;
+          // evita enviar 40 caminhos C:\ longos que deixam o prompt lento e propenso a timeout.
+          if (!isAutoScanned && rawPath && !rawPath.includes('\\')) {
+            compactCatalogLines.push(
+              `- [${itemCat}] "${itemName}" | Alvo: "${rawPath}"`
+            );
+          } else {
+            compactCatalogLines.push(`- [${itemCat}] "${itemName}"`);
+          }
+          if (compactCatalogLines.length >= 45) break;
+        }
+      }
+
+      const baseCatalog = compactCatalogLines.join('\n');
+
+      // Adiciona apenas nomes curtos extras ainda não listados acima (para reconhecer jogos/apps reais sem pesar o prompt)
       const uniqueInstalledGameAndAppNames = Array.from(
         new Set(
           getScannedPcItems(false)
@@ -6528,15 +6547,16 @@ REGRAS DE RESPOSTA:
               (item) =>
                 !item.isFallbackOnly &&
                 item.category !== 'folder' &&
-                item.name.length <= 32
+                item.name.length <= 32 &&
+                !seenCatalogNames.has(item.name.trim().toLowerCase())
             )
             .map((item) => item.name.trim())
         )
-      ).slice(0, 35);
+      ).slice(0, 25);
 
       const installedNamesHint =
         uniqueInstalledGameAndAppNames.length > 0
-          ? `\nJOGOS E APPS REAIS DESCOBERTOS NO PC: ${uniqueInstalledGameAndAppNames.join(', ')} (Nota: se o microfone transcrever "Roblox", "Robô" ou "Hobby Run" quando o usuário pedir para abrir um jogo e "Rob Run" estiver instalado, abra "Rob Run"! NUNCA abra uma pasta quando o usuário pedir para abrir um jogo!)`
+          ? `\nOUTROS JOGOS/APPS NO PC: ${uniqueInstalledGameAndAppNames.join(', ')} (Nota: se o microfone transcrever "Roblox", "Robô" ou "Hobby Run" quando o usuário pedir para abrir um jogo e "Rob Run" estiver instalado, abra "Rob Run"! NUNCA abra uma pasta quando o usuário pedir para abrir um jogo!)`
           : '';
 
       const catalogContext = `${baseCatalog}${installedNamesHint}`;
@@ -6939,6 +6959,12 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
     console.log(
       `[STARK OS] J.A.R.V.I.S. Unificado rodando em http://localhost:${PORT} (Plataforma: ${process.platform})`
     );
+    // Pré-carrega catálogo real do PC, janelas abertas e clima somente após a porta 3000 já estar disponível
+    setTimeout(() => {
+      getScannedPcItems(true);
+      refreshOpenWindowsInBackground();
+      fetchLocalWeatherSummary().catch(() => {});
+    }, 600);
   });
 }
 
