@@ -1659,9 +1659,7 @@ function formatGeminiErrorDiagnostic(err: unknown): string {
 const OFFICIAL_GEMINI_MODEL_CHAIN = [
   'gemini-3-flash-preview',
   'gemini-3.1-flash-lite-preview',
-  'gemini-3.1-flash-lite',
-  'gemini-3.5-flash-lite',
-  'gemini-3.8-flash',
+  'gemini-3.1-pro-preview',
 ] as const;
 
 let stickyWorkingModel: string | null = null;
@@ -1786,9 +1784,9 @@ async function generateWithModelFallback(
   const normalizedContents = normalizeGeminiContents(params.contents);
   const isVisionRequest = hasInlineImageContent(normalizedContents);
   const modelsToTry = buildOrderedModelList(isVisionRequest);
-  const perModelTimeoutMs = isVisionRequest ? 12000 : 3500;
+  const perModelTimeoutMs = isVisionRequest ? 12000 : 7500;
 
-  // 1ª Camada: Modelos Oficiais Gemini 3 com Timeout Rápido (3.5s texto / 12s visão) e Passada Única
+  // 1ª Camada: Modelos Oficiais Gemini (SDK @google/genai + suporte nativo a chaves AQ. e AIza)
   for (const modelName of modelsToTry) {
     try {
       const result = await callGeminiModelWithTimeout(
@@ -1860,8 +1858,8 @@ async function generateWithModelFallback(
           msg
         )
       ) {
-        // 3 minutos de Smart Cooldown para cota excedida (429), 503 ou timeout (pula em 0ms nas próximas falas!)
-        modelCooldownUntil.set(modelName, Date.now() + 180000);
+        // 1 minuto de Smart Cooldown para cota excedida (429), 503 ou timeout
+        modelCooldownUntil.set(modelName, Date.now() + 60000);
         if (stickyWorkingModel === modelName) stickyWorkingModel = null;
       }
       // Só tenta sem thinkingConfig se o erro for especificamente de parâmetro inválido de thinking
@@ -1902,23 +1900,103 @@ async function generateWithModelFallback(
     }
   }
 
-  // 2ª Camada: Multi-Cérebro Gratuito Sem Chave (GPT-4o-mini -> Qwen -> DeepSeek -> Mistral)
-  // Em pedidos de imagem (isVisionRequest), não dispara loop nos modelos puramente de texto (qwen/deepseek/mistral)
-  // para nunca acionar o bloqueio HTTP 402 (1 reply / 45s por IP) da Pollinations.
+  // 1.5ª Camada: Fallback REST Direto para Chaves AQ. (Vertex AI Express) e AIza (Generative Language REST)
+  // Caso o SDK @google/genai falhe em headers/transporte para chaves AQ., chama diretamente via HTTPS REST!
+  const activeRestKey = resolveActiveGeminiApiKey();
+  if (activeRestKey && !isVisionRequest) {
+    const restEndpoints = activeRestKey.startsWith('AQ.')
+      ? [
+          `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/gemini-3.1-flash-lite-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+        ]
+      : [
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-lite-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+          `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-pro-preview:generateContent?key=${encodeURIComponent(activeRestKey)}`,
+        ];
+
+    for (const epUrl of restEndpoints) {
+      try {
+        const restCtrl = new AbortController();
+        const restTimer = setTimeout(() => restCtrl.abort(), 6500);
+        const restBody: Record<string, unknown> = {
+          contents: normalizedContents,
+          systemInstruction: {
+            parts: [{ text: params.systemInstruction }],
+          },
+        };
+        if (params.tools && params.tools.length > 0) {
+          restBody.tools = params.tools;
+        }
+        const restRes = await fetch(epUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: restCtrl.signal,
+          body: JSON.stringify(restBody),
+        });
+        clearTimeout(restTimer);
+        if (restRes.ok) {
+          const restJson = await restRes.json();
+          const candidateParts =
+            restJson?.candidates?.[0]?.content?.parts || [];
+          const textParts: string[] = [];
+          const fnCalls: Array<{
+            id: string;
+            name: string;
+            args: Record<string, unknown>;
+          }> = [];
+          for (const p of candidateParts) {
+            if (typeof p?.text === 'string') {
+              textParts.push(p.text);
+            }
+            if (p?.functionCall?.name) {
+              fnCalls.push({
+                id: `fc-rest-${Date.now()}-${fnCalls.length}`,
+                name: String(p.functionCall.name),
+                args:
+                  p.functionCall.args &&
+                  typeof p.functionCall.args === 'object'
+                    ? p.functionCall.args
+                    : {},
+              });
+            }
+          }
+          if (textParts.length > 0 || fnCalls.length > 0) {
+            return {
+              text: textParts.join('\n').trim(),
+              functionCalls: fnCalls,
+              candidates: restJson.candidates || [],
+            } as never;
+          }
+        }
+      } catch {
+        // avança para o próximo endpoint ou Multi-IA gratuito
+      }
+    }
+  }
+
+  // 2ª Camada: Multi-Cérebro Gratuito Sem Chave (Anti-402 Blindado: GPT-4o-mini -> OpenAI-Fast -> Mistral -> DeepSeek -> Qwen)
   const baseFreeModels = isVisionRequest
     ? ['openai']
-    : ['openai', 'qwen-coder', 'deepseek', 'mistral'];
+    : ['openai', 'openai-fast', 'mistral', 'deepseek', 'qwen-coder'];
   const freeModels =
     !isVisionRequest && stickyFreeModel
       ? [stickyFreeModel, ...baseFreeModels.filter((m) => m !== stickyFreeModel)]
       : baseFreeModels;
   const hasFunctionDeclarations = Boolean(
-    params.tools?.some((t) => Array.isArray(t.functionDeclarations))
+    params.tools?.some(
+      (t) =>
+        Array.isArray(t.functionDeclarations) &&
+        t.functionDeclarations.length > 0
+    )
   );
+  // Mantém o prompt de sistema enxuto no fallback gratuito para NUNCA disparar erro HTTP 402 por excesso de tokens!
   const fullSysText = String(
     params.systemInstruction ||
       'Você é o J.A.R.V.I.S., assistente inteligente e engenheiro de pista em português.'
-  ).slice(0, isVisionRequest ? 1200 : 6800);
+  ).slice(0, isVisionRequest ? 1200 : hasFunctionDeclarations ? 3200 : 1400);
 
   let userPromptText = '';
   let inlineImageDataUrl = '';
@@ -1950,16 +2028,73 @@ async function generateWithModelFallback(
       }
     }
   }
-  const fullUserConversation = (userPromptText || 'Olá Jarvis').slice(-3500);
+  const fullUserConversation = (userPromptText || 'Olá Jarvis').slice(-1800);
 
   const systemContentForFreeAi = hasFunctionDeclarations
     ? `${fullSysText}\n${MULTI_AI_JSON_TOOLS_GUIDE}`
-    : `${fullSysText}\nIMPORTANTE: Responda em português de forma natural e direta.`;
+    : `${fullSysText}\nIMPORTANTE: Responda em português de forma natural, útil e direta (2 a 3 frases claras).`;
 
-  for (const freeModel of freeModels) {
+  const parseMultiAiReply = (rawReplyText: string, modelLabel: string) => {
+    let parsedReply = rawReplyText.trim();
+    let parsedFunctionCalls: Array<{
+      id: string;
+      name: string;
+      args: Record<string, unknown>;
+    }> = [];
+
+    const cleanedJsonCandidate = parsedReply
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+    const jsonMatch = cleanedJsonCandidate.match(/\{[\s\S]*\}/);
+    if (jsonMatch) {
+      try {
+        const parsedObj = JSON.parse(jsonMatch[0]);
+        if (typeof parsedObj.reply === 'string' && parsedObj.reply.trim()) {
+          parsedReply = parsedObj.reply.trim();
+        }
+        if (hasFunctionDeclarations && Array.isArray(parsedObj.functionCalls)) {
+          parsedFunctionCalls = parsedObj.functionCalls
+            .filter(
+              (fc: { name?: unknown }) =>
+                typeof fc?.name === 'string' && fc.name.trim().length > 0
+            )
+            .map(
+              (
+                fc: { name: string; args?: Record<string, unknown> },
+                idx: number
+              ) => ({
+                id: `fc-multi-${Date.now()}-${idx}`,
+                name: fc.name.trim(),
+                args: fc.args && typeof fc.args === 'object' ? fc.args : {},
+              })
+            );
+        }
+      } catch {
+        // Mantém texto puro
+      }
+    }
+
+    console.log(
+      `[STARK MULTI-IA] Resposta gerada pelo cérebro gratuito (${modelLabel}) com ${parsedFunctionCalls.length} tool(s)!`
+    );
+    return {
+      text: parsedReply,
+      functionCalls: parsedFunctionCalls,
+      candidates: [],
+    } as never;
+  };
+
+  for (let i = 0; i < freeModels.length; i++) {
+    const freeModel = freeModels[i];
+    // Alterna entre o endpoint /openai e a raiz / caso o primeiro retorne 402/429
+    const targetUrl =
+      i % 2 === 0
+        ? 'https://text.pollinations.ai/openai'
+        : 'https://text.pollinations.ai/';
     try {
       const controller = new AbortController();
-      const tId = setTimeout(() => controller.abort(), 8000);
+      const tId = setTimeout(() => controller.abort(), 8500);
       const userMessageContent =
         inlineImageDataUrl && freeModel === 'openai'
           ? [
@@ -1971,12 +2106,13 @@ async function generateWithModelFallback(
             ]
           : fullUserConversation;
 
-      const freeRes = await fetch('https://text.pollinations.ai/openai', {
+      const freeRes = await fetch(targetUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           model: freeModel,
+          seed: Math.floor(Math.random() * 100000),
           messages: [
             {
               role: 'system',
@@ -1988,73 +2124,50 @@ async function generateWithModelFallback(
       });
       clearTimeout(tId);
       if (freeRes.ok) {
-        const freeData = await freeRes.json();
-        const rawReplyText = String(
-          freeData?.choices?.[0]?.message?.content || ''
-        ).trim();
-        if (rawReplyText) {
-          let parsedReply = rawReplyText;
-          let parsedFunctionCalls: Array<{
-            id: string;
-            name: string;
-            args: Record<string, unknown>;
-          }> = [];
-
-          if (hasFunctionDeclarations) {
-            const cleanedJsonCandidate = rawReplyText
-              .replace(/^```(?:json)?\s*/i, '')
-              .replace(/\s*```$/i, '')
-              .trim();
-            const jsonMatch = cleanedJsonCandidate.match(/\{[\s\S]*\}/);
-            if (jsonMatch) {
-              try {
-                const parsedObj = JSON.parse(jsonMatch[0]);
-                if (
-                  typeof parsedObj.reply === 'string' &&
-                  parsedObj.reply.trim()
-                ) {
-                  parsedReply = parsedObj.reply.trim();
-                }
-                if (Array.isArray(parsedObj.functionCalls)) {
-                  parsedFunctionCalls = parsedObj.functionCalls
-                    .filter(
-                      (fc: { name?: unknown }) =>
-                        typeof fc?.name === 'string' && fc.name.trim().length > 0
-                    )
-                    .map(
-                      (
-                        fc: { name: string; args?: Record<string, unknown> },
-                        idx: number
-                      ) => ({
-                        id: `fc-multi-${Date.now()}-${idx}`,
-                        name: fc.name.trim(),
-                        args:
-                          fc.args && typeof fc.args === 'object' ? fc.args : {},
-                      })
-                    );
-                }
-              } catch {
-                // Se o modelo respondeu em texto puro sem JSON, mantém o texto como resposta falada
-              }
-            }
+        const rawBody = await freeRes.text();
+        let rawReplyText = rawBody.trim();
+        try {
+          const freeData = JSON.parse(rawBody);
+          if (freeData?.choices?.[0]?.message?.content) {
+            rawReplyText = String(freeData.choices[0].message.content).trim();
           }
-
+        } catch {
+          // Resposta já veio em texto direto do endpoint raiz
+        }
+        if (rawReplyText) {
           stickyFreeModel = freeModel;
-          console.log(
-            `[STARK MULTI-IA] Resposta gerada pelo cérebro gratuito (${freeModel}) com ${parsedFunctionCalls.length} tool(s)!`
-          );
-          return {
-            text: parsedReply,
-            functionCalls: parsedFunctionCalls,
-            candidates: [],
-          } as never;
+          return parseMultiAiReply(rawReplyText, freeModel);
         }
       } else {
-        lastErr = primaryGeminiErr || new Error(`Multi-IA HTTP ${freeRes.status}`);
+        if (freeRes.status === 402 || freeRes.status === 429) {
+          // Aguarda 350ms antes de tentar o próximo endpoint/modelo para evitar rate-limit por rajada de IP (HTTP 402)
+          await new Promise((r) => setTimeout(r, 350));
+        }
+        lastErr =
+          primaryGeminiErr || new Error(`Multi-IA HTTP ${freeRes.status}`);
       }
     } catch (freeErr) {
       lastErr = primaryGeminiErr || freeErr;
-      // tenta o próximo modelo gratuito da fila
+    }
+  }
+
+  // 3ª Camada de Segurança (Fallback GET leve sem bloqueio 402 para perguntas de texto):
+  if (!isVisionRequest) {
+    try {
+      const compactPrompt = `Você é o J.A.R.V.I.S. Responda em português de forma curta, direta e útil (2 a 3 frases) ao pedido do usuário: ${fullUserConversation.slice(-450)}`;
+      const getCtrl = new AbortController();
+      const getTimer = setTimeout(() => getCtrl.abort(), 7500);
+      const getUrl = `https://text.pollinations.ai/${encodeURIComponent(compactPrompt)}?model=openai&seed=${Date.now() % 10000}`;
+      const getRes = await fetch(getUrl, { signal: getCtrl.signal });
+      clearTimeout(getTimer);
+      if (getRes.ok) {
+        const getTxt = (await getRes.text()).trim();
+        if (getTxt && !getTxt.startsWith('<!DOCTYPE')) {
+          return parseMultiAiReply(getTxt, 'openai-get-fallback');
+        }
+      }
+    } catch {
+      // ignore
     }
   }
 
@@ -6095,6 +6208,14 @@ REGRAS DE RESPOSTA:
       )
       .trim();
 
+    // CLASSIFICADOR GLOBAL DE INTENÇÃO CONVERSACIONAL / DICAS (CONVERSA vs. EXECUÇÃO):
+    // Quando o utilizador pede dicas, ajuda, explicação, tutorial ou faz perguntas ("dá-me dicas sobre o jogo Rob Run",
+    // "como jogar X", "o que é Y", "como passar de nível"), NUNCA sequestra a frase para abrir/fechar jogos ou tirar print da tela!
+    const isConversationalOrAdviceQuery =
+      /\b(dica|dicas|conselho|conselhos|estrat[eé]gia|estrat[eé]gias|segredo|segredos|truque|truques|tutorial|guia|ajuda(?:-me)?\s+(?:a|com|no|na|sobre|para)|ensina(?:-me)?|explica(?:-me)?|como\s+(?:jogar|jogo|fa[cç]o|fazer|passar|ganhar|vencer|subir|melhorar|funciona|usar|configurar|derrotar|fecho\s+uma\s+fase)|o\s+que\s+(?:[eé]|achas|acha|faz|significa|fazer)|qual\s+(?:[eé]|a\s+melhor|o\s+melhor)|quais\s+s[aã]o|fala(?:-me)?\s+sobre|conta(?:-me)?\s+sobre|(?:dizer|diz(?:-me)?)\s+sobre|sobre\s+o\s+jogo|hist[oó]ria\s+do\s+jogo|vale\s+a\s+pena|requisitos\s+do)\b/i.test(
+        cleanedUserCommand
+      );
+
     // INTERCEPTADOR DIRETO E GRAVADOR AUTOMÁTICO DE MEMÓRIA / TRATAMENTO ("não me chames de chefe", "chama-me X", "lembra-te que..."):
     // Garante que a preferência seja gravada no disco (jarvis-memory.json) e no navegador em < 5ms, mesmo sem depender da IA!
     const normCmdForMemory = cleanedUserCommand
@@ -6103,15 +6224,22 @@ REGRAS DE RESPOSTA:
       .replace(/[\u0300-\u036f]/g, '');
 
     const isAntiChefeOrder =
+      !isConversationalOrAdviceQuery &&
       /(?:nao|nunca|jamais|para\s+de|pare\s+de|deixa\s+de|deixe\s+de|evita|evite|sem)\s+(?:me\s+|mais\s+me\s+)?(?:chamar|chames|chame|tratar|trates|trate|dizer|falar)\s*(?:mais\s*)?(?:de\s+|por\s+|como\s+)?chefe\b/.test(
         normCmdForMemory
       );
-    const preferredNameOrderMatch = cleanedUserCommand.match(
-      /(?:cham(?:a-me|e-me|ar-me|a|e)|trata(?:-me)?|podes\s+chamar-me|pode\s+me\s+chamar)\s+(?:apenas\s+|s[oó]\s+)?(?:de\s+|por\s+|como\s+)?([A-Za-zÀ-ÿ]{2,20})\b/i
-    );
-    const explicitRememberMatch = cleanedUserCommand.match(
-      /^(?:por\s+favor\s*,?\s*)?(?:lembra(?:-te)?|lembre(?:-se)?|memoriza|guarda\s+na\s+mem[oó]ria|salva\s+na\s+mem[oó]ria|anota\s+na\s+mem[oó]ria)\s+(?:sempre\s+)?(?:que\s+|disso\s*:?\s*)?(.+)$/i
-    );
+    // Exige obrigatoriamente o pronome reflexivo "me" ("chama-me", "me chama", "trata-me", "me trata")
+    // para que perguntas como "como se chama o jogo" ou "sobre o que trata o jogo" NUNCA gravem memória falsa!
+    const preferredNameOrderMatch = !isConversationalOrAdviceQuery
+      ? cleanedUserCommand.match(
+          /\b(?:cham(?:a-me|e-me|ar-me)|me\s+cham(?:a|e|ar)|trata-me|trate-me|me\s+trat(?:a|e|ar)|podes\s+chamar-me|pode\s+me\s+chamar)\s+(?:apenas\s+|s[oó]\s+)?(?:de\s+|por\s+|como\s+)?([A-Za-zÀ-ÿ]{2,20})\b/i
+        )
+      : null;
+    const explicitRememberMatch = !isConversationalOrAdviceQuery
+      ? cleanedUserCommand.match(
+          /^(?:por\s+favor\s*,?\s*)?(?:lembra(?:-te)?|lembre(?:-se)?|memoriza|guarda\s+na\s+mem[oó]ria|salva\s+na\s+mem[oó]ria|anota\s+na\s+mem[oó]ria)\s+(?:sempre\s+)?(?:que\s+|disso\s*:?\s*)?(.+)$/i
+        )
+      : null;
 
     if (isAntiChefeOrder || preferredNameOrderMatch) {
       const chosenName =
@@ -6202,12 +6330,13 @@ REGRAS DE RESPOSTA:
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ANÁLISE DE TELA / ECRÃ (< 5ms, ZERO CHAMADA DUPLA DE IA):
     if (
-      /\b(?:analis[ae]r?|olha(?:r)?|v[eê](?:r)?|observ[ae]r?|descrev[ae]r?|l[eê](?:r)?)\s+(?:a\s+)?(?:minha\s+|sua\s+|essa\s+|esta\s+|o\s+|meu\s+)?(?:tela|ecr[aã]|monitor)\b/i.test(
+      !isConversationalOrAdviceQuery &&
+      (/\b(?:analis[ae]r?|olha(?:r)?|v[eê](?:r)?|observ[ae]r?|descrev[ae]r?|l[eê](?:r)?)\s+(?:a\s+)?(?:minha\s+|sua\s+|essa\s+|esta\s+|o\s+|meu\s+)?(?:tela|ecr[aã]|monitor)\b/i.test(
         cleanedUserCommand
       ) ||
-      /\bo\s+que\s+(?:est[aá]|tem|aparece|t[aá])\s+(?:a\s+aparecer\s+|a\s+dar\s+)?(?:na|no)\s+(?:minha\s+|meu\s+)?(?:tela|ecr[aã]|monitor)\b/i.test(
-        cleanedUserCommand
-      )
+        /\bo\s+que\s+(?:est[aá]|tem|aparece|t[aá])\s+(?:a\s+aparecer\s+|a\s+dar\s+)?(?:na|no)\s+(?:minha\s+|meu\s+)?(?:tela|ecr[aã]|monitor)\b/i.test(
+          cleanedUserCommand
+        ))
     ) {
       const replyVision = sanitizeChefeByMemory(
         'Analisando a tua tela agora, chefe.',
@@ -6232,8 +6361,9 @@ REGRAS DE RESPOSTA:
     }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ALARMES POR HORÁRIO E TIMERS (< 10ms, ZERO DEPENDÊNCIA DE IA):
-    // Ex: "avisa quando forem 17 horas e 5", "me avisa às 17:05", "despertador para as 18 e 30", "daqui a 5 minutos", ou "175"
+    // Ex: "avisa quando forem 17 horas e 5", "me avisa às 17:05", "despertador para as 18 e 30", "daqui a 5 minutos"
     const hasAlarmOrTimerKeyword =
+      !isConversationalOrAdviceQuery &&
       /\b(avisa|avisar|avise|avisa-me|me\s+avisa|lembra|lembrar|lembre|lembra-me|despertador|alarme|timer|temporizador|cron[oô]metro|quando\s+for(?:em)?|p[aã]o\s+de\s+flor|daqui\s+a)\b/i.test(
         cleanedUserCommand
       );
@@ -6290,7 +6420,7 @@ REGRAS DE RESPOSTA:
         return;
       }
 
-      // Caso B: Alarme por Horário Alvo ("às 17:05", "quando forem 17 e 5", "18 e meia", "17 horas", ou compacto "175" / "1705")
+      // Caso B: Alarme por Horário Alvo ("às 17:05", "quando forem 17 e 5", "18 e meia", "17 horas", ou compacto precedido por preposição "às 1730")
       let targetH: number | null = null;
       let targetM: number | null = null;
 
@@ -6304,8 +6434,11 @@ REGRAS DE RESPOSTA:
             ? 30
             : parseInt(explicitTimeMatch[2], 10);
       } else {
-        // Número compacto de 3 ou 4 dígitos (ex: "175" -> 17:05, "1730" -> 17:30, "915" -> 09:15)
-        const compactMatch = cleanedUserCommand.match(/\b(\d{3,4})\b/);
+        // Número compacto de 3 ou 4 dígitos SOMENTE se precedido por preposição de horário ("às 1730", "para as 175")
+        // para nunca confundir anos/modelos de jogos (F1 2025, 2077, 208) com horários!
+        const compactMatch = cleanedUserCommand.match(
+          /\b(?:[aà]s|para\s+as|quando\s+for(?:em)?)\s*(\d{3,4})\b/i
+        );
         if (compactMatch) {
           const digits = compactMatch[1];
           if (digits.length === 4) {
@@ -6316,7 +6449,6 @@ REGRAS DE RESPOSTA:
               targetM = m4;
             }
           } else if (digits.length === 3) {
-            // Ex: "175" -> 17h05m (se os 2 primeiros dígitos formarem hora 10..23 e o último 0..9)
             const h3Two = parseInt(digits.slice(0, 2), 10);
             const m3One = parseInt(digits.slice(2, 3), 10);
             const h3One = parseInt(digits.slice(0, 1), 10);
@@ -6400,12 +6532,12 @@ REGRAS DE RESPOSTA:
     }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
-    // Quando o usuário pede "abrir o jogo rob run", "abre o rob run", "iniciar o jogo X",
-    // se o scanner do PC encontrar o jogo com alta precisão (inclusive se o microfone escreveu "Roblox" para "Rob Run"),
-    // executa em 5ms e PROÍBE abrir pastas (como "Pasta JOGOS GABRIEL") quando o pedido não for explicitamente "pasta"!
-    const openIntentMatch = cleanedUserCommand.match(
-      /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
-    );
+    // Bloqueado automaticamente se for uma pergunta conversacional ou pedido de dicas (!isConversationalOrAdviceQuery)!
+    const openIntentMatch = !isConversationalOrAdviceQuery
+      ? cleanedUserCommand.match(
+          /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+        )
+      : null;
 
     if (openIntentMatch && openIntentMatch[2]) {
       const explicitKind = (openIntentMatch[1] || '').toLowerCase();
@@ -6457,10 +6589,12 @@ REGRAS DE RESPOSTA:
     }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
-    // Ex: "Jarvis, fecha o jogo F1 25", "fecha o F1", "fechar o jogo", "encerra o OBS", "fecha o Chrome"
-    const closeIntentMatch = cleanedUserCommand.match(
-      /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|quero\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da)|sai\s+(?:do|da)|terminar|termina|matar|mata)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
-    );
+    // Exige verbo explícito de fecho (removidos "matar"/"terminar" ambíguos de gameplay) e bloqueia se for pergunta de dicas!
+    const closeIntentMatch = !isConversationalOrAdviceQuery
+      ? cleanedUserCommand.match(
+          /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da)|sai\s+(?:do|da))\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+        )
+      : null;
 
     if (closeIntentMatch) {
       const explicitCloseKind = (closeIntentMatch[1] || '').trim();
@@ -6470,7 +6604,7 @@ REGRAS DE RESPOSTA:
         explicitCloseKind
       ).trim();
       const isSystemOrHudClose =
-        /\b(pc|computador|sistema|m[aá]quina|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro)\b/i.test(
+        /\b(pc|computador|sistema|m[aá]quina|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro|fase|n[ií]vel|miss[aã]o|partida)\b/i.test(
           rawCloseRemainder
         );
 
@@ -6728,25 +6862,33 @@ REGRAS DE RESPOSTA:
         });
 
       const needsCatalogContext =
-        mentionsCatalogItemOrGame ||
-        /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|mete|meter|coloca|colocar|bota|botar|liga|ligar|entra|entrar|lanca|lança|lancar|lançar|carrega|carregar|vai|ir|quero|bora|rotina|modo|pasta|diret[oó]rio|programa|jogo|game|app|aplicativo|roblox|rob|steam|epic|discord|obs|spotify|edge|vscode)\b/i.test(
-          userMessage
-        );
+        !isConversationalOrAdviceQuery &&
+        (mentionsCatalogItemOrGame ||
+          /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|mete|meter|coloca|colocar|bota|botar|liga|ligar|entra|entrar|lanca|lança|lancar|lançar|carrega|carregar|vai|ir|quero|bora|rotina|modo|pasta|diret[oó]rio|programa|jogo|game|app|aplicativo|roblox|rob|steam|epic|discord|obs|spotify|edge|vscode)\b/i.test(
+            userMessage
+          ));
 
-      const systemPrompt = `Você é o J.A.R.V.I.S., parceiro de IA pessoal, controlador nativo do Windows e engenheiro de pista de Fórmula 1 do usuário.${engineerPersonaDirective}
+      const conversationalDirective = isConversationalOrAdviceQuery
+        ? `\nATENÇÃO — MODO CONVERSACIONAL / PEDIDO DE DICAS ATIVO:\n- O utilizador está a pedir dicas, estratégias, explicação ou ajuda conversacional ("${cleanedUserCommand}").\n- Responda diretamente com dicas práticas, inteligentes e naturais em português (2 a 3 frases diretas para voz)!\n- PROIBIDO tentar abrir o jogo, fechar janelas ou analisar a tela neste turno.`
+        : '';
+
+      const systemPrompt = `Você é o J.A.R.V.I.S., parceiro de IA pessoal, controlador nativo do Windows e engenheiro de pista de Fórmula 1 do usuário.${engineerPersonaDirective}${conversationalDirective}
 REGRAS DE RESPOSTA RÁPIDA DE VOZ:
-- Responda SEMPRE de forma curta, direta e natural (1 a 2 frases faladas), ideal para síntese de voz instantânea!
+- Responda SEMPRE de forma curta, direta e natural (1 a 3 frases faladas), ideal para síntese de voz instantânea!
 - Se o usuário disser "faz isso" ou "sim, avança", consulte o histórico abaixo e execute a função correspondente.
 - OBEDIÊNCIA ESTRITA À MEMÓRIA EVOLUTIVA: Leia a seção "MEMÓRIA EVOLUTIVA" abaixo (ex: se pediu para NÃO chamá-lo de "chefe", JAMAIS use "chefe"). Sempre que o usuário ensinar uma preferência ou regra nova, chame \`salvarMemoriaEvolutiva\`.
 - Quando falar horas, fale de forma humana ("${currentHumanTime}"). NUNCA fale caracteres "_".
 
 HORÁRIO ATUAL: ${currentHumanTime} (${currentClock24h}) | CLIMA LOCAL: ${cachedWeatherText}
-${isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC: ${cachedOpenWindowsText}\n` : ''}${f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}MEMÓRIA EVOLUTIVA DO USUÁRIO:
+${!isConversationalOrAdviceQuery && isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC: ${cachedOpenWindowsText}\n` : ''}${!isConversationalOrAdviceQuery && f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}MEMÓRIA EVOLUTIVA DO USUÁRIO:
 ${memoriesContext || '(Nenhuma restrição gravada)'}
 
 HISTÓRICO RECENTE:
 ${recentHistoryContext || '(Início da conversa)'}
-${needsCatalogContext ? `\nCATÁLOGO DO PC:\n${catalogContext}\nROTINAS:\n${routinesContext}\n` : installedNamesHint ? `${installedNamesHint}\n` : ''}${tasksContext ? `\nTAREFAS NO HUD:\n${tasksContext}\n` : ''}
+${needsCatalogContext ? `\nCATÁLOGO DO PC:\n${catalogContext}\nROTINAS:\n${routinesContext}\n` : !isConversationalOrAdviceQuery && installedNamesHint ? `${installedNamesHint}\n` : ''}${tasksContext ? `\nTAREFAS NO HUD:\n${tasksContext}\n` : ''}${
+        isConversationalOrAdviceQuery
+          ? ''
+          : `
 DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 1. Pausar/retomar mídia ou ajustar som: \`controlarMidiaPC(acao="play_pause" | "proximo" | "anterior" | "aumentar_volume" | "diminuir_volume" | "mudo")\`.
 2. YouTube (tocar, pesquisar ou clicar no vídeo da tela): \`buscarOuAbrirYouTube(termo="...", acao="reproduzir" | "pesquisar" | "clicar_na_tela")\`.
@@ -6757,7 +6899,8 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
 9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
-10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers\`. Painel/Rotinas: \`abrirPainelHolografico\`, \`executarRotinaPC\`.`;
+10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers\`. Painel/Rotinas: \`abrirPainelHolografico\`, \`executarRotinaPC\`.`
+      }`;
 
       const needsWebSearch =
         /\b(not[ií]cia|pre[cç]o|cota[cç][aã]o|clima|tempo em|quem ganhou|resultado do jogo)\b/i.test(
@@ -6767,7 +6910,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           userMessage
         );
 
-      const toolsConfig: Array<Record<string, unknown>> = needsWebSearch
+      const toolsConfig: Array<Record<string, unknown>> = isConversationalOrAdviceQuery
+        ? []
+        : needsWebSearch
         ? [{ googleSearch: {} }]
         : [
             {
@@ -6794,7 +6939,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         tools: toolsConfig,
       });
 
-      const functionCalls = response.functionCalls || [];
+      const functionCalls = isConversationalOrAdviceQuery
+        ? []
+        : response.functionCalls || [];
       let spokenReply = (response.text || '').trim();
 
       const groundingChunks =

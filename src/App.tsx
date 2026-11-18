@@ -2678,6 +2678,21 @@ export default function App() {
       setMicStreamActive(true);
     }
 
+    if (
+      typeof navigator !== 'undefined' &&
+      'wakeLock' in navigator &&
+      typeof document !== 'undefined' &&
+      !document.hidden
+    ) {
+      (
+        navigator as unknown as {
+          wakeLock?: { request?: (type: 'screen') => Promise<unknown> };
+        }
+      ).wakeLock
+        ?.request?.('screen')
+        .catch(() => {});
+    }
+
     if (micStreamRef.current) {
       const audioNodes = getOrCreateAnalyser();
       if (audioNodes && !micSourceRef.current) {
@@ -2686,6 +2701,12 @@ export default function App() {
             micStreamRef.current
           );
           source.connect(audioNodes.analyser);
+          // Conecta um GainNode silencioso (gain = 0) ao ctx.destination para manter a thread de áudio
+          // em prioridade Real-Time no Windows 11 / Edge, impedindo EcoQoS / Efficiency Mode durante jogos em tela cheia!
+          const silentKeepAliveGain = audioNodes.ctx.createGain();
+          silentKeepAliveGain.gain.value = 0;
+          audioNodes.analyser.connect(silentKeepAliveGain);
+          silentKeepAliveGain.connect(audioNodes.ctx.destination);
           micSourceRef.current = source;
         } catch {
           // ignore
@@ -3081,6 +3102,14 @@ export default function App() {
         if (restartTimeoutRef.current) {
           window.clearTimeout(restartTimeoutRef.current);
         }
+        const isBackgroundOrUnfocused =
+          typeof document !== 'undefined' &&
+          (document.hidden ||
+            (typeof document.hasFocus === 'function' && !document.hasFocus()));
+
+        // Se estiver em segundo plano (jogando em tela cheia), tenta reiniciar de forma síncrona/imediata (10ms)
+        // para não sofrer o atraso de 1000ms do Background Timer Throttling do Chromium!
+        const restartDelayMs = isBackgroundOrUnfocused ? 10 : 140;
         restartTimeoutRef.current = window.setTimeout(() => {
           if (!alwaysListeningRef.current || isJarvisSpeakingRef.current) return;
           try {
@@ -3103,7 +3132,7 @@ export default function App() {
               }, 300);
             }
           }
-        }, 140);
+        }, restartDelayMs);
       } else {
         setVoiceState((prev) => (prev === 'listening' ? 'idle' : prev));
       }
@@ -3325,6 +3354,21 @@ export default function App() {
               }
             }
           }
+        } else if (
+          isRecognitionRunningRef.current &&
+          !liveTranscriptRef.current.trim() &&
+          !accumulatedFinalRef.current.trim() &&
+          !pendingInterimRef.current.trim() &&
+          nowMs - lastAudibleMicMsRef.current > 3000 &&
+          lastRecognitionEventMsRef.current > 0 &&
+          lastAudibleMicMsRef.current > lastRecognitionEventMsRef.current + 12000 &&
+          nowMs - lastRecognitionEventMsRef.current > 25000
+        ) {
+          // Auto-Refresh Anti-Zombie 100% Seguro (Só em Silêncio Absoluto e Buffers Vazios):
+          // Se o microfone captou fala há alguns segundos, o socket do SpeechRecognition está mudo há > 25s
+          // e neste instante o usuário já terminou de falar (silêncio > 3s e buffers vazios), ressuscita a sessão!
+          lastRecognitionEventMsRef.current = nowMs;
+          startAudioAndVoiceEngine();
         }
       }
     };
