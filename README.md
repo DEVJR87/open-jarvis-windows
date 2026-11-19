@@ -1,9 +1,24 @@
-# J.A.R.V.I.S. — Stark Industries OS (Windows Native AI Assistant)
+<div align="center">
 
-**Versão:** `v2.5.0`  
-**Idiomas Suportados:** Português de Portugal (`PT-PT`) & Português do Brasil (`PT-BR`)  
-**Plataforma Alvo:** Windows 10 / Windows 11 (Execução Nativa Local)  
-**Linguagens & Stack:** TypeScript (`React 19` + `Node.js` / `Express`), HTML5 Canvas 2D, Tailwind CSS, PowerShell / Win32 API (`user32.dll`)
+# J.A.R.V.I.S. — Stark Industries OS
+### Assistente de Voz IA & Controlo Nativo para Windows
+
+<p>
+  <img src="https://img.shields.io/badge/VERS%C3%83O-v2.5.0-00c8ff?style=for-the-badge" alt="Versão v2.5.0" />
+  <img src="https://img.shields.io/badge/REACT-19-61DAFB?style=for-the-badge&logo=react&logoColor=white" alt="React 19" />
+  <img src="https://img.shields.io/badge/TYPESCRIPT-5.8-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript 5.8" />
+  <img src="https://img.shields.io/badge/EXPRESS-LOCAL%20SERVER-10B981?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Express Local Server" />
+  <img src="https://img.shields.io/badge/GOOGLE%20GENAI-GEMINI-F59E0B?style=for-the-badge&logo=google&logoColor=white" alt="Google GenAI Gemini" />
+</p>
+<p>
+  <img src="https://img.shields.io/badge/TAILWIND%20CSS-v4-06B6D4?style=for-the-badge&logo=tailwindcss&logoColor=white" alt="Tailwind CSS v4" />
+  <img src="https://img.shields.io/badge/WINDOWS-10%20%2F%2011%20NATIVE-0078D6?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 10/11 Native" />
+  <img src="https://img.shields.io/badge/IDIOMA-PT--PT%20%26%20PT--BR-059669?style=for-the-badge" alt="PT-PT e PT-BR" />
+  <img src="https://img.shields.io/badge/F1%2025-UDP%20TELEMETRY-E10600?style=for-the-badge&logo=f1&logoColor=white" alt="F1 25 UDP Telemetry" />
+  <img src="https://img.shields.io/badge/DESENVOLVIDO%20POR-JuniorDev-111827?style=for-the-badge&logo=github&logoColor=00c8ff" alt="Desenvolvido por JuniorDev" />
+</p>
+
+</div>
 
 Assistente pessoal de voz com controlo nativo do Windows inspirado no **J.A.R.V.I.S.**, com **Modo Furtivo Minimalista** (apenas a Esfera Holográfica reativa ao áudio em tempo real), **Push-to-Talk Global no Windows** (teclado e botões laterais do rato, mesmo dentro de jogos em ecrã inteiro), **Voz Neural Gratuita**, **Telemetria UDP ao vivo para EA Sports F1 25** e inteligência **Google Gemini** com fallback automático Multi-IA.
 
@@ -204,3 +219,11 @@ npm run dev     # Inicia servidor local + interface em http://localhost:3000
 npm run lint    # Verifica tipagem TypeScript (tsc --noEmit)
 npm run build   # Gera build de produção otimizado em /dist
 ```
+
+---
+
+<div align="center">
+
+**Sistema desenvolvido por JuniorDev**
+
+</div>
