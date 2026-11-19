@@ -1,103 +1,206 @@
-# 🤖 J.A.R.V.I.S. — Stark Industries OS (Assistente de Voz & Controle Nativo para Windows)
+# J.A.R.V.I.S. — Stark Industries OS (Windows Native AI Assistant)
 
-Assistente pessoal inteligente 100% em **Português do Brasil (PT-BR)** inspirado no **J.A.R.V.I.S.** dos filmes, projetado com **Modo Furtivo Minimalista** (Esfera Holográfica Reativa em tempo real), **HUD Tático Completo sob demanda**, execução nativa de programas/jogos/pastas no **Windows** e integração com a **API Google Gemini**.
+**Versão:** `v2.5.0`  
+**Idiomas Suportados:** Português de Portugal (`PT-PT`) & Português do Brasil (`PT-BR`)  
+**Plataforma Alvo:** Windows 10 / Windows 11 (Execução Nativa Local)  
+**Linguagens & Stack:** TypeScript (`React 19` + `Node.js` / `Express`), HTML5 Canvas 2D, Tailwind CSS, PowerShell / Win32 API (`user32.dll`)
 
----
-
-## ✨ Principais Funcionalidades
-
-### 1. 🎙️ Voz Neural Ultra-Realista (ElevenLabs TTS + Sincronização Real FFT)
-* **Integração Direta ElevenLabs (`eleven_flash_v2_5` / `eleven_multilingual_v2`):** Substitui a voz robótica do navegador por timbres masculinos profundos e realistas em Português do Brasil (com *fallback* automático para `speechSynthesis` caso sem chave ou sem créditos).
-* **Sincronização Real com a Esfera Central:** O fluxo de áudio MP3 da ElevenLabs é decodificado via `Web Audio API` (`decodeAudioData`) e conectado diretamente ao `AnalyserNode` da Esfera Central, fazendo os anéis e barras de frequência pulsarem exatamente no ritmo real das ondas sonoras da voz do J.A.R.V.I.S.
-* **Cache Inteligente de Frases (`Map` + `IndexedDB`):** Frases recorrentes do sistema ficam salvas localmente para reprodução em **0ms** e **zero gasto de créditos** na ElevenLabs.
-
-### 2. 🔵 Modo Puro J.A.R.V.I.S. (Furtivo / Minimalista) & HUD Tático
-* **Modo Furtivo (Padrão ao iniciar):** Tela 100% limpa com fundo escuro profundo (`#02060d`) exibindo apenas a **Esfera Holográfica Central** (Reator de Áudio HTML5 Canvas 60 FPS) que pulsa em tempo real com a frequência da sua voz (FFT) e com a voz do J.A.R.V.I.S., acompanhada de uma legenda holográfica sutil que desaparece automaticamente em silêncio.
-* **Modo Tático Completo:** Ao dizer *"Jarvis, mostrar HUD"* (ou pressionar `Alt + H`), a interface expande os painéis laterais de telemetria real de CPU/RAM, catálogo de jogos/apps/pastas, memória evolutiva, cronômetros e terminal de comando.
-* **Abertura Inteligente Sob Demanda:** Se você estiver no Modo Furtivo e pedir algo visual (ex: *"Jarvis, cria um roteiro..."* ou *"Jarvis, mostra minhas rotinas"*), apenas o painel flutuante específico é aberto, mantendo o restante da tela limpo.
-
-### 3. ⚡ Roteador Local Instantâneo (0ms de Latência & Economia de Cota)
-* Comandos diretos do sistema são interceptados e executados **localmente em 0ms**, sem gastar requisições da API Gemini:
-  * Controle visual do HUD (*"mostrar HUD"*, *"ocultar HUD"*, *"modo furtivo"*, *"fechar painel"*).
-  * Abertura de Jogos, Aplicativos, Sites e Pastas do Windows Explorer.
-  * Disparo de Rotinas Compostas (*"Modo Live"*, *"Modo Trabalho"*, *"Modo Gameplay"*).
-  * Controle de volume do Windows (*"aumentar volume"*, *"diminuir volume"*, *"mutar"*).
-  * Consultas imediatas de horário, data e uso real de CPU/RAM.
-  * Criação rápida de cronômetros/timers e gravação na Memória Evolutiva.
-
-### 3. 🖥️ Controle Real do PC Windows (Nativo)
-* **Abertura de Jogos (Steam / Epic / Executáveis):** Inicia jogos via `steam://rungameid/...` ou caminho `.exe` (ex: *Counter-Strike 2*, *Cyberpunk 2077*).
-* **Abertura de Programas e Sites:** Abre aplicativos locais (*OBS Studio*, *Discord*, *VS Code*, *Bloco de Notas*, *Calculadora*) e sites diretamente no *Microsoft Edge* (*YouTube*, *Google*, *GitHub*, *Twitch*).
-* **Explorador de Pastas:** Abre pastas específicas direto no *Windows Explorer*.
-* **Rotinas Multi-Ação:** Com um único comando de voz (ex: *"Jarvis, prepara o PC para a live"*), abre múltiplos programas e pastas simultaneamente.
-* **Controle de Sistema:** Ajusta o volume do Windows, encerra processos (`taskkill`) e cria arquivos `.txt` ou `.md` diretamente na sua Área de Trabalho (*Desktop*).
-
-### 4. 🧠 Memória Evolutiva Permanente & Inteligência Gemini
-* **Aprendizado Contínuo:** Sempre que você diz *"Jarvis, lembra que..."*, o assistente grava sua preferência, hábito ou regra de forma permanente (no navegador e no arquivo local `jarvis-memory.json`).
-* **Geração de Conteúdo & Pesquisa Web:** Cria roteiros de vídeo estruturados, códigos de programação, cálculos, traduções e realiza pesquisas em tempo real com fontes verificadas do Google Search.
-* **Visão Computacional (Analisar Tela):** Captura a tela do seu PC sob demanda para explicar erros de código, configurações do OBS Studio ou informações visuais.
-
-### 5. 🛡️ Modo Eco GPU (Ultra-Leve para Jogos e Lives)
-* Consome quase **0% de GPU/CPU**: não utiliza sombras pesadas nem *blurs* custosos e hiberna automaticamente o loop gráfico quando a janela está minimizada ou em segundo plano, garantindo zero queda de FPS nos seus jogos.
+Assistente pessoal de voz com controlo nativo do Windows inspirado no **J.A.R.V.I.S.**, com **Modo Furtivo Minimalista** (apenas a Esfera Holográfica reativa ao áudio em tempo real), **Push-to-Talk Global no Windows** (teclado e botões laterais do rato, mesmo dentro de jogos em ecrã inteiro), **Voz Neural Gratuita**, **Telemetria UDP ao vivo para EA Sports F1 25** e inteligência **Google Gemini** com fallback automático Multi-IA.
 
 ---
 
-## 🎙️ Exemplos de Comandos de Voz
+## Ficha Técnica & Linguagens
 
-| Categoria | O que dizer para o J.A.R.V.I.S. |
+| Componente | Tecnologia / Linguagem |
 | :--- | :--- |
-| **Controle do HUD** | *"Jarvis, mostrar HUD"* / *"Modo tático"* / *"Jarvis, ocultar HUD"* / *"Modo furtivo"* / *"Fechar painel"* |
-| **Rotinas do PC** | *"Jarvis, prepara o PC para a live"* / *"Ativar modo trabalho"* / *"Modo gameplay competitivo"* |
-| **Jogos, Apps e Sites** | *"Jarvis, abrir Counter-Strike 2"* / *"Abrir OBS Studio"* / *"Abrir YouTube"* / *"Abrir Bloco de Notas"* |
-| **Pastas do Windows** | *"Jarvis, abrir a pasta Vídeos do Canal"* / *"Abrir Explorador de Arquivos"* |
-| **Volume e Sistema** | *"Jarvis, aumentar volume"* / *"Diminuir volume"* / *"Mutar"* / *"Que horas são?"* / *"Status do sistema"* |
-| **Timers e Memória** | *"Jarvis, timer de 5 minutos"* / *"Jarvis, lembra que eu faço live às 20h"* |
-| **Roteiros e IA** | *"Jarvis, cria um roteiro de vídeo sobre..."* / *"Jarvis, cria um código em Python para..."* |
-
-### ⌨️ Atalhos de Teclado Rápidos
-* **`Ctrl + Shift + J`** (ou `Ctrl + Espaço`): Ativar / Pausar o Microfone.
-* **`Alt + H`**: Alternar entre o **Modo Furtivo** (só a esfera) e o **HUD Tático Completo**.
-* **`ESC`**: Fechar painel flutuante aberto sob demanda ou voltar para o Modo Furtivo.
+| **Linguagem Principal** | TypeScript (Frontend & Backend unificados) |
+| **Interface (HUD & Esfera)** | React 19, Vite 8, Tailwind CSS v4, HTML5 Canvas 2D (60 FPS FFT Audio Reactor), Lucide Icons |
+| **Servidor Local** | Node.js (LTS), Express, `tsx` |
+| **Automação Nativa Windows** | PowerShell oculto + Win32 API (`user32.dll` / `GetAsyncKeyState` / `keybd_event` / `shutdown.exe`) |
+| **Inteligência Artificial** | `@google/genai` (chaves `AIza...` e Vertex AI Express `AQ....`) + camada de fallback Multi-IA gratuita |
+| **Voz (STT & TTS)** | Web Speech API (`pt-PT` / `pt-BR`), Voz Neural Gratuita (`pt-PT-DuarteNeural` / `pt-BR-AntonioNeural`) e ElevenLabs (opcional) |
+| **Telemetria F1 25** | Recetor UDP nativo em Node.js (`dgram`, porta `20777`) |
 
 ---
 
-## 🚀 Como Instalar e Rodar no seu PC (Windows)
+## Principais Funcionalidades
 
-### Pré-requisitos
-1. Ter o **[Node.js (versão LTS)](https://nodejs.org/)** instalado no seu Windows.
-2. Ter uma chave gratuita da API Gemini gerada no **[Google AI Studio](https://aistudio.google.com/apikey)**.
+### 1. Push-to-Talk Global no Windows (Teclado + Botões do Rato)
+- **Ativo por defeito ("Premir para Falar"):** Enquanto segura a tecla ou botão escolhido, o J.A.R.V.I.S. ouve imediatamente (sem precisar de dizer *"Jarvis"*); mal larga o botão, o microfone desliga-se no mesmo instante e envia o comando — **zero ruído de fundo da TV ou da sala**.
+- **Funciona fora da janela do J.A.R.V.I.S.:** O motor nativo no servidor (`user32.dll` `GetAsyncKeyState`) deteta a tecla ou botão mesmo quando está noutro programa ou num jogo em ecrã inteiro (ex.: *F1 25*).
+- **Suporte a Botões do Rato e Teclado:** Tecla predefinida **`ESPAÇO`**, totalmente personalizável no menu **✨** com suporte a qualquer tecla ou **Rato Lateral 4 (`MouseBack`)**, **Rato Lateral 5 (`MouseForward`)** e **Roda do Rato (`MouseMiddle`)**.
+- **Modo Mãos-Livres Opcional:** Pode alternar para escuta contínua por palavra de ativação (`"Jarvis"`) com filtro fonético adaptado a sotaque PT-PT e proteção Anti-TV.
+- **Seletor de Microfone Físico:** Escolha diretamente no menu qual o microfone de entrada do seu PC.
 
-### Passo a Passo de Instalação
+### 2. Modo Furtivo (HUD 100% Limpo) & HUD Tático Sob Demanda
+- **Modo Furtivo (Padrão):** Ecrã limpo com fundo escuro exibindo apenas a **Esfera Holográfica Central**, que pulsa em tempo real com a voz do utilizador e a resposta do J.A.R.V.I.S.
+- **HUD Completo (`Alt + H` ou *"Jarvis, mostrar HUD"*):** Expande os painéis laterais com telemetria real de CPU/RAM, catálogo de jogos/apps/pastas detetados automaticamente no PC, rotinas, tarefas, temporizadores, memória evolutiva e terminal.
+- **Modo Eco GPU:** Baixíssimo consumo de CPU/GPU para não afetar FPS em jogos ou transmissões.
 
-1. **Clone este repositório (ou baixe o ZIP):**
-   ```bash
-   git clone https://github.com/SEU-USUARIO/SEU-REPOSITORIO.git
-   cd SEU-REPOSITORIO
-   ```
+### 3. Controlo Nativo Completo do Windows
+- **Scanner Automático do PC:** Deteta jogos da **Steam** (lançamento direto via `steam://rungameid/...`), **Epic Games**, atalhos do Menu Iniciar e pastas do utilizador.
+- **Energia e Sessão:** Desligar o PC (`shutdown /s /t 5` com margem de cancelamento), reiniciar, cancelar desligamento, suspender, hibernar e bloquear o ecrã.
+- **Mídia, Volume e Janelas:** Pausar/retomar, faixa seguinte/anterior, aumentar/diminuir/mutar ou definir percentagem de volume, minimizar tudo, alternar/maximizar/dividir janelas e atalhos **NVIDIA Overlay** (FPS, gravação, repetição instantânea).
+- **Produtividade:** Abrir o último ficheiro descarregado, organizar a pasta *Transferências* por categoria, criar ficheiros no Ambiente de Trabalho, escrever texto na janela ativa e fechar programas/janelas de forma inteligente.
 
-2. **Configure sua Chave da API Gemini (`.env`):**
-   * Na primeira vez que você der **2 cliques** no arquivo **`Iniciar-Jarvis.bat`**, ele criará automaticamente o arquivo `.env` e o abrirá no Bloco de Notas.
-   * Cole a sua chave da API Gemini logo após o sinal de `=`:
-     ```env
-     GEMINI_API_KEY=AIzaSySuaChaveAqui...
+### 4. Voz Neural Gratuita + ElevenLabs (Opcional)
+- **Voz Neural Gratuita incluída:** Síntese neural realista em Português de Portugal (`pt-PT-DuarteNeural`) e Português do Brasil (`pt-BR-AntonioNeural`) sem custos e com cache local.
+- **Integração ElevenLabs (Opcional):** Caso tenha chave `sk_...`, pode configurar vozes personalizadas no menu **✨** com sincronização FFT em tempo real na esfera.
+
+### 5. Telemetria EA Sports F1 25 (Engenheiro de Corrida ao Vivo)
+- Escuta pacotes UDP na porta **`20777`** diretamente do jogo *F1 23 / F1 24 / F1 25*.
+- Responde instantaneamente por voz sobre desgaste/temperatura dos pneus, combustível, bateria ERS, DRS, danos nas asas e posição na corrida, além de exibir um painel holográfico de telemetria.
+
+### 6. Memória Evolutiva Permanente & Roteador Instantâneo
+- Comandos diretos (horas, abrir/fechar apps, pastas, timers, rádio F1) respondem em milissegundos sem depender da nuvem.
+- Preferências ensinadas (*"Jarvis, lembra-te que..."*) ficam guardadas localmente em `jarvis-memory.json`.
+
+---
+
+## Pré-requisitos
+
+Antes de instalar, confirme que tem no seu PC Windows:
+
+1. **Windows 10 ou Windows 11** (64-bit).
+2. **[Node.js (versão LTS — 20 ou superior)](https://nodejs.org/)** instalado.
+   - Durante a instalação do Node.js, deixe a opção *"Add to PATH"* marcada.
+3. **Microsoft Edge** ou **Google Chrome** (o iniciador usa o Microsoft Edge em modo ecrã inteiro sem abas).
+4. **Chave API do Google Gemini** (gratuita):
+   - Obtenha a sua chave em **[Google AI Studio](https://aistudio.google.com/apikey)** (chaves `AIza...`) ou **Vertex AI Express** (chaves `AQ....`).
+
+---
+
+## Passo a Passo de Instalação (Windows)
+
+### Opção A — Instalação Rápida em 1 Clique (Recomendado)
+
+1. **Baixe o projeto:**
+   - Clique no botão verde **`Code`** $\rightarrow$ **`Download ZIP`** aqui no GitHub e extraia a pasta para o seu PC (ex.: `C:\Jarvis`), **ou** clone via Git:
+     ```bash
+     git clone https://github.com/SEU-USUARIO/SEU-REPOSITORIO.git
+     cd SEU-REPOSITORIO
      ```
-   * Salve (`Ctrl + S`) e feche o Bloco de Notas.
 
-3. **Inicie com 1 Clique (`Iniciar-Jarvis.bat`):**
-   * Dê **2 cliques** no arquivo **`Iniciar-Jarvis.bat`**.
-   * Ele instalará as dependências automaticamente na primeira execução, iniciará o servidor nativo na porta `3000` e abrirá o **J.A.R.V.I.S.** em modo aplicativo dedicado (janela sem abas de navegador).
-   * 💡 **Dica:** Clique com o botão direito no `Iniciar-Jarvis.bat` $\rightarrow$ **Enviar para** $\rightarrow$ **Área de trabalho (criar atalho)** para iniciar seu J.A.R.V.I.S. sempre que ligar o PC!
+2. **Execute o iniciador automático:**
+   - Dê **2 cliques** no ficheiro **`Iniciar-Jarvis.bat`**.
+
+3. **Instalação automática das dependências:**
+   - Na primeira vez, o script instala automaticamente todos os pacotes necessários (`npm install`). Aguarde até concluir.
+
+4. **Introduza a sua chave da API Gemini:**
+   - O console vai pedir a sua chave uma única vez:
+     ```text
+     Cole sua chave GEMINI_API_KEY aqui e aperte ENTER:
+     ```
+   - Cole a sua chave (`AIza...` ou `AQ....`) e prima **`ENTER`**.
+   - O ficheiro **`.env`** será criado **apenas no seu PC** (está bloqueado no `.gitignore` para nunca ser enviado para o GitHub).
+
+5. **Conceda permissão ao Microfone:**
+   - O J.A.R.V.I.S. abrirá automaticamente em ecrã inteiro no endereço `http://localhost:3000`.
+   - Quando o navegador pedir acesso ao microfone, clique em **Permitir**.
+
+> **Dica:** Clique com o botão direito em `Iniciar-Jarvis.bat` $\rightarrow$ **Enviar para** $\rightarrow$ **Ambiente de Trabalho (criar atalho)** para abrir o J.A.R.V.I.S. com um clique sempre que ligar o PC.
 
 ---
 
-## 🔒 Segurança e Privacidade (Git / GitHub)
+### Opção B — Instalação Manual pelo Terminal (PowerShell / CMD)
 
-* O arquivo `.gitignore` já está configurado para **nunca enviar** o seu arquivo `.env` (sua chave secreta da API) nem o arquivo `jarvis-memory.json` (suas memórias pessoais) para o GitHub.
-* Toda a comunicação com o modelo Gemini ocorre via servidor local (`server.ts`), mantendo sua chave protegida no seu próprio computador.
+Se preferir iniciar manualmente sem usar o `.bat`:
+
+```bash
+# 1. Instalar dependências
+npm install
+
+# 2. Criar o ficheiro .env a partir do exemplo
+copy .env.example .env
+```
+
+Edite o ficheiro `.env` e coloque a sua chave:
+```env
+GEMINI_API_KEY=COLE_A_SUA_CHAVE_AQUI
+APP_URL=http://localhost:3000
+```
+
+Inicie o servidor unificado (Frontend + Backend na porta `3000`):
+```bash
+npm run dev
+```
+
+Depois abra no navegador:
+```text
+http://localhost:3000
+```
 
 ---
 
-## 🛠️ Tecnologias Utilizadas
+## Configuração Inicial Recomendada (Menu ✨)
 
-* **Frontend:** React 19, TypeScript, Tailwind CSS, HTML5 Canvas 2D (60 FPS Audio Reactor), Web Audio API (`AnalyserNode` FFT), Web Speech API (`SpeechRecognition` & `speechSynthesis` em `pt-BR`).
-* **Backend & Integração Windows:** Node.js, Express, `tsx`, `child_process` (execução nativa no Windows) e SDK oficial `@google/genai`.
+No ecrã principal (Modo Furtivo), passe o rato no **canto inferior direito** e clique no ícone **✨** (ou abra o HUD com `Alt + H` e clique em **`TECLA [ESPAÇO], MIC & VOZ`**):
+
+1. **Escolher a Tecla ou Botão do Rato (Push-to-Talk):**
+   - Por defeito está configurada a tecla **`ESPAÇO`**.
+   - Para usar o J.A.R.V.I.S. enquanto joga ou escreve noutros programas, clique nos atalhos rápidos **`RATO LATERAL 4`** ou **`RATO LATERAL 5`** (ou clique em **`ALTERAR TECLA`** e prima qualquer tecla/botão do rato).
+   - No Windows local, o selo verde **`● GLOBAL NO WINDOWS ATIVO`** confirma que o botão funciona mesmo fora da janela do J.A.R.V.I.S.
+2. **Escolher o seu Microfone:**
+   - Selecione o seu microfone na lista **Dispositivo de Entrada** (e certifique-se de que o mesmo microfone está definido como predefinido no Windows para o reconhecimento de voz do navegador).
+3. **Voz (Gratuita ou ElevenLabs):**
+   - A voz neural gratuita (`PT-PT` / `PT-BR`) já funciona de imediato.
+   - Opcionalmente, adicione a sua chave da ElevenLabs (`sk_...`) neste mesmo menu.
+
+---
+
+## Ativar Telemetria Ao Vivo no EA Sports F1 25 (Opcional)
+
+Dentro do jogo **F1 25**, vá a **Definições** $\rightarrow$ **Definições de Telemetria**:
+- **Telemetria UDP:** `Ligado`
+- **Endereço IP UDP:** `127.0.0.1`
+- **Porta UDP:** `20777`
+- **Frequência de envio:** `20 Hz` ou `30 Hz`
+- **Formato UDP:** `2025` (compatível também com `2023` e `2024`)
+
+---
+
+## Exemplos de Comandos de Voz & Atalhos
+
+| Categoria | Exemplos de Comandos |
+| :--- | :--- |
+| **HUD & Interface** | *"Mostrar HUD"*, *"Ocultar HUD"*, *"Modo furtivo"*, *"Tela cheia"* |
+| **Jogos & Programas** | *"Abre o F1 25"*, *"Abre o Discord"*, *"Fecha o Spotify"*, *"Abre a pasta de Transferências"* |
+| **Energia & Sistema** | *"Desligar o PC"*, *"Cancelar desligamento"*, *"Reiniciar o PC"*, *"Bloquear o ecrã"*, *"Relatório do sistema"* |
+| **Som & Mídia** | *"Aumenta o volume"*, *"Volume a 40 por cento"*, *"Pausa a música"*, *"Próxima música"* |
+| **Janelas & NVIDIA** | *"Minimiza tudo"*, *"Dividir ecrã à esquerda"*, *"Mostra os FPS da NVIDIA"* |
+| **Telemetria F1 25** | *"Como estão os meus pneus?"*, *"Quanto combustível tenho?"*, *"Ativa o engenheiro de pista"* |
+| **Alarme & Memória** | *"Avisa-me daqui a 10 minutos"*, *"Cria um alarme às 18:30"*, *"Lembra-te que o meu clube é o Porto"* |
+
+### Atalhos de Teclado
+- **`ESPAÇO`** *(ou tecla/botão do rato configurado)*: Segurar para falar, soltar para parar o microfone e enviar a ordem.
+- **`Alt + H`**: Alternar entre Modo Furtivo (só esfera) e HUD Completo.
+- **`Ctrl + Shift + J`**: Ativar/pausar microfone (no modo Mãos-Livres).
+- **`ESC`**: Fechar painéis/modais abertos ou cancelar captura ativa.
+
+---
+
+## Segurança e Privacidade
+
+- O ficheiro `.gitignore` impede o envio automático de **`.env`**, **`.env.txt`** e **`jarvis-memory.json`** para o GitHub.
+- Nenhuma chave API é armazenada no código-fonte.
+- Todas as chamadas à API Gemini passam pelo servidor local (`server.ts`) no seu próprio computador.
+
+---
+
+## Resolução Rápida de Problemas
+
+- **`node` não encontrado:** Instale o [Node.js LTS](https://nodejs.org/) e reinicie o PC.
+- **Porta `3000` ocupada:** Execute o `Iniciar-Jarvis.bat`, que limpa automaticamente processos antigos na porta `3000` antes de arrancar.
+- **Microfone não capta voz:** Confirme se deu permissão ao microfone no ícone do cadeado da barra de endereço do Edge/Chrome e se o microfone correto está selecionado como predefinido no Windows.
+- **Alterar a chave Gemini mais tarde:** Abra o ficheiro `.env` na pasta do projeto com o Bloco de Notas, substitua o valor de `GEMINI_API_KEY=` e reinicie o `Iniciar-Jarvis.bat`.
+
+---
+
+## Scripts Disponíveis
+
+```bash
+npm run dev     # Inicia servidor local + interface em http://localhost:3000
+npm run lint    # Verifica tipagem TypeScript (tsc --noEmit)
+npm run build   # Gera build de produção otimizado em /dist
+```

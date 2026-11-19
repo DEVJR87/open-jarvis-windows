@@ -2,6 +2,7 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { exec } from 'child_process';
+import { f1TelemetryState } from './f1TelemetryEngine';
 
 // ============================================================================
 // TELEMETRIA REAL DE CPU DELTA (PARA /api/jarvis/health)
@@ -1085,7 +1086,10 @@ export function buildWindowsNativeCommand(params: {
     return `cmd /c start "" "https://www.google.com/search?q=${query}"`;
   }
 
-  // 7. Último recurso: tenta executar via Start Menu / PATH do Windows sem forçar busca no Bing
+  // 7. Último recurso: nunca executa start "" "" vazio (que abriria a pasta do projeto no Explorer)
+  if (!unquoted) {
+    return '';
+  }
   return `cmd /c start "" "${unquoted}"`;
 }
 
@@ -1410,8 +1414,619 @@ if ($closed.Count -gt 0) {
   );
 }
 
+function encodePowerShellCommand(script: string): string {
+  const b64 = Buffer.from(script, 'utf16le').toString('base64');
+  return `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${b64}`;
+}
+
+function buildVkTapScript(vkHex: number, repeat = 1): string {
+  const safeRepeat = Math.max(1, Math.min(60, Math.round(repeat)));
+  return `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisKeyTap {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+"@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+for ($i = 0; $i -lt ${safeRepeat}; $i++) {
+  [JarvisKeyTap]::keybd_event(${vkHex}, 0, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 15
+  [JarvisKeyTap]::keybd_event(${vkHex}, 0, 2, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 20
+}
+`.trim();
+}
+
+function buildVkComboScript(modVkHex: number, keyVkHex: number): string {
+  return `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisKeyCombo {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+"@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+[JarvisKeyCombo]::keybd_event(${modVkHex}, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 25
+[JarvisKeyCombo]::keybd_event(${keyVkHex}, 0, 0, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 35
+[JarvisKeyCombo]::keybd_event(${keyVkHex}, 0, 2, [UIntPtr]::Zero)
+Start-Sleep -Milliseconds 25
+[JarvisKeyCombo]::keybd_event(${modVkHex}, 0, 2, [UIntPtr]::Zero)
+`.trim();
+}
+
+export function executeWindowsSystemOperation(
+  operationRaw: string,
+  paramRaw: string,
+  fileContentRaw: string,
+  sanitizeFn: (text: string) => string,
+  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
+) {
+  const op = String(operationRaw || '')
+    .trim()
+    .toLowerCase();
+  const param = String(paramRaw || '').trim();
+  const fileContent = String(fileContentRaw || '').trim();
+  const isWin = process.platform === 'win32';
+
+  const finishWithExec = (
+    cmd: string,
+    spokenOk: string,
+    extraPayload: Record<string, unknown> = {}
+  ) => {
+    if (!isWin) {
+      sendResponse(200, {
+        ok: true,
+        nativeExecuted: false,
+        platform: process.platform,
+        command: cmd,
+        spokenReply: sanitizeFn(spokenOk),
+        ...extraPayload,
+      });
+      return;
+    }
+
+    exec(cmd, { windowsHide: true, timeout: 12000 }, (error) => {
+      if (error) {
+        sendResponse(200, {
+          ok: false,
+          nativeExecuted: false,
+          command: cmd,
+          error: error.message,
+          spokenReply: sanitizeFn(
+            `Chefe, o Windows devolveu um erro ao executar ${op.replace(/_/g, ' ')}: ${error.message}`
+          ),
+          ...extraPayload,
+        });
+        return;
+      }
+      sendResponse(200, {
+        ok: true,
+        nativeExecuted: true,
+        command: cmd,
+        spokenReply: sanitizeFn(spokenOk),
+        ...extraPayload,
+      });
+    });
+  };
+
+  // 1. Fechar programa redireciona para Smart Close
+  if (op === 'fechar_programa') {
+    executeSmartCloseOnWindows(
+      param || 'programa',
+      (result) => {
+        sendResponse(200, result as unknown as Record<string, unknown>);
+      },
+      sanitizeFn
+    );
+    return;
+  }
+
+  // 2. Relatório de sistema em tempo real (funciona em Windows e Preview)
+  if (op === 'relatorio_sistema') {
+    const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
+    const freeMemGb = (os.freemem() / 1024 ** 3).toFixed(1);
+    const usedMemPct = Math.round(
+      ((os.totalmem() - os.freemem()) / os.totalmem()) * 100
+    );
+    const cpuPct = getCpuDeltaPct();
+    const uptimeMin = Math.floor(os.uptime() / 60);
+    const uptimeH = Math.floor(uptimeMin / 60);
+    const uptimeRemM = uptimeMin % 60;
+    const cpuModel = os.cpus()[0]?.model || 'Processador Windows';
+    const panelMarkdown = [
+      `### TELEMETRIA DO SISTEMA`,
+      `- **Máquina:** ${os.hostname()} (${os.platform()} ${os.arch()})`,
+      `- **CPU:** ${cpuModel} — **${cpuPct}% em uso**`,
+      `- **Memória RAM:** **${usedMemPct}%** (${freeMemGb} GB livres de ${totalMemGb} GB)`,
+      `- **Tempo Ligado:** ${uptimeH}h ${uptimeRemM}min`,
+    ].join('\n');
+
+    sendResponse(200, {
+      ok: true,
+      nativeExecuted: isWin,
+      command: 'OS.TELEMETRY_REPORT()',
+      panelMarkdown,
+      spokenReply: sanitizeFn(
+        `Chefe, o processador está a ${cpuPct} por cento e a memória RAM está a ${usedMemPct} por cento, com ${freeMemGb} gigas livres.`
+      ),
+    });
+    return;
+  }
+
+  // 3. Engenheiro de Pista F1 25
+  if (op === 'f1_engenheiro_pista') {
+    const wantsOff = /\b(desativar|desligar|parar|off|falso|false|nao|não|silenciar)\b/i.test(
+      param
+    );
+    const wantsOn = /\b(ativar|ligar|on|verdadeiro|true|sim)\b/i.test(param);
+    const nextState = wantsOff
+      ? false
+      : wantsOn
+      ? true
+      : !f1TelemetryState.raceEngineerMode;
+    f1TelemetryState.raceEngineerMode = nextState;
+    sendResponse(200, {
+      ok: true,
+      nativeExecuted: true,
+      command: `F1.RACE_ENGINEER(${nextState ? 'ON' : 'OFF'})`,
+      spokenReply: sanitizeFn(
+        nextState
+          ? 'Modo Engenheiro de Pista F1 25 ativado, chefe. Rádio de corrida pronto.'
+          : 'Modo Engenheiro de Pista F1 25 desativado, chefe.'
+      ),
+    });
+    return;
+  }
+
+  // 4. Operações de Energia e Sessão do Windows
+  if (op === 'desligar_pc') {
+    const delayMatch = param.match(/\b(\d{1,4})\b/);
+    const delaySec = delayMatch
+      ? Math.max(0, Math.min(3600, Number(delayMatch[1])))
+      : 5;
+    const cmd = `shutdown.exe /s /t ${delaySec}`;
+    finishWithExec(
+      cmd,
+      delaySec > 0
+        ? `A encerrar o computador em ${delaySec} segundos, chefe. Se mudar de ideias, diga cancelar desligamento.`
+        : 'A encerrar o computador agora, chefe.'
+    );
+    return;
+  }
+
+  if (op === 'reiniciar_pc') {
+    const delayMatch = param.match(/\b(\d{1,4})\b/);
+    const delaySec = delayMatch
+      ? Math.max(0, Math.min(3600, Number(delayMatch[1])))
+      : 5;
+    const cmd = `shutdown.exe /r /t ${delaySec}`;
+    finishWithExec(
+      cmd,
+      delaySec > 0
+        ? `A reiniciar o computador em ${delaySec} segundos, chefe.`
+        : 'A reiniciar o computador agora, chefe.'
+    );
+    return;
+  }
+
+  if (op === 'cancelar_desligamento') {
+    finishWithExec(
+      'shutdown.exe /a',
+      'Desligamento cancelado, chefe. O computador vai continuar ligado.'
+    );
+    return;
+  }
+
+  if (op === 'suspender_pc') {
+    const cmd = encodePowerShellCommand(
+      `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`
+    );
+    finishWithExec(cmd, 'A colocar o computador em suspensão, chefe.');
+    return;
+  }
+
+  if (op === 'hibernar_pc') {
+    finishWithExec('shutdown.exe /h', 'A hibernar o computador, chefe.');
+    return;
+  }
+
+  if (op === 'bloquear_pc') {
+    finishWithExec(
+      'rundll32.exe user32.dll,LockWorkStation',
+      'Ecrã bloqueado, chefe.'
+    );
+    return;
+  }
+
+  // 5. Controlos Multimédia e Volume
+  if (op === 'play_pause') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkTapScript(0xb3, 1)),
+      'Pronto, chefe.'
+    );
+    return;
+  }
+  if (op === 'proximo') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkTapScript(0xb0, 1)),
+      'Avançado para a próxima faixa, chefe.'
+    );
+    return;
+  }
+  if (op === 'anterior') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkTapScript(0xb1, 1)),
+      'Voltei para a faixa anterior, chefe.'
+    );
+    return;
+  }
+  if (op === 'aumentar_volume') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkTapScript(0xaf, 5)),
+      'Volume aumentado, chefe.'
+    );
+    return;
+  }
+  if (op === 'diminuir_volume') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkTapScript(0xae, 5)),
+      'Volume reduzido, chefe.'
+    );
+    return;
+  }
+  if (op === 'mudo' || op === 'mutar_volume') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkTapScript(0xad, 1)),
+      'Som alternado para silêncio, chefe.'
+    );
+    return;
+  }
+  if (op === 'ajustar_volume_nivel') {
+    const pctMatch = param.match(/\b(\d{1,3})\b/);
+    const targetPct = pctMatch
+      ? Math.max(0, Math.min(100, Number(pctMatch[1])))
+      : 50;
+    const upSteps = Math.round(targetPct / 2);
+    const script = `
+$code = @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisVolSet {
+  [DllImport("user32.dll")]
+  public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+}
+"@
+Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
+for ($i = 0; $i -lt 50; $i++) {
+  [JarvisVolSet]::keybd_event(0xAE, 0, 0, [UIntPtr]::Zero)
+  [JarvisVolSet]::keybd_event(0xAE, 0, 2, [UIntPtr]::Zero)
+}
+Start-Sleep -Milliseconds 40
+for ($i = 0; $i -lt ${upSteps}; $i++) {
+  [JarvisVolSet]::keybd_event(0xAF, 0, 0, [UIntPtr]::Zero)
+  [JarvisVolSet]::keybd_event(0xAF, 0, 2, [UIntPtr]::Zero)
+}
+`.trim();
+    finishWithExec(
+      encodePowerShellCommand(script),
+      `Volume ajustado para ${targetPct} por cento, chefe.`
+    );
+    return;
+  }
+
+  // 6. Controlo de Janelas do Windows
+  if (op === 'minimizar_tudo') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x5b, 0x44)),
+      'Todas as janelas minimizadas, chefe.'
+    );
+    return;
+  }
+  if (op === 'alternar_janela') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x12, 0x09)),
+      'Alternei para a janela anterior, chefe.'
+    );
+    return;
+  }
+  if (op === 'maximizar_janela') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x5b, 0x26)),
+      'Janela maximizada, chefe.'
+    );
+    return;
+  }
+  if (op === 'dividir_tela_esquerda') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x5b, 0x25)),
+      'Janela encaixada à esquerda, chefe.'
+    );
+    return;
+  }
+  if (op === 'dividir_tela_direita') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x5b, 0x27)),
+      'Janela encaixada à direita, chefe.'
+    );
+    return;
+  }
+
+  // 7. Atalhos NVIDIA Overlay
+  if (op === 'nvidia_fps') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x12, 0x52)),
+      'Contador de FPS da NVIDIA alternado, chefe.'
+    );
+    return;
+  }
+  if (op === 'nvidia_overlay') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x12, 0x5a)),
+      'Painel NVIDIA alternado, chefe.'
+    );
+    return;
+  }
+  if (op === 'nvidia_record') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x12, 0x78)),
+      'Gravação NVIDIA alternada, chefe.'
+    );
+    return;
+  }
+  if (op === 'nvidia_replay') {
+    finishWithExec(
+      encodePowerShellCommand(buildVkComboScript(0x12, 0x79)),
+      'Repetição instantânea NVIDIA guardada, chefe.'
+    );
+    return;
+  }
+
+  // 8. Criar ficheiro na Área de Trabalho (Desktop)
+  if (op === 'criar_arquivo_desktop') {
+    const safeFileName =
+      (param || 'nota-jarvis.txt')
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .replace(/^\.+/, '')
+        .trim() || 'nota-jarvis.txt';
+    const finalName = /\.[a-z0-9]{1,6}$/i.test(safeFileName)
+      ? safeFileName
+      : `${safeFileName}.txt`;
+    const desktopDir = path.join(os.homedir(), 'Desktop');
+    const fullPath = path.join(desktopDir, finalName);
+
+    if (!isWin) {
+      sendResponse(200, {
+        ok: true,
+        nativeExecuted: false,
+        command: `WRITE_FILE("${fullPath}")`,
+        spokenReply: sanitizeFn(
+          `Ficheiro ${finalName} preparado para o Ambiente de Trabalho, chefe.`
+        ),
+      });
+      return;
+    }
+
+    try {
+      if (!fs.existsSync(desktopDir)) {
+        fs.mkdirSync(desktopDir, { recursive: true });
+      }
+      fs.writeFileSync(fullPath, fileContent || '', 'utf8');
+      sendResponse(200, {
+        ok: true,
+        nativeExecuted: true,
+        command: `WRITE_FILE("${fullPath}")`,
+        spokenReply: sanitizeFn(
+          `Pronto, chefe! Criei o ficheiro ${finalName} no Ambiente de Trabalho.`
+        ),
+      });
+    } catch (err: unknown) {
+      sendResponse(200, {
+        ok: false,
+        nativeExecuted: false,
+        command: `WRITE_FILE("${fullPath}")`,
+        error: err instanceof Error ? err.message : String(err),
+        spokenReply: sanitizeFn(
+          `Chefe, não consegui gravar o ficheiro ${finalName} no Ambiente de Trabalho.`
+        ),
+      });
+    }
+    return;
+  }
+
+  // 9. Digitar/colar texto na janela ativa onde está o cursor
+  if (op === 'digitar_texto_janela_ativa') {
+    const textToType = fileContent || param;
+    if (!textToType) {
+      sendResponse(200, {
+        ok: false,
+        nativeExecuted: false,
+        command: 'TYPE_ACTIVE_WINDOW("")',
+        spokenReply: sanitizeFn('Chefe, diga-me o texto que quer que eu escreva.'),
+      });
+      return;
+    }
+    const textB64 = Buffer.from(textToType, 'utf8').toString('base64');
+    const script = `
+$txt = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${textB64}'))
+Set-Clipboard -Value $txt
+Start-Sleep -Milliseconds 80
+${buildVkComboScript(0x11, 0x56)}
+`.trim();
+    finishWithExec(
+      encodePowerShellCommand(script),
+      'Texto escrito na janela ativa, chefe.'
+    );
+    return;
+  }
+
+  // 10. Abrir último ficheiro descarregado em Transferências / Downloads
+  if (op === 'abrir_ultimo_download') {
+    const downloadsDir = path.join(os.homedir(), 'Downloads');
+    if (!isWin || !fs.existsSync(downloadsDir)) {
+      sendResponse(200, {
+        ok: false,
+        nativeExecuted: false,
+        command: `OPEN_LATEST_DOWNLOAD("${downloadsDir}")`,
+        spokenReply: sanitizeFn(
+          'Chefe, não encontrei a pasta de Transferências neste ambiente.'
+        ),
+      });
+      return;
+    }
+    try {
+      const files = fs
+        .readdirSync(downloadsDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !e.name.startsWith('.'))
+        .map((e) => {
+          const fp = path.join(downloadsDir, e.name);
+          const stat = fs.statSync(fp);
+          return { name: e.name, path: fp, mtimeMs: stat.mtimeMs };
+        })
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      if (files.length === 0) {
+        sendResponse(200, {
+          ok: false,
+          nativeExecuted: true,
+          command: 'OPEN_LATEST_DOWNLOAD(EMPTY)',
+          spokenReply: sanitizeFn(
+            'A pasta de Transferências está vazia, chefe.'
+          ),
+        });
+        return;
+      }
+
+      const latest = files[0];
+      finishWithExec(
+        `cmd /c start "" "${latest.path}"`,
+        `A abrir o último ficheiro transferido: ${latest.name}, chefe.`
+      );
+    } catch {
+      sendResponse(200, {
+        ok: false,
+        nativeExecuted: false,
+        command: 'OPEN_LATEST_DOWNLOAD(ERROR)',
+        spokenReply: sanitizeFn(
+          'Chefe, não consegui ler o último ficheiro de Transferências.'
+        ),
+      });
+    }
+    return;
+  }
+
+  // 11. Organizar pasta Transferências / Downloads em subpastas por tipo
+  if (op === 'organizar_downloads') {
+    const downloadsDir = path.join(os.homedir(), 'Downloads');
+    if (!isWin || !fs.existsSync(downloadsDir)) {
+      sendResponse(200, {
+        ok: false,
+        nativeExecuted: false,
+        command: `ORGANIZE_DOWNLOADS("${downloadsDir}")`,
+        spokenReply: sanitizeFn(
+          'Chefe, a organização da pasta Transferências corre localmente no teu Windows.'
+        ),
+      });
+      return;
+    }
+
+    const extMap: Record<string, string> = {
+      '.jpg': 'Imagens',
+      '.jpeg': 'Imagens',
+      '.png': 'Imagens',
+      '.webp': 'Imagens',
+      '.gif': 'Imagens',
+      '.svg': 'Imagens',
+      '.pdf': 'Documentos',
+      '.doc': 'Documentos',
+      '.docx': 'Documentos',
+      '.xls': 'Documentos',
+      '.xlsx': 'Documentos',
+      '.ppt': 'Documentos',
+      '.pptx': 'Documentos',
+      '.txt': 'Documentos',
+      '.csv': 'Documentos',
+      '.exe': 'Instaladores',
+      '.msi': 'Instaladores',
+      '.zip': 'Compactados',
+      '.rar': 'Compactados',
+      '.7z': 'Compactados',
+      '.mp4': 'Videos',
+      '.mkv': 'Videos',
+      '.mov': 'Videos',
+      '.avi': 'Videos',
+      '.mp3': 'Musicas',
+      '.wav': 'Musicas',
+      '.flac': 'Musicas',
+    };
+
+    let movedCount = 0;
+    try {
+      const entries = fs.readdirSync(downloadsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile()) continue;
+        const ext = path.extname(entry.name).toLowerCase();
+        const folderName = extMap[ext];
+        if (!folderName) continue;
+        const destDir = path.join(downloadsDir, folderName);
+        if (!fs.existsSync(destDir)) {
+          fs.mkdirSync(destDir, { recursive: true });
+        }
+        const srcPath = path.join(downloadsDir, entry.name);
+        const destPath = path.join(destDir, entry.name);
+        if (!fs.existsSync(destPath)) {
+          fs.renameSync(srcPath, destPath);
+          movedCount += 1;
+        }
+      }
+      sendResponse(200, {
+        ok: true,
+        nativeExecuted: true,
+        command: `ORGANIZE_DOWNLOADS(moved=${movedCount})`,
+        spokenReply: sanitizeFn(
+          movedCount > 0
+            ? `Pronto, chefe! Organizei ${movedCount} ficheiros em subpastas dentro de Transferências.`
+            : 'A pasta de Transferências já está organizada, chefe.'
+        ),
+      });
+    } catch {
+      sendResponse(200, {
+        ok: false,
+        nativeExecuted: false,
+        command: 'ORGANIZE_DOWNLOADS(ERROR)',
+        spokenReply: sanitizeFn(
+          'Chefe, alguns ficheiros em Transferências estavam em uso e não puderam ser movidos.'
+        ),
+      });
+    }
+    return;
+  }
+
+  // Operação desconhecida: nunca cai no fallback "start ''"
+  sendResponse(200, {
+    ok: false,
+    nativeExecuted: false,
+    command: `WINDOWS.UNKNOWN_OP("${op}")`,
+    spokenReply: sanitizeFn(
+      `Chefe, a operação ${op.replace(/_/g, ' ')} não está mapeada no executor do Windows.`
+    ),
+  });
+}
+
 export function executeOnWindows(
   body: {
+    operation?: string;
+    operacao?: string;
+    param?: string;
+    parametro?: string;
+    fileContent?: string;
+    conteudoArquivo?: string;
     action?: string;
     acao?: string;
     target?: string;
@@ -1426,6 +2041,20 @@ export function executeOnWindows(
   sanitizeFn: (text: string) => string,
   sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
 ) {
+  // 0. Se for uma operação de sistema / energia / multimédia / janelas / NVIDIA,
+  // encaminha diretamente para o executor dedicado (impede abrir a pasta do projeto com start "" "")!
+  const systemOp = String(body?.operation || body?.operacao || '').trim();
+  if (systemOp) {
+    executeWindowsSystemOperation(
+      systemOp,
+      String(body?.param || body?.parametro || ''),
+      String(body?.fileContent || body?.conteudoArquivo || ''),
+      sanitizeFn,
+      sendResponse
+    );
+    return;
+  }
+
   const action = String(body?.action || body?.acao || 'abrir').trim();
   const target = String(
     body?.target || body?.name || body?.alvo || ''
@@ -1474,11 +2103,32 @@ export function executeOnWindows(
     ? targetType || matchedItem?.category || 'game'
     : matchedItem?.category || targetType;
 
+  // Trava de segurança: nunca executa start "" "" vazio (que abriria a pasta do projeto no Explorer)
+  if (!target && !resolvedTargetPath) {
+    sendResponse(200, {
+      ok: false,
+      nativeExecuted: false,
+      command: '',
+      error: 'Nenhum alvo ou operação de Windows foi especificado.',
+    });
+    return;
+  }
+
   const cmd = buildWindowsNativeCommand({
     target,
     targetType: resolvedCategory,
     targetPath: resolvedTargetPath,
   });
+
+  if (!cmd) {
+    sendResponse(200, {
+      ok: false,
+      nativeExecuted: false,
+      command: '',
+      error: 'Comando vazio bloqueado por segurança.',
+    });
+    return;
+  }
 
   const isWin = process.platform === 'win32';
   if (!isWin) {
