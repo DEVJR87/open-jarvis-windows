@@ -13,6 +13,7 @@ import {
   EyeOff,
   Mic,
   Keyboard,
+  Mouse,
 } from 'lucide-react';
 import {
   ElevenLabsVoiceConfig,
@@ -31,7 +32,17 @@ export interface MicDeviceOption {
   label: string;
 }
 
+export function mouseButtonToPttCode(button: number): string | null {
+  if (button === 1) return 'MouseMiddle';
+  if (button === 3) return 'MouseBack';
+  if (button === 4) return 'MouseForward';
+  return null;
+}
+
 export function formatPttKeyLabel(code: string, key: string): string {
+  if (code === 'MouseMiddle') return 'RODA DO RATO';
+  if (code === 'MouseBack') return 'RATO LATERAL 4';
+  if (code === 'MouseForward') return 'RATO LATERAL 5';
   if (code === 'Space' || key === ' ') return 'ESPAÇO';
   if (code === 'ControlLeft') return 'CTRL ESQ';
   if (code === 'ControlRight') return 'CTRL DIR';
@@ -48,6 +59,14 @@ export function formatPttKeyLabel(code: string, key: string): string {
   return (key || code || 'ESPAÇO').toUpperCase();
 }
 
+const PTT_QUICK_PRESETS: Array<{ code: string; label: string; isMouse?: boolean }> = [
+  { code: 'Space', label: 'ESPAÇO' },
+  { code: 'MouseBack', label: 'RATO LATERAL 4', isMouse: true },
+  { code: 'MouseForward', label: 'RATO LATERAL 5', isMouse: true },
+  { code: 'MouseMiddle', label: 'RODA DO RATO', isMouse: true },
+  { code: 'AltRight', label: 'ALT GR' },
+];
+
 interface ElevenLabsVoiceModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -59,6 +78,8 @@ interface ElevenLabsVoiceModalProps {
   pttKeyCode?: string;
   pttKeyLabel?: string;
   onChangePttKey?: (code: string, label: string) => void;
+  globalPttSupported?: boolean;
+  globalPttRunning?: boolean;
   selectedMicDeviceId?: string;
   availableMicDevices?: MicDeviceOption[];
   onSelectMicDevice?: (deviceId: string) => void;
@@ -76,6 +97,8 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   pttKeyCode = 'Space',
   pttKeyLabel = 'ESPAÇO',
   onChangePttKey,
+  globalPttSupported = false,
+  globalPttRunning = false,
   selectedMicDeviceId = '',
   availableMicDevices = [],
   onSelectMicDevice,
@@ -111,6 +134,13 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
 
   useEffect(() => {
     if (!isOpen || !isBindingKey) return;
+    const applyBoundKey = (code: string, label: string) => {
+      onChangePttKey?.(code, label);
+      setIsBindingKey(false);
+      setKeySavedFlash(true);
+      window.setTimeout(() => setKeySavedFlash(false), 2200);
+    };
+
     const handleBindKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -120,14 +150,46 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
       }
       const code = e.code || 'Space';
       const label = formatPttKeyLabel(code, e.key);
-      onChangePttKey?.(code, label);
-      setIsBindingKey(false);
-      setKeySavedFlash(true);
-      window.setTimeout(() => setKeySavedFlash(false), 2200);
+      applyBoundKey(code, label);
     };
+
+    const handleBindMouseDown = (e: MouseEvent) => {
+      // Aceita Botão do Meio (1), Botão Lateral Trás / Mouse 4 (3) e Botão Lateral Frente / Mouse 5 (4)
+      // Ignora clique esquerdo (0) e direito (2) para não quebrar cliques normais na interface
+      const mouseCode = mouseButtonToPttCode(e.button);
+      if (!mouseCode) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const label = formatPttKeyLabel(mouseCode, mouseCode);
+      applyBoundKey(mouseCode, label);
+    };
+
+    const blockAuxClickWhileBinding = (e: MouseEvent) => {
+      if (mouseButtonToPttCode(e.button)) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
     window.addEventListener('keydown', handleBindKeyDown, { capture: true });
+    window.addEventListener('mousedown', handleBindMouseDown, { capture: true });
+    window.addEventListener('mouseup', blockAuxClickWhileBinding, {
+      capture: true,
+    });
+    window.addEventListener('auxclick', blockAuxClickWhileBinding, {
+      capture: true,
+    });
     return () => {
       window.removeEventListener('keydown', handleBindKeyDown, {
+        capture: true,
+      });
+      window.removeEventListener('mousedown', handleBindMouseDown, {
+        capture: true,
+      });
+      window.removeEventListener('mouseup', blockAuxClickWhileBinding, {
+        capture: true,
+      });
+      window.removeEventListener('auxclick', blockAuxClickWhileBinding, {
         capture: true,
       });
     };
@@ -287,50 +349,112 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
               e executa!
             </p>
 
-            {/* Configurador da Tecla Push-to-Talk */}
-            <div className="p-3 rounded-lg bg-[#040d1a] border border-[#00f3ff]/30 flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="font-mono text-[11px] text-cyan-300/75">
-                  TECLA DEFINIDA PARA FALAR (SEGURAR E SOLTAR):
-                </div>
-                <div className="mt-1 flex items-center gap-2">
-                  <span className="px-3 py-1 rounded bg-[#00f3ff]/20 border border-[#00f3ff] font-display text-xs sm:text-sm font-bold text-[#00f3ff] tracking-widest">
-                    [ {pttKeyLabel} ]
-                  </span>
-                  {keySavedFlash && (
-                    <span className="font-mono text-xs text-emerald-400 font-bold">
-                      ✓ Tecla alterada!
+            {/* Configurador da Tecla / Botão do Rato Push-to-Talk */}
+            <div className="p-3 rounded-lg bg-[#040d1a] border border-[#00f3ff]/30 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="font-mono text-[11px] text-cyan-300/75">
+                    TECLA OU BOTÃO DO RATO PARA FALAR (SEGURAR E SOLTAR):
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <span className="px-3 py-1 rounded bg-[#00f3ff]/20 border border-[#00f3ff] font-display text-xs sm:text-sm font-bold text-[#00f3ff] tracking-widest">
+                      [ {pttKeyLabel} ]
                     </span>
+                    {keySavedFlash && (
+                      <span className="font-mono text-xs text-emerald-400 font-bold">
+                        ✓ Guardado!
+                      </span>
+                    )}
+                    {pushToTalkMode && (
+                      <span
+                        className={`font-mono text-[10px] px-2 py-0.5 rounded border ${
+                          globalPttRunning
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40'
+                            : globalPttSupported
+                            ? 'bg-[#ff9900]/15 text-[#ff9900] border-[#ff9900]/40'
+                            : 'bg-[#02060d] text-cyan-400/70 border-[#00f3ff]/25'
+                        }`}
+                      >
+                        {globalPttRunning
+                          ? '● GLOBAL NO WINDOWS ATIVO (funciona noutras janelas e jogos)'
+                          : globalPttSupported
+                          ? '○ A ligar escuta global no Windows...'
+                          : '○ Modo Navegador (Global ativa automaticamente no teu PC Windows)'}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setIsBindingKey((prev) => !prev)}
+                    className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold border transition-all ${
+                      isBindingKey
+                        ? 'bg-[#ff9900] text-[#02060d] border-[#ff9900] animate-pulse'
+                        : 'bg-[#00f3ff]/20 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/50'
+                    }`}
+                  >
+                    {isBindingKey
+                      ? 'PRIMA TECLA OU BOTÃO RATO...'
+                      : 'ALTERAR TECLA'}
+                  </button>
+                  {pttKeyCode !== 'Space' && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChangePttKey?.('Space', 'ESPAÇO');
+                        setIsBindingKey(false);
+                      }}
+                      className="px-2.5 py-2 rounded-lg bg-[#02060d] hover:bg-cyan-950 text-cyan-300 border border-[#00f3ff]/30 font-mono text-[11px]"
+                      title="Voltar para a Tecla de Espaço predefinida"
+                    >
+                      Repor Espaço
+                    </button>
                   )}
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setIsBindingKey((prev) => !prev)}
-                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold border transition-all ${
-                    isBindingKey
-                      ? 'bg-[#ff9900] text-[#02060d] border-[#ff9900] animate-pulse'
-                      : 'bg-[#00f3ff]/20 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/50'
-                  }`}
-                >
-                  {isBindingKey ? 'PRIMA QUALQUER TECLA...' : 'ALTERAR TECLA'}
-                </button>
-                {pttKeyCode !== 'Space' && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onChangePttKey?.('Space', 'ESPAÇO');
-                      setIsBindingKey(false);
-                    }}
-                    className="px-2.5 py-2 rounded-lg bg-[#02060d] hover:bg-cyan-950 text-cyan-300 border border-[#00f3ff]/30 font-mono text-[11px]"
-                    title="Voltar para a Tecla de Espaço predefinida"
-                  >
-                    Repor Espaço
-                  </button>
-                )}
+              {/* Atalhos rápidos de 1 clique (inclui botões laterais e roda do rato sem risco de voltar atrás no Chrome) */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-[#00f3ff]/15">
+                <span className="font-mono text-[10px] text-cyan-400/70 mr-1 flex items-center gap-1">
+                  <Mouse className="w-3 h-3 text-[#ff9900]" />
+                  <span>Atalhos rápidos:</span>
+                </span>
+                {PTT_QUICK_PRESETS.map((preset) => {
+                  const active = pttKeyCode === preset.code;
+                  return (
+                    <button
+                      key={preset.code}
+                      type="button"
+                      onClick={() => {
+                        onChangePttKey?.(preset.code, preset.label);
+                        setIsBindingKey(false);
+                        setKeySavedFlash(true);
+                        window.setTimeout(() => setKeySavedFlash(false), 1800);
+                      }}
+                      className={`px-2 py-1 rounded font-mono text-[10px] font-bold border transition-colors ${
+                        active
+                          ? 'bg-[#00f3ff]/25 text-[#00f3ff] border-[#00f3ff]'
+                          : 'bg-[#02060d] text-cyan-300/80 border-[#00f3ff]/25 hover:border-[#00f3ff]/60 hover:text-white'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
               </div>
+              <p className="font-mono text-[10px] text-cyan-400/70 leading-relaxed">
+                Dica: Para falar enquanto estás{' '}
+                <strong className="text-cyan-200">
+                  noutro programa ou jogo (ex: F1 25)
+                </strong>
+                , recomendamos escolher{' '}
+                <strong className="text-[#ff9900]">
+                  RATO LATERAL 4 ou 5
+                </strong>{' '}
+                para não interferir quando escreves com a barra de espaço.
+              </p>
             </div>
 
             {/* Seletor do Microfone Físico */}

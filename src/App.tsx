@@ -55,6 +55,7 @@ import { LocalBridgeModal } from './components/LocalBridgeModal';
 import {
   ElevenLabsVoiceModal,
   MicDeviceOption,
+  mouseButtonToPttCode,
 } from './components/ElevenLabsVoiceModal';
 import {
   F1TelemetryHudPanel,
@@ -171,6 +172,15 @@ export default function App() {
     return 'ESPAÇO';
   });
   const [isPttKeyPressed, setIsPttKeyPressed] = useState<boolean>(false);
+  const [globalPttStatus, setGlobalPttStatus] = useState<{
+    supported: boolean;
+    running: boolean;
+  }>({ supported: false, running: false });
+  const globalPttRunningRef = useRef<boolean>(false);
+  globalPttRunningRef.current = globalPttStatus.running;
+  const isVoiceModalOpenRef = useRef<boolean>(isVoiceModalOpen);
+  isVoiceModalOpenRef.current = isVoiceModalOpen;
+  const isBridgeModalOpenRef = useRef<boolean>(false);
   const [selectedMicDeviceId, setSelectedMicDeviceId] = useState<string>(() => {
     try {
       return localStorage.getItem('stark_hud_mic_device_id_v1') || '';
@@ -2548,8 +2558,76 @@ export default function App() {
     reader.readAsDataURL(file);
   };
 
-  // Atalhos globais de teclado + Push-to-Talk (Premir para Falar: segurar tecla liga o micro, mal solta para na hora!)
+  // Sincroniza Push-to-Talk Global no Windows (funciona mesmo noutras janelas / jogos em ecrã inteiro, com teclado ou rato!)
   useEffect(() => {
+    if (!pushToTalkMode) {
+      setGlobalPttStatus((prev) => ({ ...prev, running: false }));
+      fetch('/api/jarvis/ptt/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled: false, code: pttKeyCode }),
+      }).catch(() => {});
+      return;
+    }
+
+    if (typeof EventSource === 'undefined') return;
+    const url = `/api/jarvis/ptt/events?code=${encodeURIComponent(
+      pttKeyCode
+    )}&enabled=1`;
+    const es = new EventSource(url);
+
+    es.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as {
+          type?: string;
+          supported?: boolean;
+          running?: boolean;
+          state?: 'down' | 'up';
+        };
+        if (msg.type === 'status') {
+          setGlobalPttStatus({
+            supported: Boolean(msg.supported),
+            running: Boolean(msg.running),
+          });
+        } else if (msg.type === 'ptt') {
+          if (msg.state === 'down') {
+            // Se o utilizador estiver na janela do Jarvis a escrever num input ou a configurar o menu, não interrompe
+            if (typeof document !== 'undefined' && document.hasFocus()) {
+              if (isVoiceModalOpenRef.current || isBridgeModalOpenRef.current) {
+                return;
+              }
+              const activeEl = document.activeElement as HTMLElement | null;
+              const isTypingInsideJarvis =
+                activeEl &&
+                (activeEl.tagName === 'INPUT' ||
+                  activeEl.tagName === 'TEXTAREA' ||
+                  activeEl.tagName === 'SELECT' ||
+                  activeEl.isContentEditable);
+              if (isTypingInsideJarvis) return;
+            }
+            startPttHold();
+          } else if (msg.state === 'up') {
+            stopPttHoldAndCommit();
+          }
+        }
+      } catch {
+        // ignore malformed SSE packet
+      }
+    };
+
+    es.onerror = () => {
+      setGlobalPttStatus((prev) => ({ ...prev, running: false }));
+    };
+
+    return () => {
+      es.close();
+    };
+  }, [pushToTalkMode, pttKeyCode, startPttHold, stopPttHoldAndCommit]);
+
+  // Atalhos globais de teclado + Push-to-Talk (Teclado + Botões do Rato: segurar liga o micro, mal solta para na hora!)
+  useEffect(() => {
+    isBridgeModalOpenRef.current = isBridgeModalOpen;
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isTypingInInput =
@@ -2624,18 +2702,52 @@ export default function App() {
       }
     };
 
+    const onMouseDown = (e: MouseEvent) => {
+      if (!pushToTalkMode || isVoiceModalOpen || isBridgeModalOpen) return;
+      const mouseCode = mouseButtonToPttCode(e.button);
+      if (mouseCode && mouseCode === pttKeyCode) {
+        e.preventDefault();
+        startPttHold();
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (!pushToTalkMode) return;
+      const mouseCode = mouseButtonToPttCode(e.button);
+      if (mouseCode && mouseCode === pttKeyCode && isPttKeyPressedRef.current) {
+        e.preventDefault();
+        stopPttHoldAndCommit();
+      }
+    };
+
+    const onAuxClick = (e: MouseEvent) => {
+      if (!pushToTalkMode || isVoiceModalOpen || isBridgeModalOpen) return;
+      const mouseCode = mouseButtonToPttCode(e.button);
+      if (mouseCode && mouseCode === pttKeyCode) {
+        e.preventDefault();
+      }
+    };
+
     const onWindowBlur = () => {
-      if (isPttKeyPressedRef.current) {
+      // Só força paragem ao sair da janela se o Push-to-Talk Global do Windows NÃO estiver ativo
+      // (quando está ativo no Windows, o próprio servidor entrega o evento UP real mesmo fora da janela)
+      if (isPttKeyPressedRef.current && !globalPttRunningRef.current) {
         stopPttHoldAndCommit();
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    window.addEventListener('auxclick', onAuxClick);
     window.addEventListener('blur', onWindowBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+      window.removeEventListener('auxclick', onAuxClick);
       window.removeEventListener('blur', onWindowBlur);
     };
   }, [
@@ -3490,6 +3602,8 @@ export default function App() {
         pttKeyCode={pttKeyCode}
         pttKeyLabel={pttKeyLabel}
         onChangePttKey={handleChangePttKey}
+        globalPttSupported={globalPttStatus.supported}
+        globalPttRunning={globalPttStatus.running}
         selectedMicDeviceId={selectedMicDeviceId}
         availableMicDevices={availableMicDevices}
         onSelectMicDevice={handleSelectMicDevice}

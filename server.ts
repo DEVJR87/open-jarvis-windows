@@ -41,6 +41,7 @@ import {
   executeSmartCloseOnWindows,
   executeOnWindows,
 } from './src/server/windowsAutomation';
+import { globalWindowsPttManager } from './src/server/globalPttEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2669,6 +2670,21 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         searchSources: [],
       });
     }
+  });
+
+  // Push-to-Talk Global no Windows (Teclado + Botões Laterais / Roda do Rato mesmo fora da janela do Jarvis)
+  app.get('/api/jarvis/ptt/events', (req, res) => {
+    globalWindowsPttManager.attachSseClient(req, res);
+  });
+
+  app.post('/api/jarvis/ptt/config', (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    const code =
+      typeof req.body?.code === 'string' && req.body.code.trim()
+        ? req.body.code.trim()
+        : 'Space';
+    const status = globalWindowsPttManager.configure(enabled, code);
+    res.json({ ok: true, ...status });
   });
 
   if (process.env.NODE_ENV !== 'production') {
