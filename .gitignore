@@ -7,4 +7,6 @@ coverage/
 .env*
 !.env.example
 jarvis-memory.json
-
+jarvis-memory.json.tmp
+jarvis-memory.corrupt-*.json
+.jarvis-server.pid

@@ -1,4 +1,5 @@
 @echo off
+setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
 title STARK INDUSTRIES OS // J.A.R.V.I.S. LAUNCHER (PT-BR)
@@ -20,55 +21,79 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-REM 2. Instala os pacotes automaticamente na primeira execucao
+REM 2. Instala os pacotes de forma controlada e reproduzivel na primeira execucao
 if not exist "node_modules\express" (
     echo [1/3] Primeira execucao detectada! Instalando componentes do J.A.R.V.I.S...
-    call npm install --legacy-peer-deps
+    if exist "package-lock.json" (
+        call npm ci --legacy-peer-deps
+    ) else (
+        call npm install --legacy-peer-deps
+    )
     if %errorlevel% neq 0 (
+        color 0C
         echo.
-        echo [AVISO] Tentando instalacao compativel com registro publico NPM...
-        call npm install express dotenv cors tsx vite @vitejs/plugin-react @tailwindcss/vite tailwindcss lucide-react motion react react-dom @google/genai --legacy-peer-deps
+        echo [ERRO] Falha ao instalar dependencias do projeto via package.json.
+        echo Verifique a sua ligacao a Internet e execute novamente este iniciador.
+        pause
+        exit /b 1
     )
     echo.
 )
 
-REM 3. Configura a chave GEMINI_API_KEY localmente sem expor no GitHub
+REM 3. Configura a chave GEMINI_API_KEY localmente sem risco de injecao de caracteres especiais
 if not exist ".env" (
     echo ===============================================================================
     echo [CONFIGURACAO UNICA DE SEGURANCA]
     echo O arquivo .env ainda nao existe neste computador.
     echo Sua chave ficara salva APENAS no seu PC e protegida contra envio ao GitHub.
     echo ===============================================================================
+    set "USER_GEMINI_KEY="
     set /p USER_GEMINI_KEY="Cole sua chave GEMINI_API_KEY aqui e aperte ENTER: "
-    echo GEMINI_API_KEY=%USER_GEMINI_KEY%> .env
-    echo APP_URL=http://localhost:3000>> .env
+    powershell -NoProfile -Command "$k = [string]$env:USER_GEMINI_KEY; $k = $k.Trim(); $content = 'GEMINI_API_KEY=' + $k + [Environment]::NewLine + 'APP_URL=http://127.0.0.1:3000' + [Environment]::NewLine; [System.IO.File]::WriteAllText((Join-Path (Get-Location) '.env'), $content, [System.Text.UTF8Encoding]::new($false))"
+    set "USER_GEMINI_KEY="
+    if not exist ".env" (
+        color 0C
+        echo [ERRO] Nao foi possivel gravar o arquivo .env local.
+        pause
+        exit /b 1
+    )
     echo.
     echo [OK] Chave gravada com seguranca no arquivo .env local!
     echo.
 )
 
-REM 4. Limpa qualquer processo antigo preso nas portas 3000 ou 24678 para carregar sempre o codigo mais recente sem erro EADDRINUSE
-echo [2/3] Preparando porta 3000 e iniciando Motor Neural atualizado do J.A.R.V.I.S...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-NetTCPConnection -LocalPort 3000,24678 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique | Where-Object { $_ -gt 4 } | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }" >nul 2>nul
+REM 4. Encerra APENAS instancias anteriores do proprio J.A.R.V.I.S. (nunca encerra aplicacoes de terceiros)
+echo [2/3] Preparando porta local 3000 e iniciando Motor Neural atualizado do J.A.R.V.I.S...
+powershell -NoProfile -Command "$cwd = (Get-Location).Path.ToLower(); $pidFile = Join-Path (Get-Location) '.jarvis-server.pid'; if (Test-Path $pidFile) { $savedPid = 0; if ([int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$savedPid) -and $savedPid -gt 4) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $savedPid) -ErrorAction SilentlyContinue; if ($p -and $p.Name -match 'node|tsx') { Stop-Process -Id $savedPid -Force -ErrorAction SilentlyContinue } }; Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -match 'node|tsx') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains('server.ts') -and $_.CommandLine.ToLower().Contains($cwd) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
 timeout /t 1 /nobreak >nul
 start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
 
-echo [3/3] Aguardando o servidor ligar na porta 3000...
+echo [3/3] Aguardando o servidor ligar em http://127.0.0.1:3000 ...
+set /a WAIT_ATTEMPTS=0
 :WAIT_LOOP
+set /a WAIT_ATTEMPTS+=1
+if %WAIT_ATTEMPTS% gtr 30 (
+    color 0C
+    echo.
+    echo [ERRO] O servidor do J.A.R.V.I.S. nao respondeu apos 60 segundos na porta 3000.
+    echo Verifique a janela JARVIS_CORE_ENGINE para detalhes do erro ou conflito de porta.
+    pause
+    exit /b 1
+)
 timeout /t 2 /nobreak >nul
-powershell -Command "try { $r = Invoke-WebRequest -Uri 'http://localhost:3000/api/jarvis/telemetry' -UseBasicParsing -TimeoutSec 1; exit 0 } catch { exit 1 }" >nul 2>nul
+powershell -NoProfile -Command "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/api/jarvis/health' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
 if %errorlevel% neq 0 (
-    echo    ... carregando nucleo J.A.R.V.I.S., aguarde ...
+    echo    ... carregando nucleo J.A.R.V.I.S. (%WAIT_ATTEMPTS%/30), aguarde ...
     goto WAIT_LOOP
 )
 
 :LAUNCH_EDGE_APP
-REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (sem abas, mesmo com o Edge ja aberto)
-start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://localhost:3000 --start-fullscreen --start-maximized
+REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (loopback 127.0.0.1)
+start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://127.0.0.1:3000 --start-fullscreen --start-maximized
 
 echo.
 echo ===============================================================================
-echo [ONLINE] J.A.R.V.I.S. conectado e pronto!
+echo [ONLINE] J.A.R.V.I.S. conectado e pronto em http://127.0.0.1:3000 !
 echo ===============================================================================
 timeout /t 2 >nul
 exit

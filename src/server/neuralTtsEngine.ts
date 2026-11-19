@@ -253,31 +253,6 @@ export function synthesizeEdgeNeuralMp3(
   });
 }
 
-async function synthesizeGoogleTranslateFallbackMp3(
-  text: string,
-  lang: 'pt-PT' | 'pt-BR' = 'pt-PT'
-): Promise<Buffer> {
-  const tl = lang === 'pt-PT' ? 'pt-PT' : 'pt';
-  const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(
-    text.slice(0, 200)
-  )}&tl=${tl}&client=tw-ob`;
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 5000);
-  const res = await fetch(url, {
-    headers: {
-      'User-Agent':
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36',
-    },
-    signal: ctrl.signal,
-  });
-  clearTimeout(timer);
-  if (!res.ok) {
-    throw new Error(`GOOGLE_TTS_HTTP_${res.status}`);
-  }
-  const ab = await res.arrayBuffer();
-  return Buffer.from(ab);
-}
-
 export async function synthesizeFreeNeuralMp3WithBackup(
   text: string,
   voiceId = 'edge_antonio_neural'
@@ -316,20 +291,6 @@ export async function synthesizeFreeNeuralMp3WithBackup(
     }
   } catch (err) {
     lastError = err;
-  }
-
-  // Último fallback HTTP (Google Translate TTS) caso a rede bloqueie WebSockets da Microsoft
-  try {
-    const fallbackLang = voiceId === 'edge_duarte_neural' ? 'pt-PT' : 'pt-BR';
-    const googleBuf = await synthesizeGoogleTranslateFallbackMp3(
-      text,
-      fallbackLang
-    );
-    if (googleBuf && googleBuf.length > 200) {
-      return googleBuf;
-    }
-  } catch {
-    // ignore
   }
 
   throw lastError || new Error('EDGE_MALE_NEURAL_TTS_FAILED');

@@ -466,6 +466,19 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.lockedPosOffset = -1;
 }
 
+let activeF1UdpSocket: dgram.Socket | null = null;
+
+export function stopF1UdpTelemetryListener(): void {
+  if (activeF1UdpSocket) {
+    try {
+      activeF1UdpSocket.close();
+    } catch {
+      // ignore
+    }
+    activeF1UdpSocket = null;
+  }
+}
+
 export function startF1UdpTelemetryListener(
   sanitizeTextFn?: (text: string) => string
 ): void {
@@ -473,7 +486,9 @@ export function startF1UdpTelemetryListener(
     sanitizeF1TextFn = sanitizeTextFn;
   }
   try {
+    stopF1UdpTelemetryListener();
     const udpSocket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    activeF1UdpSocket = udpSocket;
 
     udpSocket.on('message', (msg: Buffer) => {
       if (msg.length < 29) return;
@@ -1138,14 +1153,17 @@ export function startF1UdpTelemetryListener(
       );
     });
 
-    udpSocket.bind(20777, '0.0.0.0', () => {
-      try {
-        udpSocket.setBroadcast(true);
-      } catch {
-        // ignore
+    const bindHost = String(process.env.F1_UDP_BIND_HOST || '127.0.0.1').trim();
+    udpSocket.bind(20777, bindHost, () => {
+      if (bindHost === '0.0.0.0') {
+        try {
+          udpSocket.setBroadcast(true);
+        } catch {
+          // ignore
+        }
       }
       console.log(
-        '[STARK F1 UDP] Engenheiro de Pista escutando Telemetria F1 na porta UDP 20777 (Formatos 2023 a 2026 + Broadcast)...'
+        `[STARK F1 UDP] Engenheiro de Pista escutando Telemetria F1 em ${bindHost}:20777 (Formatos 2023 a 2026)...`
       );
     });
   } catch {

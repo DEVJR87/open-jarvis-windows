@@ -1,3 +1,5 @@
+import { jarvisFetch } from './jarvisAuthFetch';
+
 export type ElevenLabsModelId =
   | 'eleven_flash_v2_5'
   | 'eleven_turbo_v2_5'
@@ -103,9 +105,52 @@ export function saveElevenLabsConfig(config: ElevenLabsVoiceConfig): void {
   }
 }
 
-function buildCacheKey(text: string, config: ElevenLabsVoiceConfig): string {
+const IDB_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 dias
+const IDB_MAX_ENTRIES = 100;
+
+interface CachedAudioEntry {
+  blob: Blob;
+  cachedAt: number;
+}
+
+function fnv1aHexFallback(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const c = input.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x01000193);
+  }
+  return `fnv_${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0)
+    .toString(16)
+    .padStart(8, '0')}`;
+}
+
+async function buildCacheKey(
+  text: string,
+  config: ElevenLabsVoiceConfig
+): Promise<string> {
   const normText = text.trim().toLowerCase().replace(/\s+/g, ' ');
-  return `${config.voiceId}::${config.modelId}::${normText}`;
+  const payload = `${config.voiceId}::${config.modelId}::${normText}`;
+  try {
+    if (
+      typeof window !== 'undefined' &&
+      window.crypto?.subtle &&
+      typeof TextEncoder !== 'undefined'
+    ) {
+      const digest = await window.crypto.subtle.digest(
+        'SHA-256',
+        new TextEncoder().encode(payload)
+      );
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      return `sha256_${hex}`;
+    }
+  } catch {
+    // fallback abaixo caso subtle não esteja disponível
+  }
+  return fnv1aHexFallback(payload);
 }
 
 let cachedDbPromise: Promise<IDBDatabase | null> | null = null;
@@ -162,13 +207,18 @@ async function getCachedAudioBlob(cacheKey: string): Promise<Blob | null> {
       const store = tx.objectStore(IDB_STORE);
       const req = store.get(cacheKey);
       req.onsuccess = () => {
-        const result = req.result;
-        if (result instanceof Blob) {
-          memoryAudioCache.set(cacheKey, result);
-          resolve(result);
-        } else {
-          resolve(null);
+        const result = req.result as CachedAudioEntry | Blob | undefined;
+        if (result && typeof result === 'object' && 'blob' in result) {
+          const entry = result as CachedAudioEntry;
+          const isExpired =
+            !entry.cachedAt || Date.now() - entry.cachedAt > IDB_TTL_MS;
+          if (!isExpired && entry.blob instanceof Blob) {
+            memoryAudioCache.set(cacheKey, entry.blob);
+            resolve(entry.blob);
+            return;
+          }
         }
+        resolve(null);
       };
       req.onerror = () => resolve(null);
     } catch {
@@ -177,7 +227,59 @@ async function getCachedAudioBlob(cacheKey: string): Promise<Blob | null> {
   });
 }
 
+async function pruneIndexedDbCache(db: IDBDatabase): Promise<void> {
+  try {
+    const tx = db.transaction(IDB_STORE, 'readwrite');
+    const store = tx.objectStore(IDB_STORE);
+    const entries: Array<{ key: IDBValidKey; cachedAt: number }> = [];
+    const now = Date.now();
+
+    const cursorReq = store.openCursor();
+    cursorReq.onsuccess = () => {
+      const cursor = cursorReq.result;
+      if (cursor) {
+        const val = cursor.value as CachedAudioEntry | Blob | undefined;
+        const isValidStructured =
+          Boolean(val) &&
+          typeof val === 'object' &&
+          'blob' in (val as CachedAudioEntry) &&
+          typeof (val as CachedAudioEntry).cachedAt === 'number';
+        const keyStr = String(cursor.key || '');
+        const isHashedKey =
+          keyStr.startsWith('sha256_') || keyStr.startsWith('fnv_');
+
+        // Remove entradas legadas em texto claro ou expiradas
+        if (
+          !isValidStructured ||
+          !isHashedKey ||
+          now - (val as CachedAudioEntry).cachedAt > IDB_TTL_MS
+        ) {
+          cursor.delete();
+        } else {
+          entries.push({
+            key: cursor.key,
+            cachedAt: (val as CachedAudioEntry).cachedAt,
+          });
+        }
+        cursor.continue();
+      } else if (entries.length > IDB_MAX_ENTRIES) {
+        entries.sort((a, b) => a.cachedAt - b.cachedAt);
+        const overflow = entries.length - IDB_MAX_ENTRIES;
+        for (let i = 0; i < overflow; i++) {
+          store.delete(entries[i].key);
+        }
+      }
+    };
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 async function setCachedAudioBlob(cacheKey: string, blob: Blob): Promise<void> {
+  if (memoryAudioCache.size >= IDB_MAX_ENTRIES) {
+    const firstKey = memoryAudioCache.keys().next().value;
+    if (firstKey) memoryAudioCache.delete(firstKey);
+  }
   memoryAudioCache.set(cacheKey, blob);
   const db = await openCacheDb();
   if (!db) return;
@@ -185,7 +287,11 @@ async function setCachedAudioBlob(cacheKey: string, blob: Blob): Promise<void> {
   try {
     const tx = db.transaction(IDB_STORE, 'readwrite');
     const store = tx.objectStore(IDB_STORE);
-    store.put(blob, cacheKey);
+    const entry: CachedAudioEntry = { blob, cachedAt: Date.now() };
+    store.put(entry, cacheKey);
+    tx.oncomplete = () => {
+      void pruneIndexedDbCache(db);
+    };
   } catch {
     // ignore
   }
@@ -231,7 +337,7 @@ export async function fetchElevenLabsVoices(
     );
   }
 
-  const res = await fetch('/api/jarvis/elevenlabs/voices', {
+  const res = await jarvisFetch('/api/jarvis/elevenlabs/voices', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -261,13 +367,13 @@ export async function synthesizeElevenLabsSpeechBlob(
   const cleanKey = sanitizeElevenLabsApiKey(config.apiKey);
   const voiceId = config.voiceId.trim() || DEFAULT_ELEVENLABS_CONFIG.voiceId;
 
-  const cacheKey = buildCacheKey(cleanText, config);
+  const cacheKey = await buildCacheKey(cleanText, config);
   const cached = await getCachedAudioBlob(cacheKey);
   if (cached) {
     return { blob: cached, fromCache: true };
   }
 
-  const response = await fetch('/api/jarvis/elevenlabs/tts', {
+  const response = await jarvisFetch('/api/jarvis/elevenlabs/tts', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

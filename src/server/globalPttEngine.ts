@@ -196,15 +196,6 @@ class GlobalWindowsPttManager {
   }
 
   public attachSseClient(req: Request, res: Response): void {
-    const queryCode =
-      typeof req.query.code === 'string' && req.query.code.trim()
-        ? req.query.code.trim()
-        : this.activeCode;
-    const queryEnabled =
-      req.query.enabled === '0' || req.query.enabled === 'false'
-        ? false
-        : true;
-
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -219,7 +210,6 @@ class GlobalWindowsPttManager {
     }
 
     this.clients.add(res);
-    this.configure(queryEnabled, queryCode);
     this.syncWorkerState();
 
     // Envia status imediato ao cliente recém-conectado
@@ -414,6 +404,22 @@ while ($true) {
         // ignore
       }
     }
+  }
+
+  public shutdown(): void {
+    if (this.idleShutdownTimer) {
+      clearTimeout(this.idleShutdownTimer);
+      this.idleShutdownTimer = null;
+    }
+    this.stopWorker();
+    for (const res of Array.from(this.clients)) {
+      try {
+        res.end();
+      } catch {
+        // ignore
+      }
+    }
+    this.clients.clear();
   }
 }
 

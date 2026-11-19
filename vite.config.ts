@@ -17,6 +17,12 @@ export default defineConfig(() => {
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      // Permite o host oficial de preview na cloud (Cloud Run / AI Studio) e restringe ao loopback no Windows local
+      allowedHosts:
+        process.platform === 'win32' && !process.env.K_SERVICE
+          ? ['localhost', '127.0.0.1']
+          : ['.run.app', '.googleusercontent.com', 'localhost', '127.0.0.1'],
     },
   };
 });
+

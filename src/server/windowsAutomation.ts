@@ -1,7 +1,8 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
 import { f1TelemetryState } from './f1TelemetryEngine';
 
 // ============================================================================
@@ -260,7 +261,7 @@ function scanEpicInstalledGames(): ScannedPcItem[] {
   return items;
 }
 
-function scanWindowsUserFolders(): ScannedPcItem[] {
+function resolveStandardUserFolders() {
   const home = os.homedir();
   const oneDrive =
     process.env.OneDrive ||
@@ -338,6 +339,28 @@ function scanWindowsUserFolders(): ScannedPcItem[] {
     ],
     path.join(home, 'Music')
   );
+
+  return {
+    home,
+    desktopPath,
+    downloadsPath,
+    documentsPath,
+    picturesPath,
+    videosPath,
+    musicPath,
+  };
+}
+
+function scanWindowsUserFolders(): ScannedPcItem[] {
+  const {
+    home,
+    desktopPath,
+    downloadsPath,
+    documentsPath,
+    picturesPath,
+    videosPath,
+    musicPath,
+  } = resolveStandardUserFolders();
 
   const candidateFolders: { name: string; fullPath: string }[] = [
     { name: 'Downloads', fullPath: downloadsPath },
@@ -885,11 +908,34 @@ export function findBestPcMatchWithScore(
       score += 55;
     }
 
-    const itemTokens = itemNorm.split(' ').filter((t) => t.length >= 2);
+    const itemStopwords = new Set([
+      'do',
+      'da',
+      'de',
+      'dos',
+      'das',
+      'no',
+      'na',
+      'nos',
+      'nas',
+      'em',
+      'para',
+      'com',
+      'pasta',
+      'diretorio',
+    ]);
+    const itemTokens = itemNorm
+      .split(' ')
+      .filter((t) => t.length >= 2 && !itemStopwords.has(t));
     for (const qt of queryTokens) {
       if (itemTokens.includes(qt)) {
         score += 22;
-      } else if (itemTokens.some((it) => it.startsWith(qt) || qt.startsWith(it))) {
+      } else if (
+        qt.length >= 3 &&
+        itemTokens.some(
+          (it) => it.length >= 3 && (it.startsWith(qt) || qt.startsWith(it))
+        )
+      ) {
         score += 10;
       }
     }
@@ -897,13 +943,15 @@ export function findBestPcMatchWithScore(
     // Bônus fonético PT-BR/PT-PT (ex: "Robô", "Roblox", "Hobby Run" -> "Rob Run")
     const itemPhoneticTokens = itemPhonetic
       .split(' ')
-      .filter((t) => t.length >= 2);
+      .filter((t) => t.length >= 2 && !itemStopwords.has(t));
     for (const pqt of phoneticQueryTokens) {
       if (itemPhoneticTokens.includes(pqt)) {
         score += 24;
       } else if (
+        pqt.length >= 3 &&
         itemPhoneticTokens.some(
-          (ipt) => ipt.startsWith(pqt) || pqt.startsWith(ipt)
+          (ipt) =>
+            ipt.length >= 3 && (ipt.startsWith(pqt) || pqt.startsWith(ipt))
         )
       ) {
         score += 14;
@@ -954,74 +1002,390 @@ export function findBestPcMatch(
 }
 
 // ============================================================================
-// 6. EXECUÇÃO FÍSICA NO WINDOWS 10/11 (Sem abrir aba extra quando é programa)
+// 6. EXECUÇÃO FÍSICA SEGURA NO WINDOWS 10/11 (ZERO cmd /c / ZERO SHELL INJECTION)
 // ============================================================================
-export function buildNvidiaHardwareHotkeyCommand(vkCode: number, useAlt = true): string {
-  // Simula scanCode físico real via user32.dll keybd_event com try/finally para NUNCA deixar a tecla ALT presa no Windows
-  const psScript = `Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class JarvisNvidiaKey { [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType); }'; $altScan = [byte][JarvisNvidiaKey]::MapVirtualKey(0x12, 0); $keyScan = [byte][JarvisNvidiaKey]::MapVirtualKey(${vkCode}, 0); try { ${
-    useAlt
-      ? '[JarvisNvidiaKey]::keybd_event(0x12, $altScan, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 75; '
-      : ''
-  }[JarvisNvidiaKey]::keybd_event(${vkCode}, $keyScan, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 95; } finally { [JarvisNvidiaKey]::keybd_event(${vkCode}, $keyScan, 2, [UIntPtr]::Zero); ${
-    useAlt
-      ? 'Start-Sleep -Milliseconds 55; [JarvisNvidiaKey]::keybd_event(0x12, $altScan, 2, [UIntPtr]::Zero);'
-      : ''
-  } }`;
-  return `powershell -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "${psScript}"`;
+export interface WindowsExecSpec {
+  file: string;
+  args: string[];
+  displayCommand: string;
+  windowsHide?: boolean;
+  timeout?: number;
 }
 
-export function buildWindowsNativeCommand(params: {
+const DANGEROUS_EXECUTABLE_EXTENSIONS = new Set([
+  '.exe',
+  '.msi',
+  '.msp',
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.psd1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.scr',
+  '.com',
+  '.pif',
+  '.hta',
+  '.cpl',
+  '.jar',
+  '.reg',
+  '.dll',
+  '.sys',
+  '.iso',
+  '.img',
+  '.vhd',
+  '.vhdx',
+]);
+
+const BLOCKED_SCRIPT_EXTENSIONS_FOR_LAUNCH = new Set([
+  '.bat',
+  '.cmd',
+  '.ps1',
+  '.psm1',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.hta',
+  '.scr',
+  '.com',
+  '.pif',
+  '.reg',
+  '.cpl',
+  '.msi',
+  '.dll',
+]);
+
+const BLOCKED_INTERPRETER_BASENAMES = new Set([
+  'cmd',
+  'cmd.exe',
+  'powershell',
+  'powershell.exe',
+  'pwsh',
+  'pwsh.exe',
+  'wscript',
+  'wscript.exe',
+  'cscript',
+  'cscript.exe',
+  'mshta',
+  'mshta.exe',
+  'rundll32',
+  'rundll32.exe',
+  'reg',
+  'reg.exe',
+  'regedit',
+  'regedit.exe',
+  'net',
+  'net.exe',
+  'net1',
+  'net1.exe',
+  'sc',
+  'sc.exe',
+  'certutil',
+  'certutil.exe',
+  'bitsadmin',
+  'bitsadmin.exe',
+  'wmic',
+  'wmic.exe',
+  'schtasks',
+  'schtasks.exe',
+  'diskpart',
+  'diskpart.exe',
+  'format',
+  'format.com',
+]);
+
+const SAFE_DESKTOP_FILE_EXTENSIONS = new Set([
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+  '.log',
+]);
+
+export const DESTRUCTIVE_WINDOWS_OPERATIONS = new Set([
+  'desligar_pc',
+  'reiniciar_pc',
+  'hibernar_pc',
+  'suspender_pc',
+  'organizar_downloads',
+]);
+
+interface PendingDestructiveAction {
+  token: string;
+  operation: string;
+  param: string;
+  fileContent: string;
+  label: string;
+  expiresAt: number;
+}
+
+const pendingDestructiveConfirmations = new Map<
+  string,
+  PendingDestructiveAction
+>();
+
+function pruneExpiredConfirmations(): void {
+  const now = Date.now();
+  for (const [k, v] of pendingDestructiveConfirmations.entries()) {
+    if (v.expiresAt <= now) {
+      pendingDestructiveConfirmations.delete(k);
+    }
+  }
+}
+
+export function encodePowerShellArgs(script: string): string[] {
+  const b64 = Buffer.from(script, 'utf16le').toString('base64');
+  return [
+    '-NoProfile',
+    '-NonInteractive',
+    '-WindowStyle',
+    'Hidden',
+    '-EncodedCommand',
+    b64,
+  ];
+}
+
+export function runPowerShellEncoded(
+  script: string,
+  options: { timeout?: number; maxBuffer?: number } = {},
+  callback?: (err: Error | null, stdout: string, stderr: string) => void
+): void {
+  execFile(
+    'powershell.exe',
+    encodePowerShellArgs(script),
+    {
+      windowsHide: true,
+      timeout: options.timeout ?? 12000,
+      maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
+    },
+    (err, stdout, stderr) => {
+      if (callback) {
+        callback(err, String(stdout || ''), String(stderr || ''));
+      }
+    }
+  );
+}
+
+export function buildSafeStartProcessSpec(
+  target: string,
+  displayLabel?: string
+): WindowsExecSpec {
+  const b64Target = Buffer.from(target, 'utf8').toString('base64');
+  const script = `
+$target = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Target}'))
+Start-Process -FilePath $target
+`.trim();
+  return {
+    file: 'powershell.exe',
+    args: encodePowerShellArgs(script),
+    displayCommand: displayLabel || `Start-Process "${target}"`,
+    windowsHide: true,
+    timeout: 12000,
+  };
+}
+
+export function buildSafeExplorerSpec(
+  targetPath: string,
+  selectFile = false
+): WindowsExecSpec {
+  return {
+    file: 'explorer.exe',
+    args: selectFile ? [`/select,${targetPath}`] : [targetPath],
+    displayCommand: selectFile
+      ? `explorer.exe /select,"${targetPath}"`
+      : `explorer.exe "${targetPath}"`,
+    windowsHide: false,
+    timeout: 12000,
+  };
+}
+
+function buildPowerShellExecSpec(
+  script: string,
+  displayCommand: string,
+  timeout = 12000
+): WindowsExecSpec {
+  return {
+    file: 'powershell.exe',
+    args: encodePowerShellArgs(script),
+    displayCommand,
+    windowsHide: true,
+    timeout,
+  };
+}
+
+function runWindowsExecSpec(
+  spec: WindowsExecSpec,
+  callback: (err: Error | null, stdout: string, stderr: string) => void
+): void {
+  execFile(
+    spec.file,
+    spec.args,
+    {
+      windowsHide: spec.windowsHide ?? true,
+      timeout: spec.timeout ?? 12000,
+      maxBuffer: 2 * 1024 * 1024,
+    },
+    (err, stdout, stderr) => {
+      callback(err, String(stdout || ''), String(stderr || ''));
+    }
+  );
+}
+
+function hasUnsafeControlChars(str: string): boolean {
+  return /[\x00-\x1f\x7f]/.test(str);
+}
+
+function isBlockedRawInterpreterOrScript(targetPath: string): boolean {
+  const clean = String(targetPath || '')
+    .replace(/^"|"$/g, '')
+    .trim();
+  if (!clean || hasUnsafeControlChars(clean)) return true;
+  const base = path.basename(clean).toLowerCase();
+  if (BLOCKED_INTERPRETER_BASENAMES.has(base)) return true;
+  const ext = path.extname(clean).toLowerCase();
+  if (ext && BLOCKED_SCRIPT_EXTENSIONS_FOR_LAUNCH.has(ext)) return true;
+  return false;
+}
+
+function isApprovedGameOrAppProtocol(raw: string): boolean {
+  if (!raw || hasUnsafeControlChars(raw)) return false;
+  if (/^steam:\/\/rungameid\/\d{1,12}$/i.test(raw)) return true;
+  if (/^steam:\/\/open\/[a-z0-9_-]{1,40}$/i.test(raw)) return true;
+  if (
+    /^com\.epicgames\.launcher:\/\/apps\/[a-z0-9._:%/?=&-]{1,220}$/i.test(raw)
+  ) {
+    return true;
+  }
+  if (/^(spotify|discord|ms-settings|xbox):[a-z0-9._:/?=&-]{0,160}$/i.test(raw)) {
+    return true;
+  }
+  return false;
+}
+
+function parseValidatedHttpUrl(raw: string): string | null {
+  if (!raw || hasUnsafeControlChars(raw)) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function buildNvidiaHardwareHotkeySpec(
+  vkCode: number,
+  useAlt = true
+): WindowsExecSpec {
+  const safeVk = Math.max(1, Math.min(254, Math.round(vkCode)));
+  const psScript = `
+Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class JarvisNvidiaKey { [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo); [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint uCode, uint uMapType); }' -ErrorAction SilentlyContinue
+$altScan = [byte][JarvisNvidiaKey]::MapVirtualKey(0x12, 0)
+$keyScan = [byte][JarvisNvidiaKey]::MapVirtualKey(${safeVk}, 0)
+try {
+  ${useAlt ? '[JarvisNvidiaKey]::keybd_event(0x12, $altScan, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 75;' : ''}
+  [JarvisNvidiaKey]::keybd_event(${safeVk}, $keyScan, 0, [UIntPtr]::Zero)
+  Start-Sleep -Milliseconds 95
+} finally {
+  [JarvisNvidiaKey]::keybd_event(${safeVk}, $keyScan, 2, [UIntPtr]::Zero)
+  ${useAlt ? 'Start-Sleep -Milliseconds 55; [JarvisNvidiaKey]::keybd_event(0x12, $altScan, 2, [UIntPtr]::Zero);' : ''}
+}
+`.trim();
+  return buildPowerShellExecSpec(
+    psScript,
+    `NVIDIA.HOTKEY(${useAlt ? 'ALT+' : ''}0x${safeVk.toString(16).toUpperCase()})`
+  );
+}
+
+export function buildNvidiaHardwareHotkeyCommand(
+  vkCode: number,
+  useAlt = true
+): string {
+  return buildNvidiaHardwareHotkeySpec(vkCode, useAlt).displayCommand;
+}
+
+export function buildWindowsNativeSpec(params: {
   target: string;
   targetType?: string;
   targetPath?: string;
-}): string {
+}): WindowsExecSpec | null {
   const { target = '', targetType = 'app', targetPath = '' } = params;
   const rawPath = String(targetPath || target).trim();
   const lowerPath = rawPath.toLowerCase();
   const lowerTarget = String(target || '').toLowerCase();
 
   // 0. Comandos especiais de sistema e atalhos NVIDIA ShadowPlay / Windows
-  if (lowerPath === 'nvidia:instant-replay-save' || lowerPath === 'nvidia:clip') {
-    return buildNvidiaHardwareHotkeyCommand(0x79, true); // Alt + F10
+  if (
+    lowerPath === 'nvidia:instant-replay-save' ||
+    lowerPath === 'nvidia:clip'
+  ) {
+    return buildNvidiaHardwareHotkeySpec(0x79, true); // Alt + F10
   }
   if (lowerPath === 'nvidia:record-toggle') {
-    return buildNvidiaHardwareHotkeyCommand(0x78, true); // Alt + F9
+    return buildNvidiaHardwareHotkeySpec(0x78, true); // Alt + F9
   }
   if (lowerPath === 'nvidia:screenshot') {
-    return buildNvidiaHardwareHotkeyCommand(0x70, true); // Alt + F1
+    return buildNvidiaHardwareHotkeySpec(0x70, true); // Alt + F1
   }
   if (lowerPath === 'nvidia:overlay') {
-    return buildNvidiaHardwareHotkeyCommand(0x5a, true); // Alt + Z
+    return buildNvidiaHardwareHotkeySpec(0x5a, true); // Alt + Z
   }
   if (lowerPath === 'system:volume-up') {
-    return 'powershell -NoProfile -WindowStyle Hidden -Command "$w = New-Object -ComObject WScript.Shell; 1..5 | ForEach-Object { $w.SendKeys([char]175) }"';
+    return buildPowerShellExecSpec(buildVkTapScript(0xaf, 5), 'SYSTEM.VOLUME_UP');
   }
   if (lowerPath === 'system:volume-down') {
-    return 'powershell -NoProfile -WindowStyle Hidden -Command "$w = New-Object -ComObject WScript.Shell; 1..5 | ForEach-Object { $w.SendKeys([char]174) }"';
+    return buildPowerShellExecSpec(
+      buildVkTapScript(0xae, 5),
+      'SYSTEM.VOLUME_DOWN'
+    );
   }
   if (lowerPath === 'system:volume-mute') {
-    return 'powershell -NoProfile -WindowStyle Hidden -Command "$w = New-Object -ComObject WScript.Shell; $w.SendKeys([char]173)"';
+    return buildPowerShellExecSpec(
+      buildVkTapScript(0xad, 1),
+      'SYSTEM.VOLUME_MUTE'
+    );
   }
   if (lowerPath === 'system:minimize-all') {
-    return 'powershell -NoProfile -WindowStyle Hidden -Command "(New-Object -ComObject Shell.Application).MinimizeAll()"';
+    return buildPowerShellExecSpec(
+      '(New-Object -ComObject Shell.Application).MinimizeAll()',
+      'SYSTEM.MINIMIZE_ALL'
+    );
   }
 
-  // 1. Protocolos diretos de jogos ou apps (steam://rungameid/..., com.epicgames.launcher://, spotify:, discord:)
-  // Têm prioridade MÁXIMA para nunca serem substituídos por atalhos .lnk do Menu Iniciar!
   const unquoted = rawPath.replace(/^"|"$/g, '').trim();
-  if (
-    /^(steam|com\.epicgames\.launcher|spotify|discord|ms-settings|xbox):/i.test(
-      unquoted
-    )
-  ) {
-    return `cmd /c start "" "${unquoted}"`;
+  if (!unquoted || hasUnsafeControlChars(unquoted)) {
+    return null;
   }
 
-  // 2. Se o caminho já é um arquivo/pasta real existente no disco (.lnk, .url, .exe ou diretório)
+  // 1. Protocolos diretos aprovados de jogos ou apps (steam://, Epic, Spotify, Discord, ms-settings, Xbox)
+  if (isApprovedGameOrAppProtocol(unquoted)) {
+    return buildSafeStartProcessSpec(unquoted, `LAUNCH_PROTOCOL("${unquoted}")`);
+  }
+
+  // 2. Se for URL web explícita (https:// ou http://), valida via new URL() e abre sem shell
+  const validHttpUrl = parseValidatedHttpUrl(unquoted);
+  if (validHttpUrl) {
+    return buildSafeStartProcessSpec(validHttpUrl, `OPEN_URL("${validHttpUrl}")`);
+  }
+
+  // 3. Se o caminho já é um arquivo/pasta real existente no disco
   if (fs.existsSync(unquoted)) {
     const stat = fs.statSync(unquoted);
     if (stat.isDirectory() || targetType === 'folder') {
-      return `explorer.exe "${unquoted}"`;
+      return buildSafeExplorerSpec(unquoted);
+    }
+    if (isBlockedRawInterpreterOrScript(unquoted)) {
+      return null;
     }
     if (unquoted.toLowerCase().endsWith('.url')) {
       try {
@@ -1030,18 +1394,19 @@ export function buildWindowsNativeCommand(params: {
           /^[ \t]*URL[ \t]*=[ \t]*((?:steam:\/\/rungameid\/\d+|com\.epicgames\.launcher:\/\/[^\r\n]+))/im
         );
         if (protoMatch && protoMatch[1]) {
-          return `cmd /c start "" "${protoMatch[1].trim()}"`;
+          const extracted = protoMatch[1].trim();
+          if (isApprovedGameOrAppProtocol(extracted)) {
+            return buildSafeStartProcessSpec(
+              extracted,
+              `LAUNCH_PROTOCOL("${extracted}")`
+            );
+          }
         }
       } catch {
-        // fallback para abrir o .url diretamente
+        // fallback para abrir o .url diretamente via Start-Process seguro
       }
     }
-    return `cmd /c start "" "${unquoted}"`;
-  }
-
-  // 3. Se for URL web explícita (https://...), abre no navegador padrão ou Edge sem quebrar "&"
-  if (/^https?:\/\//i.test(unquoted)) {
-    return `powershell -NoProfile -WindowStyle Hidden -Command "Start-Process '${unquoted.replace(/'/g, "''")}'"`;
+    return buildSafeStartProcessSpec(unquoted, `OPEN_PATH("${unquoted}")`);
   }
 
   // 4. Tenta encontrar automaticamente no Scanner do PC pelo nome do alvo ou caminho
@@ -1051,31 +1416,57 @@ export function buildWindowsNativeCommand(params: {
 
   if (matched) {
     if (matched.category === 'folder') {
-      return `explorer.exe "${matched.targetPath}"`;
+      return buildSafeExplorerSpec(matched.targetPath);
     }
-    return `cmd /c start "" "${matched.targetPath}"`;
+    if (
+      isApprovedGameOrAppProtocol(matched.targetPath) ||
+      !isBlockedRawInterpreterOrScript(matched.targetPath)
+    ) {
+      return buildSafeStartProcessSpec(
+        matched.targetPath,
+        `LAUNCH_CATALOG("${matched.name}")`
+      );
+    }
+    return null;
   }
 
-  // 5. Pastas clássicas do Windows por palavra-chave
+  // 5. Pastas clássicas do Windows por palavra-chave (PT-PT, PT-BR, EN e OneDrive)
   if (targetType === 'folder' || /\b(pasta|diretorio)\b/i.test(lowerTarget)) {
     const folderMatch = findBestPcMatch(target, 'folder');
     if (folderMatch) {
-      return `explorer.exe "${folderMatch.targetPath}"`;
+      return buildSafeExplorerSpec(folderMatch.targetPath);
     }
-    if (lowerPath.includes('download') || lowerTarget.includes('download')) {
-      return `explorer.exe "${path.join(os.homedir(), 'Downloads')}"`;
+    const normFolderHint = normalizeText(`${rawPath} ${target}`);
+    const stdFolders = resolveStandardUserFolders();
+    if (
+      normFolderHint.includes('download') ||
+      normFolderHint.includes('transferencia')
+    ) {
+      return buildSafeExplorerSpec(stdFolders.downloadsPath);
     }
-    if (lowerPath.includes('document') || lowerTarget.includes('document')) {
-      return `explorer.exe "${path.join(os.homedir(), 'Documents')}"`;
+    if (normFolderHint.includes('document')) {
+      return buildSafeExplorerSpec(stdFolders.documentsPath);
     }
     if (
-      lowerPath.includes('desktop') ||
-      lowerTarget.includes('trabalho') ||
-      lowerTarget.includes('desktop')
+      normFolderHint.includes('desktop') ||
+      normFolderHint.includes('trabalho')
     ) {
-      return `explorer.exe "${path.join(os.homedir(), 'Desktop')}"`;
+      return buildSafeExplorerSpec(stdFolders.desktopPath);
     }
-    return `explorer.exe "${os.homedir()}"`;
+    if (
+      normFolderHint.includes('imagen') ||
+      normFolderHint.includes('picture') ||
+      normFolderHint.includes('foto')
+    ) {
+      return buildSafeExplorerSpec(stdFolders.picturesPath);
+    }
+    if (normFolderHint.includes('video')) {
+      return buildSafeExplorerSpec(stdFolders.videosPath);
+    }
+    if (normFolderHint.includes('music')) {
+      return buildSafeExplorerSpec(stdFolders.musicPath);
+    }
+    return buildSafeExplorerSpec(stdFolders.home);
   }
 
   // 6. Se o usuário pediu explicitamente uma pesquisa web
@@ -1083,21 +1474,85 @@ export function buildWindowsNativeCommand(params: {
     const query = encodeURIComponent(
       target.replace(/^pesquisar\s+/i, '').trim()
     );
-    return `cmd /c start "" "https://www.google.com/search?q=${query}"`;
+    const searchUrl = `https://www.google.com/search?q=${query}`;
+    return buildSafeStartProcessSpec(searchUrl, `OPEN_URL("${searchUrl}")`);
   }
 
-  // 7. Último recurso: nunca executa start "" "" vazio (que abriria a pasta do projeto no Explorer)
-  if (!unquoted) {
-    return '';
+  // 6.5. Allowlist estrita de utilitários nativos e aplicações comuns do Windows (sem interpretadores/scripts)
+  const SAFE_BUILTIN_APP_ALIASES: Record<string, string> = {
+    notepad: 'notepad.exe',
+    'notepad.exe': 'notepad.exe',
+    'bloco de notas': 'notepad.exe',
+    calc: 'calc.exe',
+    'calc.exe': 'calc.exe',
+    calculadora: 'calc.exe',
+    mspaint: 'mspaint.exe',
+    'mspaint.exe': 'mspaint.exe',
+    paint: 'mspaint.exe',
+    taskmgr: 'taskmgr.exe',
+    'taskmgr.exe': 'taskmgr.exe',
+    'gestor de tarefas': 'taskmgr.exe',
+    'gerenciador de tarefas': 'taskmgr.exe',
+    explorer: 'explorer.exe',
+    'explorer.exe': 'explorer.exe',
+    explorador: 'explorer.exe',
+    snippingtool: 'snippingtool.exe',
+    'snippingtool.exe': 'snippingtool.exe',
+    chrome: 'chrome',
+    'google chrome': 'chrome',
+    msedge: 'msedge',
+    edge: 'msedge',
+    'microsoft edge': 'msedge',
+    firefox: 'firefox',
+    spotify: 'spotify',
+    discord: 'discord',
+    code: 'code',
+    vscode: 'code',
+    'vs code': 'code',
+    steam: 'steam://open/main',
+    winword: 'winword',
+    word: 'winword',
+    excel: 'excel',
+    powerpnt: 'powerpnt',
+    powerpoint: 'powerpnt',
+    vlc: 'vlc',
+    obs: 'obs64',
+    obs64: 'obs64',
+  };
+  const aliasCandidate = normalizeText(rawPath) || normalizeText(target);
+  const resolvedBuiltin =
+    SAFE_BUILTIN_APP_ALIASES[lowerPath] ||
+    SAFE_BUILTIN_APP_ALIASES[aliasCandidate] ||
+    SAFE_BUILTIN_APP_ALIASES[normalizeText(target)];
+  if (resolvedBuiltin) {
+    if (resolvedBuiltin === 'explorer.exe') {
+      return buildSafeExplorerSpec(resolveStandardUserFolders().home);
+    }
+    return buildSafeStartProcessSpec(
+      resolvedBuiltin,
+      `LAUNCH_ALLOWLIST("${resolvedBuiltin}")`
+    );
   }
-  return `cmd /c start "" "${unquoted}"`;
+
+  // 7. Segurança: bloqueia strings arbitrárias não reconhecidas (elimina execução arbitrária via start "")
+  return null;
+}
+
+export function buildWindowsNativeCommand(params: {
+  target: string;
+  targetType?: string;
+  targetPath?: string;
+}): string {
+  const spec = buildWindowsNativeSpec(params);
+  return spec ? spec.displayCommand : '';
 }
 
 // ============================================================================
-// CACHE DE JANELAS ABERTAS EM BACKGROUND (ZERO LATÊNCIA NO PROMPT DE VOZ)
+// CACHE DE JANELAS ABERTAS EM BACKGROUND (OTIMIZADO + SEM SHELL)
 // ============================================================================
 let cachedOpenWindowsText = '';
 let isPollingWindows = false;
+let openWindowsPollInterval: NodeJS.Timeout | null = null;
 
 export function getCachedOpenWindowsText(): string {
   return cachedOpenWindowsText;
@@ -1106,33 +1561,43 @@ export function getCachedOpenWindowsText(): string {
 export function refreshOpenWindowsInBackground() {
   if (process.platform !== 'win32' || isPollingWindows) return;
   isPollingWindows = true;
-  const psListCmd = `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -Property ProcessName, MainWindowTitle | ConvertTo-Json -Compress"`;
-  exec(
-    psListCmd,
-    { timeout: 1800, windowsHide: true },
-    (err, stdout) => {
-      isPollingWindows = false;
-      if (err || !stdout || !stdout.trim()) return;
-      try {
-        const parsed = JSON.parse(stdout.trim());
-        const list = Array.isArray(parsed) ? parsed : [parsed];
-        cachedOpenWindowsText = list
-          .slice(0, 12)
-          .map(
-            (p: { ProcessName?: string; MainWindowTitle?: string }) =>
-              `${p.ProcessName}: "${p.MainWindowTitle}"`
-          )
-          .join(' | ');
-      } catch {
-        // ignore parse errors
-      }
+  const psScript = `Get-Process | Where-Object { $_.MainWindowTitle -ne '' } | Select-Object -Property ProcessName, MainWindowTitle | ConvertTo-Json -Compress`;
+  runPowerShellEncoded(psScript, { timeout: 2000 }, (err, stdout) => {
+    isPollingWindows = false;
+    if (err || !stdout || !stdout.trim()) return;
+    try {
+      const parsed = JSON.parse(stdout.trim());
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      cachedOpenWindowsText = list
+        .slice(0, 12)
+        .map((p: { ProcessName?: string; MainWindowTitle?: string }) => {
+          const safeProc = String(p.ProcessName || '')
+            .replace(/[\r\n\t]/g, ' ')
+            .slice(0, 40);
+          const safeTitle = String(p.MainWindowTitle || '')
+            .replace(/[\r\n\t"<>]/g, ' ')
+            .slice(0, 70);
+          return `${safeProc}: "${safeTitle}"`;
+        })
+        .join(' | ');
+    } catch {
+      // ignore parse errors
     }
-  );
+  });
 }
 
-// Atualiza lista de janelas a cada 8s em background sem bloquear requisições de voz
-setInterval(refreshOpenWindowsInBackground, 8000);
-refreshOpenWindowsInBackground();
+export function stopOpenWindowsPolling(): void {
+  if (openWindowsPollInterval) {
+    clearInterval(openWindowsPollInterval);
+    openWindowsPollInterval = null;
+  }
+}
+
+if (process.platform === 'win32') {
+  openWindowsPollInterval = setInterval(refreshOpenWindowsInBackground, 25000);
+  openWindowsPollInterval.unref?.();
+  refreshOpenWindowsInBackground();
+}
 
 // ============================================================================
 // BUSCA AUTOMÁTICA DO PRIMEIRO VÍDEO DO YOUTUBE (PARA DAR PLAY DIRETO)
@@ -1236,47 +1701,159 @@ export function executeSmartCloseOnWindows(
     return;
   }
 
-  // Se o usuário pediu para fechar uma pasta / explorador de arquivos
+  // 1. Fecho seletivo de pastas no Explorador de Ficheiros (evita fechar todas as pastas quando o utilizador indica uma específica)
+  const normRaw = normalizeText(rawQuery);
   if (
     /\b(pasta|pastas|transferencias|downloads|documentos|ambiente de trabalho|area de trabalho|desktop|imagens|videos|musicas|explorador|explorer)\b/i.test(
-      rawQuery
+      normRaw
     )
   ) {
-    const psCloseFolders = `powershell -NoProfile -NonInteractive -WindowStyle Hidden -Command "$shell = New-Object -ComObject Shell.Application; $wins = @($shell.Windows()); $count = 0; foreach ($w in $wins) { try { $w.Quit(); $count++ } catch {} }; Write-Output ('CLOSED_FOLDERS:' + $count)"`;
-    exec(psCloseFolders, { timeout: 4500, windowsHide: true }, (_err, stdout) => {
+    const folderFilterTokens: string[] = [];
+    if (normRaw.includes('download') || normRaw.includes('transferencia')) {
+      folderFilterTokens.push('downloads', 'transferencias', 'transferências');
+    } else if (normRaw.includes('document')) {
+      folderFilterTokens.push('documents', 'documentos');
+    } else if (normRaw.includes('desktop') || normRaw.includes('trabalho')) {
+      folderFilterTokens.push(
+        'desktop',
+        'ambiente de trabalho',
+        'area de trabalho'
+      );
+    } else if (normRaw.includes('imagen') || normRaw.includes('picture')) {
+      folderFilterTokens.push('pictures', 'imagens');
+    } else if (normRaw.includes('video')) {
+      folderFilterTokens.push('videos', 'vídeos');
+    } else if (normRaw.includes('music')) {
+      folderFilterTokens.push('music', 'musicas', 'músicas');
+    }
+
+    const filterJsonB64 = Buffer.from(
+      JSON.stringify(folderFilterTokens),
+      'utf8'
+    ).toString('base64');
+
+    const psCloseFolders = `
+$filters = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${filterJsonB64}')) | ConvertFrom-Json
+$shell = New-Object -ComObject Shell.Application
+$wins = @($shell.Windows())
+$count = 0
+foreach ($w in $wins) {
+  try {
+    $locName = [string]$w.LocationName
+    $locUrl = [string]$w.LocationURL
+    if ($filters.Count -gt 0) {
+      $matched = $false
+      foreach ($f in $filters) {
+        if ($locName.ToLower().Contains($f.ToLower()) -or $locUrl.ToLower().Contains($f.ToLower())) {
+          $matched = $true
+          break
+        }
+      }
+      if (-not $matched) { continue }
+    }
+    $w.Quit()
+    $count++
+  } catch {}
+}
+Write-Output ("CLOSED_FOLDERS:" + $count)
+`.trim();
+
+    runPowerShellEncoded(psCloseFolders, { timeout: 4500 }, (_err, stdout) => {
       const out = String(stdout || '').trim();
       const closedCount = out.includes('CLOSED_FOLDERS:')
-        ? Number(out.split('CLOSED_FOLDERS:')[1]?.trim() || '1') || 1
-        : 1;
+        ? Number(out.split('CLOSED_FOLDERS:')[1]?.trim() || '0') || 0
+        : 0;
       onDone({
-        ok: true,
+        ok: closedCount > 0,
         closedCount,
-        closedName: 'Janelas do Explorador de Ficheiros',
+        closedName: 'Janela do Explorador de Ficheiros',
         query: cleanTarget || 'pasta',
         spokenReply: sanitizeFn(
-          'Feito, chefe! Já fechei a pasta no seu Windows Explorer.'
+          closedCount > 0
+            ? 'Feito, chefe! Já fechei a pasta no seu Windows Explorer.'
+            : 'Não encontrei essa pasta aberta no Explorador de Ficheiros, chefe.'
         ),
       });
     });
     return;
   }
 
-  // Mapeamento inteligente de nomes falados -> nomes de processos e títulos de janela reais do Windows
+  // 2. Fecho seguro de abas web (YouTube / WhatsApp Web): fecha APENAS a aba (Ctrl+W), NUNCA mata o browser inteiro!
+  const isTabOnlyTarget = /\b(youtube|whatsapp)\b/i.test(cleanTarget);
+  if (isTabOnlyTarget) {
+    const tabKeyword = cleanTarget.includes('whatsapp')
+      ? 'whatsapp'
+      : 'youtube';
+    const psCloseTab = `
+$wsh = New-Object -ComObject WScript.Shell
+$browsers = Get-Process | Where-Object {
+  $_.ProcessName -in @('msedge','chrome','brave','opera','firefox') -and
+  $_.MainWindowTitle -ne '' -and
+  $_.MainWindowTitle.ToLower().Contains('${tabKeyword}')
+} | Select-Object -First 1
+if ($browsers) {
+  $null = $wsh.AppActivate($browsers.Id)
+  Start-Sleep -Milliseconds 150
+  $wsh.SendKeys('^w')
+  Write-Output ("CLOSED_OK:Aba " + $browsers.MainWindowTitle)
+} else {
+  Write-Output "NOT_FOUND"
+}
+`.trim();
+
+    runPowerShellEncoded(psCloseTab, { timeout: 4500 }, (_err, stdout) => {
+      const out = String(stdout || '').trim();
+      if (out.includes('CLOSED_OK:')) {
+        onDone({
+          ok: true,
+          closedCount: 1,
+          closedName: `Aba ${tabKeyword}`,
+          query: cleanTarget,
+          spokenReply: sanitizeFn(
+            `Pronto, chefe! Fechei a aba do ${tabKeyword} mantendo o resto do navegador intacto.`
+          ),
+        });
+      } else {
+        onDone({
+          ok: false,
+          closedCount: 0,
+          query: cleanTarget,
+          spokenReply: sanitizeFn(
+            `Não encontrei nenhuma aba ativa do ${tabKeyword} em primeiro plano, chefe.`
+          ),
+        });
+      }
+    });
+    return;
+  }
+
+  // 3. Mapeamento seguro de nomes falados -> processos reais (sem incluir browsers em "youtube")
+  const explicitBrowserNames = new Set([
+    'navegador',
+    'browser',
+    'edge',
+    'chrome',
+    'brave',
+    'opera',
+    'firefox',
+  ]);
+  const wantsBrowserClose = explicitBrowserNames.has(cleanTarget) ||
+    Array.from(explicitBrowserNames).some((b) => cleanTarget.includes(b));
+
   const processAliasMap: Record<string, string[]> = {
-    youtube: ['youtube', 'msedge', 'chrome', 'brave', 'opera', 'firefox'],
     navegador: ['msedge', 'chrome', 'brave', 'opera', 'firefox'],
-    edge: ['msedge', 'edge'],
-    chrome: ['chrome', 'google chrome'],
+    edge: ['msedge'],
+    chrome: ['chrome'],
     brave: ['brave'],
     opera: ['opera'],
     firefox: ['firefox'],
     discord: ['discord'],
     spotify: ['spotify'],
-    steam: ['steam', 'steamwebhelper'],
+    steam: ['steam'],
     epic: ['epicgameslauncher'],
     'arc raiders': ['pioneer', 'arcraiders', 'arc raiders', 'discovery'],
     arc: ['pioneer', 'arcraiders', 'arc raiders'],
-    'rob run': ['robrun', 'rob run', 'unreal'],
+    'rob run': ['robrun', 'rob run'],
     roblox: ['robloxplayerbeta', 'robrun', 'rob run'],
     cs2: ['cs2', 'counter-strike'],
     'counter strike': ['cs2', 'counter-strike'],
@@ -1293,22 +1870,27 @@ export function executeSmartCloseOnWindows(
     calculadora: ['calculatorapp', 'calc'],
     'bloco de notas': ['notepad'],
     notepad: ['notepad'],
-    whatsapp: ['whatsapp'],
   };
 
   const matchedItem = findBestPcMatch(cleanTarget);
-  const candidateTokens = new Set<string>();
+  const exactProcessNames = new Set<string>();
+  const substringTokens = new Set<string>();
+
   if (cleanTarget) {
-    candidateTokens.add(cleanTarget);
+    if (cleanTarget.length >= 3) {
+      substringTokens.add(cleanTarget);
+    } else if (cleanTarget === 'f1' || cleanTarget === 'cs') {
+      exactProcessNames.add(cleanTarget);
+    }
     for (const part of cleanTarget.split(' ')) {
-      if (part.length >= 2) candidateTokens.add(part);
+      if (part.length >= 3) substringTokens.add(part);
     }
   }
   if (matchedItem) {
     const normItem = normalizeText(matchedItem.name);
-    candidateTokens.add(normItem);
+    if (normItem.length >= 3) substringTokens.add(normItem);
     for (const part of normItem.split(' ')) {
-      if (part.length >= 3) candidateTokens.add(part);
+      if (part.length >= 3) substringTokens.add(part);
     }
     const baseTarget = path
       .basename(
@@ -1316,111 +1898,145 @@ export function executeSmartCloseOnWindows(
         path.extname(matchedItem.targetPath)
       )
       .toLowerCase();
-    if (baseTarget && baseTarget.length >= 2 && !baseTarget.startsWith('rungameid')) {
-      candidateTokens.add(baseTarget);
+    if (
+      baseTarget &&
+      baseTarget.length >= 3 &&
+      !baseTarget.startsWith('rungameid')
+    ) {
+      substringTokens.add(baseTarget);
     }
   }
 
   for (const [key, aliases] of Object.entries(processAliasMap)) {
-    if (cleanTarget.includes(key) || key.includes(cleanTarget)) {
-      for (const a of aliases) candidateTokens.add(a.toLowerCase());
+    if (cleanTarget === key || (key.length >= 3 && cleanTarget.includes(key))) {
+      for (const a of aliases) {
+        const lowerA = a.toLowerCase();
+        if (lowerA.length >= 3) {
+          substringTokens.add(lowerA);
+        } else {
+          exactProcessNames.add(lowerA);
+        }
+      }
     }
   }
 
-  const tokensArray = Array.from(candidateTokens)
+  const tokensArray = Array.from(substringTokens)
     .map((t) => t.replace(/[^a-z0-9._ -]/gi, '').trim())
+    .filter((t) => t.length >= 3);
+  const exactArray = Array.from(exactProcessNames)
+    .map((t) => t.replace(/[^a-z0-9._-]/gi, '').trim())
     .filter((t) => t.length >= 2);
 
-  // Script PowerShell que procura processos com janela aberta cujo ProcessName ou MainWindowTitle bate com o pedido (ou fecha a janela ativa em segundo plano se for pedido genérico)
-  const psTokensJson = JSON.stringify(
-    tokensArray.length > 0 ? tokensArray : ['__active__']
-  ).replace(/"/g, "'");
+  if (tokensArray.length === 0 && exactArray.length === 0) {
+    onDone({
+      ok: false,
+      closedCount: 0,
+      query: cleanTarget,
+      spokenReply: sanitizeFn(
+        'Por segurança, diga o nome completo do programa ou jogo que quer fechar, chefe.'
+      ),
+    });
+    return;
+  }
 
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      tokens: tokensArray,
+      exact: exactArray,
+      allowBrowsers: wantsBrowserClose,
+    }),
+    'utf8'
+  ).toString('base64');
+
+  // Encerramento gracioso (1500ms de espera antes de forçar) e lista alargada de processos protegidos!
   const psCloseScript = `
-$tokens = @(${psTokensJson.slice(1, -1)});
-$ownPids = @($PID);
-$closed = @();
+$cfg = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${payloadB64}')) | ConvertFrom-Json
+$tokens = @($cfg.tokens)
+$exact = @($cfg.exact)
+$allowBrowsers = [bool]$cfg.allowBrowsers
+$ownPids = @($PID)
+$protected = @(
+  'explorer', 'node', 'tsx', 'cmd', 'powershell', 'pwsh', 'conhost',
+  'windowsterminal', 'svchost', 'dwm', 'searchhost', 'startmenuexperiencehost',
+  'shellexperiencehost', 'textinputhost', 'lsass', 'csrss', 'winlogon', 'services', 'system'
+)
+$browsers = @('msedge', 'chrome', 'brave', 'opera', 'firefox')
+$closed = @()
 
 $procs = Get-Process | Where-Object {
+  $pLower = ($_.ProcessName).ToLower()
   $_.Id -notin $ownPids -and
-  $_.ProcessName -notin @('explorer', 'node', 'tsx', 'cmd', 'powershell', 'pwsh', 'conhost', 'WindowsTerminal', 'svchost', 'dwm', 'SearchHost', 'StartMenuExperienceHost', 'ShellExperienceHost', 'TextInputHost')
-};
-
-foreach ($p in $procs) {
-  $pName = ($p.ProcessName).ToLower();
-  $wTitle = ($p.MainWindowTitle).ToLower();
-  foreach ($tk in $tokens) {
-    if ($tk -ne '__active__' -and ($pName -like "*$tk*" -or ($wTitle -ne '' -and $wTitle -like "*$tk*"))) {
-      try {
-        $null = $p.CloseMainWindow();
-        Start-Sleep -Milliseconds 150;
-        if (-not $p.HasExited) {
-          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue;
-        }
-        $closed += "$($p.ProcessName) ($($p.MainWindowTitle))";
-      } catch {}
-      break;
-    }
-  }
+  $pLower -notin $protected -and
+  ($allowBrowsers -or ($pLower -notin $browsers))
 }
 
-if ($closed.Count -eq 0 -and ($tokens -contains 'youtube' -or $tokens -contains 'whatsapp')) {
-  $wsh = New-Object -ComObject WScript.Shell;
-  $browser = Get-Process | Where-Object { $_.ProcessName -in @('msedge','chrome','brave','opera','firefox') -and $_.MainWindowTitle -ne '' } | Select-Object -First 1;
-  if ($browser) {
-    $null = $wsh.AppActivate($browser.Id);
-    Start-Sleep -Milliseconds 120;
-    $wsh.SendKeys('^w');
-    $closed += "Aba do navegador ($($browser.MainWindowTitle))";
+foreach ($p in $procs) {
+  $pName = ($p.ProcessName).ToLower()
+  $wTitle = ([string]$p.MainWindowTitle).ToLower()
+  if ($wTitle -match 'openjarvis|j\\.a\\.r\\.v\\.i\\.s|stark industries os') { continue }
+
+  $matched = $false
+  foreach ($ex in $exact) {
+    if ($pName -eq $ex) { $matched = $true; break }
+  }
+  if (-not $matched) {
+    foreach ($tk in $tokens) {
+      if ($pName -eq $tk -or $pName -like "*$tk*" -or ($wTitle -ne '' -and $wTitle -like "*$tk*")) {
+        $matched = $true
+        break
+      }
+    }
+  }
+
+  if ($matched) {
+    try {
+      $null = $p.CloseMainWindow()
+      $waited = $false
+      try { $waited = $p.WaitForExit(1500) } catch {}
+      if (-not $waited -and -not $p.HasExited) {
+        Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+      }
+      $closed += "$($p.ProcessName)"
+    } catch {}
   }
 }
 
 if ($closed.Count -gt 0) {
-  Write-Output ("CLOSED_OK:" + ($closed -join ', '));
+  Write-Output ("CLOSED_OK:" + (($closed | Select-Object -Unique) -join ', '))
 } else {
-  Write-Output "NOT_FOUND";
+  Write-Output "NOT_FOUND"
 }
-`
-    .replace(/\r?\n/g, ' ')
-    .replace(/"/g, '\\"');
+`.trim();
 
-  exec(
-    `powershell -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "${psCloseScript}"`,
-    { timeout: 5500, windowsHide: true },
-    (_error, stdout) => {
-      const out = String(stdout || '').trim();
-      if (out.includes('CLOSED_OK:')) {
-        const closedList = out.split('CLOSED_OK:')[1]?.trim() || cleanTarget;
-        onDone({
-          ok: true,
-          closedCount: 1,
-          closedName: closedList,
-          query: cleanTarget,
-          spokenReply: sanitizeFn(
-            `Pronto, chefe! Já fechei ${matchedItem?.name || cleanTarget || 'o aplicativo'} no seu PC.`
-          ),
-        });
-      } else {
-        onDone({
-          ok: false,
-          closedCount: 0,
-          query: cleanTarget,
-          spokenReply: sanitizeFn(
-            `Chefe, procurei por "${cleanTarget || 'esse programa'}" nas janelas abertas do Windows, mas ele já está fechado ou não está em execução.`
-          ),
-        });
-      }
+  runPowerShellEncoded(psCloseScript, { timeout: 8000 }, (_error, stdout) => {
+    const out = String(stdout || '').trim();
+    if (out.includes('CLOSED_OK:')) {
+      const closedList = out.split('CLOSED_OK:')[1]?.trim() || cleanTarget;
+      onDone({
+        ok: true,
+        closedCount: 1,
+        closedName: closedList,
+        query: cleanTarget,
+        spokenReply: sanitizeFn(
+          `Pronto, chefe! Já fechei ${matchedItem?.name || cleanTarget || 'o aplicativo'} no seu PC.`
+        ),
+      });
+    } else {
+      onDone({
+        ok: false,
+        closedCount: 0,
+        query: cleanTarget,
+        spokenReply: sanitizeFn(
+          `Chefe, procurei por "${cleanTarget || 'esse programa'}" nas janelas abertas do Windows, mas ele já está fechado ou não está em execução.`
+        ),
+      });
     }
-  );
-}
-
-function encodePowerShellCommand(script: string): string {
-  const b64 = Buffer.from(script, 'utf16le').toString('base64');
-  return `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${b64}`;
+  });
 }
 
 function buildVkTapScript(vkHex: number, repeat = 1): string {
   const safeRepeat = Math.max(1, Math.min(60, Math.round(repeat)));
+  const safeVk = Math.max(1, Math.min(254, Math.round(vkHex)));
   return `
 $code = @"
 using System;
@@ -1432,15 +2048,17 @@ public static class JarvisKeyTap {
 "@
 Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
 for ($i = 0; $i -lt ${safeRepeat}; $i++) {
-  [JarvisKeyTap]::keybd_event(${vkHex}, 0, 0, [UIntPtr]::Zero)
+  [JarvisKeyTap]::keybd_event(${safeVk}, 0, 0, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 15
-  [JarvisKeyTap]::keybd_event(${vkHex}, 0, 2, [UIntPtr]::Zero)
+  [JarvisKeyTap]::keybd_event(${safeVk}, 0, 2, [UIntPtr]::Zero)
   Start-Sleep -Milliseconds 20
 }
 `.trim();
 }
 
 function buildVkComboScript(modVkHex: number, keyVkHex: number): string {
+  const safeMod = Math.max(1, Math.min(254, Math.round(modVkHex)));
+  const safeKey = Math.max(1, Math.min(254, Math.round(keyVkHex)));
   return `
 $code = @"
 using System;
@@ -1451,14 +2069,32 @@ public static class JarvisKeyCombo {
 }
 "@
 Add-Type -TypeDefinition $code -ErrorAction SilentlyContinue
-[JarvisKeyCombo]::keybd_event(${modVkHex}, 0, 0, [UIntPtr]::Zero)
+[JarvisKeyCombo]::keybd_event(${safeMod}, 0, 0, [UIntPtr]::Zero)
 Start-Sleep -Milliseconds 25
-[JarvisKeyCombo]::keybd_event(${keyVkHex}, 0, 0, [UIntPtr]::Zero)
+[JarvisKeyCombo]::keybd_event(${safeKey}, 0, 0, [UIntPtr]::Zero)
 Start-Sleep -Milliseconds 35
-[JarvisKeyCombo]::keybd_event(${keyVkHex}, 0, 2, [UIntPtr]::Zero)
+[JarvisKeyCombo]::keybd_event(${safeKey}, 0, 2, [UIntPtr]::Zero)
 Start-Sleep -Milliseconds 25
-[JarvisKeyCombo]::keybd_event(${modVkHex}, 0, 2, [UIntPtr]::Zero)
+[JarvisKeyCombo]::keybd_event(${safeMod}, 0, 2, [UIntPtr]::Zero)
 `.trim();
+}
+
+function describeDestructiveOperation(op: string, param: string): string {
+  if (op === 'desligar_pc') {
+    const delayMatch = param.match(/\b(\d{1,4})\b/);
+    const secs = delayMatch ? Math.max(5, Math.min(3600, Number(delayMatch[1]))) : 10;
+    return `desligar o computador em ${secs} segundos`;
+  }
+  if (op === 'reiniciar_pc') {
+    const delayMatch = param.match(/\b(\d{1,4})\b/);
+    const secs = delayMatch ? Math.max(5, Math.min(3600, Number(delayMatch[1]))) : 10;
+    return `reiniciar o computador em ${secs} segundos`;
+  }
+  if (op === 'hibernar_pc') return 'hibernar o computador';
+  if (op === 'suspender_pc') return 'colocar o computador em suspensão';
+  if (op === 'organizar_downloads')
+    return 'mover e organizar os ficheiros da pasta Transferências em subpastas';
+  return op.replace(/_/g, ' ');
 }
 
 export function executeWindowsSystemOperation(
@@ -1466,7 +2102,8 @@ export function executeWindowsSystemOperation(
   paramRaw: string,
   fileContentRaw: string,
   sanitizeFn: (text: string) => string,
-  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
+  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void,
+  confirmedByUser = false
 ) {
   const op = String(operationRaw || '')
     .trim()
@@ -1475,8 +2112,46 @@ export function executeWindowsSystemOperation(
   const fileContent = String(fileContentRaw || '').trim();
   const isWin = process.platform === 'win32';
 
-  const finishWithExec = (
-    cmd: string,
+  // PORTÃO DE SEGURANÇA INDEPENDENTE DO MODELO:
+  // Operações destrutivas ou de energia exigem confirmação explícita em 2 passos!
+  if (DESTRUCTIVE_WINDOWS_OPERATIONS.has(op) && !confirmedByUser) {
+    pruneExpiredConfirmations();
+    const token = crypto.randomBytes(16).toString('hex');
+    const label = describeDestructiveOperation(op, param);
+    const expiresAt = Date.now() + 45_000;
+    pendingDestructiveConfirmations.set(token, {
+      token,
+      operation: op,
+      param,
+      fileContent,
+      label,
+      expiresAt,
+    });
+    if (pendingDestructiveConfirmations.size > 10) {
+      const oldestKey = pendingDestructiveConfirmations.keys().next().value;
+      if (oldestKey) pendingDestructiveConfirmations.delete(oldestKey);
+    }
+    sendResponse(200, {
+      ok: true,
+      nativeExecuted: false,
+      requiresConfirmation: true,
+      confirmToken: token,
+      pendingAction: {
+        operation: op,
+        param,
+        label,
+        expiresAt,
+      },
+      command: `POLICY.AWAIT_CONFIRMATION("${op}")`,
+      spokenReply: sanitizeFn(
+        `Confirma que quer mesmo ${label}, chefe? Diga "sim, confirmar" ou clique em Confirmar no ecrã.`
+      ),
+    });
+    return;
+  }
+
+  const finishWithSpec = (
+    spec: WindowsExecSpec,
     spokenOk: string,
     extraPayload: Record<string, unknown> = {}
   ) => {
@@ -1485,22 +2160,22 @@ export function executeWindowsSystemOperation(
         ok: true,
         nativeExecuted: false,
         platform: process.platform,
-        command: cmd,
+        command: spec.displayCommand,
         spokenReply: sanitizeFn(spokenOk),
         ...extraPayload,
       });
       return;
     }
 
-    exec(cmd, { windowsHide: true, timeout: 12000 }, (error) => {
+    runWindowsExecSpec(spec, (error) => {
       if (error) {
+        console.warn(`[STARK OS] Falha ao executar ${op}:`, error.message);
         sendResponse(200, {
           ok: false,
           nativeExecuted: false,
-          command: cmd,
-          error: error.message,
+          command: spec.displayCommand,
           spokenReply: sanitizeFn(
-            `Chefe, o Windows devolveu um erro ao executar ${op.replace(/_/g, ' ')}: ${error.message}`
+            `Chefe, o Windows não conseguiu concluir ${op.replace(/_/g, ' ')} neste momento.`
           ),
           ...extraPayload,
         });
@@ -1509,7 +2184,7 @@ export function executeWindowsSystemOperation(
       sendResponse(200, {
         ok: true,
         nativeExecuted: true,
-        command: cmd,
+        command: spec.displayCommand,
         spokenReply: sanitizeFn(spokenOk),
         ...extraPayload,
       });
@@ -1528,7 +2203,7 @@ export function executeWindowsSystemOperation(
     return;
   }
 
-  // 2. Relatório de sistema em tempo real (funciona em Windows e Preview)
+  // 2. Relatório de sistema em tempo real (sem expor hostname completo)
   if (op === 'relatorio_sistema') {
     const totalMemGb = (os.totalmem() / 1024 ** 3).toFixed(1);
     const freeMemGb = (os.freemem() / 1024 ** 3).toFixed(1);
@@ -1542,7 +2217,7 @@ export function executeWindowsSystemOperation(
     const cpuModel = os.cpus()[0]?.model || 'Processador Windows';
     const panelMarkdown = [
       `### TELEMETRIA DO SISTEMA`,
-      `- **Máquina:** ${os.hostname()} (${os.platform()} ${os.arch()})`,
+      `- **Ambiente:** ${os.platform()} (${os.arch()})`,
       `- **CPU:** ${cpuModel} — **${cpuPct}% em uso**`,
       `- **Memória RAM:** **${usedMemPct}%** (${freeMemGb} GB livres de ${totalMemGb} GB)`,
       `- **Tempo Ligado:** ${uptimeH}h ${uptimeRemM}min`,
@@ -1562,9 +2237,10 @@ export function executeWindowsSystemOperation(
 
   // 3. Engenheiro de Pista F1 25
   if (op === 'f1_engenheiro_pista') {
-    const wantsOff = /\b(desativar|desligar|parar|off|falso|false|nao|não|silenciar)\b/i.test(
-      param
-    );
+    const wantsOff =
+      /\b(desativar|desligar|parar|off|falso|false|nao|não|silenciar)\b/i.test(
+        param
+      );
     const wantsOn = /\b(ativar|ligar|on|verdadeiro|true|sim)\b/i.test(param);
     const nextState = wantsOff
       ? false
@@ -1585,18 +2261,19 @@ export function executeWindowsSystemOperation(
     return;
   }
 
-  // 4. Operações de Energia e Sessão do Windows
+  // 4. Operações de Energia e Sessão do Windows (sem shell, via execFile direto)
   if (op === 'desligar_pc') {
     const delayMatch = param.match(/\b(\d{1,4})\b/);
     const delaySec = delayMatch
-      ? Math.max(0, Math.min(3600, Number(delayMatch[1])))
-      : 5;
-    const cmd = `shutdown.exe /s /t ${delaySec}`;
-    finishWithExec(
-      cmd,
-      delaySec > 0
-        ? `A encerrar o computador em ${delaySec} segundos, chefe. Se mudar de ideias, diga cancelar desligamento.`
-        : 'A encerrar o computador agora, chefe.'
+      ? Math.max(5, Math.min(3600, Number(delayMatch[1])))
+      : 10;
+    finishWithSpec(
+      {
+        file: 'shutdown.exe',
+        args: ['/s', '/t', String(delaySec)],
+        displayCommand: `shutdown.exe /s /t ${delaySec}`,
+      },
+      `A encerrar o computador em ${delaySec} segundos, chefe. Se mudar de ideias, diga cancelar desligamento.`
     );
     return;
   }
@@ -1604,42 +2281,61 @@ export function executeWindowsSystemOperation(
   if (op === 'reiniciar_pc') {
     const delayMatch = param.match(/\b(\d{1,4})\b/);
     const delaySec = delayMatch
-      ? Math.max(0, Math.min(3600, Number(delayMatch[1])))
-      : 5;
-    const cmd = `shutdown.exe /r /t ${delaySec}`;
-    finishWithExec(
-      cmd,
-      delaySec > 0
-        ? `A reiniciar o computador em ${delaySec} segundos, chefe.`
-        : 'A reiniciar o computador agora, chefe.'
+      ? Math.max(5, Math.min(3600, Number(delayMatch[1])))
+      : 10;
+    finishWithSpec(
+      {
+        file: 'shutdown.exe',
+        args: ['/r', '/t', String(delaySec)],
+        displayCommand: `shutdown.exe /r /t ${delaySec}`,
+      },
+      `A reiniciar o computador em ${delaySec} segundos, chefe.`
     );
     return;
   }
 
   if (op === 'cancelar_desligamento') {
-    finishWithExec(
-      'shutdown.exe /a',
+    finishWithSpec(
+      {
+        file: 'shutdown.exe',
+        args: ['/a'],
+        displayCommand: 'shutdown.exe /a',
+      },
       'Desligamento cancelado, chefe. O computador vai continuar ligado.'
     );
     return;
   }
 
   if (op === 'suspender_pc') {
-    const cmd = encodePowerShellCommand(
-      `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`
+    finishWithSpec(
+      buildPowerShellExecSpec(
+        `Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Application]::SetSuspendState('Suspend', $false, $false)`,
+        'POWER.SUSPEND()'
+      ),
+      'A colocar o computador em suspensão, chefe.'
     );
-    finishWithExec(cmd, 'A colocar o computador em suspensão, chefe.');
     return;
   }
 
   if (op === 'hibernar_pc') {
-    finishWithExec('shutdown.exe /h', 'A hibernar o computador, chefe.');
+    finishWithSpec(
+      {
+        file: 'shutdown.exe',
+        args: ['/h'],
+        displayCommand: 'shutdown.exe /h',
+      },
+      'A hibernar o computador, chefe.'
+    );
     return;
   }
 
   if (op === 'bloquear_pc') {
-    finishWithExec(
-      'rundll32.exe user32.dll,LockWorkStation',
+    finishWithSpec(
+      {
+        file: 'rundll32.exe',
+        args: ['user32.dll,LockWorkStation'],
+        displayCommand: 'LOCK_WORKSTATION()',
+      },
       'Ecrã bloqueado, chefe.'
     );
     return;
@@ -1647,43 +2343,43 @@ export function executeWindowsSystemOperation(
 
   // 5. Controlos Multimédia e Volume
   if (op === 'play_pause') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkTapScript(0xb3, 1)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkTapScript(0xb3, 1), 'MEDIA.PLAY_PAUSE'),
       'Pronto, chefe.'
     );
     return;
   }
   if (op === 'proximo') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkTapScript(0xb0, 1)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkTapScript(0xb0, 1), 'MEDIA.NEXT'),
       'Avançado para a próxima faixa, chefe.'
     );
     return;
   }
   if (op === 'anterior') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkTapScript(0xb1, 1)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkTapScript(0xb1, 1), 'MEDIA.PREVIOUS'),
       'Voltei para a faixa anterior, chefe.'
     );
     return;
   }
   if (op === 'aumentar_volume') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkTapScript(0xaf, 5)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkTapScript(0xaf, 5), 'VOLUME.UP'),
       'Volume aumentado, chefe.'
     );
     return;
   }
   if (op === 'diminuir_volume') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkTapScript(0xae, 5)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkTapScript(0xae, 5), 'VOLUME.DOWN'),
       'Volume reduzido, chefe.'
     );
     return;
   }
   if (op === 'mudo' || op === 'mutar_volume') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkTapScript(0xad, 1)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkTapScript(0xad, 1), 'VOLUME.MUTE'),
       'Som alternado para silêncio, chefe.'
     );
     return;
@@ -1714,8 +2410,8 @@ for ($i = 0; $i -lt ${upSteps}; $i++) {
   [JarvisVolSet]::keybd_event(0xAF, 0, 2, [UIntPtr]::Zero)
 }
 `.trim();
-    finishWithExec(
-      encodePowerShellCommand(script),
+    finishWithSpec(
+      buildPowerShellExecSpec(script, `VOLUME.SET(${targetPct}%)`),
       `Volume ajustado para ${targetPct} por cento, chefe.`
     );
     return;
@@ -1723,36 +2419,48 @@ for ($i = 0; $i -lt ${upSteps}; $i++) {
 
   // 6. Controlo de Janelas do Windows
   if (op === 'minimizar_tudo') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x5b, 0x44)),
+    finishWithSpec(
+      buildPowerShellExecSpec(
+        buildVkComboScript(0x5b, 0x44),
+        'WINDOW.MINIMIZE_ALL'
+      ),
       'Todas as janelas minimizadas, chefe.'
     );
     return;
   }
   if (op === 'alternar_janela') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x12, 0x09)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkComboScript(0x12, 0x09), 'WINDOW.ALT_TAB'),
       'Alternei para a janela anterior, chefe.'
     );
     return;
   }
   if (op === 'maximizar_janela') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x5b, 0x26)),
+    finishWithSpec(
+      buildPowerShellExecSpec(
+        buildVkComboScript(0x5b, 0x26),
+        'WINDOW.MAXIMIZE'
+      ),
       'Janela maximizada, chefe.'
     );
     return;
   }
   if (op === 'dividir_tela_esquerda') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x5b, 0x25)),
+    finishWithSpec(
+      buildPowerShellExecSpec(
+        buildVkComboScript(0x5b, 0x25),
+        'WINDOW.SNAP_LEFT'
+      ),
       'Janela encaixada à esquerda, chefe.'
     );
     return;
   }
   if (op === 'dividir_tela_direita') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x5b, 0x27)),
+    finishWithSpec(
+      buildPowerShellExecSpec(
+        buildVkComboScript(0x5b, 0x27),
+        'WINDOW.SNAP_RIGHT'
+      ),
       'Janela encaixada à direita, chefe.'
     );
     return;
@@ -1760,52 +2468,57 @@ for ($i = 0; $i -lt ${upSteps}; $i++) {
 
   // 7. Atalhos NVIDIA Overlay
   if (op === 'nvidia_fps') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x12, 0x52)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkComboScript(0x12, 0x52), 'NVIDIA.FPS'),
       'Contador de FPS da NVIDIA alternado, chefe.'
     );
     return;
   }
   if (op === 'nvidia_overlay') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x12, 0x5a)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkComboScript(0x12, 0x5a), 'NVIDIA.OVERLAY'),
       'Painel NVIDIA alternado, chefe.'
     );
     return;
   }
   if (op === 'nvidia_record') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x12, 0x78)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkComboScript(0x12, 0x78), 'NVIDIA.RECORD'),
       'Gravação NVIDIA alternada, chefe.'
     );
     return;
   }
   if (op === 'nvidia_replay') {
-    finishWithExec(
-      encodePowerShellCommand(buildVkComboScript(0x12, 0x79)),
+    finishWithSpec(
+      buildPowerShellExecSpec(buildVkComboScript(0x12, 0x79), 'NVIDIA.REPLAY'),
       'Repetição instantânea NVIDIA guardada, chefe.'
     );
     return;
   }
 
-  // 8. Criar ficheiro na Área de Trabalho (Desktop)
+  // 8. Criar ficheiro seguro na Área de Trabalho (APENAS texto seguro + nunca sobrescreve ficheiro existente)
   if (op === 'criar_arquivo_desktop') {
-    const safeFileName =
+    const rawBase =
       (param || 'nota-jarvis.txt')
         .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
         .replace(/^\.+/, '')
-        .trim() || 'nota-jarvis.txt';
-    const finalName = /\.[a-z0-9]{1,6}$/i.test(safeFileName)
-      ? safeFileName
-      : `${safeFileName}.txt`;
-    const desktopDir = path.join(os.homedir(), 'Desktop');
-    const fullPath = path.join(desktopDir, finalName);
+        .trim()
+        .slice(0, 80) || 'nota-jarvis.txt';
+
+    const parsedExt = path.extname(rawBase).toLowerCase();
+    const stem = parsedExt ? rawBase.slice(0, -parsedExt.length) : rawBase;
+    const safeExt = SAFE_DESKTOP_FILE_EXTENSIONS.has(parsedExt)
+      ? parsedExt
+      : '.txt';
+    const desktopDir = resolveStandardUserFolders().desktopPath;
+    let finalName = `${stem || 'nota-jarvis'}${safeExt}`;
+    let fullPath = path.join(desktopDir, finalName);
 
     if (!isWin) {
       sendResponse(200, {
         ok: true,
         nativeExecuted: false,
-        command: `WRITE_FILE("${fullPath}")`,
+        command: `WRITE_FILE("${finalName}")`,
         spokenReply: sanitizeFn(
           `Ficheiro ${finalName} preparado para o Ambiente de Trabalho, chefe.`
         ),
@@ -1817,21 +2530,30 @@ for ($i = 0; $i -lt ${upSteps}; $i++) {
       if (!fs.existsSync(desktopDir)) {
         fs.mkdirSync(desktopDir, { recursive: true });
       }
-      fs.writeFileSync(fullPath, fileContent || '', 'utf8');
+      // Nunca sobrescreve ficheiros existentes silenciosamente
+      let counter = 2;
+      while (fs.existsSync(fullPath) && counter < 100) {
+        finalName = `${stem || 'nota-jarvis'}-${counter}${safeExt}`;
+        fullPath = path.join(desktopDir, finalName);
+        counter += 1;
+      }
+      fs.writeFileSync(fullPath, (fileContent || '').slice(0, 200_000), {
+        encoding: 'utf8',
+        flag: 'wx',
+      });
       sendResponse(200, {
         ok: true,
         nativeExecuted: true,
-        command: `WRITE_FILE("${fullPath}")`,
+        command: `WRITE_FILE("${finalName}")`,
         spokenReply: sanitizeFn(
           `Pronto, chefe! Criei o ficheiro ${finalName} no Ambiente de Trabalho.`
         ),
       });
-    } catch (err: unknown) {
+    } catch {
       sendResponse(200, {
         ok: false,
         nativeExecuted: false,
-        command: `WRITE_FILE("${fullPath}")`,
-        error: err instanceof Error ? err.message : String(err),
+        command: `WRITE_FILE("${finalName}")`,
         spokenReply: sanitizeFn(
           `Chefe, não consegui gravar o ficheiro ${finalName} no Ambiente de Trabalho.`
         ),
@@ -1840,15 +2562,17 @@ for ($i = 0; $i -lt ${upSteps}; $i++) {
     return;
   }
 
-  // 9. Digitar/colar texto na janela ativa onde está o cursor
+  // 9. Digitar/colar texto na janela ativa onde está o cursor (via Base64 seguro)
   if (op === 'digitar_texto_janela_ativa') {
-    const textToType = fileContent || param;
+    const textToType = (fileContent || param).slice(0, 8000);
     if (!textToType) {
       sendResponse(200, {
         ok: false,
         nativeExecuted: false,
         command: 'TYPE_ACTIVE_WINDOW("")',
-        spokenReply: sanitizeFn('Chefe, diga-me o texto que quer que eu escreva.'),
+        spokenReply: sanitizeFn(
+          'Chefe, diga-me o texto que quer que eu escreva.'
+        ),
       });
       return;
     }
@@ -1859,21 +2583,21 @@ Set-Clipboard -Value $txt
 Start-Sleep -Milliseconds 80
 ${buildVkComboScript(0x11, 0x56)}
 `.trim();
-    finishWithExec(
-      encodePowerShellCommand(script),
+    finishWithSpec(
+      buildPowerShellExecSpec(script, 'TYPE_ACTIVE_WINDOW()'),
       'Texto escrito na janela ativa, chefe.'
     );
     return;
   }
 
-  // 10. Abrir último ficheiro descarregado em Transferências / Downloads
+  // 10. Abrir último ficheiro descarregado em Transferências / Downloads (BLOQUEIA execução de executáveis/scripts!)
   if (op === 'abrir_ultimo_download') {
-    const downloadsDir = path.join(os.homedir(), 'Downloads');
+    const downloadsDir = resolveStandardUserFolders().downloadsPath;
     if (!isWin || !fs.existsSync(downloadsDir)) {
       sendResponse(200, {
         ok: false,
         nativeExecuted: false,
-        command: `OPEN_LATEST_DOWNLOAD("${downloadsDir}")`,
+        command: 'OPEN_LATEST_DOWNLOAD()',
         spokenReply: sanitizeFn(
           'Chefe, não encontrei a pasta de Transferências neste ambiente.'
         ),
@@ -1904,8 +2628,24 @@ ${buildVkComboScript(0x11, 0x56)}
       }
 
       const latest = files[0];
-      finishWithExec(
-        `cmd /c start "" "${latest.path}"`,
+      const latestExt = path.extname(latest.name).toLowerCase();
+      if (
+        DANGEROUS_EXECUTABLE_EXTENSIONS.has(latestExt) ||
+        latestExt === '.lnk'
+      ) {
+        // Por segurança, nunca executa instaladores/scripts automaticamente: apenas revela na pasta Transferências!
+        finishWithSpec(
+          buildSafeExplorerSpec(latest.path, true),
+          `Por segurança, o último ficheiro transferido (${latest.name}) é executável ou script. Abri a pasta com ele selecionado para o verificar antes de abrir, chefe.`
+        );
+        return;
+      }
+
+      finishWithSpec(
+        buildSafeStartProcessSpec(
+          latest.path,
+          `OPEN_LATEST_DOWNLOAD("${latest.name}")`
+        ),
         `A abrir o último ficheiro transferido: ${latest.name}, chefe.`
       );
     } catch {
@@ -1921,14 +2661,14 @@ ${buildVkComboScript(0x11, 0x56)}
     return;
   }
 
-  // 11. Organizar pasta Transferências / Downloads em subpastas por tipo
+  // 11. Organizar pasta Transferências / Downloads em subpastas por tipo (exige confirmação 2-step acima)
   if (op === 'organizar_downloads') {
-    const downloadsDir = path.join(os.homedir(), 'Downloads');
+    const downloadsDir = resolveStandardUserFolders().downloadsPath;
     if (!isWin || !fs.existsSync(downloadsDir)) {
       sendResponse(200, {
         ok: false,
         nativeExecuted: false,
-        command: `ORGANIZE_DOWNLOADS("${downloadsDir}")`,
+        command: 'ORGANIZE_DOWNLOADS()',
         spokenReply: sanitizeFn(
           'Chefe, a organização da pasta Transferências corre localmente no teu Windows.'
         ),
@@ -2021,6 +2761,8 @@ ${buildVkComboScript(0x11, 0x56)}
 
 export function executeOnWindows(
   body: {
+    confirmToken?: string;
+    cancelToken?: string;
     operation?: string;
     operacao?: string;
     param?: string;
@@ -2041,8 +2783,50 @@ export function executeOnWindows(
   sanitizeFn: (text: string) => string,
   sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
 ) {
-  // 0. Se for uma operação de sistema / energia / multimédia / janelas / NVIDIA,
-  // encaminha diretamente para o executor dedicado (impede abrir a pasta do projeto com start "" "")!
+  // 0a. Cancelamento explícito de operação pendente
+  const cancelToken = String(body?.cancelToken || '').trim();
+  if (cancelToken) {
+    pendingDestructiveConfirmations.delete(cancelToken);
+    sendResponse(200, {
+      ok: true,
+      cancelled: true,
+      nativeExecuted: false,
+      command: 'POLICY.CANCELLED()',
+      spokenReply: sanitizeFn('Operação cancelada, chefe.'),
+    });
+    return;
+  }
+
+  // 0b. Execução de operação destrutiva previamente confirmada via token único
+  const confirmToken = String(body?.confirmToken || '').trim();
+  if (confirmToken) {
+    pruneExpiredConfirmations();
+    const pending = pendingDestructiveConfirmations.get(confirmToken);
+    if (!pending) {
+      sendResponse(400, {
+        ok: false,
+        nativeExecuted: false,
+        error: 'Confirmação expirada ou inválida. Peça novamente o comando.',
+        spokenReply: sanitizeFn(
+          'A confirmação expirou, chefe. Peça o comando novamente se ainda quiser executá-lo.'
+        ),
+      });
+      return;
+    }
+    pendingDestructiveConfirmations.delete(confirmToken);
+    executeWindowsSystemOperation(
+      pending.operation,
+      pending.param,
+      pending.fileContent,
+      sanitizeFn,
+      sendResponse,
+      true
+    );
+    return;
+  }
+
+  // 0c. Se for uma operação de sistema / energia / multimédia / janelas / NVIDIA,
+  // encaminha diretamente para o executor dedicado
   const systemOp = String(body?.operation || body?.operacao || '').trim();
   if (systemOp) {
     executeWindowsSystemOperation(
@@ -2050,7 +2834,8 @@ export function executeOnWindows(
       String(body?.param || body?.parametro || ''),
       String(body?.fileContent || body?.conteudoArquivo || ''),
       sanitizeFn,
-      sendResponse
+      sendResponse,
+      false
     );
     return;
   }
@@ -2086,8 +2871,6 @@ export function executeOnWindows(
     : findBestPcMatch(target, targetType) ||
       findBestPcMatch(targetPath, targetType);
 
-  // Se o targetPath já for um protocolo direto (ex: steam://rungameid/...), NUNCA o substitui por um atalho .lnk do Menu Iniciar!
-  // E se o utilizador pediu por voz (sem targetPath de protocolo), usa o matchedItem (que dá prioridade a steam://rungameid/...).
   const resolvedTargetPath = isExplicitDirectProtocol
     ? targetPath
     : matchedItem?.targetPath &&
@@ -2103,7 +2886,6 @@ export function executeOnWindows(
     ? targetType || matchedItem?.category || 'game'
     : matchedItem?.category || targetType;
 
-  // Trava de segurança: nunca executa start "" "" vazio (que abriria a pasta do projeto no Explorer)
   if (!target && !resolvedTargetPath) {
     sendResponse(200, {
       ok: false,
@@ -2114,18 +2896,22 @@ export function executeOnWindows(
     return;
   }
 
-  const cmd = buildWindowsNativeCommand({
+  const spec = buildWindowsNativeSpec({
     target,
     targetType: resolvedCategory,
     targetPath: resolvedTargetPath,
   });
 
-  if (!cmd) {
+  if (!spec) {
     sendResponse(200, {
       ok: false,
       nativeExecuted: false,
       command: '',
-      error: 'Comando vazio bloqueado por segurança.',
+      error:
+        'Alvo não reconhecido ou bloqueado pela política de segurança do Windows.',
+      spokenReply: sanitizeFn(
+        `Chefe, não encontrei "${target || resolvedTargetPath}" autorizado no catálogo do PC.`
+      ),
     });
     return;
   }
@@ -2136,32 +2922,30 @@ export function executeOnWindows(
       ok: false,
       nativeExecuted: false,
       platform: process.platform,
-      command: cmd,
+      command: spec.displayCommand,
       resolvedPath: resolvedTargetPath,
       matchedItem,
       message:
-        'Servidor atual está rodando em container Linux (Cloud Preview). Para abrir programas direto no seu Windows sem a Ponte Local, rode "npm run dev" no terminal do seu PC.',
+        'Servidor atual está rodando em container Linux (Cloud Preview). Para abrir programas direto no seu Windows, execute localmente no seu PC.',
     });
     return;
   }
 
-  exec(cmd, { windowsHide: true }, (error) => {
+  runWindowsExecSpec(spec, (error) => {
     if (error) {
+      console.warn('[STARK OS] Erro ao abrir alvo no Windows:', error.message);
       sendResponse(500, {
         ok: false,
         nativeExecuted: false,
-        command: cmd,
-        resolvedPath: resolvedTargetPath,
-        matchedItem,
-        error: error.message,
+        command: spec.displayCommand,
+        error: 'Não foi possível abrir o recurso solicitado no Windows.',
       });
       return;
     }
     sendResponse(200, {
       ok: true,
       nativeExecuted: true,
-      command: cmd,
-      resolvedPath: resolvedTargetPath,
+      command: spec.displayCommand,
       matchedItem,
     });
   });

@@ -17,7 +17,11 @@ import {
   Maximize2,
   Minimize2,
   Keyboard,
+  AlertTriangle,
+  Check,
+  X,
 } from 'lucide-react';
+import { ensureJarvisSession, jarvisFetch } from './services/jarvisAuthFetch';
 import {
   INITIAL_QUICK_LAUNCH_ITEMS,
   INITIAL_ROUTINES,
@@ -56,6 +60,7 @@ import {
   ElevenLabsVoiceModal,
   MicDeviceOption,
   mouseButtonToPttCode,
+  HudThemeId,
 } from './components/ElevenLabsVoiceModal';
 import {
   F1TelemetryHudPanel,
@@ -126,6 +131,30 @@ export default function App() {
   });
 
   const [ecoMode, setEcoMode] = useState<boolean>(true);
+  const [hudTheme, setHudTheme] = useState<HudThemeId>(() => {
+    try {
+      const saved = localStorage.getItem('stark_hud_theme_v1');
+      if (
+        saved === 'cyan' ||
+        saved === 'gold' ||
+        saved === 'crimson' ||
+        saved === 'emerald'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 'cyan';
+  });
+  const handleChangeHudTheme = useCallback((nextTheme: HudThemeId) => {
+    setHudTheme(nextTheme);
+    try {
+      localStorage.setItem('stark_hud_theme_v1', nextTheme);
+    } catch {
+      // ignore
+    }
+  }, []);
   const [wakeWordOnly, setWakeWordOnly] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('stark_hud_wake_word_only_v1');
@@ -294,6 +323,20 @@ export default function App() {
   const [f1HudPinned, setF1HudPinned] = useState<boolean>(false);
   const [f1Telemetry, setF1Telemetry] =
     useState<F1ClientTelemetryData | null>(null);
+  const [pendingConfirmation, setPendingConfirmation] = useState<{
+    confirmToken: string;
+    operation: string;
+    label: string;
+    expiresAt: number;
+  } | null>(null);
+  const pendingConfirmationRef = useRef<{
+    confirmToken: string;
+    operation: string;
+    label: string;
+    expiresAt: number;
+  } | null>(null);
+  pendingConfirmationRef.current = pendingConfirmation;
+  const isResolvingConfirmationRef = useRef<boolean>(false);
 
   // Singleton Refs para Áudio, Reconhecimento de Voz, Anti-Eco e Lock Anti-429
   const audioCtxRef = useRef<AudioContext | null>(null);
@@ -552,7 +595,7 @@ export default function App() {
   const syncRealPcCatalog = useCallback(async (forceRefresh = false) => {
     setIsScanningPc(true);
     try {
-      const res = await fetch(
+      const res = await jarvisFetch(
         forceRefresh
           ? '/api/jarvis/pc-catalog?refresh=1'
           : '/api/jarvis/pc-catalog'
@@ -643,7 +686,7 @@ export default function App() {
       } catch {
         // ignore
       }
-      fetch('/api/jarvis/state', {
+      jarvisFetch('/api/jarvis/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -660,7 +703,7 @@ export default function App() {
 
   // Carrega estado persistido em disco (jarvis-memory.json) + sincroniza catálogo real do PC ao iniciar
   useEffect(() => {
-    fetch('/api/jarvis/state')
+    jarvisFetch('/api/jarvis/state')
       .then((r) => (r.ok ? r.json() : null))
       .then((disk) => {
         if (disk) {
@@ -725,7 +768,7 @@ export default function App() {
     }
     const syncTimer = window.setTimeout(() => {
       if (!hasLoadedDiskStateRef.current) return;
-      fetch('/api/jarvis/state', {
+      jarvisFetch('/api/jarvis/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ memories, tasks, items, timers }),
@@ -781,7 +824,7 @@ export default function App() {
 
     const fetchTelemetry = async () => {
       try {
-        const res = await fetch('/api/jarvis/telemetry');
+        const res = await jarvisFetch('/api/jarvis/telemetry');
         if (res.ok) {
           const data = await res.json();
           setTelemetry((prev) => ({
@@ -848,7 +891,7 @@ export default function App() {
     const fetchInitialGreeting = async () => {
       if (hasGreetedSessionRef.current) return;
       try {
-        const res = await fetch('/api/jarvis/greeting');
+        const res = await jarvisFetch('/api/jarvis/greeting');
         if (res.ok) {
           const data = await res.json();
           if (data?.greeting && !hasGreetedSessionRef.current) {
@@ -1411,7 +1454,7 @@ export default function App() {
       const t0 = performance.now();
 
       try {
-        const nativeRes = await fetch('/api/jarvis/execute-native', {
+        const nativeRes = await jarvisFetch('/api/jarvis/execute-native', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, category, targetPath }),
@@ -1580,6 +1623,77 @@ export default function App() {
     [appendLog, speakWithJarvis]
   );
 
+  // Expira automaticamente o pedido de confirmação de 2 passos após o TTL do servidor
+  useEffect(() => {
+    if (!pendingConfirmation) return;
+    const remainingMs = Math.max(250, pendingConfirmation.expiresAt - Date.now());
+    const timer = window.setTimeout(() => {
+      setPendingConfirmation((curr) =>
+        curr && curr.confirmToken === pendingConfirmation.confirmToken
+          ? null
+          : curr
+      );
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [pendingConfirmation]);
+
+  // Confirma ou cancela uma operação sensível do Windows (desligar, reiniciar, hibernar, suspender, organizar downloads)
+  const resolvePendingConfirmation = useCallback(
+    async (approve: boolean) => {
+      const current = pendingConfirmationRef.current;
+      if (!current || isResolvingConfirmationRef.current) return;
+      isResolvingConfirmationRef.current = true;
+      setPendingConfirmation(null);
+      pendingConfirmationRef.current = null;
+
+      const now = new Date().toTimeString().slice(0, 8);
+      try {
+        const res = await jarvisFetch('/api/jarvis/execute-native', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            approve
+              ? { confirmToken: current.confirmToken }
+              : { cancelToken: current.confirmToken }
+          ),
+        });
+        const data = await res.json().catch(() => ({}));
+        const replyText =
+          data?.spokenReply ||
+          (approve
+            ? `Operação "${current.label}" confirmada e executada.`
+            : `Operação "${current.label}" cancelada com segurança.`);
+
+        appendLog(
+          'BRIDGE',
+          approve
+            ? `SECURITY.CONFIRM("${current.operation}")`
+            : `SECURITY.CANCEL("${current.operation}")`,
+          replyText,
+          12
+        );
+        setMessages((prev) => [
+          {
+            id: `j-sec-${Date.now()}`,
+            sender: 'jarvis',
+            text: replyText,
+            timestamp: now,
+            functionCalls: [],
+          },
+          ...prev,
+        ]);
+        speakWithJarvis(replyText);
+      } catch {
+        const errMsg =
+          'Não foi possível comunicar com o servidor local para concluir a confirmação.';
+        speakWithJarvis(errMsg);
+      } finally {
+        isResolvingConfirmationRef.current = false;
+      }
+    },
+    [appendLog, speakWithJarvis]
+  );
+
   // Processa todas as conversas e ordens através do Cérebro Real do Gemini com Histórico e Function Calling
   const processUserCommand = useCallback(
     async (rawCommand: string, viaVoice = false) => {
@@ -1642,6 +1756,42 @@ export default function App() {
         return;
       }
 
+      // Interceta respostas diretas de confirmação/cancelamento quando há uma operação sensível pendente
+      const activePending = pendingConfirmationRef.current;
+      if (activePending && activePending.expiresAt > Date.now()) {
+        const strippedConfirm = stripLeadingWakeWord(cleanCmd)
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        const isApprove =
+          /^(sim|confirmar|confirma|confirmo|ok|claro|pode avancar|avanca|avancar|executa|executar|prosseguir|prossegue|sim confirmar|sim pode|confirma isso|pode confirmar)$/.test(
+            strippedConfirm
+          );
+        const isCancel =
+          /^(nao|cancelar|cancela|cancelo|abortar|aborta|para|parar|esquece|deixa estar|nao cancelar|cancela isso)$/.test(
+            strippedConfirm
+          );
+
+        if (isApprove || isCancel) {
+          setMessages((prev) => [
+            {
+              id: `u-sec-${Date.now()}`,
+              sender: 'user',
+              text: cleanCmd,
+              timestamp: now,
+              viaVoice,
+            },
+            ...prev,
+          ]);
+          await resolvePendingConfirmation(isApprove);
+          return;
+        }
+      }
+
       // Única exceção local permitida: "mostrar hud", "ocultar hud", "limpar tela"
       if (tryLocalHudVisibilityOnly(cleanCmd)) {
         setMessages((prev) => [
@@ -1696,7 +1846,7 @@ export default function App() {
           () => cmdAbort.abort(new Error('TIMEOUT_LIMITE')),
           28000
         );
-        const res = await fetch('/api/jarvis/command', {
+        const res = await jarvisFetch('/api/jarvis/command', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: cmdAbort.signal,
@@ -1747,6 +1897,10 @@ export default function App() {
                 fc.args?.operacao === 'fechar_programa' ||
                 fc.args?.operacao === 'abrir_ultimo_download' ||
                 fc.args?.operacao === 'organizar_downloads' ||
+                fc.args?.operacao === 'desligar_pc' ||
+                fc.args?.operacao === 'reiniciar_pc' ||
+                fc.args?.operacao === 'hibernar_pc' ||
+                fc.args?.operacao === 'suspender_pc' ||
                 fc.args?.operacao === 'f1_engenheiro_pista'))
         );
 
@@ -1767,7 +1921,7 @@ export default function App() {
           switch (fc.name) {
             case 'controlarMidiaPC': {
               const acao = String(args.acao || 'play_pause');
-              const mediaRes = await fetch('/api/jarvis/execute-native', {
+              const mediaRes = await jarvisFetch('/api/jarvis/execute-native', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1802,7 +1956,7 @@ export default function App() {
               const acao = String(args.acao || 'reproduzir').toLowerCase();
 
               if (acao === 'clicar_na_tela') {
-                const clickRes = await fetch('/api/jarvis/vision-click', {
+                const clickRes = await jarvisFetch('/api/jarvis/vision-click', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
@@ -1830,7 +1984,7 @@ export default function App() {
                   timestamp: now,
                 });
               } else {
-                const ytRes = await fetch('/api/jarvis/youtube-play', {
+                const ytRes = await jarvisFetch('/api/jarvis/youtube-play', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
@@ -1864,7 +2018,7 @@ export default function App() {
             case 'desfazerOuFecharUltimaAcao': {
               const alvo = String(args.alvo || 'nenhum').trim();
               if (alvo && alvo.toLowerCase() !== 'nenhum') {
-                const closeRes = await fetch('/api/jarvis/smart-close', {
+                const closeRes = await jarvisFetch('/api/jarvis/smart-close', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ query: alvo }),
@@ -1904,7 +2058,7 @@ export default function App() {
 
             case 'analisarTelaWindows': {
               const pergunta = String(args.pergunta || cleanCmd);
-              const visRes = await fetch('/api/jarvis/vision-native', {
+              const visRes = await jarvisFetch('/api/jarvis/vision-native', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ prompt: pergunta }),
@@ -1942,7 +2096,7 @@ export default function App() {
             case 'processarAreaDeTransferencia': {
               const acao = String(args.acao || 'transformar');
               const instrucao = String(args.instrucao || cleanCmd);
-              const clipRes = await fetch('/api/jarvis/clipboard', {
+              const clipRes = await jarvisFetch('/api/jarvis/clipboard', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ acao, instrucao }),
@@ -2049,7 +2203,7 @@ export default function App() {
               const conteudoArquivo = String(args.conteudoArquivo || '');
 
               if (operacao === 'fechar_programa') {
-                const closeRes = await fetch('/api/jarvis/smart-close', {
+                const closeRes = await jarvisFetch('/api/jarvis/smart-close', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({ query: parametro || 'programa' }),
@@ -2071,7 +2225,7 @@ export default function App() {
                   timestamp: now,
                 });
               } else {
-                const sysRes = await fetch('/api/jarvis/execute-native', {
+                const sysRes = await jarvisFetch('/api/jarvis/execute-native', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
                   body: JSON.stringify({
@@ -2081,6 +2235,26 @@ export default function App() {
                   }),
                 });
                 const sysData = await sysRes.json();
+                if (sysData?.requiresConfirmation && sysData?.confirmToken) {
+                  const ttlSec = Number(sysData.expiresInSec || 45);
+                  setPendingConfirmation({
+                    confirmToken: String(sysData.confirmToken),
+                    operation: String(sysData.operation || operacao),
+                    label: String(
+                      sysData.operationLabel || operacao.replace(/_/g, ' ')
+                    ),
+                    expiresAt: Date.now() + ttlSec * 1000,
+                  });
+                  if (viaVoice) {
+                    expectingQuestionReplyRef.current = true;
+                  }
+                  appendLog(
+                    'BRIDGE',
+                    `SECURITY.PENDING_CONFIRM("${operacao}")`,
+                    'Aguardando confirmação explícita do utilizador (2 passos).',
+                    Math.round(performance.now() - t0)
+                  );
+                }
                 if (sysData?.panelMarkdown) {
                   const diagPanel: HolographicPanelData = {
                     id: `holo-diag-${Date.now()}`,
@@ -2413,6 +2587,7 @@ export default function App() {
       routines,
       isWakeWordOrFollowUpActive,
       tryLocalHudVisibilityOnly,
+      resolvePendingConfirmation,
       executeOnWindows,
       appendLog,
       speakWithJarvis,
@@ -2433,7 +2608,7 @@ export default function App() {
     );
 
     try {
-      const res = await fetch('/api/jarvis/vision', {
+      const res = await jarvisFetch('/api/jarvis/vision', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ imageDataUrl: dataUrl }),
@@ -2478,7 +2653,7 @@ export default function App() {
 
     // 1º: No Windows, captura a tela silenciosamente em ~200ms sem abrir popup de permissão do navegador!
     try {
-      const nativeRes = await fetch('/api/jarvis/vision-native', {
+      const nativeRes = await jarvisFetch('/api/jarvis/vision-native', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({}),
@@ -2562,7 +2737,7 @@ export default function App() {
   useEffect(() => {
     if (!pushToTalkMode) {
       setGlobalPttStatus((prev) => ({ ...prev, running: false }));
-      fetch('/api/jarvis/ptt/config', {
+      jarvisFetch('/api/jarvis/ptt/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: false, code: pttKeyCode }),
@@ -2571,56 +2746,78 @@ export default function App() {
     }
 
     if (typeof EventSource === 'undefined') return;
-    const url = `/api/jarvis/ptt/events?code=${encodeURIComponent(
-      pttKeyCode
-    )}&enabled=1`;
-    const es = new EventSource(url);
+    let cancelled = false;
+    let es: EventSource | null = null;
 
-    es.onmessage = (ev) => {
+    const connectGlobalPtt = async () => {
       try {
-        const msg = JSON.parse(ev.data) as {
-          type?: string;
-          supported?: boolean;
-          running?: boolean;
-          state?: 'down' | 'up';
-        };
-        if (msg.type === 'status') {
-          setGlobalPttStatus({
-            supported: Boolean(msg.supported),
-            running: Boolean(msg.running),
-          });
-        } else if (msg.type === 'ptt') {
-          if (msg.state === 'down') {
-            // Se o utilizador estiver na janela do Jarvis a escrever num input ou a configurar o menu, não interrompe
-            if (typeof document !== 'undefined' && document.hasFocus()) {
-              if (isVoiceModalOpenRef.current || isBridgeModalOpenRef.current) {
-                return;
+        await ensureJarvisSession(false);
+        if (cancelled) return;
+        await jarvisFetch('/api/jarvis/ptt/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: true, code: pttKeyCode }),
+        }).catch(() => {});
+        if (cancelled) return;
+
+        es = new EventSource('/api/jarvis/ptt/events');
+        es.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data) as {
+              type?: string;
+              supported?: boolean;
+              running?: boolean;
+              state?: 'down' | 'up';
+            };
+            if (msg.type === 'status') {
+              setGlobalPttStatus({
+                supported: Boolean(msg.supported),
+                running: Boolean(msg.running),
+              });
+            } else if (msg.type === 'ptt') {
+              if (msg.state === 'down') {
+                // Se o utilizador estiver na janela do Jarvis a escrever num input ou a configurar o menu, não interrompe
+                if (typeof document !== 'undefined' && document.hasFocus()) {
+                  if (
+                    isVoiceModalOpenRef.current ||
+                    isBridgeModalOpenRef.current
+                  ) {
+                    return;
+                  }
+                  const activeEl = document.activeElement as HTMLElement | null;
+                  const isTypingInsideJarvis =
+                    activeEl &&
+                    (activeEl.tagName === 'INPUT' ||
+                      activeEl.tagName === 'TEXTAREA' ||
+                      activeEl.tagName === 'SELECT' ||
+                      activeEl.isContentEditable);
+                  if (isTypingInsideJarvis) return;
+                }
+                startPttHold();
+              } else if (msg.state === 'up') {
+                stopPttHoldAndCommit();
               }
-              const activeEl = document.activeElement as HTMLElement | null;
-              const isTypingInsideJarvis =
-                activeEl &&
-                (activeEl.tagName === 'INPUT' ||
-                  activeEl.tagName === 'TEXTAREA' ||
-                  activeEl.tagName === 'SELECT' ||
-                  activeEl.isContentEditable);
-              if (isTypingInsideJarvis) return;
             }
-            startPttHold();
-          } else if (msg.state === 'up') {
-            stopPttHoldAndCommit();
+          } catch {
+            // ignore malformed SSE packet
           }
-        }
+        };
+
+        es.onerror = () => {
+          setGlobalPttStatus((prev) => ({ ...prev, running: false }));
+        };
       } catch {
-        // ignore malformed SSE packet
+        setGlobalPttStatus((prev) => ({ ...prev, running: false }));
       }
     };
 
-    es.onerror = () => {
-      setGlobalPttStatus((prev) => ({ ...prev, running: false }));
-    };
+    void connectGlobalPtt();
 
     return () => {
-      es.close();
+      cancelled = true;
+      if (es) {
+        es.close();
+      }
     };
   }, [pushToTalkMode, pttKeyCode, startPttHold, stopPttHoldAndCommit]);
 
@@ -2832,6 +3029,7 @@ export default function App() {
 
   return (
     <div
+      data-hud-theme={hudTheme}
       className={`relative w-screen h-screen overflow-hidden flex flex-col justify-between select-none transition-colors duration-500 ${
         hudVisible ? 'stark-grid-bg p-3 sm:p-4' : 'stark-stealth-bg p-4'
       } ${ecoMode ? 'eco-flat' : ''}`}
@@ -2865,6 +3063,7 @@ export default function App() {
               realTtsAudioActive={realTtsAudioActive}
               ecoMode={ecoMode}
               stealthMode={true}
+              hudTheme={hudTheme}
               onVolumeChange={handleVolumeLevelUpdate}
               onClickCore={handleToggleCoreListening}
             />
@@ -3068,30 +3267,37 @@ export default function App() {
       {/* =================================================================== */}
       {hudVisible && (
         <>
-          <div className="relative z-20 flex items-start justify-between gap-3 animate-in fade-in duration-300">
-            <div className="flex flex-wrap items-center gap-3.5 px-3.5 py-2 rounded-lg hud-panel">
+          <div className="relative z-20 flex flex-wrap items-center justify-between gap-2.5 animate-in fade-in duration-300">
+            {/* Bloco Esquerdo: Relógio + Telemetria Real */}
+            <div className="flex items-center gap-3.5 px-3.5 py-2 rounded-xl hud-panel">
               <div>
-                <div className="font-display text-lg sm:text-xl font-extrabold tracking-widest text-[#00f3ff] tabular-nums leading-none">
+                <div className="font-display text-base sm:text-lg font-extrabold tracking-widest text-[#00f3ff] tabular-nums leading-none">
                   {clockStr}
                 </div>
-                <div className="font-mono text-[10px] text-cyan-300/75 tracking-wider mt-1">
+                <div className="font-mono text-[9px] text-cyan-300/70 tracking-wider mt-1">
                   {dateStr}
                 </div>
               </div>
 
-              <div className="h-7 w-px bg-[#00f3ff]/25 hidden sm:block" />
+              <div className="h-7 w-px bg-[#00f3ff]/20 hidden sm:block" />
 
               <div className="grid grid-cols-3 gap-3 font-mono text-[11px] tabular-nums">
                 <div>
-                  <div className="text-[9px] text-cyan-400/70">CPU REAL</div>
-                  <div className="font-bold text-cyan-100">{telemetry.cpu}%</div>
+                  <div className="text-[8px] tracking-wider text-cyan-400/65">
+                    CPU
+                  </div>
+                  <div className="font-bold text-cyan-50">{telemetry.cpu}%</div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-cyan-400/70">RAM USADA</div>
-                  <div className="font-bold text-cyan-100">{telemetry.ram}%</div>
+                  <div className="text-[8px] tracking-wider text-cyan-400/65">
+                    RAM
+                  </div>
+                  <div className="font-bold text-cyan-50">{telemetry.ram}%</div>
                 </div>
                 <div>
-                  <div className="text-[9px] text-cyan-400/70">AUDIO FFT</div>
+                  <div className="text-[8px] tracking-wider text-cyan-400/65">
+                    ÁUDIO
+                  </div>
                   <div className="font-bold text-[#ff9900]">
                     {telemetry.micAmp}dB
                   </div>
@@ -3099,106 +3305,115 @@ export default function App() {
               </div>
             </div>
 
-            <div className="hidden xl:flex items-center gap-2 pt-1">
+            {/* Bloco Central: Barra Tática Unificada */}
+            <div className="hidden lg:flex items-center gap-1 p-1.5 rounded-xl hud-panel">
               <button
                 type="button"
                 onClick={() => {
                   setHudVisible(false);
                   setOnDemandWing('none');
                 }}
-                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#ff9900]/15 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border-[#ff9900]/50 flex items-center gap-1.5 transition-colors"
-                title="Ocultar todos os painéis e deixar apenas a Esfera Central"
+                className="px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold bg-[#ff9900]/15 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border border-[#ff9900]/40 flex items-center gap-1.5 transition-colors"
+                title="Ocultar todos os painéis e voltar ao Modo Furtivo (Só Esfera)"
               >
                 <EyeOff className="w-3.5 h-3.5" />
-                <span>MODO FURTIVO (SÓ ESFERA)</span>
+                <span>FURTIVO</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setIsVoiceModalOpen(true)}
-                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                className={`px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors ${
                   isElevenLabsConfigured
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50 hover:bg-emerald-400 hover:text-[#02060d]'
-                    : 'bg-[#040d1a] text-[#ff9900] border-[#ff9900]/50 hover:bg-[#ff9900] hover:text-[#02060d]'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/40 hover:bg-emerald-400 hover:text-[#02060d]'
+                    : 'bg-[#040d1a]/80 text-cyan-100 border-[#00f3ff]/25 hover:border-[#00f3ff] hover:text-[#00f3ff]'
                 }`}
                 title="Configurar Tecla Push-to-Talk, Microfone e Voz Neural"
               >
-                <Sparkles className="w-3.5 h-3.5" />
+                <Sparkles className="w-3.5 h-3.5 text-[#ff9900]" />
                 <span>
                   {pushToTalkMode
-                    ? `TECLA [${pttKeyLabel}], MIC & VOZ`
-                    : 'MIC, TECLA & VOZ'}
+                    ? `TECLA [${pttKeyLabel}] & VOZ`
+                    : 'MIC & VOZ'}
                 </span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setEcoMode((e) => !e)}
-                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                className={`px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors ${
                   ecoMode
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
-                    : 'bg-[#040d1a] text-cyan-300 border-[#00f3ff]/30'
+                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/35'
+                    : 'bg-[#040d1a]/80 text-cyan-200 border-[#00f3ff]/25 hover:border-[#00f3ff]/60'
                 }`}
+                title="Alternar entre Modo Eco GPU (recomendado para jogos) e 60 FPS"
               >
                 <Cpu className="w-3.5 h-3.5" />
-                <span>{ecoMode ? 'ECO GPU: ATIVO' : 'MODO 60FPS'}</span>
+                <span>{ecoMode ? 'ECO GPU' : '60 FPS'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleCaptureScreenVision}
-                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#040d1a] hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/40 flex items-center gap-1.5 transition-colors"
+                className="px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold border bg-[#040d1a]/80 hover:bg-[#00f3ff] text-cyan-200 hover:text-[#02060d] border-[#00f3ff]/25 hover:border-[#00f3ff] flex items-center gap-1.5 transition-colors"
+                title="Capturar e analisar o ecrã com Visão IA"
               >
                 <Eye className="w-3.5 h-3.5" />
-                <span>ANALISAR TELA</span>
+                <span>VISÃO</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setF1HudPinned((p) => !p)}
-                className={`px-3 py-1.5 rounded-lg font-mono text-xs font-bold border flex items-center gap-1.5 transition-colors ${
+                className={`px-2.5 py-1.5 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors ${
                   f1Telemetry?.active || f1HudPinned
                     ? 'bg-[#00f3ff]/20 text-[#00f3ff] border-[#00f3ff]/60'
-                    : 'bg-[#040d1a] text-cyan-300 border-[#00f3ff]/30 hover:border-[#00f3ff]'
+                    : 'bg-[#040d1a]/80 text-cyan-200 border-[#00f3ff]/25 hover:border-[#00f3ff]/60'
                 }`}
-                title="Exibir/Ocultar Painel Holográfico de Telemetria F1 25 (ou diga 'Jarvis, mostrar telemetria')"
+                title="Exibir/Ocultar Painel de Telemetria F1 25"
               >
                 <Radio className="w-3.5 h-3.5" />
-                <span>TELEMETRIA F1 25</span>
+                <span>F1 25</span>
               </button>
 
               <button
                 type="button"
                 onClick={handleToggleFullscreen}
-                className="px-3 py-1.5 rounded-lg font-mono text-xs font-bold border bg-[#040d1a] hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border-[#00f3ff]/40 flex items-center gap-1.5 transition-colors"
-                title="Alternar Modo Tela Cheia (Sem Abas)"
+                className="p-1.5 rounded-lg border bg-[#040d1a]/80 hover:bg-[#00f3ff] text-cyan-200 hover:text-[#02060d] border-[#00f3ff]/25 hover:border-[#00f3ff] flex items-center justify-center transition-colors"
+                title={
+                  isFullscreen
+                    ? 'Sair da Tela Cheia'
+                    : 'Ativar Modo Tela Cheia (Sem Abas)'
+                }
               >
                 {isFullscreen ? (
                   <Minimize2 className="w-3.5 h-3.5" />
                 ) : (
                   <Maximize2 className="w-3.5 h-3.5" />
                 )}
-                <span>{isFullscreen ? 'SAIR TELA CHEIA' : 'TELA CHEIA'}</span>
               </button>
             </div>
 
-            <div className="flex items-center gap-2.5 px-3.5 py-2 rounded-lg hud-panel">
-              <div className="flex items-center gap-2 pr-2 border-r border-[#00f3ff]/25">
+            {/* Bloco Direito: Estado Windows Nativo + Atalhos */}
+            <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl hud-panel">
+              <div className="flex items-center gap-2 pr-2.5 border-r border-[#00f3ff]/20">
                 <ShieldCheck
                   className={`w-4 h-4 shrink-0 ${
                     isWindowsReady ? 'text-emerald-400' : 'text-[#ff9900]'
                   }`}
                 />
-                <div className="font-mono text-left">
-                  <div className="text-[9px] text-cyan-400/70">MOTOR WINDOWS</div>
+                <div className="font-mono text-left leading-tight">
+                  <div className="text-[8px] tracking-wider text-cyan-400/65">
+                    SISTEMA
+                  </div>
                   <div
                     className={`text-[11px] font-bold ${
                       isWindowsReady ? 'text-emerald-400' : 'text-[#ff9900]'
                     }`}
                   >
                     {telemetry.isNativeWindows
-                      ? 'NATIVO (.BAT ATIVO)'
-                      : 'SIMULAÇÃO PREVIEW'}
+                      ? 'WINDOWS NATIVO'
+                      : 'PREVIEW WEB'}
                   </div>
                 </div>
               </div>
@@ -3206,10 +3421,11 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setIsBridgeModalOpen(true)}
-                className="px-3 py-1.5 rounded bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/40 font-mono text-xs font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 rounded-lg bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/35 font-mono text-[11px] font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                title="Gerir atalhos personalizados de jogos, programas e pastas"
               >
                 <Settings className="w-3.5 h-3.5" />
-                <span>INSTALAR .BAT &amp; ATALHOS</span>
+                <span>ATALHOS</span>
               </button>
             </div>
           </div>
@@ -3301,6 +3517,7 @@ export default function App() {
                   realTtsAudioActive={realTtsAudioActive}
                   ecoMode={ecoMode}
                   stealthMode={false}
+                  hudTheme={hudTheme}
                   onVolumeChange={handleVolumeLevelUpdate}
                   onClickCore={handleToggleCoreListening}
                 />
@@ -3312,7 +3529,7 @@ export default function App() {
                 f1HudPinned={f1HudPinned}
               />
 
-              <div className="w-full max-w-xl px-4 py-2 rounded-lg hud-panel text-center space-y-1">
+              <div className="w-full max-w-xl px-4 py-2.5 rounded-xl hud-panel text-center space-y-1">
                 <div className="flex items-center justify-center gap-2 font-mono text-[10px] tracking-widest uppercase">
                   <span
                     className={`w-2 h-2 rounded-full ${
@@ -3320,7 +3537,7 @@ export default function App() {
                         ? 'bg-[#00f3ff] animate-ping'
                         : voiceState === 'speaking' || voiceState === 'critical'
                         ? 'bg-[#ff9900] animate-ping'
-                        : 'bg-cyan-400'
+                        : 'bg-cyan-400/80'
                     }`}
                   />
                   <span className="text-[#00f3ff] font-bold">
@@ -3330,16 +3547,16 @@ export default function App() {
                       ? 'CAPTANDO COMANDO DE VOZ EM PORTUGUÊS...'
                       : voiceState === 'speaking'
                       ? realTtsAudioActive
-                        ? 'VOZ NEURAL ELEVENLABS SINCRONIZADA AO REATOR'
+                        ? 'VOZ NEURAL SINCRONIZADA AO REATOR'
                         : 'SÍNTESE VOCAL J.A.R.V.I.S. EM TRANSMISSÃO'
                       : voiceState === 'processing'
                       ? 'PROCESSANDO SINAPSE GEMINI...'
                       : pushToTalkMode
-                      ? `SEGURE [${pttKeyLabel}] PARA FALAR • MAL SOLTA O MICRO PARA`
+                      ? `SEGURE [${pttKeyLabel}] PARA FALAR • SOLTE PARA ENVIAR`
                       : 'DIGA "OCULTAR HUD" PARA VOLTAR AO MODO FURTIVO'}
                   </span>
                 </div>
-                <p className="text-xs sm:text-sm text-cyan-50 font-medium line-clamp-2">
+                <p className="text-xs sm:text-sm text-cyan-50/95 font-medium line-clamp-2">
                   {liveTranscript ? (
                     <span className="text-[#ff9900] font-semibold">
                       &ldquo;{liveTranscript}...&rdquo;
@@ -3376,7 +3593,7 @@ export default function App() {
                   type="button"
                   onClick={() => processUserCommand(prompt, false)}
                   disabled={voiceState === 'processing'}
-                  className="px-2.5 py-1 rounded bg-[#040d1a]/90 hover:bg-[#00f3ff]/20 border border-[#00f3ff]/30 text-[11px] font-mono text-cyan-200 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  className="px-2.5 py-1 rounded-md bg-[#030a16]/85 hover:bg-[#00f3ff]/15 border border-[#00f3ff]/20 hover:border-[#00f3ff]/50 text-[11px] font-mono text-cyan-200/80 hover:text-white transition-colors whitespace-nowrap shrink-0"
                 >
                   &ldquo;{prompt}&rdquo;
                 </button>
@@ -3590,6 +3807,46 @@ export default function App() {
         </>
       )}
 
+      {/* Cartão Flutuante de Confirmação em 2 Passos para Operações Sensíveis do Windows */}
+      {pendingConfirmation && (
+        <div className="fixed top-6 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,460px)] rounded-xl bg-[#04101f]/95 border border-[#ff9900]/70 shadow-[0_0_32px_rgba(255,153,0,0.35)] backdrop-blur-md p-4">
+          <div className="flex items-start gap-3">
+            <div className="p-2 rounded-lg bg-[#ff9900]/15 border border-[#ff9900]/50 text-[#ff9900] shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="flex-1 min-w-0">
+              <div className="font-display text-xs font-bold tracking-wider text-[#ff9900]">
+                CONFIRMAÇÃO DE SEGURANÇA // 2 PASSOS
+              </div>
+              <p className="mt-1 text-xs text-cyan-100/90 leading-relaxed">
+                Deseja realmente executar{' '}
+                <strong className="text-white">{pendingConfirmation.label}</strong>?
+                Diga <strong>&ldquo;Confirmar&rdquo;</strong> /{' '}
+                <strong>&ldquo;Cancelar&rdquo;</strong> ou use os botões abaixo.
+              </p>
+              <div className="mt-3 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void resolvePendingConfirmation(true)}
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-[#ff9900]/20 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border border-[#ff9900]/60 font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                  <span>CONFIRMAR</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void resolvePendingConfirmation(false)}
+                  className="flex-1 px-3 py-1.5 rounded-lg bg-[#02060d] hover:bg-cyan-950/60 text-cyan-300 border border-[#00f3ff]/40 font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  <span>CANCELAR</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal de Configuração de Microfone, Tecla Push-to-Talk e Voz Neural ElevenLabs */}
       <ElevenLabsVoiceModal
         isOpen={isVoiceModalOpen}
@@ -3608,6 +3865,8 @@ export default function App() {
         availableMicDevices={availableMicDevices}
         onSelectMicDevice={handleSelectMicDevice}
         onRefreshMicDevices={refreshAvailableMicDevices}
+        hudTheme={hudTheme}
+        onChangeHudTheme={handleChangeHudTheme}
       />
 
       {/* Modal de Configuração de Atalhos e Instalador .BAT */}

@@ -14,6 +14,7 @@ import {
   Mic,
   Keyboard,
   Mouse,
+  Palette,
 } from 'lucide-react';
 import {
   ElevenLabsVoiceConfig,
@@ -67,6 +68,45 @@ const PTT_QUICK_PRESETS: Array<{ code: string; label: string; isMouse?: boolean 
   { code: 'AltRight', label: 'ALT GR' },
 ];
 
+export type HudThemeId = 'cyan' | 'gold' | 'crimson' | 'emerald';
+
+export const HUD_THEME_OPTIONS: Array<{
+  id: HudThemeId;
+  name: string;
+  subtitle: string;
+  primaryClass: string;
+  secondaryClass: string;
+}> = [
+  {
+    id: 'cyan',
+    name: 'Stark Cyan',
+    subtitle: 'Azul holográfico clássico J.A.R.V.I.S.',
+    primaryClass: 'bg-[#00f3ff]',
+    secondaryClass: 'bg-[#ff9900]',
+  },
+  {
+    id: 'gold',
+    name: 'Mark 85 Gold',
+    subtitle: 'Dourado & Âmbar Iron Man',
+    primaryClass: 'bg-amber-500',
+    secondaryClass: 'bg-cyan-400',
+  },
+  {
+    id: 'crimson',
+    name: 'Crimson F1',
+    subtitle: 'Vermelho tático de corrida',
+    primaryClass: 'bg-red-500',
+    secondaryClass: 'bg-amber-400',
+  },
+  {
+    id: 'emerald',
+    name: 'Emerald Stealth',
+    subtitle: 'Verde esmeralda discreto',
+    primaryClass: 'bg-emerald-500',
+    secondaryClass: 'bg-sky-400',
+  },
+];
+
 interface ElevenLabsVoiceModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -84,6 +124,8 @@ interface ElevenLabsVoiceModalProps {
   availableMicDevices?: MicDeviceOption[];
   onSelectMicDevice?: (deviceId: string) => void;
   onRefreshMicDevices?: () => void;
+  hudTheme?: HudThemeId;
+  onChangeHudTheme?: (theme: HudThemeId) => void;
 }
 
 export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
@@ -103,7 +145,10 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   availableMicDevices = [],
   onSelectMicDevice,
   onRefreshMicDevices,
+  hudTheme = 'cyan',
+  onChangeHudTheme,
 }) => {
+  const [activeTab, setActiveTab] = useState<'ptt' | 'voice' | 'theme'>('ptt');
   const [draft, setDraft] = useState<ElevenLabsVoiceConfig>(config);
   const [showKey, setShowKey] = useState<boolean>(false);
   const [isBindingKey, setIsBindingKey] = useState<boolean>(false);
@@ -287,37 +332,86 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 select-text">
       <div className="w-full max-w-2xl rounded-xl hud-panel border border-[#00f3ff]/40 bg-[#040d1a] flex flex-col max-h-[90vh] overflow-hidden shadow-2xl">
         {/* Cabeçalho */}
-        <div className="px-5 py-3.5 border-b border-[#00f3ff]/25 flex items-center justify-between bg-[#00f3ff]/10">
-          <div className="flex items-center gap-2.5">
-            <Sparkles className="w-5 h-5 text-[#ff9900]" />
+        <div className="px-5 py-3.5 border-b border-[#00f3ff]/20 flex items-center justify-between bg-[#00f3ff]/[0.06]">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-[#ff9900]/15 border border-[#ff9900]/35 flex items-center justify-center text-[#ff9900]">
+              <Sparkles className="w-4 h-4" />
+            </div>
             <div>
               <h2 className="font-display text-sm sm:text-base font-bold tracking-wider text-[#00f3ff]">
-                MICROFONE, TECLA PUSH-TO-TALK &amp; VOZ NEURAL
+                DEFINIÇÕES DE ÁUDIO &amp; VOZ
               </h2>
-              <p className="font-mono text-[11px] text-cyan-300/75">
-                Escolha o seu microfone, a tecla Premir para Falar (Espaço) e o
-                timbre do J.A.R.V.I.S.
+              <p className="font-mono text-[11px] text-cyan-300/70">
+                Push-to-Talk Global, Microfone de Entrada e Voz Neural do J.A.R.V.I.S.
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg bg-[#02060d] text-cyan-300 hover:text-white border border-[#00f3ff]/30"
+            className="p-1.5 rounded-lg bg-[#02060d] text-cyan-300 hover:text-white border border-[#00f3ff]/25 hover:border-[#00f3ff]/60 transition-colors"
+            title="Fechar"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
 
+        {/* Barra de Abas Limpa (3 Abas) */}
+        <div className="grid grid-cols-3 gap-1.5 p-2 bg-[#020712] border-b border-[#00f3ff]/20">
+          <button
+            type="button"
+            onClick={() => setActiveTab('ptt')}
+            className={`px-2.5 py-2 rounded-lg font-display text-[11px] font-bold tracking-wider flex items-center justify-center gap-1.5 transition-colors ${
+              activeTab === 'ptt'
+                ? 'bg-[#00f3ff] text-[#02060d]'
+                : 'bg-[#040d1a] text-cyan-300/80 hover:text-white border border-[#00f3ff]/20'
+            }`}
+          >
+            <Keyboard className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">PTT &amp; MIC</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setIsBindingKey(false);
+              setActiveTab('voice');
+            }}
+            className={`px-2.5 py-2 rounded-lg font-display text-[11px] font-bold tracking-wider flex items-center justify-center gap-1.5 transition-colors ${
+              activeTab === 'voice'
+                ? 'bg-[#00f3ff] text-[#02060d]'
+                : 'bg-[#040d1a] text-cyan-300/80 hover:text-white border border-[#00f3ff]/20'
+            }`}
+          >
+            <Volume2 className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">VOZ NEURAL</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setIsBindingKey(false);
+              setActiveTab('theme');
+            }}
+            className={`px-2.5 py-2 rounded-lg font-display text-[11px] font-bold tracking-wider flex items-center justify-center gap-1.5 transition-colors ${
+              activeTab === 'theme'
+                ? 'bg-[#00f3ff] text-[#02060d]'
+                : 'bg-[#040d1a] text-cyan-300/80 hover:text-white border border-[#00f3ff]/20'
+            }`}
+          >
+            <Palette className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">CORES &amp; TEMA</span>
+          </button>
+        </div>
+
         {/* Corpo do Modal */}
         <div className="flex-1 overflow-y-auto hud-scroll p-5 space-y-5">
-          {/* 0. MICROFONE DE ENTRADA & SISTEMA PUSH-TO-TALK (PREMIR PARA FALAR) */}
-          <div className="p-4 rounded-xl bg-[#02060d] border-2 border-[#00f3ff]/50 space-y-4 shadow-[0_0_25px_rgba(0,243,255,0.12)]">
+          {/* ABA 1: MICROFONE DE ENTRADA & SISTEMA PUSH-TO-TALK (PREMIR PARA FALAR) */}
+          {activeTab === 'ptt' && (
+          <div className="p-4 rounded-xl bg-[#020712] border border-[#00f3ff]/30 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Keyboard className="w-4 h-4 text-[#ff9900]" />
                 <span className="font-display text-xs sm:text-sm font-bold text-[#00f3ff] tracking-wider">
-                  0. SISTEMA PUSH-TO-TALK (PREMIR PARA FALAR) &amp; MICROFONE
+                  SISTEMA PUSH-TO-TALK (PREMIR PARA FALAR)
                 </span>
               </div>
               <button
@@ -495,9 +589,13 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
               </p>
             </div>
           </div>
+          )}
 
+          {/* ABA 2: VOZ NEURAL & ELEVENLABS */}
+          {activeTab === 'voice' && (
+          <>
           {/* Chave da API ElevenLabs + Status */}
-          <div className="p-3.5 rounded-lg bg-[#02060d] border border-[#00f3ff]/25 space-y-3">
+          <div className="p-3.5 rounded-xl bg-[#020712] border border-[#00f3ff]/25 space-y-3">
             <div className="flex items-center justify-between">
               <label className="font-display text-xs font-bold text-[#00f3ff] tracking-wider">
                 1. ELEVENLABS API KEY (xi-api-key)
@@ -544,9 +642,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
             </div>
             <p className="text-[11px] text-cyan-300/70 leading-relaxed">
               Sua chave (começa com <code className="text-[#00f3ff]">sk_</code>)
-              é salva automaticamente no seu navegador. Ao criar a chave na
-              ElevenLabs, deixe-a <strong>Unrestricted</strong> (ou marque a
-              permissão <strong>Text to Speech: Access</strong>).
+              é guardada localmente no navegador (ou pode defini-la no servidor via{' '}
+              <code className="text-[#00f3ff]">ELEVENLABS_API_KEY</code> no{' '}
+              <code className="text-[#00f3ff]">.env</code>). Por segurança, crie
+              uma chave restrita apenas com a permissão{' '}
+              <strong>Text to Speech: Access</strong> (evite chaves Unrestricted).
             </p>
           </div>
 
@@ -838,6 +938,67 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
               </div>
             </div>
           </div>
+          </>
+          )}
+
+          {/* ABA 3: CORES & TEMA VISUAL DO J.A.R.V.I.S. */}
+          {activeTab === 'theme' && (
+            <div className="p-4 rounded-xl bg-[#020712] border border-[#00f3ff]/25 space-y-4">
+              <div className="flex items-center gap-2">
+                <Palette className="w-4 h-4 text-[#ff9900]" />
+                <span className="font-display text-xs sm:text-sm font-bold text-[#00f3ff] tracking-wider">
+                  TEMA DE CORES DA ESFERA &amp; HUD
+                </span>
+              </div>
+              <p className="font-mono text-[11px] text-cyan-300/75 leading-relaxed">
+                Escolha a paleta visual do J.A.R.V.I.S. A cor da Esfera 3D, do
+                fundo e dos painéis muda na hora e fica guardada no navegador
+                (0% impacto na GPU).
+              </p>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {HUD_THEME_OPTIONS.map((theme) => {
+                  const selected = hudTheme === theme.id;
+                  return (
+                    <button
+                      key={theme.id}
+                      type="button"
+                      onClick={() => onChangeHudTheme?.(theme.id)}
+                      className={`p-3.5 rounded-xl border text-left transition-all flex items-center justify-between gap-3 ${
+                        selected
+                          ? 'bg-[#040d1a] border-[#00f3ff] shadow-[0_0_18px_rgba(0,243,255,0.18)]'
+                          : 'bg-[#040d1a]/60 border-[#00f3ff]/20 hover:border-[#00f3ff]/55'
+                      }`}
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="flex items-center -space-x-1.5 shrink-0">
+                          <span
+                            className={`w-6 h-6 rounded-full border-2 border-[#020712] ${theme.primaryClass}`}
+                          />
+                          <span
+                            className={`w-5 h-5 rounded-full border-2 border-[#020712] ${theme.secondaryClass}`}
+                          />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="font-display text-xs font-bold text-white truncate">
+                            {theme.name}
+                          </div>
+                          <div className="font-mono text-[10px] text-cyan-300/70 truncate mt-0.5">
+                            {theme.subtitle}
+                          </div>
+                        </div>
+                      </div>
+                      {selected && (
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 font-mono text-[10px] font-bold text-emerald-300 shrink-0">
+                          ATIVO
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Rodapé */}

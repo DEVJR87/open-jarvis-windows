@@ -8,6 +8,7 @@ interface StarkAudioReactorCanvasProps {
   realTtsAudioActive?: boolean;
   ecoMode: boolean;
   stealthMode?: boolean;
+  hudTheme?: 'cyan' | 'gold' | 'crimson' | 'emerald';
   onVolumeChange?: (dbLevel: number) => void;
   onClickCore: () => void;
 }
@@ -42,6 +43,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
   realTtsAudioActive = false,
   ecoMode,
   stealthMode = false,
+  hudTheme = 'cyan',
   onVolumeChange,
   onClickCore,
 }) => {
@@ -50,6 +52,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
   const micActiveRef = useRef<boolean>(micActive);
   const realTtsAudioActiveRef = useRef<boolean>(realTtsAudioActive);
   const ecoModeRef = useRef<boolean>(ecoMode);
+  const hudThemeRef = useRef<'cyan' | 'gold' | 'crimson' | 'emerald'>(hudTheme);
   const onVolumeChangeRef = useRef<((dbLevel: number) => void) | undefined>(
     onVolumeChange
   );
@@ -58,6 +61,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
   micActiveRef.current = micActive;
   realTtsAudioActiveRef.current = realTtsAudioActive;
   ecoModeRef.current = ecoMode;
+  hudThemeRef.current = hudTheme;
   onVolumeChangeRef.current = onVolumeChange;
 
   useEffect(() => {
@@ -269,26 +273,102 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         }
       }
 
-      // Paleta Cinematográfica Stark OS (Ouro Holográfico quando fala / Ciano Elétrico quando escuta)
-      const isStarkGold =
+      // Paleta Cinematográfica Stark OS adaptada ao Tema Visual escolhido pelo utilizador
+      const activeTheme = hudThemeRef.current;
+      const isActiveSpeak =
         state === 'speaking' || state === 'critical' || state === 'processing';
-      const primaryHex = isStarkGold
-        ? '#ff9900'
+
+      const themePalettes = {
+        cyan: {
+          idle: {
+            primary: '#00d9ff',
+            listen: '#00f3ff',
+            secondary: '#0077ff',
+            listenSec: '#55ffcc',
+            core: '#e0faff',
+            glow: 'rgba(0, 243, 255, ',
+            secGlow: 'rgba(0, 140, 255, ',
+          },
+          speak: {
+            primary: '#ff9900',
+            secondary: '#ffe066',
+            core: '#fff2cc',
+            glow: 'rgba(255, 153, 0, ',
+            secGlow: 'rgba(255, 224, 102, ',
+          },
+        },
+        gold: {
+          idle: {
+            primary: '#f59e0b',
+            listen: '#fbbf24',
+            secondary: '#d97706',
+            listenSec: '#fde68a',
+            core: '#fffbeb',
+            glow: 'rgba(245, 158, 11, ',
+            secGlow: 'rgba(217, 119, 6, ',
+          },
+          speak: {
+            primary: '#00e5ff',
+            secondary: '#7dd3fc',
+            core: '#e0faff',
+            glow: 'rgba(0, 229, 255, ',
+            secGlow: 'rgba(125, 211, 252, ',
+          },
+        },
+        crimson: {
+          idle: {
+            primary: '#ef4444',
+            listen: '#ff3b3b',
+            secondary: '#b91c1c',
+            listenSec: '#fca5a5',
+            core: '#fef2f2',
+            glow: 'rgba(239, 68, 68, ',
+            secGlow: 'rgba(185, 28, 28, ',
+          },
+          speak: {
+            primary: '#fbbf24',
+            secondary: '#fde68a',
+            core: '#fffbeb',
+            glow: 'rgba(251, 191, 36, ',
+            secGlow: 'rgba(253, 230, 138, ',
+          },
+        },
+        emerald: {
+          idle: {
+            primary: '#10b981',
+            listen: '#34d399',
+            secondary: '#059669',
+            listenSec: '#a7f3d0',
+            core: '#ecfdf5',
+            glow: 'rgba(16, 185, 129, ',
+            secGlow: 'rgba(5, 150, 105, ',
+          },
+          speak: {
+            primary: '#38bdf8',
+            secondary: '#7dd3fc',
+            core: '#f0f9ff',
+            glow: 'rgba(56, 189, 248, ',
+            secGlow: 'rgba(125, 211, 252, ',
+          },
+        },
+      } as const;
+
+      const pal = themePalettes[activeTheme] || themePalettes.cyan;
+      const primaryHex = isActiveSpeak
+        ? pal.speak.primary
         : state === 'listening'
-        ? '#00f3ff'
-        : '#00d9ff';
-      const secondaryHex = isStarkGold
-        ? '#ffe066'
+        ? pal.idle.listen
+        : pal.idle.primary;
+      const secondaryHex = isActiveSpeak
+        ? pal.speak.secondary
         : state === 'listening'
-        ? '#55ffcc'
-        : '#0077ff';
-      const coreHex = isStarkGold ? '#fff2cc' : '#e0faff';
-      const glowRgba = isStarkGold
-        ? 'rgba(255, 153, 0, '
-        : 'rgba(0, 243, 255, ';
-      const secondaryRgba = isStarkGold
-        ? 'rgba(255, 224, 102, '
-        : 'rgba(0, 140, 255, ';
+        ? pal.idle.listenSec
+        : pal.idle.secondary;
+      const coreHex = isActiveSpeak ? pal.speak.core : pal.idle.core;
+      const glowRgba = isActiveSpeak ? pal.speak.glow : pal.idle.glow;
+      const secondaryRgba = isActiveSpeak
+        ? pal.speak.secGlow
+        : pal.idle.secGlow;
 
       const pulseRadiusOffset = avgEnergy * 48 * baseScale;
 
