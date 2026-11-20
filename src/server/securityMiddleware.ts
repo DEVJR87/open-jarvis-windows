@@ -42,10 +42,15 @@ const CLOUD_BOOT_COOKIE_NAME = 'jarvis_boot';
 const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutos (deslizante)
 const SESSION_ABSOLUTE_MAX_MS = 12 * 60 * 60 * 1000; // 12 horas máximo absoluto
 const ROTATION_GRACE_MS = 15 * 1000; // 15s para pedidos concorrentes em voo da mesma sessão
-const LOCAL_BOOTSTRAP_TTL_MS = 90 * 1000; // 90 segundos
+const LOCAL_BOOTSTRAP_TTL_MS = 120 * 1000; // 120s (uso único; margem segura para arranque frio do Vite no Windows)
 const CLOUD_BOOTSTRAP_TTL_MS = 60 * 1000; // 60 segundos
 const MAX_ACTIVE_SESSIONS = 32;
 const MAX_CLOUD_BOOT_CHALLENGES = 64;
+const SERVER_BOOT_ID = crypto.randomBytes(8).toString('hex');
+
+export function getServerBootId(): string {
+  return SERVER_BOOT_ID;
+}
 
 interface AllowedAppInfo {
   origin: string;
@@ -186,6 +191,17 @@ function initializeLocalBootstrapFromEnv(): void {
 
 // Inicializa uma única vez no arranque do processo servidor
 initializeLocalBootstrapFromEnv();
+
+/**
+ * Ajusta o início da janela TTL apenas quando o servidor Express monta as rotas
+ * (evita que arranques lentos de módulos/Vite consumam o TTL antes da porta abrir).
+ * Nunca reativa um segredo já consumido.
+ */
+function armLocalBootstrapWindowIfPending(now = Date.now()): void {
+  if (localBootstrapRecord && !localBootstrapRecord.used && localBootstrapRecord.token) {
+    localBootstrapRecord.expiresAt = now + LOCAL_BOOTSTRAP_TTL_MS;
+  }
+}
 
 /**
  * Helper seguro para testes unitários isolados (injeta um bootstrap efémero controlado em RAM).
@@ -370,24 +386,36 @@ function validateSessionFromHeaderToken(
   return session;
 }
 
-function consumeLocalBootstrapToken(
+type LocalBootstrapConsumeReason =
+  | 'ok'
+  | 'missing_server_secret'
+  | 'expired_or_used'
+  | 'mismatch';
+
+function consumeLocalBootstrapTokenWithReason(
   candidate: string,
   now = Date.now()
-): boolean {
+): { ok: boolean; reason: LocalBootstrapConsumeReason } {
   const clean = String(candidate || '').trim();
-  if (!clean || !localBootstrapRecord) return false;
-  if (localBootstrapRecord.used || now >= localBootstrapRecord.expiresAt) {
+  if (!localBootstrapRecord) {
+    return { ok: false, reason: 'missing_server_secret' };
+  }
+  if (localBootstrapRecord.used || now >= localBootstrapRecord.expiresAt || !localBootstrapRecord.token) {
     localBootstrapRecord.token = '';
     localBootstrapRecord.used = true;
-    return false;
+    return { ok: false, reason: 'expired_or_used' };
+  }
+  if (!clean) {
+    return { ok: false, reason: 'mismatch' };
   }
   const ok = timingSafeEqualStr(clean, localBootstrapRecord.token);
   if (ok) {
     // Uso estritamente único: invalida e limpa da memória imediatamente
     localBootstrapRecord.used = true;
     localBootstrapRecord.token = '';
+    return { ok: true, reason: 'ok' };
   }
-  return ok;
+  return { ok: false, reason: 'mismatch' };
 }
 
 function createCloudBootstrapChallenge(now = Date.now()): string {
@@ -925,6 +953,7 @@ export function registerJarvisSecurityRoutes(
   platform: NodeJS.Platform = process.platform
 ): void {
   const runtimeEnv = detectRuntimeEnvironment(env, platform);
+  armLocalBootstrapWindowIfPending();
 
   if (runtimeEnv !== 'cloud_preview' && !localBootstrapRecord) {
     console.warn(
@@ -932,13 +961,21 @@ export function registerJarvisSecurityRoutes(
     );
   }
 
-  // Endpoint leve e sem efeitos secundários para healthcheck do Iniciar-Jarvis.bat
+  // Endpoint leve e sem efeitos secundários para healthcheck verificável do Iniciar-Jarvis.bat
   app.get('/api/jarvis/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
+    const bootstrapReady = Boolean(
+      localBootstrapRecord &&
+        !localBootstrapRecord.used &&
+        Boolean(localBootstrapRecord.token) &&
+        Date.now() < localBootstrapRecord.expiresAt
+    );
     res.json({
       ok: true,
       status: 'online',
       platform: process.platform,
+      bootId: SERVER_BOOT_ID,
+      bootstrapReady,
     });
   });
 
@@ -1021,10 +1058,18 @@ export function registerJarvisSecurityRoutes(
       typeof body.bootstrapToken === 'string' ? body.bootstrapToken.trim() : '';
 
     let authorized = false;
+    let localRejectReason: string | null = null;
 
     if (providedBootstrapToken) {
       // Fluxo local out-of-band (Iniciar-Jarvis.bat -> #jarvis_bootstrap=...)
-      authorized = consumeLocalBootstrapToken(providedBootstrapToken, now);
+      const outcome = consumeLocalBootstrapTokenWithReason(
+        providedBootstrapToken,
+        now
+      );
+      authorized = outcome.ok;
+      if (!outcome.ok) {
+        localRejectReason = outcome.reason;
+      }
     } else if (runtimeEnv === 'cloud_preview') {
       // Fluxo Cloud Preview APENAS: exige Sec-Fetch-Site: same-origin + consumo único do desafio jarvis_boot
       const secFetchSite = String(req.headers['sec-fetch-site'] || '')
@@ -1038,9 +1083,16 @@ export function registerJarvisSecurityRoutes(
         );
         clearCloudBootCookie(req, res, runtimeEnv);
       }
+    } else {
+      localRejectReason = 'missing_client_token';
     }
 
     if (!authorized) {
+      if (runtimeEnv !== 'cloud_preview' && localRejectReason) {
+        console.warn(
+          `[STARK SECURITY] Bootstrap local recusado (motivo: ${localRejectReason}).`
+        );
+      }
       res.status(401).json({
         ok: false,
         error:

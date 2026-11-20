@@ -10,6 +10,7 @@
 
 const PROACTIVE_REFRESH_MARGIN_MS = 5 * 60 * 1000; // Renova 5 min antes de expirar
 const AUTH_FAILURE_COOLDOWN_MS = 15 * 1000; // Evita ciclos/tempestades de 401
+const HASH_SAFETY_CLEANUP_MS = 5 * 1000; // Garante que o fragmento nunca persiste no URL
 
 function getNativeFetch(): typeof globalThis.fetch {
   return typeof globalThis.fetch === 'function'
@@ -24,11 +25,19 @@ let cloudBootstrapAttempted = false;
 let authFailureCooldownUntil = 0;
 let inFlightSessionPromise: Promise<string | null> | null = null;
 let fetchWrapperInstalled = false;
+let hashSafetyTimer: ReturnType<typeof setTimeout> | null = null;
+let lastAuthWarnAt = 0;
 
 interface SessionApiPayload {
   ok?: boolean;
   token?: string;
   expiresAt?: number;
+}
+
+interface SessionEndpointResult {
+  status: number;
+  data: SessionApiPayload | null;
+  networkError: boolean;
 }
 
 function isValidCompositeToken(token: unknown): token is string {
@@ -40,9 +49,10 @@ function isValidCompositeToken(token: unknown): token is string {
 
 /**
  * Lê o segredo efémero #jarvis_bootstrap=... entregue pelo Iniciar-Jarvis.bat
- * e apaga-o IMEDIATAMENTE da barra de endereço sem recarregar a página.
+ * SEM apagar o URL prematuramente antes da resposta do servidor (evita perda
+ * caso o Vite dispare full-reload de optimizeDeps durante o 1.º carregamento).
  */
-function extractAndClearBootstrapTokenFromHash(): string | null {
+function readBootstrapTokenFromHash(): string | null {
   if (typeof window === 'undefined' || !window.location) return null;
   try {
     const rawHash = window.location.hash || '';
@@ -51,6 +61,32 @@ function extractAndClearBootstrapTokenFromHash(): string | null {
     const hashBody = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
     const params = new URLSearchParams(hashBody);
     const token = String(params.get('jarvis_bootstrap') || '').trim();
+    if (token.length >= 32 && /^[a-f0-9]+$/i.test(token)) {
+      return token;
+    }
+    // Fragmento malformado: remove imediatamente do URL
+    clearBootstrapTokenFromHash();
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Remove #jarvis_bootstrap=... da barra de endereço sem recarregar a página.
+ */
+function clearBootstrapTokenFromHash(): void {
+  if (hashSafetyTimer !== null) {
+    clearTimeout(hashSafetyTimer);
+    hashSafetyTimer = null;
+  }
+  if (typeof window === 'undefined' || !window.location) return;
+  try {
+    const rawHash = window.location.hash || '';
+    if (!rawHash || !rawHash.includes('jarvis_bootstrap=')) return;
+
+    const hashBody = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+    const params = new URLSearchParams(hashBody);
     params.delete('jarvis_bootstrap');
 
     const remaining = params.toString();
@@ -63,22 +99,26 @@ function extractAndClearBootstrapTokenFromHash(): string | null {
     } catch {
       // Ambientes sandbox restritivos podem recusar replaceState
     }
-
-    if (token.length >= 32 && /^[a-f0-9]+$/i.test(token)) {
-      return token;
-    }
-    return null;
   } catch {
-    return null;
+    // ignore
   }
 }
 
+function scheduleBootstrapHashSafetyCleanup(): void {
+  if (typeof setTimeout !== 'function' || hashSafetyTimer !== null) return;
+  hashSafetyTimer = setTimeout(() => {
+    hashSafetyTimer = null;
+    clearBootstrapTokenFromHash();
+  }, HASH_SAFETY_CLEANUP_MS);
+}
+
 function captureBootstrapHashIfPresent(): void {
-  const found = extractAndClearBootstrapTokenFromHash();
+  const found = readBootstrapTokenFromHash();
   if (found) {
     pendingBootstrapToken = found;
     authFailureCooldownUntil = 0;
     cloudBootstrapAttempted = false;
+    scheduleBootstrapHashSafetyCleanup();
   }
 }
 
@@ -119,7 +159,7 @@ async function requestSessionEndpoint(
   endpoint: '/api/jarvis/session/bootstrap' | '/api/jarvis/session/refresh',
   bodyObj: Record<string, unknown>,
   currentToken?: string | null
-): Promise<SessionApiPayload | null> {
+): Promise<SessionEndpointResult> {
   const nativeFetch = getNativeFetch();
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -128,17 +168,22 @@ async function requestSessionEndpoint(
   if (currentToken) {
     headers['X-Jarvis-Token'] = currentToken;
   }
-  const res = await nativeFetch(endpoint, {
-    method: 'POST',
-    credentials: 'same-origin',
-    cache: 'no-store',
-    headers,
-    body: JSON.stringify(bodyObj),
-  });
-  if (!res.ok) {
-    return null;
+  try {
+    const res = await nativeFetch(endpoint, {
+      method: 'POST',
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers,
+      body: JSON.stringify(bodyObj),
+    });
+    if (!res.ok) {
+      return { status: res.status, data: null, networkError: false };
+    }
+    const data = (await res.json()) as SessionApiPayload;
+    return { status: res.status, data, networkError: false };
+  } catch {
+    return { status: 0, data: null, networkError: true };
   }
-  return (await res.json()) as SessionApiPayload;
 }
 
 function applyAuthenticatedSession(data: SessionApiPayload | null): string | null {
@@ -184,40 +229,61 @@ export async function ensureJarvisSession(
   }
 
   inFlightSessionPromise = (async () => {
+    let localBootStatus: number | null = null;
+    let refreshStatus: number | null = null;
     try {
       // 1. Se existe segredo efémero vindo do iniciador Windows (#jarvis_bootstrap=...), consome-o uma única vez
       if (pendingBootstrapToken) {
         const bootSecret = pendingBootstrapToken;
-        pendingBootstrapToken = null;
-        const bootData = await requestSessionEndpoint(
+        const bootRes = await requestSessionEndpoint(
           '/api/jarvis/session/bootstrap',
           { bootstrapToken: bootSecret }
         );
-        const tokenFromLocalBoot = applyAuthenticatedSession(bootData);
-        if (tokenFromLocalBoot) {
-          return tokenFromLocalBoot;
+        localBootStatus = bootRes.status;
+
+        if (!bootRes.networkError) {
+          // O servidor respondeu (200 ou rejeição definitiva 4xx): limpa o segredo da RAM e do URL imediatamente
+          pendingBootstrapToken = null;
+          clearBootstrapTokenFromHash();
+          const tokenFromLocalBoot = applyAuthenticatedSession(bootRes.data);
+          if (tokenFromLocalBoot) {
+            return tokenFromLocalBoot;
+          }
+        } else {
+          // Falha transitória de rede/abort: mantém em RAM apenas para 1 retentativa sem gravar em storage
+          return cachedSessionToken && Date.now() < cachedSessionExpiresAt
+            ? cachedSessionToken
+            : null;
         }
       }
 
       // 2. Tenta renovar/reidratar a sessão existente via cookie HttpOnly (F5 ou rotação proativa)
-      const refreshData = await requestSessionEndpoint(
+      const refreshRes = await requestSessionEndpoint(
         '/api/jarvis/session/refresh',
         {},
         cachedSessionToken
       );
-      const tokenFromRefresh = applyAuthenticatedSession(refreshData);
+      refreshStatus = refreshRes.status;
+      if (refreshRes.networkError) {
+        if (cachedSessionToken && Date.now() < cachedSessionExpiresAt) {
+          return cachedSessionToken;
+        }
+        return null;
+      }
+      const tokenFromRefresh = applyAuthenticatedSession(refreshRes.data);
       if (tokenFromRefresh) {
+        clearBootstrapTokenFromHash();
         return tokenFromRefresh;
       }
 
       // 3. No Cloud Preview (1 tentativa única por carregamento), troca o desafio HttpOnly jarvis_boot emitido no GET /
       if (!cloudBootstrapAttempted) {
         cloudBootstrapAttempted = true;
-        const cloudBootData = await requestSessionEndpoint(
+        const cloudBootRes = await requestSessionEndpoint(
           '/api/jarvis/session/bootstrap',
           {}
         );
-        const tokenFromCloudBoot = applyAuthenticatedSession(cloudBootData);
+        const tokenFromCloudBoot = applyAuthenticatedSession(cloudBootRes.data);
         if (tokenFromCloudBoot) {
           return tokenFromCloudBoot;
         }
@@ -227,6 +293,13 @@ export async function ensureJarvisSession(
       cachedSessionToken = null;
       cachedSessionExpiresAt = 0;
       authFailureCooldownUntil = Date.now() + AUTH_FAILURE_COOLDOWN_MS;
+      clearBootstrapTokenFromHash();
+      if (Date.now() - lastAuthWarnAt > AUTH_FAILURE_COOLDOWN_MS) {
+        lastAuthWarnAt = Date.now();
+        console.warn(
+          `[J.A.R.V.I.S. AUTH] Sessão não autenticada (bootstrap=${localBootStatus ?? 'ausente'}, refresh=${refreshStatus ?? 'n/a'}). Inicie pelo Iniciar-Jarvis.bat.`
+        );
+      }
       return null;
     } catch {
       // Em falha transitória de rede mantém o token atual se ainda não expirou

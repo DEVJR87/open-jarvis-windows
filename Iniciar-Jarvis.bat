@@ -62,38 +62,58 @@ if not exist ".env" (
     echo.
 )
 
-REM 4. Encerra APENAS instancias anteriores do proprio J.A.R.V.I.S. (nunca encerra aplicacoes de terceiros)
+REM 4. Regista bootId anterior (se existir) e encerra APENAS instancias anteriores do proprio J.A.R.V.I.S. (nunca processos desconhecidos)
 echo [2/3] Preparando porta local 3000 e iniciando Motor Neural atualizado do J.A.R.V.I.S...
-powershell -NoProfile -Command "$cwd = (Get-Location).Path.ToLower(); $pidFile = Join-Path (Get-Location) '.jarvis-server.pid'; if (Test-Path $pidFile) { $savedPid = 0; if ([int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$savedPid) -and $savedPid -gt 4) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $savedPid) -ErrorAction SilentlyContinue; if ($p -and $p.Name -match 'node|tsx') { Stop-Process -Id $savedPid -Force -ErrorAction SilentlyContinue } }; Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -match 'node|tsx') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains('server.ts') -and $_.CommandLine.ToLower().Contains($cwd) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
-timeout /t 1 /nobreak >nul
+set "PREV_BOOT_ID="
+for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "try { $r = Invoke-RestMethod -Uri 'http://127.0.0.1:3000/api/jarvis/health' -UseBasicParsing -TimeoutSec 2; if ($r -and $r.bootId) { Write-Output ([string]$r.bootId) } } catch {}"`) do set "PREV_BOOT_ID=%%I"
 
-REM Gera segredo criptografico efemero de 256 bits (uso unico, TTL 90s, apenas em RAM) para bootstrap seguro
-set "JARVIS_BOOTSTRAP_SECRET="
-for /f "usebackq delims=" %%B in (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`) do set "JARVIS_BOOTSTRAP_SECRET=%%B"
-if not defined JARVIS_BOOTSTRAP_SECRET (
+powershell -NoProfile -Command "$cwd = (Get-Location).Path.ToLower(); $pidFile = Join-Path (Get-Location) '.jarvis-server.pid'; if (Test-Path $pidFile) { $savedPid = 0; if ([int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$savedPid) -and $savedPid -gt 4) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $savedPid) -ErrorAction SilentlyContinue; if ($p -and $p.Name -match 'node|tsx') { Stop-Process -Id $savedPid -Force -ErrorAction SilentlyContinue } }; Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -match 'node|tsx') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains('server.ts') -and $_.CommandLine.ToLower().Contains($cwd) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
+timeout /t 2 /nobreak >nul
+
+REM Verifica se a porta 3000 ficou livre sem encerrar processos desconhecidos (erro seguro em caso de conflito)
+powershell -NoProfile -Command "$tcp = New-Object System.Net.Sockets.TcpClient; try { $ar = $tcp.BeginConnect('127.0.0.1', 3000, $null, $null); if ($ar.AsyncWaitHandle.WaitOne(500, $false) -and $tcp.Connected) { $tcp.EndConnect($ar); exit 2 } else { exit 0 } } catch { exit 0 } finally { $tcp.Dispose() }" >nul 2>nul
+if %errorlevel% neq 0 (
+    set "PREV_BOOT_ID="
     color 0C
-    echo [ERRO] Nao foi possivel gerar o segredo efemero de autenticacao do J.A.R.V.I.S.
+    echo.
+    echo [ERRO] A porta local 3000 ja esta a ser utilizada por outro processo ou outra instancia.
+    echo Por seguranca, o iniciador nunca encerra processos desconhecidos automaticamente.
+    echo Feche a outra aplicacao ou janela antiga do servidor na porta 3000 e execute novamente.
+    pause
+    exit /b 1
+)
+
+REM Gera e valida segredo criptografico efemero de 256 bits (uso unico, apenas em RAM) para bootstrap seguro
+set "JARVIS_BOOTSTRAP_SECRET="
+for /f "usebackq delims=" %%B in (`node -p "require('crypto').randomBytes(32).toString('hex')"`) do set "JARVIS_BOOTSTRAP_SECRET=%%B"
+powershell -NoProfile -Command "if ([string]$env:JARVIS_BOOTSTRAP_SECRET -match '^[a-f0-9]{64}$') { exit 0 } else { exit 1 }" >nul 2>nul
+if %errorlevel% neq 0 (
+    set "JARVIS_BOOTSTRAP_SECRET="
+    set "PREV_BOOT_ID="
+    color 0C
+    echo [ERRO] Nao foi possivel gerar ou validar o segredo efemero de autenticacao do J.A.R.V.I.S.
     pause
     exit /b 1
 )
 
 start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
 
-echo [3/3] Aguardando o servidor ligar em http://127.0.0.1:3000 ...
+echo [3/3] Aguardando o novo servidor autenticado ligar em http://127.0.0.1:3000 ...
 set /a WAIT_ATTEMPTS=0
 :WAIT_LOOP
 set /a WAIT_ATTEMPTS+=1
 if %WAIT_ATTEMPTS% gtr 30 (
     set "JARVIS_BOOTSTRAP_SECRET="
+    set "PREV_BOOT_ID="
     color 0C
     echo.
-    echo [ERRO] O servidor do J.A.R.V.I.S. nao respondeu apos 60 segundos na porta 3000.
+    echo [ERRO] O novo servidor do J.A.R.V.I.S. nao respondeu com bootstrap pronto apos 60 segundos na porta 3000.
     echo Verifique a janela JARVIS_CORE_ENGINE para detalhes do erro ou conflito de porta.
     pause
     exit /b 1
 )
 timeout /t 2 /nobreak >nul
-powershell -NoProfile -Command "try { $r = Invoke-WebRequest -Uri 'http://127.0.0.1:3000/api/jarvis/health' -UseBasicParsing -TimeoutSec 2; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
+powershell -NoProfile -Command "try { $r = Invoke-RestMethod -Uri 'http://127.0.0.1:3000/api/jarvis/health' -UseBasicParsing -TimeoutSec 2; $prev = [string]$env:PREV_BOOT_ID; if ($r -and $r.ok -eq $true -and $r.bootId -and ($r.bootId -ne $prev) -and $r.bootstrapReady -eq $true) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>nul
 if %errorlevel% neq 0 (
     echo    ... carregando nucleo J.A.R.V.I.S. (%WAIT_ATTEMPTS%/30), aguarde ...
     goto WAIT_LOOP
@@ -101,8 +121,9 @@ if %errorlevel% neq 0 (
 
 :LAUNCH_EDGE_APP
 REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (loopback 127.0.0.1) entregando o segredo de uso unico via fragmento URL
-start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" "--app=http://127.0.0.1:3000/#jarvis_bootstrap=%JARVIS_BOOTSTRAP_SECRET%" --start-fullscreen --start-maximized
+start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app="http://127.0.0.1:3000/#jarvis_bootstrap=%JARVIS_BOOTSTRAP_SECRET%" --start-fullscreen --start-maximized
 set "JARVIS_BOOTSTRAP_SECRET="
+set "PREV_BOOT_ID="
 
 echo.
 echo ===============================================================================
