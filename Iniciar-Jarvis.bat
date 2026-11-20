@@ -66,6 +66,17 @@ REM 4. Encerra APENAS instancias anteriores do proprio J.A.R.V.I.S. (nunca encer
 echo [2/3] Preparando porta local 3000 e iniciando Motor Neural atualizado do J.A.R.V.I.S...
 powershell -NoProfile -Command "$cwd = (Get-Location).Path.ToLower(); $pidFile = Join-Path (Get-Location) '.jarvis-server.pid'; if (Test-Path $pidFile) { $savedPid = 0; if ([int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$savedPid) -and $savedPid -gt 4) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $savedPid) -ErrorAction SilentlyContinue; if ($p -and $p.Name -match 'node|tsx') { Stop-Process -Id $savedPid -Force -ErrorAction SilentlyContinue } }; Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -match 'node|tsx') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains('server.ts') -and $_.CommandLine.ToLower().Contains($cwd) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
 timeout /t 1 /nobreak >nul
+
+REM Gera segredo criptografico efemero de 256 bits (uso unico, TTL 90s, apenas em RAM) para bootstrap seguro
+set "JARVIS_BOOTSTRAP_SECRET="
+for /f "usebackq delims=" %%B in (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`) do set "JARVIS_BOOTSTRAP_SECRET=%%B"
+if not defined JARVIS_BOOTSTRAP_SECRET (
+    color 0C
+    echo [ERRO] Nao foi possivel gerar o segredo efemero de autenticacao do J.A.R.V.I.S.
+    pause
+    exit /b 1
+)
+
 start "JARVIS_CORE_ENGINE" cmd /k "npm run dev"
 
 echo [3/3] Aguardando o servidor ligar em http://127.0.0.1:3000 ...
@@ -73,6 +84,7 @@ set /a WAIT_ATTEMPTS=0
 :WAIT_LOOP
 set /a WAIT_ATTEMPTS+=1
 if %WAIT_ATTEMPTS% gtr 30 (
+    set "JARVIS_BOOTSTRAP_SECRET="
     color 0C
     echo.
     echo [ERRO] O servidor do J.A.R.V.I.S. nao respondeu apos 60 segundos na porta 3000.
@@ -88,8 +100,9 @@ if %errorlevel% neq 0 (
 )
 
 :LAUNCH_EDGE_APP
-REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (loopback 127.0.0.1)
-start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app=http://127.0.0.1:3000 --start-fullscreen --start-maximized
+REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (loopback 127.0.0.1) entregando o segredo de uso unico via fragmento URL
+start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" "--app=http://127.0.0.1:3000/#jarvis_bootstrap=%JARVIS_BOOTSTRAP_SECRET%" --start-fullscreen --start-maximized
+set "JARVIS_BOOTSTRAP_SECRET="
 
 echo.
 echo ===============================================================================
