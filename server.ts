@@ -530,6 +530,414 @@ export function matchCurrentCalendarDateQuery(
   return null;
 }
 
+export type SafeArithmeticEvalOutcome =
+  | { ok: true; value: number; formattedPt: string }
+  | {
+      ok: false;
+      reason:
+        | 'EMPTY_OR_TOO_LONG'
+        | 'INVALID_TOKEN'
+        | 'TOO_MANY_TOKENS'
+        | 'PAREN_DEPTH_OR_MISMATCH'
+        | 'MALFORMED_EXPRESSION'
+        | 'DIVISION_BY_ZERO'
+        | 'NON_FINITE_OR_OVERFLOW';
+    };
+
+type MathToken =
+  | { type: 'num'; value: number }
+  | { type: 'op'; op: '+' | '-' | '*' | '/' | 'u-' }
+  | { type: 'lparen' }
+  | { type: 'rparen' };
+
+function formatPortugueseMathResult(value: number): string {
+  if (Math.abs(value) < 1e-12) return '0';
+  const roundedInt = Math.round(value);
+  if (Math.abs(value - roundedInt) < 1e-9) {
+    return String(roundedInt);
+  }
+  const fixed = Number(value.toFixed(8));
+  return String(fixed).replace('.', ',');
+}
+
+export function evaluateSafeArithmeticExpression(
+  rawExpression: string
+): SafeArithmeticEvalOutcome {
+  if (!rawExpression || typeof rawExpression !== 'string') {
+    return { ok: false, reason: 'EMPTY_OR_TOO_LONG' };
+  }
+  const expr = rawExpression.trim();
+  if (!expr || expr.length > 100) {
+    return { ok: false, reason: 'EMPTY_OR_TOO_LONG' };
+  }
+
+  // Normaliza operadores em português europeu para símbolos com espaços delimitadores,
+  // exigindo fronteiras claras para nunca converter palavras arbitrárias em operadores
+  const normalizedOps = expr
+    .replace(/\b(?:multiplicado\s+por|a\s+multiplicar\s+por|vezes)\b/gi, ' * ')
+    .replace(/\b(?:dividido\s+por|a\s+dividir\s+por|dividir\s+por)\b/gi, ' / ')
+    .replace(/\b(?:somado\s+com|somado\s+a|mais)\b/gi, ' + ')
+    .replace(/\b(?:subtra[ií]do\s+por|menos)\b/gi, ' - ')
+    .replace(/(?:(?<=\d|\)|\s)[x×](?=\s|\(|\d|-))/gi, ' * ')
+    .replace(/[÷:]/g, ' / ')
+    .replace(/−/g, '-');
+
+  const rawTokens: MathToken[] = [];
+  let cursor = 0;
+  const len = normalizedOps.length;
+
+  while (cursor < len) {
+    const ch = normalizedOps[cursor];
+    if (/\s/.test(ch)) {
+      cursor++;
+      continue;
+    }
+
+    if (ch === '(') {
+      rawTokens.push({ type: 'lparen' });
+      cursor++;
+      continue;
+    }
+
+    if (ch === ')') {
+      rawTokens.push({ type: 'rparen' });
+      cursor++;
+      continue;
+    }
+
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      rawTokens.push({ type: 'op', op: ch });
+      cursor++;
+      continue;
+    }
+
+    // Número inteiro ou decimal (com vírgula ou ponto; rejeita múltiplos separadores no mesmo número como 1.2.3)
+    const rest = normalizedOps.slice(cursor);
+    const numMatch = rest.match(/^\d+(?:[.,]\d+)?(?![.,]\d|[A-Za-zÀ-ÿ_])/);
+    if (numMatch) {
+      const rawNumStr = numMatch[0].replace(',', '.');
+      const parsed = Number(rawNumStr);
+      if (!Number.isFinite(parsed)) {
+        return { ok: false, reason: 'INVALID_TOKEN' };
+      }
+      rawTokens.push({ type: 'num', value: parsed });
+      cursor += numMatch[0].length;
+      continue;
+    }
+
+    return { ok: false, reason: 'INVALID_TOKEN' };
+  }
+
+  if (rawTokens.length < 3 || rawTokens.length > 32) {
+    return {
+      ok: false,
+      reason: rawTokens.length > 32 ? 'TOO_MANY_TOKENS' : 'MALFORMED_EXPRESSION',
+    };
+  }
+
+  // Converte '-' unário para 'u-' e valida adjacência estrita de tokens e profundidade de parênteses
+  const tokens: MathToken[] = [];
+  let parenDepth = 0;
+  let maxParenDepth = 0;
+  let binaryOpCount = 0;
+  let numberCount = 0;
+
+  for (let i = 0; i < rawTokens.length; i++) {
+    const curr = rawTokens[i];
+    const prev = tokens.length > 0 ? tokens[tokens.length - 1] : null;
+
+    if (curr.type === 'lparen') {
+      if (prev && (prev.type === 'num' || prev.type === 'rparen')) {
+        return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+      }
+      parenDepth++;
+      if (parenDepth > maxParenDepth) maxParenDepth = parenDepth;
+      if (maxParenDepth > 6) {
+        return { ok: false, reason: 'PAREN_DEPTH_OR_MISMATCH' };
+      }
+      tokens.push(curr);
+      continue;
+    }
+
+    if (curr.type === 'rparen') {
+      if (
+        !prev ||
+        prev.type === 'lparen' ||
+        prev.type === 'op'
+      ) {
+        return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+      }
+      parenDepth--;
+      if (parenDepth < 0) {
+        return { ok: false, reason: 'PAREN_DEPTH_OR_MISMATCH' };
+      }
+      tokens.push(curr);
+      continue;
+    }
+
+    if (curr.type === 'num') {
+      if (prev && (prev.type === 'num' || prev.type === 'rparen')) {
+        return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+      }
+      numberCount++;
+      tokens.push(curr);
+      continue;
+    }
+
+    if (curr.type === 'op') {
+      const isUnaryPosition =
+        !prev || prev.type === 'lparen' || prev.type === 'op';
+      if (isUnaryPosition) {
+        if (curr.op === '-') {
+          // Evita encadeamento excessivo de menos unário (ex: --5)
+          if (prev && prev.type === 'op' && prev.op === 'u-') {
+            return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+          }
+          tokens.push({ type: 'op', op: 'u-' });
+          continue;
+        }
+        return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+      }
+      binaryOpCount++;
+      tokens.push(curr);
+    }
+  }
+
+  if (parenDepth !== 0) {
+    return { ok: false, reason: 'PAREN_DEPTH_OR_MISMATCH' };
+  }
+
+  const lastTok = tokens[tokens.length - 1];
+  if (
+    !lastTok ||
+    lastTok.type === 'op' ||
+    lastTok.type === 'lparen' ||
+    binaryOpCount < 1 ||
+    numberCount < 2
+  ) {
+    return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+  }
+
+  // Shunting-Yard estrito para RPN (Reverse Polish Notation)
+  const precedence: Record<'+' | '-' | '*' | '/' | 'u-', number> = {
+    '+': 1,
+    '-': 1,
+    '*': 2,
+    '/': 2,
+    'u-': 3,
+  };
+  const rightAssociative = new Set(['u-']);
+
+  const outputQueue: MathToken[] = [];
+  const opStack: Array<{ type: 'op'; op: '+' | '-' | '*' | '/' | 'u-' } | { type: 'lparen' }> = [];
+
+  for (const tok of tokens) {
+    if (tok.type === 'num') {
+      outputQueue.push(tok);
+    } else if (tok.type === 'op') {
+      while (opStack.length > 0) {
+        const top = opStack[opStack.length - 1];
+        if (top.type !== 'op') break;
+        const pTop = precedence[top.op];
+        const pCurr = precedence[tok.op];
+        if (
+          pTop > pCurr ||
+          (pTop === pCurr && !rightAssociative.has(tok.op))
+        ) {
+          outputQueue.push(opStack.pop() as MathToken);
+        } else {
+          break;
+        }
+      }
+      opStack.push(tok);
+    } else if (tok.type === 'lparen') {
+      opStack.push(tok);
+    } else if (tok.type === 'rparen') {
+      let foundLeft = false;
+      while (opStack.length > 0) {
+        const top = opStack.pop()!;
+        if (top.type === 'lparen') {
+          foundLeft = true;
+          break;
+        }
+        outputQueue.push(top);
+      }
+      if (!foundLeft) {
+        return { ok: false, reason: 'PAREN_DEPTH_OR_MISMATCH' };
+      }
+    }
+  }
+
+  while (opStack.length > 0) {
+    const top = opStack.pop()!;
+    if (top.type === 'lparen') {
+      return { ok: false, reason: 'PAREN_DEPTH_OR_MISMATCH' };
+    }
+    outputQueue.push(top);
+  }
+
+  // Avaliação da pilha RPN
+  const evalStack: number[] = [];
+  for (const tok of outputQueue) {
+    if (tok.type === 'num') {
+      evalStack.push(tok.value);
+    } else if (tok.type === 'op') {
+      if (tok.op === 'u-') {
+        if (evalStack.length < 1) {
+          return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+        }
+        const a = evalStack.pop()!;
+        evalStack.push(-a);
+      } else {
+        if (evalStack.length < 2) {
+          return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+        }
+        const b = evalStack.pop()!;
+        const a = evalStack.pop()!;
+        let r = 0;
+        if (tok.op === '+') r = a + b;
+        else if (tok.op === '-') r = a - b;
+        else if (tok.op === '*') r = a * b;
+        else if (tok.op === '/') {
+          if (Math.abs(b) < 1e-15) {
+            return { ok: false, reason: 'DIVISION_BY_ZERO' };
+          }
+          r = a / b;
+        }
+        if (!Number.isFinite(r) || Math.abs(r) > 1e15) {
+          return { ok: false, reason: 'NON_FINITE_OR_OVERFLOW' };
+        }
+        evalStack.push(r);
+      }
+    }
+  }
+
+  if (evalStack.length !== 1) {
+    return { ok: false, reason: 'MALFORMED_EXPRESSION' };
+  }
+
+  const finalVal = evalStack[0];
+  if (!Number.isFinite(finalVal) || Math.abs(finalVal) > 1e15) {
+    return { ok: false, reason: 'NON_FINITE_OR_OVERFLOW' };
+  }
+
+  return {
+    ok: true,
+    value: finalVal,
+    formattedPt: formatPortugueseMathResult(finalVal),
+  };
+}
+
+export function matchDeterministicMathQuery(
+  rawCleanedCommand: string
+): string | null {
+  if (!rawCleanedCommand || typeof rawCleanedCommand !== 'string') {
+    return null;
+  }
+
+  const trimmed = rawCleanedCommand
+    .trim()
+    .replace(
+      /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
+      ''
+    )
+    .replace(/^(?:por\s+favor\s*[,.\s!:-]*|chefe\s*[,.\s!:-]*)+/i, '')
+    .replace(/(?:\s*[,.\s!:-]*(?:por\s+favor|chefe|agora))+[?.!\s]*$/i, '')
+    .replace(/[?.!\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!trimmed || trimmed.length > 160) {
+    return null;
+  }
+
+  // Bloqueio estrito contra comandos operacionais, painéis, apps, jogos, timers, volume, preços, desporto ou datas
+  if (
+    /\b(painel|hologr[aá]fic[oa]|projet[ae]r?|proje[cç][aã]o|mostr[ae]r?|exib[ei]r?|calculadora|calc|abrir|abre|abra|iniciar|inicia|fechar|fecha|feche|encerrar|encerra|jogar|joga|lembra|lembrar|lembre|avisa|avisar|avise|alarme|despertador|timer|temporizador|cron[oô]metro|daqui\s+a|minuto|minutos|segundo|segundos|hora|horas|dia|dias|semana|semanas|m[eê]s|meses|ano|anos|hoje|ontem|amanh[aã]|data|volume|som|[aá]udio|mudo|ficheiro|arquivo|pasta|diret[oó]rio|documento|nota|roteiro|c[oó]digo|script|traduz|pesquisa|youtube|v[ií]deo|m[uú]sica|tela|ecr[aã]|monitor|custa|custam|pre[cç]o|valor|euro|euros|d[oó]lar|d[oó]lares|real|reais|resultado\s+d[eo]\s+(?:jogo|benfica|porto|sporting|braga|f1|corrida)|jogo|partida|golo|golos|gol|gols|benfica|porto|sporting|braga|f1|formula|gta|cs2|cyberpunk|windows|pc|computador)\b/i.test(
+      trimmed
+    )
+  ) {
+    return null;
+  }
+
+  const mathPrefixMatch = trimmed.match(
+    /^(?:(?:podes|pode)\s+(?:calcular|fazer\s+a\s+conta(?:\s+de)?)\s+|(?:diz(?:-me)?|me\s+diz|diga(?:-me)?)\s+quanto\s+(?:[eé]|d[aá]|fica|s[aã]o)\s+|quanto\s+(?:[eé]\s+que\s+(?:[eé]|d[aá]|fica)|[eé]|d[aá]|fica|s[aã]o|vale)\s+|qual\s+(?:[eé]\s+)?o\s+resultado\s+de\s+|calcula(?:\s+quanto\s+(?:[eé]|d[aá]))?\s+|calcule(?:\s+quanto\s+(?:[eé]|d[aá]))?\s+|faz\s+a\s+conta(?:\s+de)?\s+|fa[cç]a\s+a\s+conta(?:\s+de)?\s+|resolve(?:\s+a\s+conta)?\s+)(.+)$/i
+  );
+
+  const isPureExpression = /^[\d(\s+-][\d\s.,+\-*/()x×÷:]*$/i.test(trimmed);
+
+  if (!mathPrefixMatch && !isPureExpression) {
+    return null;
+  }
+
+  const rawExpr = (mathPrefixMatch ? mathPrefixMatch[1] : trimmed)
+    .trim()
+    .replace(/[?.!\s]+$/g, '')
+    .trim();
+
+  if (!rawExpr) {
+    return null;
+  }
+
+  const outcome = evaluateSafeArithmeticExpression(rawExpr);
+  if (!outcome.ok) {
+    if (outcome.reason === 'DIVISION_BY_ZERO') {
+      return 'Chefe, não é possível dividir por zero.';
+    }
+    return null;
+  }
+
+  const verbo =
+    Math.abs(outcome.value) >= 2 || outcome.value === 0 ? 'são' : 'é';
+  return `Chefe, ${rawExpr} ${verbo} ${outcome.formattedPt}.`;
+}
+
+export function validateHolographicPanelIntent(
+  rawUserCommand: string,
+  panelArgs?: Record<string, unknown>
+): { authorized: boolean; reason: string } {
+  const cmd = String(rawUserCommand || '').trim();
+  if (!cmd) {
+    return { authorized: false, reason: 'comando_vazio' };
+  }
+
+  const norm = normalizeText(cmd);
+
+  // 1. Negação explícita sobre abrir/mostrar painel
+  if (
+    /\b(?:nao|nunca|sem)\s+(?:abras?|abrir|mostres?|mostrar|projetes?|projetar|exibas?|exibir)\s+(?:o\s+|no\s+)?painel\b/i.test(
+      norm
+    )
+  ) {
+    return { authorized: false, reason: 'negacao_explicita_painel' };
+  }
+
+  // 2. Pedido explícito para abrir, mostrar ou projetar no painel holográfico
+  if (
+    /\b(?:painel(?:\s+holografico|\s+de\s+calculo|\s+lateral)?|holografic[oa]|projet(?:a|e|ar)\s+(?:no\s+painel|na\s+tela|no\s+hud)|mostr(?:a|e|ar)\s+.*\bno\s+painel|exib(?:e|a|ir)\s+.*\bno\s+painel|abr(?:e|a|ir)\s+(?:o\s+)?painel)\b/i.test(
+      norm
+    )
+  ) {
+    return { authorized: true, reason: 'pedido_explicito_painel' };
+  }
+
+  // 3. Preserva criação solicitada de conteúdos extensos/estruturados (roteiros, código, notas, documentos, tabelas),
+  // exceto para o módulo 'calculo' quando o utilizador apenas fez uma pergunta matemática sem pedir painel
+  const modulo = String(panelArgs?.modulo || '')
+    .trim()
+    .toLowerCase();
+  if (
+    modulo !== 'calculo' &&
+    /\b(?:escrev(?:e|a|er)|cri(?:a|e|ar)|ger(?:a|e|ar)|redig(?:e|a|ir)|mont(?:a|e|ar)|elabor(?:a|e|ar)|prepar(?:a|e|ar)|faz(?:er)?\s+um(?:a)?|anot(?:a|e|ar))\s+(?:um\s+|uma\s+|o\s+|a\s+|meu\s+|minha\s+)?(?:roteiro|guiao|codigo|script|funcao|programa\s+em|documento|relatorio|nota|lista|tabela|resumo|texto|artigo|email|carta)\b/i.test(
+      norm
+    )
+  ) {
+    return { authorized: true, reason: 'pedido_conteudo_extenso' };
+  }
+
+  return { authorized: false, reason: 'ausencia_intencao_painel' };
+}
+
 // ============================================================================
 // CLIMA E TEMPERATURA LOCAL EM TEMPO REAL (OPEN-METEO — 100% GRATUITO E SEM CHAVE)
 // ============================================================================
@@ -2323,6 +2731,22 @@ REGRAS DE RESPOSTA:
       return;
     }
 
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO DE CÁLCULOS MATEMÁTICOS SIMPLES (< 5ms, ZERO IA, ZERO PAINEL):
+    const directMathReply = matchDeterministicMathQuery(cleanedUserCommand);
+    if (directMathReply) {
+      const replyMath = sanitizeChefeByMemory(
+        directMathReply,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyMath, voiceId);
+      res.json({
+        reply: replyMath,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
     // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ANÁLISE DE TELA / ECRÃ (< 5ms, ZERO CHAMADA DUPLA DE IA):
     if (
       !isConversationalOrAdviceQuery &&
@@ -2982,6 +3406,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       const undoCloseIntentCheck = validateCloseCommandIntent(rawUserForGuard, {
         allowUndoCorrection: true,
       });
+      let blockedHolographicPanelCall = false;
 
       const functionCalls = rawFunctionCalls.filter((fc) => {
         if (fc.name === 'executarComandoPC') {
@@ -3075,6 +3500,22 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           return true;
         }
 
+        if (fc.name === 'abrirPainelHolografico') {
+          const panelArgs = (fc.args || {}) as Record<string, unknown>;
+          const panelIntent = validateHolographicPanelIntent(
+            rawUserForGuard,
+            panelArgs
+          );
+          if (!panelIntent.authorized) {
+            blockedHolographicPanelCall = true;
+            console.warn(
+              `[STARK SECURITY] Bloqueado abrirPainelHolografico(modulo="${String(panelArgs.modulo || '')}") sem intenção explícita de painel (${panelIntent.reason}).`
+            );
+            return false;
+          }
+          return true;
+        }
+
         if (fc.name !== 'controlarSistemaWindows') return true;
         const op = String((fc.args as Record<string, unknown>)?.operacao || '')
           .trim()
@@ -3128,6 +3569,20 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       });
 
       let spokenReply = (response.text || '').trim();
+      if (blockedHolographicPanelCall) {
+        // Nunca devolve confirmação falsa de painel aberto quando a ferramenta abrirPainelHolografico foi bloqueada
+        if (
+          /\b(projetando|projetei|abri\s+o\s+painel|abrindo\s+o\s+painel|no\s+painel\s+hologr[aá]fico|no\s+painel\s+ao\s+lado)\b/i.test(
+            spokenReply
+          )
+        ) {
+          spokenReply = '';
+        }
+        if (!spokenReply && functionCalls.length === 0) {
+          spokenReply =
+            'Chefe, não abri o painel holográfico porque não foi solicitado. Pode reformular a pergunta?';
+        }
+      }
 
       const groundingChunks =
         response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
