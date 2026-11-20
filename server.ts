@@ -30,6 +30,7 @@ import {
   prewarmFreeNeuralTtsIfNeeded,
 } from './src/server/neuralTtsEngine';
 import {
+  type ScannedPcItem,
   getCpuDeltaPct,
   normalizeText,
   getScannedPcItems,
@@ -43,6 +44,13 @@ import {
   executeOnWindows,
   runPowerShellEncoded,
   validateCloseCommandIntent,
+  isDangerousOrUncWindowsPath,
+  isBlockedRawInterpreterOrScript,
+  isApprovedGameOrAppProtocol,
+  parseValidatedHttpUrl,
+  extractDiscordSquirrelLaunch,
+  isSafePersistedCustomItemPath,
+  validateOpenCommandIntent,
 } from './src/server/windowsAutomation';
 import { globalWindowsPttManager } from './src/server/globalPttEngine';
 import {
@@ -605,8 +613,8 @@ function sanitizePersistedCatalogItems(rawList: unknown): unknown[] {
       .trim()
       .slice(0, 400);
     if (!name || !targetPath) continue;
-    // Bloqueia injeção de scripts perigosos via estado persistente
-    if (/\.(bat|cmd|ps1|vbs|vbe|js|jse|wsf|hta|scr|reg|dll)$/i.test(targetPath)) {
+    // V2.1 + V2.4: Bloqueia UNC, traversal, ADS, interpretadores/LOLBins e scripts perigosos via estado persistente
+    if (!isSafePersistedCustomItemPath(targetPath)) {
       continue;
     }
     const rawCat = String(it.category || 'app').toLowerCase();
@@ -674,6 +682,45 @@ function getRamDiskState(): PersistedDiskState {
   }
   ramDiskStateCache = {};
   return ramDiskStateCache;
+}
+
+/**
+ * V2.2: Extrai exclusivamente os atalhos personalizados criados pelo utilizador no Jarvis
+ * (id "custom-...") guardados no estado persistente do servidor e já validados contra
+ * UNC, traversal, ADS, interpretadores e scripts perigosos.
+ */
+function getAuthorizedCustomCatalogItems(): ScannedPcItem[] {
+  const persisted = getRamDiskState();
+  if (!Array.isArray(persisted.items)) return [];
+  const out: ScannedPcItem[] = [];
+  for (const raw of persisted.items) {
+    if (!raw || typeof raw !== 'object') continue;
+    const it = raw as Record<string, unknown>;
+    const id = String(it.id || '').trim();
+    if (!id.startsWith('custom-')) continue;
+    const name = String(it.name || '').trim();
+    const targetPath = String(it.targetPath || '').trim();
+    if (!name || !targetPath) continue;
+    if (!isSafePersistedCustomItemPath(targetPath)) continue;
+    const rawCat = String(it.category || 'app').toLowerCase();
+    const category: 'app' | 'game' | 'folder' =
+      rawCat === 'game' || rawCat === 'folder' ? rawCat : 'app';
+    const rawArgs = Array.isArray(it.launchArgs)
+      ? it.launchArgs
+          .filter((a): a is string => typeof a === 'string' && a.trim().length > 0)
+          .slice(0, 12)
+      : undefined;
+    out.push({
+      id,
+      name,
+      category,
+      targetPath,
+      source: 'user-custom',
+      normalizedName: normalizeText(name),
+      ...(rawArgs && rawArgs.length > 0 ? { launchArgs: rawArgs } : {}),
+    });
+  }
+  return out;
 }
 
 function updateRamAndSaveDiskState(nextState: PersistedDiskState): void {
@@ -1192,7 +1239,8 @@ async function startServer() {
       (txt) => sanitizeChefeByMemory(txt),
       (statusCode, payload) => {
         res.status(statusCode).json(payload);
-      }
+      },
+      getAuthorizedCustomCatalogItems()
     );
   });
 
@@ -2323,12 +2371,14 @@ REGRAS DE RESPOSTA:
     }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
-    // Bloqueado automaticamente se for uma pergunta conversacional ou pedido de dicas (!isConversationalOrAdviceQuery)!
-    const openIntentMatch = !isConversationalOrAdviceQuery
-      ? cleanedUserCommand.match(
-          /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
-        )
-      : null;
+    // V2.5: exige intenção explícita de abertura (bloqueia negações, perguntas informativas e hipóteses).
+    const directOpenAuth = validateOpenCommandIntent(cleanedUserCommand);
+    const openIntentMatch =
+      !isConversationalOrAdviceQuery && directOpenAuth.authorized
+        ? cleanedUserCommand.match(
+            /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+          )
+        : null;
 
     if (openIntentMatch && openIntentMatch[2]) {
       const explicitKind = (openIntentMatch[1] || '').toLowerCase();
@@ -2347,7 +2397,11 @@ REGRAS DE RESPOSTA:
           rawTarget
         );
 
-      if (!isYoutubeOrWebOrSpecial) {
+      if (
+        !isYoutubeOrWebOrSpecial &&
+        !isDangerousOrUncWindowsPath(rawTarget).dangerous &&
+        !isBlockedRawInterpreterOrScript(rawTarget)
+      ) {
         const pcHit = findBestPcMatchWithScore(rawTarget, {
           excludeFolders: !wantsFolderExplicitly,
           onlyFolders: wantsFolderExplicitly,
@@ -2762,27 +2816,88 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         ? []
         : response.functionCalls || [];
 
-      // PORTÃO INDEPENDENTE DO MODELO: bloqueia operações sensíveis e fechos emitidos pela IA sem intenção explícita na frase do utilizador
+      // PORTÃO INDEPENDENTE DO MODELO: bloqueia operações sensíveis, aberturas e fechos emitidos pela IA sem intenção explícita na frase do utilizador
       const rawUserForGuard = cleanedUserCommand || userMessage;
       const normUserForGuard = normalizeText(rawUserForGuard);
       const closeIntentCheck = validateCloseCommandIntent(rawUserForGuard);
+      const openIntentCheck = validateOpenCommandIntent(rawUserForGuard);
       const undoCloseIntentCheck = validateCloseCommandIntent(rawUserForGuard, {
         allowUndoCorrection: true,
       });
 
       const functionCalls = rawFunctionCalls.filter((fc) => {
         if (fc.name === 'executarComandoPC') {
-          const acao = String((fc.args as Record<string, unknown>)?.acao || '')
+          const fcArgs = (fc.args || {}) as Record<string, unknown>;
+          const acao = String(fcArgs.acao || '')
             .trim()
             .toLowerCase();
           if (
             /^(fechar|encerrar|sair|matar|desligar|parar|close|kill)$/i.test(
               acao
-            ) &&
-            !closeIntentCheck.authorized
+            )
+          ) {
+            if (!closeIntentCheck.authorized) {
+              console.warn(
+                `[STARK SECURITY] Bloqueado executarComandoPC(${acao}) sem intenção explícita de fecho (${closeIntentCheck.reason}).`
+              );
+              return false;
+            }
+            return true;
+          }
+
+          // V2.5: Exige intenção explícita de abertura para qualquer ação de abertura/execução
+          if (!openIntentCheck.authorized) {
+            console.warn(
+              `[STARK SECURITY] Bloqueado executarComandoPC(${acao || 'abrir'}) sem intenção explícita de abertura (${openIntentCheck.reason}).`
+            );
+            return false;
+          }
+
+          // V2.1 + V2.4: Bloqueia caminhos UNC/perigosos ou interpretadores/scripts mesmo antes do envio ao cliente
+          const rawCaminho = String(fcArgs.caminho || '').trim();
+          const rawAlvo = String(fcArgs.alvo || '').trim();
+          if (
+            rawCaminho &&
+            !isApprovedGameOrAppProtocol(rawCaminho) &&
+            !parseValidatedHttpUrl(rawCaminho) &&
+            !extractDiscordSquirrelLaunch(rawCaminho)
+          ) {
+            const pathDanger = isDangerousOrUncWindowsPath(rawCaminho);
+            if (pathDanger.dangerous) {
+              console.warn(
+                `[STARK SECURITY] Bloqueado executarComandoPC com caminho perigoso (${pathDanger.reason}).`
+              );
+              return false;
+            }
+            if (isBlockedRawInterpreterOrScript(rawCaminho)) {
+              console.warn(
+                `[STARK SECURITY] Bloqueado executarComandoPC com interpretador/script bloqueado.`
+              );
+              return false;
+            }
+          }
+          if (
+            rawAlvo &&
+            (isDangerousOrUncWindowsPath(rawAlvo).dangerous ||
+              isBlockedRawInterpreterOrScript(rawAlvo))
           ) {
             console.warn(
-              `[STARK SECURITY] Bloqueado executarComandoPC(${acao}) sem intenção explícita de fecho (${closeIntentCheck.reason}).`
+              `[STARK SECURITY] Bloqueado executarComandoPC com alvo perigoso/interpretador.`
+            );
+            return false;
+          }
+          return true;
+        }
+
+        if (fc.name === 'executarRotinaPC') {
+          if (
+            !openIntentCheck.authorized &&
+            /nega|proibi|pergunta|hipot[eé]t|interrogativ/i.test(
+              openIntentCheck.reason
+            )
+          ) {
+            console.warn(
+              `[STARK SECURITY] Bloqueado executarRotinaPC (${openIntentCheck.reason}).`
             );
             return false;
           }

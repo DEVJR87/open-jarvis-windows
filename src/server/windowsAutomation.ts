@@ -2,7 +2,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { execFile } from 'child_process';
+import { execFile, execFileSync } from 'child_process';
 import { f1TelemetryState } from './f1TelemetryEngine';
 
 // ============================================================================
@@ -44,6 +44,7 @@ export interface ScannedPcItem {
   normalizedName: string;
   category: 'game' | 'app' | 'folder';
   targetPath: string;
+  launchArgs?: string[];
   source: string;
   isFallbackOnly?: boolean;
 }
@@ -595,10 +596,10 @@ function scanInstalledRealWindowsApps(): ScannedPcItem[] {
           name: candidate.name,
           normalizedName: normalizeText(candidate.name),
           category: candidate.category,
-          targetPath:
-            candidate.name === 'Discord'
-              ? `"${p}" --processStart Discord.exe`
-              : p,
+          targetPath: p,
+          ...(candidate.name === 'Discord'
+            ? { launchArgs: ['--processStart', 'Discord.exe'] }
+            : {}),
           source: 'Windows Installed Program',
         });
         break;
@@ -1047,6 +1048,7 @@ const BLOCKED_SCRIPT_EXTENSIONS_FOR_LAUNCH = new Set([
   '.cmd',
   '.ps1',
   '.psm1',
+  '.psd1',
   '.vbs',
   '.vbe',
   '.js',
@@ -1060,7 +1062,54 @@ const BLOCKED_SCRIPT_EXTENSIONS_FOR_LAUNCH = new Set([
   '.reg',
   '.cpl',
   '.msi',
+  '.msp',
   '.dll',
+  '.sys',
+  '.jar',
+  '.iso',
+  '.img',
+  '.vhd',
+  '.vhdx',
+  '.appref-ms',
+  '.msc',
+  '.inf',
+  '.sct',
+  '.chm',
+]);
+
+const SAFE_DOCUMENT_EXTENSIONS_FOR_LAUNCH = new Set([
+  '.pdf',
+  '.txt',
+  '.md',
+  '.csv',
+  '.json',
+  '.log',
+  '.rtf',
+  '.doc',
+  '.docx',
+  '.xls',
+  '.xlsx',
+  '.ppt',
+  '.pptx',
+  '.odt',
+  '.ods',
+  '.odp',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bmp',
+  '.svg',
+  '.mp3',
+  '.wav',
+  '.flac',
+  '.ogg',
+  '.mp4',
+  '.mkv',
+  '.mov',
+  '.avi',
+  '.webm',
 ]);
 
 const BLOCKED_INTERPRETER_BASENAMES = new Set([
@@ -1076,8 +1125,32 @@ const BLOCKED_INTERPRETER_BASENAMES = new Set([
   'cscript.exe',
   'mshta',
   'mshta.exe',
+  'msiexec',
+  'msiexec.exe',
+  'regsvr32',
+  'regsvr32.exe',
   'rundll32',
   'rundll32.exe',
+  'python',
+  'python.exe',
+  'pythonw',
+  'pythonw.exe',
+  'py',
+  'py.exe',
+  'node',
+  'node.exe',
+  'java',
+  'java.exe',
+  'javaw',
+  'javaw.exe',
+  'certutil',
+  'certutil.exe',
+  'bitsadmin',
+  'bitsadmin.exe',
+  'installutil',
+  'installutil.exe',
+  'msbuild',
+  'msbuild.exe',
   'reg',
   'reg.exe',
   'regedit',
@@ -1088,10 +1161,6 @@ const BLOCKED_INTERPRETER_BASENAMES = new Set([
   'net1.exe',
   'sc',
   'sc.exe',
-  'certutil',
-  'certutil.exe',
-  'bitsadmin',
-  'bitsadmin.exe',
   'wmic',
   'wmic.exe',
   'schtasks',
@@ -1100,6 +1169,24 @@ const BLOCKED_INTERPRETER_BASENAMES = new Set([
   'diskpart.exe',
   'format',
   'format.com',
+  'bash',
+  'bash.exe',
+  'wsl',
+  'wsl.exe',
+  'hh',
+  'hh.exe',
+  'forfiles',
+  'forfiles.exe',
+  'pcalua',
+  'pcalua.exe',
+  'control',
+  'control.exe',
+  'odbcconf',
+  'odbcconf.exe',
+  'syncappvpublishingserver',
+  'syncappvpublishingserver.exe',
+  'cmstp',
+  'cmstp.exe',
 ]);
 
 const SAFE_DESKTOP_FILE_EXTENSIONS = new Set([
@@ -1220,17 +1307,39 @@ export function runPowerShellEncoded(
 
 export function buildSafeStartProcessSpec(
   target: string,
-  displayLabel?: string
+  displayLabel?: string,
+  launchArgs?: string[]
 ): WindowsExecSpec {
   const b64Target = Buffer.from(target, 'utf8').toString('base64');
-  const script = `
+  const cleanArgs = Array.isArray(launchArgs)
+    ? launchArgs.map((a) => String(a || '').trim()).filter(Boolean)
+    : [];
+
+  let script: string;
+  if (cleanArgs.length > 0) {
+    const b64Args = Buffer.from(JSON.stringify(cleanArgs), 'utf8').toString(
+      'base64'
+    );
+    script = `
+$target = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Target}'))
+$argList = @([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Args}')) | ConvertFrom-Json)
+Start-Process -FilePath $target -ArgumentList $argList
+`.trim();
+  } else {
+    script = `
 $target = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Target}'))
 Start-Process -FilePath $target
 `.trim();
+  }
+
   return {
     file: 'powershell.exe',
     args: encodePowerShellArgs(script),
-    displayCommand: displayLabel || `Start-Process "${target}"`,
+    displayCommand:
+      displayLabel ||
+      (cleanArgs.length > 0
+        ? `Start-Process "${target}" -ArgumentList ${JSON.stringify(cleanArgs)}`
+        : `Start-Process "${target}"`),
     windowsHide: true,
     timeout: 12000,
   };
@@ -1287,19 +1396,182 @@ function hasUnsafeControlChars(str: string): boolean {
   return /[\x00-\x1f\x7f]/.test(str);
 }
 
-function isBlockedRawInterpreterOrScript(targetPath: string): boolean {
+// ============================================================================
+// V2 — POLÍTICA INDEPENDENTE DE SEGURANÇA NA ABERTURA DE PROGRAMAS E ATALHOS
+// ============================================================================
+export interface PathDangerCheckResult {
+  dangerous: boolean;
+  reason?: string;
+}
+
+export interface LnkInspectionResult {
+  targetPath: string;
+  arguments?: string;
+  workingDirectory?: string;
+}
+
+export interface OpenIntentValidationResult {
+  authorized: boolean;
+  reason: string;
+}
+
+/**
+ * V2.6 — Separa de forma segura o padrão legado do Discord Squirrel
+ * ("...\Discord\Update.exe" --processStart Discord.exe) sem concatenação shell.
+ */
+export function extractDiscordSquirrelLaunch(raw: string): {
+  filePath: string;
+  launchArgs: string[];
+} | null {
+  const trimmed = String(raw || '').trim();
+  const match = trimmed.match(
+    /^"?([^"\r\n]+?[\\/]Discord[\\/]Update\.exe)"?\s+--processStart\s+Discord\.exe$/i
+  );
+  if (!match || !match[1]) return null;
+  const candidatePath = match[1].trim();
+  if (isDangerousOrUncWindowsPath(candidatePath).dangerous) return null;
+  return {
+    filePath: candidatePath,
+    launchArgs: ['--processStart', 'Discord.exe'],
+  };
+}
+
+/**
+ * V2.1 — Rejeita caminhos UNC, barras de rede alternativas, prefixos de dispositivo (\\?\, \\.\, \??\),
+ * traversal (..), file:// e NTFS Alternate Data Streams ANTES de qualquer acesso ao disco.
+ */
+export function isDangerousOrUncWindowsPath(
+  rawPath: string
+): PathDangerCheckResult {
+  const raw = String(rawPath || '').trim();
+  if (!raw) return { dangerous: true, reason: 'caminho vazio' };
+  if (hasUnsafeControlChars(raw)) {
+    return { dangerous: true, reason: 'caracteres de controlo inválidos' };
+  }
+
+  const unquoted = raw.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted) return { dangerous: true, reason: 'caminho vazio' };
+
+  // Rejeita aspas embutidas ou delimitadores suspeitos num caminho de ficheiro
+  if (unquoted.includes('"') || unquoted.includes('\0')) {
+    return { dangerous: true, reason: 'aspas ou byte nulo embutido no caminho' };
+  }
+
+  // Prefixo UNC / Rede / Dispositivo Win32 / NT namespace (com \\, //, /\, \/)
+  if (/^[\\/]{2}/.test(unquoted)) {
+    return {
+      dangerous: true,
+      reason: 'caminho UNC, rede ou prefixo de dispositivo bloqueado',
+    };
+  }
+  if (/^\\\?\?\\|^\/\?\?\//i.test(unquoted)) {
+    return { dangerous: true, reason: 'prefixo NT namespace bloqueado' };
+  }
+  if (/^(?:file|smb|dav|ms-msdt|search-ms|javascript|vbscript|data):/i.test(unquoted)) {
+    return { dangerous: true, reason: 'esquema de URI perigoso bloqueado' };
+  }
+
+  // Rejeita segmentos de traversal ".." antes da normalização
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(unquoted)) {
+    return { dangerous: true, reason: 'path traversal (..) bloqueado' };
+  }
+
+  // Rejeita NTFS Alternate Data Streams (dois-pontos após letra de unidade, ex.: C:\x\a.txt:evil.exe)
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(unquoted);
+  if (isWinDrive) {
+    const afterDrive = unquoted.slice(2);
+    if (afterDrive.includes(':')) {
+      return {
+        dangerous: true,
+        reason: 'NTFS Alternate Data Stream (ADS) bloqueado',
+      };
+    }
+  } else if (/^[A-Za-z]:(?![\\/])/.test(unquoted)) {
+    // Caminhos relativos à diretoria atual de uma unidade (ex.: C:evil.exe) são ambíguos
+    return {
+      dangerous: true,
+      reason: 'caminho relativo de unidade sem separador bloqueado',
+    };
+  }
+
+  return { dangerous: false };
+}
+
+/**
+ * V2.1 — Normaliza e canonicaliza caminhos locais de forma compatível com Windows
+ * (incluindo resolução de symlinks/junções/reparse points quando checkRealpath=true).
+ */
+export function canonicalizeLocalWindowsPath(
+  rawPath: string,
+  options?: { checkRealpath?: boolean }
+): string | null {
+  const dangerBefore = isDangerousOrUncWindowsPath(rawPath);
+  if (dangerBefore.dangerous) return null;
+
+  const unquoted = String(rawPath || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .trim();
+
+  const isWinDrive = /^[A-Za-z]:[\\/]/.test(unquoted);
+  const normalized = isWinDrive
+    ? path.win32.normalize(unquoted)
+    : path.normalize(unquoted);
+
+  // Revalida após normalização para impedir contornos por colapso de barras
+  if (isDangerousOrUncWindowsPath(normalized).dangerous) {
+    return null;
+  }
+
+  if (options?.checkRealpath) {
+    try {
+      if (fs.existsSync(normalized)) {
+        let resolved =
+          typeof fs.realpathSync.native === 'function'
+            ? fs.realpathSync.native(normalized)
+            : fs.realpathSync(normalized);
+
+        // Windows realpathSync.native pode devolver \\?\C:\... (local) ou \\?\UNC\... (rede!)
+        if (/^\\\\\?\\UNC\\/i.test(resolved)) {
+          return null;
+        }
+        if (/^\\\\\?\\[A-Za-z]:\\/i.test(resolved)) {
+          resolved = resolved.slice(4);
+        }
+        if (isDangerousOrUncWindowsPath(resolved).dangerous) {
+          return null;
+        }
+        return resolved;
+      }
+    } catch {
+      // Se não foi possível resolver realpath/reparse point com segurança, recusa (fail-closed)
+      return null;
+    }
+  }
+
+  return normalized;
+}
+
+function normalizePathKeyForCompare(p: string): string {
+  const canonical = canonicalizeLocalWindowsPath(p, { checkRealpath: false });
+  if (!canonical) return '';
+  return canonical.replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
+}
+
+export function isBlockedRawInterpreterOrScript(targetPath: string): boolean {
   const clean = String(targetPath || '')
-    .replace(/^"|"$/g, '')
+    .replace(/^["']|["']$/g, '')
     .trim();
   if (!clean || hasUnsafeControlChars(clean)) return true;
-  const base = path.basename(clean).toLowerCase();
+  if (isDangerousOrUncWindowsPath(clean).dangerous) return true;
+  const base = path.win32.basename(clean).toLowerCase();
   if (BLOCKED_INTERPRETER_BASENAMES.has(base)) return true;
-  const ext = path.extname(clean).toLowerCase();
+  const ext = path.win32.extname(clean).toLowerCase();
   if (ext && BLOCKED_SCRIPT_EXTENSIONS_FOR_LAUNCH.has(ext)) return true;
   return false;
 }
 
-function isApprovedGameOrAppProtocol(raw: string): boolean {
+export function isApprovedGameOrAppProtocol(raw: string): boolean {
   if (!raw || hasUnsafeControlChars(raw)) return false;
   if (/^steam:\/\/rungameid\/\d{1,12}$/i.test(raw)) return true;
   if (/^steam:\/\/open\/[a-z0-9_-]{1,40}$/i.test(raw)) return true;
@@ -1314,7 +1586,7 @@ function isApprovedGameOrAppProtocol(raw: string): boolean {
   return false;
 }
 
-function parseValidatedHttpUrl(raw: string): string | null {
+export function parseValidatedHttpUrl(raw: string): string | null {
   if (!raw || hasUnsafeControlChars(raw)) return null;
   try {
     const parsed = new URL(raw);
@@ -1325,6 +1597,326 @@ function parseValidatedHttpUrl(raw: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * V2.3 — Valida conteúdo de atalho .URL: permite apenas protocolos aprovados ou HTTP/HTTPS válidos.
+ * Bloqueia file://, ms-msdt:, javascript:, UNC e esquemas desconhecidos (zero fallback perigoso).
+ */
+export function parseAndValidateUrlShortcutContent(
+  urlFileContent: string
+): { valid: boolean; target?: string; kind?: 'protocol' | 'http'; reason?: string } {
+  const content = String(urlFileContent || '');
+  const match = content.match(/^[ \t]*URL[ \t]*=[ \t]*([^\r\n]+)$/im);
+  if (!match || !match[1]) {
+    return { valid: false, reason: 'campo URL ausente no ficheiro .url' };
+  }
+  const extracted = match[1].trim();
+  if (!extracted || hasUnsafeControlChars(extracted)) {
+    return { valid: false, reason: 'URL inválido ou com caracteres de controlo' };
+  }
+  if (isApprovedGameOrAppProtocol(extracted)) {
+    return { valid: true, target: extracted, kind: 'protocol' };
+  }
+  const validHttp = parseValidatedHttpUrl(extracted);
+  if (validHttp) {
+    return { valid: true, target: validHttp, kind: 'http' };
+  }
+  return {
+    valid: false,
+    reason: `esquema de URL não autorizado no atalho .url`,
+  };
+}
+
+function inspectUrlShortcutFile(
+  filePath: string
+): { valid: boolean; target?: string; kind?: 'protocol' | 'http'; reason?: string } {
+  const canonical = canonicalizeLocalWindowsPath(filePath, {
+    checkRealpath: true,
+  });
+  if (!canonical) {
+    return { valid: false, reason: 'caminho de atalho .url inválido ou UNC' };
+  }
+  try {
+    const content = fs.readFileSync(canonical, 'utf8');
+    return parseAndValidateUrlShortcutContent(content);
+  } catch {
+    return { valid: false, reason: 'não foi possível ler o ficheiro .url' };
+  }
+}
+
+/**
+ * V2.3 — Valida o destino real e os argumentos extraídos de um atalho .LNK.
+ * Bloqueia destinos vazios/não inspecionáveis, UNC, interpretadores proibidos e argumentos suspeitos.
+ */
+export function validateInspectedLnkTarget(
+  info: LnkInspectionResult | null | undefined,
+  options?: { checkRealpath?: boolean }
+): { valid: boolean; canonicalTarget?: string; reason?: string } {
+  if (!info || !String(info.targetPath || '').trim()) {
+    return {
+      valid: false,
+      reason: 'destino real do atalho .lnk não pôde ser inspecionado',
+    };
+  }
+
+  const rawTarget = String(info.targetPath).trim();
+  const danger = isDangerousOrUncWindowsPath(rawTarget);
+  if (danger.dangerous) {
+    return {
+      valid: false,
+      reason: `destino do atalho .lnk rejeitado (${danger.reason})`,
+    };
+  }
+
+  if (isBlockedRawInterpreterOrScript(rawTarget)) {
+    return {
+      valid: false,
+      reason: 'atalho .lnk aponta para interpretador ou script proibido',
+    };
+  }
+
+  const canonicalTarget = canonicalizeLocalWindowsPath(rawTarget, {
+    checkRealpath: Boolean(options?.checkRealpath),
+  });
+  if (!canonicalTarget) {
+    return {
+      valid: false,
+      reason: 'não foi possível canonicalizar com segurança o destino do atalho .lnk',
+    };
+  }
+
+  if (isBlockedRawInterpreterOrScript(canonicalTarget)) {
+    return {
+      valid: false,
+      reason: 'destino real do atalho .lnk resolve para interpretador ou script proibido',
+    };
+  }
+
+  const args = String(info.arguments || '').trim();
+  if (args) {
+    if (hasUnsafeControlChars(args)) {
+      return { valid: false, reason: 'argumentos do .lnk contêm caracteres de controlo' };
+    }
+    // Bloqueia metacaracteres shell, caminhos UNC nos argumentos, download cradles e invocação de interpretadores
+    if (
+      /[|&;<>`]|(\$\()|\\\\|\/\//i.test(args) ||
+      /\b(powershell|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|msiexec|installutil|msbuild|invoke-expression|iex|downloadstring)\b/i.test(
+        args
+      ) ||
+      /(?:^|\s)(?:-encodedcommand|-enc|-ec|\/c|\/k)(?=\s|$)/i.test(args)
+    ) {
+      return {
+        valid: false,
+        reason: 'argumentos perigosos detetados no atalho .lnk',
+      };
+    }
+  }
+
+  return { valid: true, canonicalTarget };
+}
+
+const lnkInspectionCache = new Map<
+  string,
+  { mtimeMs: number; result: LnkInspectionResult | null }
+>();
+
+/**
+ * V2.3 — Inspeção somente-leitura de atalho .LNK no Windows via WScript.Shell (nunca executa o atalho).
+ */
+export function inspectWindowsLnkShortcutSync(
+  lnkPath: string
+): LnkInspectionResult | null {
+  const canonical = canonicalizeLocalWindowsPath(lnkPath, {
+    checkRealpath: true,
+  });
+  if (!canonical || !canonical.toLowerCase().endsWith('.lnk')) {
+    return null;
+  }
+  if (process.platform !== 'win32') {
+    return null;
+  }
+  try {
+    const stat = fs.statSync(canonical);
+    const cacheKey = canonical.toLowerCase();
+    const cached = lnkInspectionCache.get(cacheKey);
+    if (cached && cached.mtimeMs === stat.mtimeMs) {
+      return cached.result;
+    }
+
+    const b64Path = Buffer.from(canonical, 'utf8').toString('base64');
+    const psInspect = `
+$p = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${b64Path}'))
+$wsh = New-Object -ComObject WScript.Shell
+$sc = $wsh.CreateShortcut($p)
+$obj = [PSCustomObject]@{
+  targetPath = [string]$sc.TargetPath
+  arguments = [string]$sc.Arguments
+  workingDirectory = [string]$sc.WorkingDirectory
+}
+$json = $obj | ConvertTo-Json -Compress
+[System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($json))
+`.trim();
+
+    const stdout = execFileSync(
+      'powershell.exe',
+      encodePowerShellArgs(psInspect),
+      {
+        windowsHide: true,
+        timeout: 3500,
+        encoding: 'utf8',
+      }
+    );
+    const b64Out = String(stdout || '').trim();
+    if (!b64Out) {
+      lnkInspectionCache.set(cacheKey, { mtimeMs: stat.mtimeMs, result: null });
+      return null;
+    }
+    const parsed = JSON.parse(
+      Buffer.from(b64Out, 'base64').toString('utf8')
+    ) as LnkInspectionResult;
+    const result: LnkInspectionResult = {
+      targetPath: String(parsed?.targetPath || '').trim(),
+      arguments: String(parsed?.arguments || '').trim(),
+      workingDirectory: String(parsed?.workingDirectory || '').trim(),
+    };
+    lnkInspectionCache.set(cacheKey, { mtimeMs: stat.mtimeMs, result });
+    return result;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * V2.2 + V2.4 — Valida se um caminho submetido ao gestor de atalhos personalizados
+ * é seguro para persistência em jarvis-memory.json (bloqueia UNC, traversal, scripts e interpretadores).
+ */
+export function isSafePersistedCustomItemPath(rawPath: string): boolean {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || hasUnsafeControlChars(trimmed)) return false;
+
+  const discordLegacy = extractDiscordSquirrelLaunch(trimmed);
+  if (discordLegacy) return true;
+
+  if (isApprovedGameOrAppProtocol(trimmed)) return true;
+  if (parseValidatedHttpUrl(trimmed)) return true;
+  if (isDangerousOrUncWindowsPath(trimmed).dangerous) return false;
+  if (isBlockedRawInterpreterOrScript(trimmed)) return false;
+  return true;
+}
+
+/**
+ * V2.5 — Guarda de intenção de abertura independente do modelo de IA.
+ * Distingue ordens explícitas ("Jarvis, abre o Spotify", "Abre o GTA") de perguntas ("Como posso abrir o PowerShell?"),
+ * negações ("Não abras o Chrome") e cenários hipotéticos ("O que acontece se abrir este ficheiro?").
+ */
+export function validateOpenCommandIntent(
+  rawUserText: string
+): OpenIntentValidationResult {
+  const originalTrimmed = String(rawUserText || '').trim();
+  if (!originalTrimmed) {
+    return { authorized: false, reason: 'comando vazio' };
+  }
+
+  const normalized = originalTrimmed
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[“”"'`]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(
+      /^(?:ei|ola|hey|ok|entao|sim|claro|certo|por\s+favor|por\s+gentileza|bom\s+dia|boa\s+tarde|boa\s+noite)\s*,?\s+/i,
+      ''
+    )
+    .replace(/^(?:jarvis|javis|jarbas|javes)\s*,?\s*/i, '')
+    .replace(
+      /^(?:sim|claro|certo|ok|entao|por\s+favor|por\s+gentileza)\s*,?\s+/i,
+      ''
+    )
+    .trim();
+
+  if (!normalized || normalized.length < 3) {
+    return { authorized: false, reason: 'comando demasiado curto' };
+  }
+
+  const normalizedNoPunct = normalized
+    .replace(/[?!.,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // 1. Rejeita negações ou proibições explícitas
+  if (
+    /^(?:nao|nunca|jamais|evita|evite|evitar|sem|para\s+de\s+abrir|pare\s+de\s+abrir)\b/i.test(
+      normalizedNoPunct
+    )
+  ) {
+    return {
+      authorized: false,
+      reason: 'instrução negativa ou proibição de abertura',
+    };
+  }
+
+  if (
+    /\b(?:nao|nunca|jamais|evita|evite|evitar|sem|nao\s+quero|nao\s+e\s+para|nao\s+va[is]?|nao\s+precisa[s]?)\b(?:\s+\w+){0,4}\s+\b(?:abr\w*|inici\w*|execut\w*|rod\w*|jog\w*|lanc\w*|lig\w*|open|launch|start)\b/i.test(
+      normalizedNoPunct
+    )
+  ) {
+    return {
+      authorized: false,
+      reason: 'negação associada a verbo de abertura',
+    };
+  }
+
+  // 2. Rejeita perguntas informativas e cenários hipotéticos
+  if (
+    /^(?:como|qual|quais|quando|onde|por\s*que|porque|o\s+que|que\s+acontece|sera\s+que|e\s+se|se\s+eu|se\s+tu|se\s+voce|caso\s+eu|posso|devo|vale\s+a\s+pena|tem\s+problema|faz\s+mal|explica|explique|diz\s+me|diga\s+me|me\s+explica|me\s+diz|quero\s+saber|sabes|sabe)\b/i.test(
+      normalizedNoPunct
+    )
+  ) {
+    return {
+      authorized: false,
+      reason: 'pergunta informativa ou hipotética',
+    };
+  }
+
+  if (
+    /\b(?:o\s+que\s+acontece\s+se|como\s+(?:posso|faco|fazer|se\s+abre|abrir|executar|iniciar)|caso\s+eu\s+abra|se\s+eu\s+abrir|se\s+abrir|se\s+executar|faz\s+mal\s+abrir|e\s+seguro\s+abrir)\b/i.test(
+      normalizedNoPunct
+    )
+  ) {
+    return {
+      authorized: false,
+      reason: 'condicional hipotético ou pedido de explicação',
+    };
+  }
+
+  const isPoliteOpenRequest =
+    /^(?:por\s+favor\s*,?\s*)?(?:podes|pode|poderia|poderias|consegues|consegue|da\s+para)\s+(?:abrir|iniciar|jogar|executar|rodar|ligar|lancar|colocar|botar|meter|entrar\s+(?:no|na)|carregar|pesquisar)\b/i.test(
+      normalizedNoPunct
+    );
+
+  if (originalTrimmed.endsWith('?') && !isPoliteOpenRequest) {
+    return {
+      authorized: false,
+      reason: 'frase interrogativa sem pedido direto de abertura',
+    };
+  }
+
+  // 3. Valida ordem explícita de abertura / execução / pesquisa / rotina
+  const hasDirectOpenCommand =
+    /^(?:(?:por\s+favor|chefe|agora|entao|ja|bora|vamos|ok|pronto|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|consegues|consegue|da\s+para|quero\s+(?:que\s+(?:tu\s+|voce\s+)?)?|preciso\s+(?:que\s+(?:tu\s+|voce\s+)?)?|faz\s+(?:o\s+)?favor\s+de|vai|va)\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lancar|lanca|carregar|carrega|pesquisar|pesquisa|procurar|procura|aceder\s+(?:ao|a)|acessar|acessa|ir\s+(?:para|ao|a)|open|launch|start)\b/i.test(
+      normalizedNoPunct
+    );
+
+  if (hasDirectOpenCommand) {
+    return { authorized: true, reason: 'ordem explícita de abertura' };
+  }
+
+  return {
+    authorized: false,
+    reason: 'ausência de ordem explícita de abertura',
+  };
 }
 
 export function buildNvidiaHardwareHotkeySpec(
@@ -1358,12 +1950,133 @@ export function buildNvidiaHardwareHotkeyCommand(
   return buildNvidiaHardwareHotkeySpec(vkCode, useAlt).displayCommand;
 }
 
+function buildValidatedSpecForAuthorizedItem(
+  item: ScannedPcItem,
+  options?: {
+    lnkInspector?: (lnkPath: string) => LnkInspectionResult | null;
+    checkRealpath?: boolean;
+  }
+): WindowsExecSpec | null {
+  const rawTarget = String(item.targetPath || '').trim();
+  if (!rawTarget || hasUnsafeControlChars(rawTarget)) return null;
+
+  // V2.6: Suporte seguro a Discord Squirrel legado ("...\Update.exe" --processStart Discord.exe)
+  const discordLegacy = extractDiscordSquirrelLaunch(rawTarget);
+  if (discordLegacy) {
+    const canonicalExe = canonicalizeLocalWindowsPath(discordLegacy.filePath, {
+      checkRealpath: options?.checkRealpath ?? process.platform === 'win32',
+    });
+    if (!canonicalExe || isBlockedRawInterpreterOrScript(canonicalExe)) {
+      return null;
+    }
+    return buildSafeStartProcessSpec(
+      canonicalExe,
+      `LAUNCH_CATALOG("${item.name}")`,
+      discordLegacy.launchArgs
+    );
+  }
+
+  const unquoted = rawTarget.replace(/^["']|["']$/g, '').trim();
+
+  // 1. Protocolo aprovado (Steam / Epic / Spotify / Discord / Xbox / ms-settings)
+  if (isApprovedGameOrAppProtocol(unquoted)) {
+    return buildSafeStartProcessSpec(unquoted, `LAUNCH_PROTOCOL("${unquoted}")`);
+  }
+
+  // 2. URL HTTP/HTTPS válida
+  const validHttp = parseValidatedHttpUrl(unquoted);
+  if (validHttp) {
+    return buildSafeStartProcessSpec(validHttp, `OPEN_URL("${validHttp}")`);
+  }
+
+  // 3. Aliases internos confiáveis do fallback de voz (msedge, chrome)
+  if (
+    item.isFallbackOnly &&
+    /^(msedge|chrome|firefox|brave|opera|spotify|discord|code)$/i.test(unquoted)
+  ) {
+    return buildSafeStartProcessSpec(unquoted, `LAUNCH_CATALOG("${item.name}")`);
+  }
+
+  // 4. V2.1: Rejeita UNC/traversal/dispositivo ANTES de qualquer acesso ao disco
+  if (isDangerousOrUncWindowsPath(unquoted).dangerous) {
+    return null;
+  }
+
+  const canonical = canonicalizeLocalWindowsPath(unquoted, {
+    checkRealpath: options?.checkRealpath ?? process.platform === 'win32',
+  });
+  if (!canonical) return null;
+
+  // Pasta local legítima
+  if (item.category === 'folder') {
+    return buildSafeExplorerSpec(canonical);
+  }
+  try {
+    if (fs.existsSync(canonical) && fs.statSync(canonical).isDirectory()) {
+      return buildSafeExplorerSpec(canonical);
+    }
+  } catch {
+    return null;
+  }
+
+  // V2.4: Bloqueia interpretadores e scripts proibidos
+  if (isBlockedRawInterpreterOrScript(canonical)) {
+    return null;
+  }
+
+  const ext = path.win32.extname(canonical).toLowerCase();
+
+  // V2.3: Atalho .URL -> extrai e valida estritamente o URL interno (zero fallback perigoso!)
+  if (ext === '.url') {
+    const urlCheck = inspectUrlShortcutFile(canonical);
+    if (!urlCheck.valid || !urlCheck.target) {
+      return null;
+    }
+    return buildSafeStartProcessSpec(
+      urlCheck.target,
+      urlCheck.kind === 'protocol'
+        ? `LAUNCH_PROTOCOL("${urlCheck.target}")`
+        : `OPEN_URL("${urlCheck.target}")`
+    );
+  }
+
+  // V2.3: Atalho .LNK -> inspeciona destino real e argumentos antes de abrir (fail-closed!)
+  if (ext === '.lnk') {
+    const inspector = options?.lnkInspector || inspectWindowsLnkShortcutSync;
+    const inspected = inspector(canonical);
+    const lnkCheck = validateInspectedLnkTarget(inspected, {
+      checkRealpath: options?.checkRealpath ?? process.platform === 'win32',
+    });
+    if (!lnkCheck.valid) {
+      return null;
+    }
+    return buildSafeStartProcessSpec(canonical, `LAUNCH_CATALOG("${item.name}")`);
+  }
+
+  // Executável/recurso autorizado com argumentos estruturados opcionais (ex.: Discord Update.exe)
+  return buildSafeStartProcessSpec(
+    canonical,
+    `LAUNCH_CATALOG("${item.name}")`,
+    item.launchArgs
+  );
+}
+
 export function buildWindowsNativeSpec(params: {
   target: string;
   targetType?: string;
   targetPath?: string;
+  authorizedCustomItems?: ScannedPcItem[];
+  scannedItemsOverride?: ScannedPcItem[];
+  lnkInspector?: (lnkPath: string) => LnkInspectionResult | null;
 }): WindowsExecSpec | null {
-  const { target = '', targetType = 'app', targetPath = '' } = params;
+  const {
+    target = '',
+    targetType = 'app',
+    targetPath = '',
+    authorizedCustomItems = [],
+    scannedItemsOverride,
+    lnkInspector,
+  } = params;
   const rawPath = String(targetPath || target).trim();
   const lowerPath = rawPath.toLowerCase();
   const lowerTarget = String(target || '').toLowerCase();
@@ -1406,7 +2119,33 @@ export function buildWindowsNativeSpec(params: {
     );
   }
 
-  const unquoted = rawPath.replace(/^"|"$/g, '').trim();
+  // V2.6: Trata padrão legado Discord Squirrel antes da verificação de aspas
+  const legacyDiscord = extractDiscordSquirrelLaunch(rawPath);
+  if (legacyDiscord) {
+    const trustedAll = [
+      ...(scannedItemsOverride || getScannedPcItems()),
+      ...authorizedCustomItems,
+    ];
+    const discordKey = normalizePathKeyForCompare(legacyDiscord.filePath);
+    const matchingDiscord = trustedAll.find(
+      (it) =>
+        normalizePathKeyForCompare(
+          extractDiscordSquirrelLaunch(it.targetPath)?.filePath || it.targetPath
+        ) === discordKey
+    );
+    if (matchingDiscord) {
+      return buildValidatedSpecForAuthorizedItem(
+        {
+          ...matchingDiscord,
+          targetPath: legacyDiscord.filePath,
+          launchArgs: legacyDiscord.launchArgs,
+        },
+        { lnkInspector }
+      );
+    }
+  }
+
+  const unquoted = rawPath.replace(/^["']|["']$/g, '').trim();
   if (!unquoted || hasUnsafeControlChars(unquoted)) {
     return null;
   }
@@ -1422,56 +2161,98 @@ export function buildWindowsNativeSpec(params: {
     return buildSafeStartProcessSpec(validHttpUrl, `OPEN_URL("${validHttpUrl}")`);
   }
 
-  // 3. Se o caminho já é um arquivo/pasta real existente no disco
-  if (fs.existsSync(unquoted)) {
-    const stat = fs.statSync(unquoted);
-    if (stat.isDirectory() || targetType === 'folder') {
-      return buildSafeExplorerSpec(unquoted);
-    }
-    if (isBlockedRawInterpreterOrScript(unquoted)) {
-      return null;
-    }
-    if (unquoted.toLowerCase().endsWith('.url')) {
-      try {
-        const urlContent = fs.readFileSync(unquoted, 'utf8');
-        const protoMatch = urlContent.match(
-          /^[ \t]*URL[ \t]*=[ \t]*((?:steam:\/\/rungameid\/\d+|com\.epicgames\.launcher:\/\/[^\r\n]+))/im
-        );
-        if (protoMatch && protoMatch[1]) {
-          const extracted = protoMatch[1].trim();
-          if (isApprovedGameOrAppProtocol(extracted)) {
-            return buildSafeStartProcessSpec(
-              extracted,
-              `LAUNCH_PROTOCOL("${extracted}")`
-            );
-          }
-        }
-      } catch {
-        // fallback para abrir o .url diretamente via Start-Process seguro
-      }
-    }
-    return buildSafeStartProcessSpec(unquoted, `OPEN_PATH("${unquoted}")`);
+  // V2.1: Bloqueia caminhos UNC, prefixos \\?\, \\.\, file://, traversal (..) e ADS ANTES de qualquer acesso ao disco!
+  if (isDangerousOrUncWindowsPath(unquoted).dangerous) {
+    return null;
   }
 
-  // 4. Tenta encontrar automaticamente no Scanner do PC pelo nome do alvo ou caminho
-  const matched =
-    findBestPcMatch(target, targetType) ||
-    findBestPcMatch(rawPath, targetType);
+  // V2.2: Constrói o universo confiável de origens autorizadas (Scanner do PC + atalhos custom-* autorizados no servidor)
+  const scannedItems = scannedItemsOverride || getScannedPcItems();
+  const safeCustomItems = authorizedCustomItems.filter(
+    (it) =>
+      String(it.id || '').startsWith('custom-') &&
+      isSafePersistedCustomItemPath(it.targetPath)
+  );
+  const allAuthorizedItems = [...scannedItems, ...safeCustomItems];
+
+  // 3. Correspondência direta por caminho canónico com item autorizado (Catálogo do PC ou Atalho Personalizado do utilizador)
+  const requestedPathKey = normalizePathKeyForCompare(unquoted);
+  if (requestedPathKey) {
+    const authorizedByPath = allAuthorizedItems.find((item) => {
+      const itemRaw =
+        extractDiscordSquirrelLaunch(item.targetPath)?.filePath ||
+        item.targetPath;
+      return normalizePathKeyForCompare(itemRaw) === requestedPathKey;
+    });
+    if (authorizedByPath) {
+      return buildValidatedSpecForAuthorizedItem(authorizedByPath, {
+        lnkInspector,
+      });
+    }
+  }
+
+  // 3.5. Pastas locais legítimas ou documentos não-executáveis seguros existentes no disco
+  // (V2.2: NUNCA executa .exe/.lnk/.url arbitrários fora do catálogo só porque existem no disco!)
+  const canonicalCandidate = canonicalizeLocalWindowsPath(unquoted, {
+    checkRealpath: true,
+  });
+  if (canonicalCandidate && fs.existsSync(canonicalCandidate)) {
+    try {
+      const stat = fs.statSync(canonicalCandidate);
+      if (stat.isDirectory()) {
+        return buildSafeExplorerSpec(canonicalCandidate);
+      }
+      const ext = path.win32.extname(canonicalCandidate).toLowerCase();
+      if (
+        ext &&
+        SAFE_DOCUMENT_EXTENSIONS_FOR_LAUNCH.has(ext) &&
+        !DANGEROUS_EXECUTABLE_EXTENSIONS.has(ext) &&
+        !BLOCKED_SCRIPT_EXTENSIONS_FOR_LAUNCH.has(ext)
+      ) {
+        return buildSafeStartProcessSpec(
+          canonicalCandidate,
+          `OPEN_DOCUMENT("${path.win32.basename(canonicalCandidate)}")`
+        );
+      }
+    } catch {
+      return null;
+    }
+    // É um executável, atalho (.lnk/.url) ou ficheiro não autorizado fora do catálogo -> BLOQUEADO (V2.2)!
+    return null;
+  }
+
+  // 4. Tenta encontrar automaticamente no Scanner do PC ou Atalhos Personalizados autorizados pelo nome
+  const normTargetQuery = normalizeText(target);
+  const normRawQuery = normalizeText(rawPath);
+  const customByName = safeCustomItems.find((item) => {
+    const normItem = normalizeText(item.name);
+    return (
+      (normTargetQuery && normItem === normTargetQuery) ||
+      (normRawQuery && normItem === normRawQuery)
+    );
+  });
+  if (customByName) {
+    return buildValidatedSpecForAuthorizedItem(customByName, { lnkInspector });
+  }
+
+  let matched: ScannedPcItem | null = null;
+  if (scannedItemsOverride) {
+    matched =
+      scannedItemsOverride.find((item) => {
+        const normItem = normalizeText(item.name);
+        return (
+          (normTargetQuery && normItem === normTargetQuery) ||
+          (normRawQuery && normItem === normRawQuery)
+        );
+      }) || null;
+  } else {
+    matched =
+      findBestPcMatch(target, targetType) ||
+      findBestPcMatch(rawPath, targetType);
+  }
 
   if (matched) {
-    if (matched.category === 'folder') {
-      return buildSafeExplorerSpec(matched.targetPath);
-    }
-    if (
-      isApprovedGameOrAppProtocol(matched.targetPath) ||
-      !isBlockedRawInterpreterOrScript(matched.targetPath)
-    ) {
-      return buildSafeStartProcessSpec(
-        matched.targetPath,
-        `LAUNCH_CATALOG("${matched.name}")`
-      );
-    }
-    return null;
+    return buildValidatedSpecForAuthorizedItem(matched, { lnkInspector });
   }
 
   // 5. Pastas clássicas do Windows por palavra-chave (PT-PT, PT-BR, EN e OneDrive)
@@ -1548,8 +2329,8 @@ export function buildWindowsNativeSpec(params: {
     edge: 'msedge',
     'microsoft edge': 'msedge',
     firefox: 'firefox',
-    spotify: 'spotify',
-    discord: 'discord',
+    spotify: 'spotify:',
+    discord: 'discord:',
     code: 'code',
     vscode: 'code',
     'vs code': 'code',
@@ -1578,7 +2359,7 @@ export function buildWindowsNativeSpec(params: {
     );
   }
 
-  // 7. Segurança: bloqueia strings arbitrárias não reconhecidas (elimina execução arbitrária via start "")
+  // 7. Segurança: bloqueia qualquer caminho ou executável não autorizado (V2.2)
   return null;
 }
 
@@ -1586,6 +2367,7 @@ export function buildWindowsNativeCommand(params: {
   target: string;
   targetType?: string;
   targetPath?: string;
+  authorizedCustomItems?: ScannedPcItem[];
 }): string {
   const spec = buildWindowsNativeSpec(params);
   return spec ? spec.displayCommand : '';
@@ -4266,7 +5048,8 @@ export function executeOnWindows(
     caminho?: string;
   },
   sanitizeFn: (text: string) => string,
-  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
+  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void,
+  authorizedCustomItems: ScannedPcItem[] = []
 ) {
   // 0a. Cancelamento explícito de operação pendente
   const cancelToken = String(body?.cancelToken || '').trim();
@@ -4355,10 +5138,41 @@ export function executeOnWindows(
     return;
   }
 
+  if (!target && !targetPath) {
+    sendResponse(200, {
+      ok: false,
+      nativeExecuted: false,
+      command: '',
+      error: 'Nenhum alvo ou operação de Windows foi especificado.',
+    });
+    return;
+  }
+
   const isExplicitDirectProtocol =
     /^(steam|com\.epicgames\.launcher|spotify|discord|ms-settings|xbox|https?|nvidia|system):/i.test(
       targetPath
     );
+
+  // V2.1: Rejeita caminhos UNC / traversal / prefixos perigosos ANTES de qualquer acesso ao disco ou catálogo!
+  const discordLegacyDirect = extractDiscordSquirrelLaunch(targetPath);
+  if (
+    targetPath &&
+    !isExplicitDirectProtocol &&
+    !discordLegacyDirect &&
+    isDangerousOrUncWindowsPath(targetPath).dangerous
+  ) {
+    sendResponse(200, {
+      ok: false,
+      nativeExecuted: false,
+      command: '',
+      error:
+        'Caminho de rede, UNC ou prefixo de dispositivo bloqueado pela política de segurança.',
+      spokenReply: sanitizeFn(
+        'Por segurança, bloqueei a abertura desse caminho porque envolve rede ou localização não autorizada.'
+      ),
+    });
+    return;
+  }
 
   const matchedItem = isExplicitDirectProtocol
     ? findBestPcMatch(target, targetType)
@@ -4372,28 +5186,17 @@ export function executeOnWindows(
         matchedItem.targetPath
       )
     ? matchedItem.targetPath
-    : targetPath && fs.existsSync(targetPath.replace(/^"|"$/g, ''))
-    ? targetPath
-    : matchedItem?.targetPath || targetPath;
+    : targetPath || matchedItem?.targetPath || '';
 
   const resolvedCategory = isExplicitDirectProtocol
     ? targetType || matchedItem?.category || 'game'
     : matchedItem?.category || targetType;
 
-  if (!target && !resolvedTargetPath) {
-    sendResponse(200, {
-      ok: false,
-      nativeExecuted: false,
-      command: '',
-      error: 'Nenhum alvo ou operação de Windows foi especificado.',
-    });
-    return;
-  }
-
   const spec = buildWindowsNativeSpec({
     target,
     targetType: resolvedCategory,
     targetPath: resolvedTargetPath,
+    authorizedCustomItems,
   });
 
   if (!spec) {
@@ -4402,9 +5205,9 @@ export function executeOnWindows(
       nativeExecuted: false,
       command: '',
       error:
-        'Alvo não reconhecido ou bloqueado pela política de segurança do Windows.',
+        'Alvo não autorizado ou bloqueado pela política de segurança do Windows.',
       spokenReply: sanitizeFn(
-        `Chefe, não encontrei "${target || resolvedTargetPath}" autorizado no catálogo do PC.`
+        `Por segurança, "${target || resolvedTargetPath}" não está autorizado para abertura automática no catálogo do J.A.R.V.I.S. Se quiser autorizá-lo, adicione-o no gestor de atalhos do PC.`
       ),
     });
     return;
