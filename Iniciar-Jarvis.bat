@@ -12,33 +12,107 @@ echo ===========================================================================
 echo.
 echo [DIAG] INIT_START
 
-REM 1. Verifica se o Node.js esta instalado
+REM 1. Verifica se o Node.js (versao compativel >= 22.12.0) e o npm estao instalados e operacionais
 where node >nul 2>nul
 if %errorlevel% neq 0 (
     color 0C
-    echo [ERRO] O Node.js nao foi encontrado no seu Windows!
-    echo Baixe e instale gratuitamente a versao LTS em: https://nodejs.org
+    echo [ERRO] O Node.js nao foi encontrado no seu Windows! ^(codigo=ERR_NODE_NOT_FOUND^)
+    echo Versao necessaria: Node.js v22.12.0 LTS ou superior.
+    echo Baixe e instale gratuitamente o instalador oficial em: https://nodejs.org
     pause
     exit /b 1
 )
 
-REM 2. Instala os pacotes de forma controlada e reproduzivel na primeira execucao
-if not exist "node_modules\express" (
-    echo [1/3] Primeira execucao detectada! Instalando componentes do J.A.R.V.I.S...
+set "DETECTED_NODE_VER="
+for /f "usebackq delims=" %%V in (`node -p "process.versions && process.versions.node ? process.versions.node : ''" 2^>nul`) do set "DETECTED_NODE_VER=%%V"
+if "%DETECTED_NODE_VER%"=="" (
+    color 0C
+    echo [ERRO] O executavel do Node.js foi localizado, mas nao respondeu corretamente! ^(codigo=ERR_NODE_NOT_OPERATIONAL^)
+    echo Reinstale a versao LTS oficial ^(v22.12.0 ou superior^) em: https://nodejs.org
+    pause
+    exit /b 1
+)
+
+node -e "const v=(process.versions&&process.versions.node||'').split('.').map(Number);const ok=v.length>=3&&!v.some(isNaN)&&(v[0]>22||(v[0]===22&&v[1]>=12));process.exit(ok?0:2);" >nul 2>nul
+if %errorlevel% neq 0 (
+    color 0C
+    echo [ERRO] Versao do Node.js incompativel com os motores do J.A.R.V.I.S.! ^(codigo=ERR_NODE_VERSION_UNSUPPORTED^)
+    echo Versao encontrada neste PC : v%DETECTED_NODE_VER%
+    echo Versao minima necessaria   : v22.12.0 LTS ou superior ^(exigida por @google/genai e Vite 8^)
+    echo Atualize o Node.js atraves do instalador oficial em: https://nodejs.org
+    set "DETECTED_NODE_VER="
+    pause
+    exit /b 1
+)
+
+where npm >nul 2>nul
+if %errorlevel% neq 0 (
+    set "DETECTED_NODE_VER="
+    color 0C
+    echo [ERRO] O gestor de pacotes npm nao foi encontrado no seu Windows! ^(codigo=ERR_NPM_NOT_FOUND^)
+    echo O npm e instalado juntamente com o Node.js oficial.
+    echo Reinstale o Node.js LTS ^(v22.12.0 ou superior^) em: https://nodejs.org
+    pause
+    exit /b 1
+)
+
+set "DETECTED_NPM_VER="
+for /f "usebackq delims=" %%N in (`call npm -v 2^>nul`) do set "DETECTED_NPM_VER=%%N"
+if "%DETECTED_NPM_VER%"=="" (
+    set "DETECTED_NODE_VER="
+    color 0C
+    echo [ERRO] O comando npm foi encontrado, mas nao esta operacional! ^(codigo=ERR_NPM_NOT_OPERATIONAL^)
+    echo Reinstale o Node.js LTS ^(v22.12.0 ou superior^) em: https://nodejs.org
+    pause
+    exit /b 1
+)
+echo [DIAG] RUNTIME_VERIFIED ^(node=v%DETECTED_NODE_VER% ^| npm=v%DETECTED_NPM_VER%^)
+set "DETECTED_NODE_VER="
+set "DETECTED_NPM_VER="
+
+REM 2. Verifica a integridade das dependencias criticas e do marcador verificavel associado ao package.json
+set "DEPS_CHECK_CODE=0"
+node -e "const fs=require('fs'),path=require('path'),crypto=require('crypto'),mode=process.argv[1]||'check',root=process.cwd(),marker=path.join(root,'node_modules','.jarvis-deps-ok');try{const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')),deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{}),keys=Object.keys(deps).sort(),hash=crypto.createHash('sha256').update(JSON.stringify(keys.map(k=>[k,deps[k]]))).digest('hex'),crit=['node_modules/express/package.json','node_modules/express/index.js','node_modules/tsx/package.json','node_modules/tsx/dist/cli.mjs','node_modules/vite/package.json','node_modules/vite/bin/vite.js','node_modules/@google/genai/package.json','node_modules/@vitejs/plugin-react/package.json','node_modules/@tailwindcss/vite/package.json','node_modules/dotenv/package.json','node_modules/react/package.json','node_modules/react-dom/package.json','node_modules/lucide-react/package.json','node_modules/tailwindcss/package.json','node_modules/typescript/package.json'];for(const f of crit){if(!fs.existsSync(path.join(root,f))){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const k of keys){const p=path.join(root,'node_modules',k,'package.json');if(!fs.existsSync(p)){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}const j=JSON.parse(fs.readFileSync(p,'utf8'));if(!j||!j.version){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const m of ['express','dotenv','@google/genai','vite','tsx','react','react-dom']){require.resolve(m,{paths:[root]})}if(mode==='write'){fs.writeFileSync(marker,JSON.stringify({pkgHash:hash,nodeVersion:process.versions.node,verifiedAt:new Date().toISOString()})+'\n','utf8');process.exit(0)}if(!fs.existsSync(marker))process.exit(2);const mData=JSON.parse(fs.readFileSync(marker,'utf8'));if(!mData||mData.pkgHash!==hash){try{fs.unlinkSync(marker)}catch(e){}process.exit(4)}process.exit(0)}catch(e){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(err){}process.exit(3)}" check >nul 2>nul
+set "DEPS_CHECK_CODE=%errorlevel%"
+
+if "%DEPS_CHECK_CODE%" neq "0" (
+    if "%DEPS_CHECK_CODE%"=="4" (
+        echo [1/3] Alteracao detetada no package.json! Atualizando componentes do J.A.R.V.I.S...
+    ) else if "%DEPS_CHECK_CODE%"=="3" (
+        echo [1/3] Dependencias ausentes ou instalacao anterior incompleta detetada! Instalando componentes do J.A.R.V.I.S...
+    ) else (
+        echo [1/3] Validacao inicial de pacotes necessaria! Sincronizando componentes do J.A.R.V.I.S...
+    )
+    set "DEPS_CHECK_CODE="
     if exist "package-lock.json" (
         call npm ci --legacy-peer-deps
     ) else (
         call npm install --legacy-peer-deps
     )
     if %errorlevel% neq 0 (
+        if exist "node_modules\.jarvis-deps-ok" del /f /q "node_modules\.jarvis-deps-ok" >nul 2>nul
         color 0C
         echo.
-        echo [ERRO] Falha ao instalar dependencias do projeto via package.json.
+        echo [ERRO] Falha ao instalar dependencias do projeto via package.json ^(codigo=ERR_NPM_INSTALL_FAILED^).
         echo Verifique a sua ligacao a Internet e execute novamente este iniciador.
         pause
         exit /b 1
     )
+    node -e "const fs=require('fs'),path=require('path'),crypto=require('crypto'),mode=process.argv[1]||'check',root=process.cwd(),marker=path.join(root,'node_modules','.jarvis-deps-ok');try{const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')),deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{}),keys=Object.keys(deps).sort(),hash=crypto.createHash('sha256').update(JSON.stringify(keys.map(k=>[k,deps[k]]))).digest('hex'),crit=['node_modules/express/package.json','node_modules/express/index.js','node_modules/tsx/package.json','node_modules/tsx/dist/cli.mjs','node_modules/vite/package.json','node_modules/vite/bin/vite.js','node_modules/@google/genai/package.json','node_modules/@vitejs/plugin-react/package.json','node_modules/@tailwindcss/vite/package.json','node_modules/dotenv/package.json','node_modules/react/package.json','node_modules/react-dom/package.json','node_modules/lucide-react/package.json','node_modules/tailwindcss/package.json','node_modules/typescript/package.json'];for(const f of crit){if(!fs.existsSync(path.join(root,f))){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const k of keys){const p=path.join(root,'node_modules',k,'package.json');if(!fs.existsSync(p)){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}const j=JSON.parse(fs.readFileSync(p,'utf8'));if(!j||!j.version){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const m of ['express','dotenv','@google/genai','vite','tsx','react','react-dom']){require.resolve(m,{paths:[root]})}if(mode==='write'){fs.writeFileSync(marker,JSON.stringify({pkgHash:hash,nodeVersion:process.versions.node,verifiedAt:new Date().toISOString()})+'\n','utf8');process.exit(0)}if(!fs.existsSync(marker))process.exit(2);const mData=JSON.parse(fs.readFileSync(marker,'utf8'));if(!mData||mData.pkgHash!==hash){try{fs.unlinkSync(marker)}catch(e){}process.exit(4)}process.exit(0)}catch(e){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(err){}process.exit(3)}" write >nul 2>nul
+    if %errorlevel% neq 0 (
+        if exist "node_modules\.jarvis-deps-ok" del /f /q "node_modules\.jarvis-deps-ok" >nul 2>nul
+        color 0C
+        echo.
+        echo [ERRO] A instalacao terminou, mas faltam pacotes criticos em node_modules ^(codigo=ERR_DEPS_INCOMPLETE_POST_INSTALL^).
+        echo Verifique o espaco em disco ou permissoes da pasta e execute novamente este iniciador.
+        pause
+        exit /b 1
+    )
+    echo [DIAG] DEPS_VERIFIED_AND_MARKED
     echo.
+) else (
+    set "DEPS_CHECK_CODE="
+    echo [DIAG] DEPS_VERIFIED
 )
 
 REM 3. Configura a chave GEMINI_API_KEY localmente sem risco de injecao de caracteres especiais
