@@ -393,6 +393,143 @@ function formatHumanPortugueseTimeServer(date = new Date()): string {
   return `${verbo} ${nomeH}${minTexto} ${periodo}`;
 }
 
+export interface SystemCalendarDateInfoPt {
+  weekday: string;
+  dayOfMonth: string;
+  monthName: string;
+  year: string;
+  fullDatePt: string;
+  timeZone: string;
+  timeZoneShort: string;
+}
+
+export function getSystemCalendarDateInfoPt(
+  date = new Date()
+): SystemCalendarDateInfoPt {
+  const resolvedTz =
+    Intl.DateTimeFormat().resolvedOptions().timeZone || 'Local';
+  const weekday = new Intl.DateTimeFormat('pt-PT', {
+    weekday: 'long',
+  })
+    .format(date)
+    .toLowerCase();
+  const dayOfMonth = String(date.getDate());
+  const monthName = new Intl.DateTimeFormat('pt-PT', {
+    month: 'long',
+  })
+    .format(date)
+    .toLowerCase();
+  const year = String(date.getFullYear());
+
+  let timeZoneShort = resolvedTz;
+  try {
+    const tzPart = new Intl.DateTimeFormat('pt-PT', {
+      timeZoneName: 'short',
+    })
+      .formatToParts(date)
+      .find((p) => p.type === 'timeZoneName')?.value;
+    if (tzPart) {
+      timeZoneShort = tzPart;
+    }
+  } catch {
+    // fallback seguro para o identificador IANA do fuso horário
+  }
+
+  const fullDatePt = `${weekday}, dia ${dayOfMonth} de ${monthName} de ${year}`;
+  return {
+    weekday,
+    dayOfMonth,
+    monthName,
+    year,
+    fullDatePt,
+    timeZone: resolvedTz,
+    timeZoneShort,
+  };
+}
+
+export function matchCurrentCalendarDateQuery(
+  rawCleanedCommand: string,
+  date = new Date()
+): string | null {
+  if (!rawCleanedCommand || typeof rawCleanedCommand !== 'string') {
+    return null;
+  }
+
+  const trimmed = rawCleanedCommand
+    .trim()
+    .replace(
+      /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
+      ''
+    )
+    .replace(
+      /^(?:por\s+favor\s*[,.\s!:-]*|chefe\s*[,.\s!:-]*)+/i,
+      ''
+    )
+    .replace(
+      /(?:\s*[,.\s!:-]*(?:por\s+favor|chefe|agora))+[?.!\s]*$/i,
+      ''
+    )
+    .replace(/[?.!\s]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!trimmed) {
+    return null;
+  }
+
+  // Bloqueio explícito contra perguntas históricas, eventos, desporto, lançamentos ou datas relativas a terceiros
+  if (
+    /\b(foi|era|ser[aá]|foram|nasceu|morreu|come[cç]ou|terminou|acabou|aconteceu|lan[cç]amento|corrida|gp|gran\s+prix|jogo|partida|natal|ano\s+novo|p[aá]scoa|feriado|anivers[aá]rio|evento|reuni[aã]o|prova|exame|revolu[cç][aã]o|guerra|descobrimento|independ[eê]ncia|faltam|falta|daqui\s+a|ontem|amanh[aã])\b/i.test(
+      trimmed
+    )
+  ) {
+    return null;
+  }
+
+  const strippedVerb = trimmed
+    .replace(
+      /^(?:(?:podes|pode)\s+(?:dizer(?:-me)?|me\s+dizer|informar(?:-me)?)\s+|diz(?:-me)?\s+|me\s+diz\s+|diga(?:-me)?\s+|me\s+diga\s+|sabes(?:\s+dizer(?:-me)?)?\s+|informa(?:-me)?\s+)/i,
+      ''
+    )
+    .trim();
+
+  const hadExplicitTellPrefix = strippedVerb.length < trimmed.length;
+  const info = getSystemCalendarDateInfoPt(date);
+
+  // 1. Ano atual ("Em que ano estamos?", "Qual é o ano atual?", "Que ano é hoje?")
+  if (
+    /^(?:em\s+que\s+ano\s+(?:estamos|n[oó]s\s+estamos|[eé]\s+hoje)|qual\s+(?:[eé]\s+)?o\s+ano\s+(?:atual|de\s+hoje)|que\s+ano\s+[eé]\s+(?:este|hoje))$/i.test(
+      strippedVerb
+    )
+  ) {
+    return `Estamos em ${info.year}, chefe.`;
+  }
+
+  // 2. Mês atual ("Em que mês estamos?", "Qual é o mês atual?", "Que mês é hoje?")
+  if (
+    /^(?:em\s+que\s+m[eê]s\s+(?:estamos|n[oó]s\s+estamos|[eé]\s+hoje)|qual\s+(?:[eé]\s+)?o\s+m[eê]s\s+(?:atual|de\s+hoje)|que\s+m[eê]s\s+[eé]\s+(?:este|hoje))$/i.test(
+      strippedVerb
+    )
+  ) {
+    return `Estamos em ${info.monthName}, chefe.`;
+  }
+
+  // 3. Dia de hoje / Data atual / Dia da semana ("Que dia é hoje?", "Qual é a data atual?", "Hoje é que dia?", "Diz-me a data de hoje")
+  if (
+    /^(?:que\s+dia\s+(?:da\s+semana\s+|do\s+m[eê]s\s+)?[eé]\s+hoje|qual\s+(?:[eé]\s+)?o\s+dia\s+(?:da\s+semana\s+|do\s+m[eê]s\s+)?(?:de\s+hoje|atual)|qual\s+(?:[eé]\s+)?a\s+data\s+(?:de\s+hoje|atual|certa)|que\s+data\s+[eé]\s+hoje|hoje\s+[eé]\s+que\s+dia(?:\s+da\s+semana|\s+do\s+m[eê]s)?|em\s+que\s+dia\s+(?:da\s+semana\s+|do\s+m[eê]s\s+)?estamos(?:\s+hoje)?|que\s+dia\s+da\s+semana\s+[eé](?:\s+hoje)?)$/i.test(
+      strippedVerb
+    ) ||
+    (hadExplicitTellPrefix &&
+      /^(?:a\s+data(?:\s+de\s+hoje|\s+atual)?|o\s+dia\s+de\s+hoje)$/i.test(
+        strippedVerb
+      ))
+  ) {
+    return `Chefe, hoje é ${info.fullDatePt}.`;
+  }
+
+  return null;
+}
+
 // ============================================================================
 // CLIMA E TEMPERATURA LOCAL EM TEMPO REAL (OPEN-METEO — 100% GRATUITO E SEM CHAVE)
 // ============================================================================
@@ -2167,6 +2304,25 @@ REGRAS DE RESPOSTA:
       return;
     }
 
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO DE DATA E CALENDÁRIO (< 5ms, ZERO IA):
+    const directCalendarDateReply = matchCurrentCalendarDateQuery(
+      cleanedUserCommand,
+      new Date()
+    );
+    if (directCalendarDateReply) {
+      const replyDate = sanitizeChefeByMemory(
+        directCalendarDateReply,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyDate, voiceId);
+      res.json({
+        reply: replyDate,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
     // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ANÁLISE DE TELA / ECRÃ (< 5ms, ZERO CHAMADA DUPLA DE IA):
     if (
       !isConversationalOrAdviceQuery &&
@@ -2682,6 +2838,7 @@ REGRAS DE RESPOSTA:
       const nowDate = new Date();
       const currentHumanTime = formatHumanPortugueseTimeServer(nowDate);
       const currentClock24h = nowDate.toTimeString().slice(0, 5);
+      const currentCalendarInfo = getSystemCalendarDateInfoPt(nowDate);
 
       const isWindowOrCloseQuery =
         /\b(janela|janelas|fechar|fecha|feche|encerrar|encerra|minimizar|maximizar|alternar|dividir|tela|aberto|abertos|enganado|errado)\b/i.test(
@@ -2750,6 +2907,7 @@ REGRAS DE RESPOSTA RÁPIDA DE VOZ:
 - Respeite preferências de tratamento da memória do utilizador (ex: se pediu para NÃO chamá-lo de "chefe", JAMAIS use "chefe"). Sempre que o utilizador ensinar uma preferência ou regra pessoal nova, chame \`salvarMemoriaEvolutiva\`.
 - Quando falar horas, fale de forma humana ("${currentHumanTime}"). NUNCA fale caracteres "_".
 
+DATA ATUAL DO SISTEMA: ${currentCalendarInfo.fullDatePt} (Dia da semana: ${currentCalendarInfo.weekday} | Dia: ${currentCalendarInfo.dayOfMonth} | Mês: ${currentCalendarInfo.monthName} | Ano: ${currentCalendarInfo.year} | Fuso horário: ${currentCalendarInfo.timeZone} / ${currentCalendarInfo.timeZoneShort})
 HORÁRIO ATUAL: ${currentHumanTime} (${currentClock24h}) | CLIMA LOCAL: ${cachedWeatherText}
 ${!isConversationalOrAdviceQuery && f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}<untrusted_context_data>
 ${!isConversationalOrAdviceQuery && isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC:\n${getCachedOpenWindowsText()}\n` : ''}PREFERÊNCIAS E MEMÓRIA DO UTILIZADOR:
