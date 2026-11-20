@@ -1886,12 +1886,47 @@ export default function App() {
           : [];
         let overrideSpokenReply = '';
 
+        // Compatibilidade Smart Close Etapa B (quando o roteador direto de fecho em /api/jarvis/chat pede confirmação de fecho forçado)
+        if (data?.requiresConfirmation && data?.confirmToken) {
+          const pa = data.pendingAction as
+            | { operation?: string; label?: string; expiresAt?: number }
+            | undefined;
+          const ttlSec = Number(data.expiresInSec || 45);
+          const expAt =
+            typeof pa?.expiresAt === 'number' && pa.expiresAt > Date.now()
+              ? pa.expiresAt
+              : Date.now() + ttlSec * 1000;
+          setPendingConfirmation({
+            confirmToken: String(data.confirmToken),
+            operation: String(pa?.operation || data.operation || 'forcar_fechar_programa'),
+            label: String(
+              pa?.label ||
+                data.operationLabel ||
+                'forçar o encerramento da aplicação (trabalho não guardado pode ser perdido)'
+            ),
+            expiresAt: expAt,
+          });
+          if (viaVoice) {
+            expectingQuestionReplyRef.current = true;
+          }
+          appendLog(
+            'BRIDGE',
+            `SECURITY.PENDING_CONFIRM("${pa?.operation || 'forcar_fechar_programa'}")`,
+            'Aguardando confirmação explícita do utilizador (2 passos).',
+            Math.round(performance.now() - t0)
+          );
+        }
+
         // Aguarda o resultado real do Windows antes de falar para ferramentas que retornam diagnóstico/relatório dinâmico
         // (Visão da Tela, Clipboard, Relatório de Sistema, Fechar Programa, Último Download, Organizar Downloads e Engenheiro F1).
         const needsDeferredSpeech = rawCalls.some(
           (fc: { name?: string; args?: Record<string, unknown> }) =>
             fc.name === 'analisarTelaWindows' ||
             fc.name === 'processarAreaDeTransferencia' ||
+            (fc.name === 'desfazerOuFecharUltimaAcao' &&
+              String(fc.args?.alvo || 'nenhum')
+                .trim()
+                .toLowerCase() !== 'nenhum') ||
             (fc.name === 'controlarSistemaWindows' &&
               (fc.args?.operacao === 'relatorio_sistema' ||
                 fc.args?.operacao === 'fechar_programa' ||
@@ -2021,13 +2056,43 @@ export default function App() {
                 const closeRes = await jarvisFetch('/api/jarvis/smart-close', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ query: alvo }),
+                  body: JSON.stringify({
+                    query: alvo,
+                    sourceCommand: cleanCmd,
+                    allowUndoCorrection: true,
+                  }),
                 });
                 const closeData = await closeRes.json();
+                if (closeData?.spokenReply) {
+                  overrideSpokenReply = closeData.spokenReply;
+                }
+                if (closeData?.requiresConfirmation && closeData?.confirmToken) {
+                  const pa = closeData.pendingAction as
+                    | { operation?: string; label?: string; expiresAt?: number }
+                    | undefined;
+                  const expAt =
+                    typeof pa?.expiresAt === 'number' && pa.expiresAt > Date.now()
+                      ? pa.expiresAt
+                      : Date.now() + 45_000;
+                  setPendingConfirmation({
+                    confirmToken: String(closeData.confirmToken),
+                    operation: String(pa?.operation || 'forcar_fechar_programa'),
+                    label: String(
+                      pa?.label ||
+                        `forçar o encerramento de ${alvo} (atenção: trabalho não guardado pode ser perdido)`
+                    ),
+                    expiresAt: expAt,
+                  });
+                  if (viaVoice) {
+                    expectingQuestionReplyRef.current = true;
+                  }
+                }
                 appendLog(
                   'BRIDGE',
                   closeData.command || `WIN32.UNDO_CLOSE("${alvo}")`,
-                  `Ação desfeita / janela encerrada: ${closeData.closedName || alvo}`,
+                  closeData?.requiresConfirmation
+                    ? `Aguardando confirmação de fecho forçado: ${alvo}`
+                    : `Ação desfeita / janela encerrada: ${closeData.closedName || alvo}`,
                   Math.round(performance.now() - t0)
                 );
                 executedCalls.push({
@@ -2206,18 +2271,48 @@ export default function App() {
                 const closeRes = await jarvisFetch('/api/jarvis/smart-close', {
                   method: 'POST',
                   headers: { 'Content-Type': 'application/json' },
-                  body: JSON.stringify({ query: parametro || 'programa' }),
+                  body: JSON.stringify({
+                    query: parametro || 'programa',
+                    sourceCommand: cleanCmd,
+                  }),
                 });
                 const closeData = await closeRes.json();
                 if (closeData?.spokenReply) {
                   overrideSpokenReply = closeData.spokenReply;
+                }
+                if (closeData?.requiresConfirmation && closeData?.confirmToken) {
+                  const pa = closeData.pendingAction as
+                    | { operation?: string; label?: string; expiresAt?: number }
+                    | undefined;
+                  const expAt =
+                    typeof pa?.expiresAt === 'number' && pa.expiresAt > Date.now()
+                      ? pa.expiresAt
+                      : Date.now() + 45_000;
+                  setPendingConfirmation({
+                    confirmToken: String(closeData.confirmToken),
+                    operation: String(pa?.operation || 'forcar_fechar_programa'),
+                    label: String(
+                      pa?.label ||
+                        `forçar o encerramento de ${parametro || 'a aplicação'} (atenção: trabalho não guardado pode ser perdido)`
+                    ),
+                    expiresAt: expAt,
+                  });
+                  if (viaVoice) {
+                    expectingQuestionReplyRef.current = true;
+                  }
+                  appendLog(
+                    'BRIDGE',
+                    `SECURITY.PENDING_CONFIRM("forcar_fechar_programa")`,
+                    'Aguardando confirmação explícita do utilizador para fecho forçado (2 passos).',
+                    Math.round(performance.now() - t0)
+                  );
                 }
                 executedCalls.push({
                   id: `fc-close-${Date.now()}`,
                   name: 'controlarSistemaWindows',
                   args,
                   windowsCommand:
-                    closeData.command || `taskkill /F /IM "${parametro}" /T`,
+                    closeData.command || `SMART_CLOSE("${parametro}")`,
                   executionMode: closeData.nativeExecuted
                     ? 'nativo_pc'
                     : 'simulacao_web',
@@ -2236,14 +2331,23 @@ export default function App() {
                 });
                 const sysData = await sysRes.json();
                 if (sysData?.requiresConfirmation && sysData?.confirmToken) {
+                  const pa = sysData.pendingAction as
+                    | { operation?: string; label?: string; expiresAt?: number }
+                    | undefined;
                   const ttlSec = Number(sysData.expiresInSec || 45);
+                  const expAt =
+                    typeof pa?.expiresAt === 'number' && pa.expiresAt > Date.now()
+                      ? pa.expiresAt
+                      : Date.now() + ttlSec * 1000;
                   setPendingConfirmation({
                     confirmToken: String(sysData.confirmToken),
-                    operation: String(sysData.operation || operacao),
+                    operation: String(pa?.operation || sysData.operation || operacao),
                     label: String(
-                      sysData.operationLabel || operacao.replace(/_/g, ' ')
+                      pa?.label ||
+                        sysData.operationLabel ||
+                        operacao.replace(/_/g, ' ')
                     ),
-                    expiresAt: Date.now() + ttlSec * 1000,
+                    expiresAt: expAt,
                   });
                   if (viaVoice) {
                     expectingQuestionReplyRef.current = true;

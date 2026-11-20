@@ -42,6 +42,7 @@ import {
   executeSmartCloseOnWindows,
   executeOnWindows,
   runPowerShellEncoded,
+  validateCloseCommandIntent,
 } from './src/server/windowsAutomation';
 import { globalWindowsPttManager } from './src/server/globalPttEngine';
 import {
@@ -1148,7 +1149,34 @@ async function startServer() {
   // ROTA INTELIGENTE PARA FECHAR QUALQUER JOGO OU PROGRAMA (/api/jarvis/smart-close)
   // ==========================================================================
   app.post('/api/jarvis/smart-close', (req, res) => {
-    const { query = '' } = req.body || {};
+    const {
+      query = '',
+      sourceCommand = '',
+      allowUndoCorrection = false,
+    } = req.body || {};
+
+    if (typeof sourceCommand === 'string' && sourceCommand.trim().length > 0) {
+      const intentCheck = validateCloseCommandIntent(sourceCommand, {
+        allowUndoCorrection: Boolean(allowUndoCorrection),
+      });
+      if (!intentCheck.authorized) {
+        console.warn(
+          `[STARK SECURITY] Bloqueado /api/jarvis/smart-close sem intenção explícita (${intentCheck.reason}).`
+        );
+        res.json({
+          ok: false,
+          nativeExecuted: false,
+          closedCount: 0,
+          query: String(query),
+          command: 'SMART_CLOSE.BLOCKED_INTENT()',
+          spokenReply: sanitizeChefeByMemory(
+            'Por segurança, não fechei nenhuma aplicação porque o seu pedido não autorizou um encerramento explícito.'
+          ),
+        });
+        return;
+      }
+    }
+
     executeSmartCloseOnWindows(
       String(query),
       (result) => {
@@ -2351,30 +2379,45 @@ REGRAS DE RESPOSTA:
       }
     }
 
-    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
-    // Exige verbo explícito de fecho (removidos "matar"/"terminar" ambíguos de gameplay) e bloqueia se for pergunta de dicas!
-    const closeIntentMatch = !isConversationalOrAdviceQuery
-      ? cleanedUserCommand.match(
-          /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da)|sai\s+(?:do|da))\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
-        )
-      : null;
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS, ABAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
+    // V3.4 + V3.5: valida intenção explícita de fecho (bloqueia negações, perguntas e hipóteses) e preserva "aba"/"janela"/"pasta"!
+    const directCloseAuth = validateCloseCommandIntent(cleanedUserCommand);
+    const closeIntentMatch =
+      !isConversationalOrAdviceQuery && directCloseAuth.authorized
+        ? cleanedUserCommand.match(
+            /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|poderia\s+|consegue\s+|consegues\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da|de)|sai\s+(?:do|da|de))\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|separador|tab|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+          )
+        : null;
 
     if (closeIntentMatch) {
-      const explicitCloseKind = (closeIntentMatch[1] || '').trim();
+      const explicitCloseKind = (closeIntentMatch[1] || '').trim().toLowerCase();
       const rawCloseRemainder = (
         closeIntentMatch[2] ||
         closeIntentMatch[3] ||
         explicitCloseKind
       ).trim();
+      const preservedCloseQuery =
+        explicitCloseKind &&
+        /^(aba|separador|tab|janela|pasta|explorador)$/i.test(
+          explicitCloseKind
+        ) &&
+        closeIntentMatch[2]
+          ? `${explicitCloseKind} ${closeIntentMatch[2].trim()}`
+          : explicitCloseKind &&
+            /^(aba|separador|tab|janela|pasta|explorador)$/i.test(
+              explicitCloseKind
+            )
+          ? explicitCloseKind
+          : rawCloseRemainder;
       const isSystemOrHudClose =
         /\b(pc|computador|sistema|m[aá]quina|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro|fase|n[ií]vel|miss[aã]o|partida)\b/i.test(
           rawCloseRemainder
         );
 
-      if (rawCloseRemainder && !isSystemOrHudClose) {
+      if (preservedCloseQuery && !isSystemOrHudClose) {
         await new Promise<void>((resolve) => {
           executeSmartCloseOnWindows(
-            rawCloseRemainder,
+            preservedCloseQuery,
             (closeResult) => {
               const replyClose = sanitizeChefeByMemory(
                 closeResult.spokenReply ||
@@ -2384,6 +2427,10 @@ REGRAS DE RESPOSTA:
               prewarmFreeNeuralTtsIfNeeded(replyClose, voiceId);
               res.json({
                 reply: replyClose,
+                requiresConfirmation: Boolean(closeResult.requiresConfirmation),
+                confirmationKind: closeResult.confirmationKind,
+                confirmToken: closeResult.confirmToken,
+                pendingAction: closeResult.pendingAction,
                 functionCalls: [
                   {
                     id: `fc-close-direct-${Date.now()}`,
@@ -2715,13 +2762,56 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         ? []
         : response.functionCalls || [];
 
-      // PORTÃO INDEPENDENTE DO MODELO: bloqueia operações sensíveis emitidas pela IA sem intenção explícita na frase do utilizador
-      const normUserForGuard = normalizeText(cleanedUserCommand || userMessage);
+      // PORTÃO INDEPENDENTE DO MODELO: bloqueia operações sensíveis e fechos emitidos pela IA sem intenção explícita na frase do utilizador
+      const rawUserForGuard = cleanedUserCommand || userMessage;
+      const normUserForGuard = normalizeText(rawUserForGuard);
+      const closeIntentCheck = validateCloseCommandIntent(rawUserForGuard);
+      const undoCloseIntentCheck = validateCloseCommandIntent(rawUserForGuard, {
+        allowUndoCorrection: true,
+      });
+
       const functionCalls = rawFunctionCalls.filter((fc) => {
+        if (fc.name === 'executarComandoPC') {
+          const acao = String((fc.args as Record<string, unknown>)?.acao || '')
+            .trim()
+            .toLowerCase();
+          if (
+            /^(fechar|encerrar|sair|matar|desligar|parar|close|kill)$/i.test(
+              acao
+            ) &&
+            !closeIntentCheck.authorized
+          ) {
+            console.warn(
+              `[STARK SECURITY] Bloqueado executarComandoPC(${acao}) sem intenção explícita de fecho (${closeIntentCheck.reason}).`
+            );
+            return false;
+          }
+          return true;
+        }
+
+        if (fc.name === 'desfazerOuFecharUltimaAcao') {
+          const alvo = String((fc.args as Record<string, unknown>)?.alvo || '')
+            .trim()
+            .toLowerCase();
+          if (alvo && alvo !== 'nenhum' && !undoCloseIntentCheck.authorized) {
+            console.warn(
+              `[STARK SECURITY] Bloqueado desfazerOuFecharUltimaAcao(${alvo}) sem intenção explícita (${undoCloseIntentCheck.reason}).`
+            );
+            return false;
+          }
+          return true;
+        }
+
         if (fc.name !== 'controlarSistemaWindows') return true;
         const op = String((fc.args as Record<string, unknown>)?.operacao || '')
           .trim()
           .toLowerCase();
+        if (op === 'fechar_programa' && !closeIntentCheck.authorized) {
+          console.warn(
+            `[STARK SECURITY] Bloqueado fechar_programa sem intenção explícita (${closeIntentCheck.reason}).`
+          );
+          return false;
+        }
         if (
           op === 'desligar_pc' &&
           !/\b(deslig|encerr|apag|shutdown|desliga)\b/i.test(normUserForGuard)
