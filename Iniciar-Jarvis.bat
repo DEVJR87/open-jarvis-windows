@@ -75,45 +75,50 @@ set "DEPS_CHECK_CODE=0"
 node -e "const fs=require('fs'),path=require('path'),crypto=require('crypto'),mode=process.argv[1]||'check',root=process.cwd(),marker=path.join(root,'node_modules','.jarvis-deps-ok');try{const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')),deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{}),keys=Object.keys(deps).sort(),hash=crypto.createHash('sha256').update(JSON.stringify(keys.map(k=>[k,deps[k]]))).digest('hex'),crit=['node_modules/express/package.json','node_modules/express/index.js','node_modules/tsx/package.json','node_modules/tsx/dist/cli.mjs','node_modules/vite/package.json','node_modules/vite/bin/vite.js','node_modules/@google/genai/package.json','node_modules/@vitejs/plugin-react/package.json','node_modules/@tailwindcss/vite/package.json','node_modules/dotenv/package.json','node_modules/react/package.json','node_modules/react-dom/package.json','node_modules/lucide-react/package.json','node_modules/tailwindcss/package.json','node_modules/typescript/package.json'];for(const f of crit){if(!fs.existsSync(path.join(root,f))){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const k of keys){const p=path.join(root,'node_modules',k,'package.json');if(!fs.existsSync(p)){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}const j=JSON.parse(fs.readFileSync(p,'utf8'));if(!j||!j.version){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const m of ['express','dotenv','@google/genai','vite','tsx','react','react-dom']){require.resolve(m,{paths:[root]})}if(mode==='write'){fs.writeFileSync(marker,JSON.stringify({pkgHash:hash,nodeVersion:process.versions.node,verifiedAt:new Date().toISOString()})+'\n','utf8');process.exit(0)}if(!fs.existsSync(marker))process.exit(2);const mData=JSON.parse(fs.readFileSync(marker,'utf8'));if(!mData||mData.pkgHash!==hash){try{fs.unlinkSync(marker)}catch(e){}process.exit(4)}process.exit(0)}catch(e){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(err){}process.exit(3)}" check >nul 2>nul
 set "DEPS_CHECK_CODE=%errorlevel%"
 
-if "%DEPS_CHECK_CODE%" neq "0" (
-    if "%DEPS_CHECK_CODE%"=="4" (
-        echo [1/3] Alteracao detetada no package.json! Atualizando componentes do J.A.R.V.I.S...
-    ) else if "%DEPS_CHECK_CODE%"=="3" (
-        echo [1/3] Dependencias ausentes ou instalacao anterior incompleta detetada! Instalando componentes do J.A.R.V.I.S...
-    ) else (
-        echo [1/3] Validacao inicial de pacotes necessaria! Sincronizando componentes do J.A.R.V.I.S...
-    )
-    set "DEPS_CHECK_CODE="
-    if exist "package-lock.json" (
-        call npm ci --legacy-peer-deps
-    ) else (
-        call npm install --legacy-peer-deps
-    )
-    if %errorlevel% neq 0 (
-        if exist "node_modules\.jarvis-deps-ok" del /f /q "node_modules\.jarvis-deps-ok" >nul 2>nul
-        color 0C
-        echo.
-        echo [ERRO] Falha ao instalar dependencias do projeto via package.json ^(codigo=ERR_NPM_INSTALL_FAILED^).
-        echo Verifique a sua ligacao a Internet e execute novamente este iniciador.
-        pause
-        exit /b 1
-    )
-    node -e "const fs=require('fs'),path=require('path'),crypto=require('crypto'),mode=process.argv[1]||'check',root=process.cwd(),marker=path.join(root,'node_modules','.jarvis-deps-ok');try{const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')),deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{}),keys=Object.keys(deps).sort(),hash=crypto.createHash('sha256').update(JSON.stringify(keys.map(k=>[k,deps[k]]))).digest('hex'),crit=['node_modules/express/package.json','node_modules/express/index.js','node_modules/tsx/package.json','node_modules/tsx/dist/cli.mjs','node_modules/vite/package.json','node_modules/vite/bin/vite.js','node_modules/@google/genai/package.json','node_modules/@vitejs/plugin-react/package.json','node_modules/@tailwindcss/vite/package.json','node_modules/dotenv/package.json','node_modules/react/package.json','node_modules/react-dom/package.json','node_modules/lucide-react/package.json','node_modules/tailwindcss/package.json','node_modules/typescript/package.json'];for(const f of crit){if(!fs.existsSync(path.join(root,f))){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const k of keys){const p=path.join(root,'node_modules',k,'package.json');if(!fs.existsSync(p)){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}const j=JSON.parse(fs.readFileSync(p,'utf8'));if(!j||!j.version){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const m of ['express','dotenv','@google/genai','vite','tsx','react','react-dom']){require.resolve(m,{paths:[root]})}if(mode==='write'){fs.writeFileSync(marker,JSON.stringify({pkgHash:hash,nodeVersion:process.versions.node,verifiedAt:new Date().toISOString()})+'\n','utf8');process.exit(0)}if(!fs.existsSync(marker))process.exit(2);const mData=JSON.parse(fs.readFileSync(marker,'utf8'));if(!mData||mData.pkgHash!==hash){try{fs.unlinkSync(marker)}catch(e){}process.exit(4)}process.exit(0)}catch(e){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(err){}process.exit(3)}" write >nul 2>nul
-    if %errorlevel% neq 0 (
-        if exist "node_modules\.jarvis-deps-ok" del /f /q "node_modules\.jarvis-deps-ok" >nul 2>nul
-        color 0C
-        echo.
-        echo [ERRO] A instalacao terminou, mas faltam pacotes criticos em node_modules ^(codigo=ERR_DEPS_INCOMPLETE_POST_INSTALL^).
-        echo Verifique o espaco em disco ou permissoes da pasta e execute novamente este iniciador.
-        pause
-        exit /b 1
-    )
-    echo [DIAG] DEPS_VERIFIED_AND_MARKED
-    echo.
-) else (
+if "%DEPS_CHECK_CODE%"=="0" (
     set "DEPS_CHECK_CODE="
     echo [DIAG] DEPS_VERIFIED
+    goto DEPS_STEP_DONE
 )
+
+if "%DEPS_CHECK_CODE%"=="4" (
+    echo [1/3] Alteracao detetada no package.json! Atualizando componentes do J.A.R.V.I.S...
+) else if "%DEPS_CHECK_CODE%"=="3" (
+    echo [1/3] Dependencias ausentes ou instalacao anterior incompleta detetada! Instalando componentes do J.A.R.V.I.S...
+) else (
+    echo [1/3] Validacao inicial de pacotes necessaria! Sincronizando componentes do J.A.R.V.I.S...
+)
+set "DEPS_CHECK_CODE="
+
+if exist "package-lock.json" (
+    call npm ci --legacy-peer-deps
+) else (
+    call npm install --legacy-peer-deps
+)
+if %errorlevel% neq 0 (
+    if exist "node_modules\.jarvis-deps-ok" del /f /q "node_modules\.jarvis-deps-ok" >nul 2>nul
+    color 0C
+    echo.
+    echo [ERRO] Falha ao instalar dependencias do projeto via package.json ^(codigo=ERR_NPM_INSTALL_FAILED^).
+    echo Verifique a sua ligacao a Internet e execute novamente este iniciador.
+    pause
+    exit /b 1
+)
+
+node -e "const fs=require('fs'),path=require('path'),crypto=require('crypto'),mode=process.argv[1]||'check',root=process.cwd(),marker=path.join(root,'node_modules','.jarvis-deps-ok');try{const pkg=JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8')),deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{}),keys=Object.keys(deps).sort(),hash=crypto.createHash('sha256').update(JSON.stringify(keys.map(k=>[k,deps[k]]))).digest('hex'),crit=['node_modules/express/package.json','node_modules/express/index.js','node_modules/tsx/package.json','node_modules/tsx/dist/cli.mjs','node_modules/vite/package.json','node_modules/vite/bin/vite.js','node_modules/@google/genai/package.json','node_modules/@vitejs/plugin-react/package.json','node_modules/@tailwindcss/vite/package.json','node_modules/dotenv/package.json','node_modules/react/package.json','node_modules/react-dom/package.json','node_modules/lucide-react/package.json','node_modules/tailwindcss/package.json','node_modules/typescript/package.json'];for(const f of crit){if(!fs.existsSync(path.join(root,f))){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const k of keys){const p=path.join(root,'node_modules',k,'package.json');if(!fs.existsSync(p)){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}const j=JSON.parse(fs.readFileSync(p,'utf8'));if(!j||!j.version){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(e){}process.exit(3)}}for(const m of ['express','dotenv','@google/genai','vite','tsx','react','react-dom']){require.resolve(m,{paths:[root]})}if(mode==='write'){fs.writeFileSync(marker,JSON.stringify({pkgHash:hash,nodeVersion:process.versions.node,verifiedAt:new Date().toISOString()})+'\n','utf8');process.exit(0)}if(!fs.existsSync(marker))process.exit(2);const mData=JSON.parse(fs.readFileSync(marker,'utf8'));if(!mData||mData.pkgHash!==hash){try{fs.unlinkSync(marker)}catch(e){}process.exit(4)}process.exit(0)}catch(e){if(fs.existsSync(marker))try{fs.unlinkSync(marker)}catch(err){}process.exit(3)}" write >nul 2>nul
+if %errorlevel% neq 0 (
+    if exist "node_modules\.jarvis-deps-ok" del /f /q "node_modules\.jarvis-deps-ok" >nul 2>nul
+    color 0C
+    echo.
+    echo [ERRO] A instalacao terminou, mas faltam pacotes criticos em node_modules ^(codigo=ERR_DEPS_INCOMPLETE_POST_INSTALL^).
+    echo Verifique o espaco em disco ou permissoes da pasta e execute novamente este iniciador.
+    pause
+    exit /b 1
+)
+echo [DIAG] DEPS_VERIFIED_AND_MARKED
+echo.
+
+:DEPS_STEP_DONE
 
 REM 3. Configura a chave GEMINI_API_KEY localmente sem risco de injecao de caracteres especiais
 if not exist ".env" (
