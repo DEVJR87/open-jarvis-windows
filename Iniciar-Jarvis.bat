@@ -120,27 +120,92 @@ echo.
 
 :DEPS_STEP_DONE
 
-REM 3. Configura a chave GEMINI_API_KEY localmente sem risco de injecao de caracteres especiais
-if not exist ".env" (
-    echo ===============================================================================
-    echo [CONFIGURACAO UNICA DE SEGURANCA]
-    echo O arquivo .env ainda nao existe neste computador.
-    echo Sua chave ficara salva APENAS no seu PC e protegida contra envio ao GitHub.
-    echo ===============================================================================
-    set "USER_GEMINI_KEY="
-    set /p USER_GEMINI_KEY="Cole sua chave GEMINI_API_KEY aqui e aperte ENTER: "
-    powershell -NoProfile -Command "$k = [string]$env:USER_GEMINI_KEY; $k = $k.Trim(); $content = 'GEMINI_API_KEY=' + $k + [Environment]::NewLine + 'APP_URL=http://127.0.0.1:3000' + [Environment]::NewLine; [System.IO.File]::WriteAllText((Join-Path (Get-Location) '.env'), $content, [System.Text.UTF8Encoding]::new($false))"
-    set "USER_GEMINI_KEY="
-    if not exist ".env" (
-        color 0C
-        echo [ERRO] Nao foi possivel gravar o arquivo .env local.
-        pause
-        exit /b 1
-    )
-    echo.
-    echo [OK] Chave gravada com seguranca no arquivo .env local!
-    echo.
+REM 3. Valida, sincroniza com o cofre persistente do utilizador e configura a chave GEMINI_API_KEY localmente com entrada oculta e preservacao integral do .env
+set "JARVIS_ENV_SCRIPT=const fs=require('fs'),path=require('path'),crypto=require('crypto'),mode=process.argv[1]||'check',envPath=path.join(process.cwd(),'.env'),phs=['SUA_CHAVE_AQUI','MY_GEMINI_API_KEY','YOUR_GEMINI_API_KEY','YOUR_API_KEY','COLE_SUA_CHAVE_AQUI','INSIRA_SUA_CHAVE_AQUI','GEMINI_API_KEY','API_KEY_HERE','PLACEHOLDER','CHANGE_ME'],x=(c)=>process.exit(c),ex=(p)=>fs.existsSync(p);function clean(r){let s=String(r||'').trim();return(s[0]==='\x22'&&s.endsWith('\x22'))||(s[0]==='\x27'&&s.endsWith('\x27'))?s.slice(1,-1).trim():s}function cls(r){const v=clean(r);return!v?'EMPTY':phs.includes(v.toUpperCase())?'PLACEHOLDER':(v.length<16||/[\s\r\n\t\x22\x27\x00-\x1f\x7f]/.test(v)||/^(?:APP_URL|VITE_|https?:\/\/)/i.test(v)||!/^[A-Za-z0-9._-]+$/.test(v))?'MALFORMED':'VALID'}function ext(t){let f=false,last='';for(const l of String(t||'').replace(/^\uFEFF/,'').split(/\r?\n/)){const tr=l.trim();if(!tr||tr[0]==='#')continue;const m=l.match(/^[ \t]*(?:export[ \t]+)?GEMINI_API_KEY[ \t]*=(.*)$/);if(m){f=true;let r=m[1].trim();if(r[0]!=='\x22'&&r[0]!=='\x27'){const c=r.indexOf(' #');if(c!==-1)r=r.slice(0,c).trim()}last=r}}return{found:f,val:last}}function fSt(p){if(!ex(p))return{st:'MISSING',raw:'',buf:null};try{const s=fs.lstatSync(p);if(s.isSymbolicLink()||!s.isFile())return{st:'UNREADABLE',raw:'',buf:null};const buf=fs.readFileSync(p),raw=buf.toString('utf8'),k=ext(raw);return{st:k.found?cls(k.val):'EMPTY',raw,buf}}catch(e){return{st:'UNREADABLE',raw:'',buf:null}}}function rVlt(){const la=String(process.env.LOCALAPPDATA||'').trim();if(!la||!path.isAbsolute(la)||la.startsWith('\\\\')||la.startsWith('//')||la.includes('..')||/[\x00-\x1f]/.test(la))return{ok:false};const n=la.replace(/\//g,'\\').toLowerCase();if(n.includes('\\users\\public')||n.endsWith('\\public')||n.includes('\\windows\\')||n.includes('\\program files')||n.includes('\\programdata'))return{ok:false};try{if(!ex(la))return{ok:false};const sl=fs.lstatSync(la);if(sl.isSymbolicLink()||!sl.isDirectory())return{ok:false};const b=path.join(la,'OpenJarvisWindows'),c=path.join(b,'config'),k=path.join(b,'backups');for(const d of[b,c,k]){if(!ex(d))fs.mkdirSync(d,{recursive:true});const s=fs.lstatSync(d);if(s.isSymbolicLink()||!s.isDirectory())return{ok:false}}const vp=path.join(c,'.env');if(ex(vp)){const vs=fs.lstatSync(vp);if(vs.isSymbolicLink()||!vs.isFile())return{ok:false}}return{ok:true,vp,bakDir:k}}catch(e){return{ok:false}}}function sBak(dir,tag,buf){if(!buf||!buf.length)return true;const h=crypto.createHash('sha256').update(buf).digest('hex').slice(0,8);try{for(const f of fs.readdirSync(dir)){if(f.endsWith('-'+h)){const fp=path.join(dir,f);if(ex(fp)&&fs.readFileSync(fp).equals(buf))return true}}}catch(e){}const bp=path.join(dir,'.env.'+tag+'-'+Date.now()+'-'+h),tmp=bp+'.tmp-'+process.pid;try{fs.writeFileSync(tmp,buf,{mode:0o600});if(!fs.readFileSync(tmp).equals(buf))throw 1;fs.renameSync(tmp,bp);return fs.readFileSync(bp).equals(buf)}catch(e){try{if(ex(tmp))fs.unlinkSync(tmp)}catch(z){}return false}}function aWrt(t,txt){const k=ext(txt);if(!k.found||cls(k.val)!=='VALID')return false;const buf=Buffer.from(txt,'utf8'),tmp=path.join(path.dirname(t),'.env.tmp-'+process.pid+'-'+Date.now()+'-'+crypto.randomBytes(4).toString('hex'));try{if(ex(t)&&fs.lstatSync(t).isSymbolicLink())return false;fs.writeFileSync(tmp,buf,{mode:0o600});if(!fs.readFileSync(tmp).equals(buf))throw 1;fs.renameSync(tmp,t);const d=fs.readFileSync(t);if(!d.equals(buf))throw 1;const p=ext(d.toString('utf8'));if(!p.found||cls(p.val)!=='VALID')throw 1;return true}catch(e){try{if(ex(tmp))fs.unlinkSync(tmp)}catch(z){}return false}}function isPh(k,rhs){let v=clean(rhs);if(rhs[0]!=='\x22'&&rhs[0]!=='\x27'){const c=rhs.indexOf(' #');if(c!==-1)v=clean(rhs.slice(0,c).trim())}return!v?true:k==='GEMINI_API_KEY'?cls(v)!=='VALID':phs.includes(v.toUpperCase())}function mrg(vTxt,lTxt){if(!lTxt||!lTxt.trim())return vTxt;const vMap=new Map(),vOrd=[];for(const l of String(vTxt||'').replace(/^\uFEFF/,'').split(/\r?\n/)){const tr=l.trim();if(!tr||tr[0]==='#')continue;const m=l.match(/^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$/);if(m){if(!vMap.has(m[1]))vOrd.push(m[1]);vMap.set(m[1],{raw:l,rhs:m[2].trim()})}}const bom=lTxt.charCodeAt(0)===0xFEFF,body=bom?lTxt.slice(1):lTxt,eol=body.includes('\r\n')?'\r\n':(body.includes('\n')?'\n':'\r\n'),lines=body.split(/\r?\n/);if(lines.length&&lines[lines.length-1]==='')lines.pop();const seen=new Set(),out=[];for(const l of lines){const tr=l.trim();if(!tr||tr[0]==='#'){out.push(l);continue}const m=l.match(/^[ \t]*(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*=(.*)$/);if(!m){out.push(l);continue}const k=m[1],rhs=m[2].trim();if(k==='GEMINI_API_KEY'){if(!seen.has(k)){seen.add(k);out.push(vMap.has(k)?vMap.get(k).raw:l)}continue}seen.add(k);out.push((isPh(k,rhs)&&vMap.has(k)&&!isPh(k,vMap.get(k).rhs))?vMap.get(k).raw:l)}if(!seen.has('GEMINI_API_KEY')&&vMap.has('GEMINI_API_KEY')){seen.add('GEMINI_API_KEY');out.unshift(vMap.get('GEMINI_API_KEY').raw)}for(const k of vOrd)if(!seen.has(k)){seen.add(k);out.push(vMap.get(k).raw)}return(bom?'\uFEFF':'')+out.join(eol)+eol}if(mode==='check'){const loc=fSt(envPath),v=rVlt(),vlt=v.ok?fSt(v.vp):{st:'UNAVAIL',raw:'',buf:null};if(loc.st==='VALID'){if(!v.ok)x(10);if(vlt.st!=='VALID')x(aWrt(v.vp,loc.raw)?0:10);if(loc.buf.equals(vlt.buf))x(0);let lm=0,vm=0;try{lm=fs.statSync(envPath).mtimeMs;vm=fs.statSync(v.vp).mtimeMs}catch(e){}if(lm>=vm){if(!sBak(v.bakDir,'vault-conflict',vlt.buf)||!aWrt(v.vp,loc.raw))x(10)}else{if(!sBak(v.bakDir,'local-older-conflict',loc.buf))x(10)}x(0)}if(v.ok&&vlt.st==='VALID'){if(loc.st==='MISSING')x(aWrt(envPath,vlt.raw)?20:25);if(loc.buf&&loc.buf.length&&!sBak(v.bakDir,'local-pre-merge',loc.buf))x(25);const m=mrg(vlt.raw,loc.raw);if(!aWrt(envPath,m)){if(loc.buf)try{fs.writeFileSync(envPath,loc.buf)}catch(z){}x(25)}if(!Buffer.from(m,'utf8').equals(vlt.buf)&&sBak(v.bakDir,'vault-pre-merge',vlt.buf))aWrt(v.vp,m);x(20)}x(loc.st==='MISSING'?2:loc.st==='EMPTY'?3:loc.st==='PLACEHOLDER'?4:5)}if(mode==='apply'){let inp='';try{inp=fs.readFileSync(0,'utf8')}catch(e){x(11)}const cl=clean(String(inp||'').trim().replace(/^[ \t]*(?:export[ \t]+)?(?:VITE_)?(?:GEMINI|GOOGLE)_API_KEY[ \t]*=[ \t]*/i,'')),st=cls(cl);if(st==='EMPTY')x(11);if(st==='PLACEHOLDER')x(12);if(st==='MALFORMED')x(13);const loc=fSt(envPath),v=rVlt();if(loc.st==='VALID')x(0);if(loc.buf&&loc.raw.length&&v.ok&&!sBak(v.bakDir,'local-pre-apply',loc.buf))x(14);const def='GEMINI_API_KEY='+cl+'\r\nAPP_URL=http://127.0.0.1:3000\r\n',nt=(loc.buf&&loc.raw.length)?mrg(def,loc.raw):def;if(!aWrt(envPath,nt)){if(loc.buf)try{fs.writeFileSync(envPath,loc.buf)}catch(z){}x(14)}if(!v.ok)x(10);const vlt=fSt(v.vp);if(vlt.buf&&vlt.buf.length&&!vlt.buf.equals(Buffer.from(nt,'utf8'))&&!sBak(v.bakDir,'vault-pre-apply',vlt.buf))x(10);if(!aWrt(v.vp,nt))x(10);x(0)}"
+set "ENV_CHECK_CODE=0"
+node -e "eval(process.env.JARVIS_ENV_SCRIPT)" check >nul 2>nul
+set "ENV_CHECK_CODE=%errorlevel%"
+
+if "%ENV_CHECK_CODE%"=="0" (
+    set "JARVIS_ENV_SCRIPT="
+    set "ENV_CHECK_CODE="
+    echo [DIAG] ENV_KEY_VALID
+    goto ENV_STEP_DONE
 )
+
+if "%ENV_CHECK_CODE%"=="10" (
+    set "JARVIS_ENV_SCRIPT="
+    set "ENV_CHECK_CODE="
+    echo [DIAG] ENV_KEY_VALID
+    echo [AVISO] Cofre persistente do utilizador indisponivel; o Jarvis continuara a usar o arquivo .env local ^(codigo=WARN_VAULT_UNAVAILABLE^).
+    goto ENV_STEP_DONE
+)
+
+if "%ENV_CHECK_CODE%"=="20" (
+    set "JARVIS_ENV_SCRIPT="
+    set "ENV_CHECK_CODE="
+    echo [DIAG] ENV_RESTORED_FROM_VAULT
+    echo [DIAG] ENV_KEY_VALID
+    goto ENV_STEP_DONE
+)
+
+if "%ENV_CHECK_CODE%"=="25" (
+    set "JARVIS_ENV_SCRIPT="
+    set "ENV_CHECK_CODE="
+    color 0C
+    echo.
+    echo [ERRO] Falha ao restaurar ou fazer backup seguro do arquivo .env a partir do cofre persistente ^(codigo=ERR_ENV_VAULT_RESTORE_FAILED^).
+    echo Verifique o espaco em disco e as permissoes da pasta antes de tentar novamente.
+    pause
+    exit /b 1
+)
+
+echo ===============================================================================
+echo [CONFIGURACAO SEGURA DE CREDENCIAIS - GEMINI_API_KEY]
+if "%ENV_CHECK_CODE%"=="2" echo O arquivo .env ainda nao existe nesta pasta nem no cofre do utilizador.
+if "%ENV_CHECK_CODE%"=="3" echo A variavel GEMINI_API_KEY esta ausente ou vazia no arquivo .env.
+if "%ENV_CHECK_CODE%"=="4" echo Foi detetada uma chave de exemplo ^(placeholder^) no arquivo .env.
+if "%ENV_CHECK_CODE%"=="5" echo O valor atual de GEMINI_API_KEY no arquivo .env requer configuracao valida.
+echo A sua chave sera lida em modo oculto ^(sem exibir os caracteres no terminal^)
+echo e gravada apenas no seu PC ^(pasta atual e cofre local do utilizador^), preservando o .env.
+echo ===============================================================================
+set "ENV_CHECK_CODE="
+
+set "ENV_APPLY_CODE=0"
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $max=5; for($a=1; $a -le $max; $a++){ $sec=$null; try{ $sec=Read-Host -Prompt 'Cole sua chave GEMINI_API_KEY aqui (entrada oculta) e aperte ENTER' -AsSecureString }catch{ exit 15 }; if($null -eq $sec){ exit 15 }; $bstr=[IntPtr]::Zero; $plain=''; try{ $bstr=[System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec); $plain=[System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }finally{ if($bstr -ne [IntPtr]::Zero){ [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }; $sec.Dispose() }; $psi=New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName='node'; $psi.Arguments='-e \"eval(process.env.JARVIS_ENV_SCRIPT)\" apply'; $psi.UseShellExecute=$false; $psi.RedirectStandardInput=$true; $psi.CreateNoWindow=$false; $proc=[System.Diagnostics.Process]::Start($psi); $sw=New-Object System.IO.StreamWriter($proc.StandardInput.BaseStream,(New-Object System.Text.UTF8Encoding($false))); $sw.Write([string]$plain); $sw.Flush(); $sw.Close(); $plain=$null; $proc.WaitForExit(); $c=[int]$proc.ExitCode; if($c -eq 0 -or $c -eq 10){ exit $c }; if($c -eq 11){ Write-Host '[AVISO] A chave GEMINI_API_KEY nao pode ficar em branco. Tente novamente.' -ForegroundColor Yellow }elseif($c -eq 12){ Write-Host '[AVISO] Chave de exemplo (placeholder) detetada. Introduza uma chave real.' -ForegroundColor Yellow }elseif($c -eq 13){ Write-Host '[AVISO] Formato de chave invalido (minimo 16 caracteres validos, sem espacos). Tente novamente.' -ForegroundColor Yellow }elseif($c -eq 14){ exit 14 }else{ exit $c } }; exit 15"
+set "ENV_APPLY_CODE=%errorlevel%"
+set "JARVIS_ENV_SCRIPT="
+
+if "%ENV_APPLY_CODE%"=="0" (
+    set "ENV_APPLY_CODE="
+    echo.
+    echo [DIAG] ENV_KEY_CONFIGURED
+    echo [OK] Chave validada e gravada com seguranca no arquivo .env local e no cofre persistente!
+    echo.
+    goto ENV_STEP_DONE
+)
+
+if "%ENV_APPLY_CODE%"=="10" (
+    set "ENV_APPLY_CODE="
+    echo.
+    echo [DIAG] ENV_KEY_CONFIGURED
+    echo [AVISO] Chave validada e gravada no arquivo .env local, mas nao foi possivel sincronizar o cofre persistente ^(codigo=WARN_VAULT_UNAVAILABLE^).
+    echo.
+    goto ENV_STEP_DONE
+)
+
+color 0C
+echo.
+if "%ENV_APPLY_CODE%"=="14" (
+    echo [ERRO] Nao foi possivel gravar ou validar o arquivo .env local ^(codigo=ERR_ENV_WRITE_FAILED^).
+) else (
+    echo [ERRO] Configuracao da chave GEMINI_API_KEY nao concluida ^(codigo=ERR_ENV_KEY_SETUP_FAILED^).
+)
+set "ENV_APPLY_CODE="
+pause
+exit /b 1
+
+:ENV_STEP_DONE
 
 REM 4. Regista bootId anterior (se existir) e encerra APENAS instancias anteriores do proprio J.A.R.V.I.S. (nunca processos desconhecidos)
 echo [2/3] Preparando porta local 3000 e iniciando Motor Neural atualizado do J.A.R.V.I.S...

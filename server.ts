@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 import express from 'express';
 import fs from 'fs';
@@ -1184,9 +1185,560 @@ function sanitizePersistedTimers(rawList: unknown): unknown[] {
     .slice(0, 50);
 }
 
+const MEMORY_BACKUP_FILE_NAME_RE =
+  /^jarvis-memory\.backup-(\d+)-([a-f0-9]{12})\.json$/;
+const MEMORY_BACKUP_MAX_RETAINED = 15;
+
+interface MemoryPathBackupTracker {
+  initialDone: boolean;
+  lastSha256: string | null;
+  lastStructuralHash: string | null;
+}
+
+const memoryBackupTrackerByPath = new Map<string, MemoryPathBackupTracker>();
+
+function getMemoryBackupTracker(filePath: string): MemoryPathBackupTracker {
+  const key = path.resolve(filePath);
+  let tracker = memoryBackupTrackerByPath.get(key);
+  if (!tracker) {
+    tracker = {
+      initialDone: false,
+      lastSha256: null,
+      lastStructuralHash: null,
+    };
+    memoryBackupTrackerByPath.set(key, tracker);
+  }
+  return tracker;
+}
+
+export interface RawMemoryBufferInspection {
+  valid: boolean;
+  reason:
+    | 'OK'
+    | 'EMPTY_FILE'
+    | 'CORRUPT_JSON'
+    | 'NOT_JSON_OBJECT'
+    | 'INCOMPATIBLE_STRUCTURE'
+    | 'EMPTY_OR_INCOMPLETE_STATE';
+  parsed?: Record<string, unknown>;
+  sha256?: string;
+  hash12?: string;
+  structuralHash?: string;
+}
+
+export interface MemoryBackupDirectoryResolution {
+  ok: boolean;
+  backupsDir?: string;
+  reason: string;
+}
+
+export interface MemoryBackupOperationResult {
+  ok: boolean;
+  skipped?: boolean;
+  deduplicated?: boolean;
+  backupPath?: string;
+  sha256?: string;
+  structuralHash?: string;
+  reason: string;
+}
+
+function canonicalizeForStructuralFingerprint(
+  value: unknown,
+  isTopLevel = false,
+  isTimersArray = false
+): unknown {
+  if (Array.isArray(value)) {
+    if (isTimersArray) {
+      return value.map((item) => {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) {
+          return canonicalizeForStructuralFingerprint(item, false, false);
+        }
+        const tm = item as Record<string, unknown>;
+        const isActiveRunningTimer =
+          Boolean(tm.running) === true && Boolean(tm.completed) === false;
+        const sortedKeys = Object.keys(tm).sort();
+        const out: Record<string, unknown> = {};
+        for (const k of sortedKeys) {
+          if (k === 'remainingSeconds' && isActiveRunningTimer) {
+            out[k] = '<ACTIVE_RUNNING_TIMER_TICK>';
+          } else {
+            out[k] = canonicalizeForStructuralFingerprint(tm[k], false, false);
+          }
+        }
+        return out;
+      });
+    }
+    return value.map((item) =>
+      canonicalizeForStructuralFingerprint(item, false, false)
+    );
+  }
+  if (value !== null && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    const sortedKeys = Object.keys(obj).sort();
+    const out: Record<string, unknown> = {};
+    for (const k of sortedKeys) {
+      if (isTopLevel && k === 'updatedAt') {
+        continue;
+      }
+      out[k] = canonicalizeForStructuralFingerprint(
+        obj[k],
+        false,
+        isTopLevel && k === 'timers'
+      );
+    }
+    return out;
+  }
+  return value;
+}
+
+export function computeMemoryStructuralFingerprint(
+  obj: Record<string, unknown>
+): string {
+  const canonical = canonicalizeForStructuralFingerprint(obj, true, false);
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(canonical))
+    .digest('hex');
+}
+
+export function inspectRawMemoryFileBuffer(
+  rawBuf: Buffer
+): RawMemoryBufferInspection {
+  if (!Buffer.isBuffer(rawBuf) || rawBuf.length === 0) {
+    return { valid: false, reason: 'EMPTY_FILE' };
+  }
+  const rawText = rawBuf.toString('utf-8');
+  if (!rawText.trim()) {
+    return { valid: false, reason: 'EMPTY_FILE' };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return { valid: false, reason: 'CORRUPT_JSON' };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { valid: false, reason: 'NOT_JSON_OBJECT' };
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const key of ['memories', 'tasks', 'timers', 'items'] as const) {
+    if (obj[key] !== undefined && obj[key] !== null && !Array.isArray(obj[key])) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+  }
+  if (
+    obj.updatedAt !== undefined &&
+    obj.updatedAt !== null &&
+    typeof obj.updatedAt !== 'string'
+  ) {
+    return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+  }
+
+  const hasValidMemory =
+    Array.isArray(obj.memories) &&
+    obj.memories.some(
+      (m) =>
+        m !== null &&
+        typeof m === 'object' &&
+        !Array.isArray(m) &&
+        typeof (m as Record<string, unknown>).fatoOuRegra === 'string' &&
+        String((m as Record<string, unknown>).fatoOuRegra).trim().length > 0
+    );
+  const hasValidTask =
+    Array.isArray(obj.tasks) &&
+    obj.tasks.some(
+      (t) =>
+        t !== null &&
+        typeof t === 'object' &&
+        !Array.isArray(t) &&
+        typeof (t as Record<string, unknown>).title === 'string' &&
+        String((t as Record<string, unknown>).title).trim().length > 0
+    );
+  const hasValidTimer =
+    Array.isArray(obj.timers) &&
+    obj.timers.some(
+      (tm) =>
+        tm !== null &&
+        typeof tm === 'object' &&
+        !Array.isArray(tm) &&
+        ((typeof (tm as Record<string, unknown>).id === 'string' &&
+          String((tm as Record<string, unknown>).id).trim().length > 0) ||
+          (typeof (tm as Record<string, unknown>).label === 'string' &&
+            String((tm as Record<string, unknown>).label).trim().length > 0))
+    );
+  const hasValidItem =
+    Array.isArray(obj.items) &&
+    obj.items.some(
+      (it) =>
+        it !== null &&
+        typeof it === 'object' &&
+        !Array.isArray(it) &&
+        typeof (it as Record<string, unknown>).name === 'string' &&
+        String((it as Record<string, unknown>).name).trim().length > 0 &&
+        typeof (it as Record<string, unknown>).targetPath === 'string' &&
+        String((it as Record<string, unknown>).targetPath).trim().length > 0
+    );
+
+  if (!hasValidMemory && !hasValidTask && !hasValidTimer && !hasValidItem) {
+    return { valid: false, reason: 'EMPTY_OR_INCOMPLETE_STATE' };
+  }
+
+  const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+  const hash12 = sha256.slice(0, 12);
+  const structuralHash = computeMemoryStructuralFingerprint(obj);
+
+  return {
+    valid: true,
+    reason: 'OK',
+    parsed: obj,
+    sha256,
+    hash12,
+    structuralHash,
+  };
+}
+
+export function resolveVerifiedMemoryBackupDir(
+  customLocalAppData?: string,
+  createIfMissing = true
+): MemoryBackupDirectoryResolution {
+  const la = String(
+    customLocalAppData !== undefined
+      ? customLocalAppData
+      : process.env.LOCALAPPDATA || ''
+  ).trim();
+  if (
+    !la ||
+    !(path.isAbsolute(la) || path.win32.isAbsolute(la)) ||
+    la.startsWith('\\\\') ||
+    la.startsWith('//') ||
+    la.includes('..') ||
+    /[\x00-\x1f\x7f]/.test(la)
+  ) {
+    return { ok: false, reason: 'UNSAFE_OR_RELATIVE_LOCALAPPDATA' };
+  }
+  const norm = la.replace(/\//g, '\\').toLowerCase();
+  if (
+    norm.includes('\\users\\public') ||
+    norm.endsWith('\\public') ||
+    norm.includes('\\windows\\') ||
+    norm.includes('\\program files') ||
+    norm.includes('\\programdata')
+  ) {
+    return { ok: false, reason: 'PUBLIC_OR_SYSTEM_PATH_REJECTED' };
+  }
+  try {
+    if (!fs.existsSync(la)) {
+      return { ok: false, reason: 'LOCALAPPDATA_NOT_FOUND' };
+    }
+    const stLa = fs.lstatSync(la);
+    if (stLa.isSymbolicLink() || !stLa.isDirectory()) {
+      return { ok: false, reason: 'LOCALAPPDATA_SYMLINK_OR_NOT_DIR' };
+    }
+    const baseDir = path.join(la, 'OpenJarvisWindows');
+    const backupsDir = path.join(baseDir, 'backups');
+    for (const dirPath of [baseDir, backupsDir]) {
+      if (!fs.existsSync(dirPath)) {
+        if (!createIfMissing) {
+          continue;
+        }
+        fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+      }
+      const st = fs.lstatSync(dirPath);
+      if (st.isSymbolicLink() || !st.isDirectory()) {
+        return { ok: false, reason: 'BACKUP_DIR_SYMLINK_OR_NOT_DIR' };
+      }
+    }
+    if (path.dirname(path.resolve(backupsDir)) !== path.resolve(baseDir)) {
+      return { ok: false, reason: 'BACKUP_DIR_BOUNDARY_VIOLATION' };
+    }
+    return { ok: true, backupsDir, reason: 'OK' };
+  } catch {
+    return { ok: false, reason: 'BACKUP_DIR_ACCESS_ERROR' };
+  }
+}
+
+export function rotateVerifiedMemoryBackups(
+  backupsDir: string,
+  maxRetained = MEMORY_BACKUP_MAX_RETAINED
+): void {
+  const safeLimit = Math.max(2, maxRetained);
+  try {
+    if (!fs.existsSync(backupsDir)) return;
+    const dirStat = fs.lstatSync(backupsDir);
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return;
+
+    const entries = fs.readdirSync(backupsDir);
+    const validBackups: Array<{
+      fileName: string;
+      fullPath: string;
+      timestampMs: number;
+    }> = [];
+
+    for (const entry of entries) {
+      const m = entry.match(MEMORY_BACKUP_FILE_NAME_RE);
+      if (!m) continue;
+      const fullPath = path.join(backupsDir, entry);
+      try {
+        const st = fs.lstatSync(fullPath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const buf = fs.readFileSync(fullPath);
+        const insp = inspectRawMemoryFileBuffer(buf);
+        if (!insp.valid || insp.hash12 !== m[2]) continue;
+        validBackups.push({
+          fileName: entry,
+          fullPath,
+          timestampMs: Number(m[1]),
+        });
+      } catch {
+        // Ignora ficheiro ilegível durante a listagem sem apagar nada indevidamente
+      }
+    }
+
+    if (validBackups.length <= safeLimit) {
+      return;
+    }
+
+    validBackups.sort((a, b) =>
+      a.timestampMs !== b.timestampMs
+        ? a.timestampMs - b.timestampMs
+        : a.fileName.localeCompare(b.fileName)
+    );
+
+    // Preserva sempre validBackups[0] (primeiro backup conhecido como válido)
+    // e os (safeLimit - 1) backups mais recentes; remove apenas os intermédios.
+    const toRemoveCount = validBackups.length - safeLimit;
+    const removableSlice = validBackups.slice(1, 1 + toRemoveCount);
+    for (const oldItem of removableSlice) {
+      try {
+        if (
+          path.dirname(path.resolve(oldItem.fullPath)) ===
+          path.resolve(backupsDir)
+        ) {
+          fs.unlinkSync(oldItem.fullPath);
+        }
+      } catch {
+        // ignore single unlink failure
+      }
+    }
+  } catch {
+    // Nunca lança exceção durante rotação
+  }
+}
+
+export function createVerifiedMemoryBackup(
+  sourceFilePath = MEMORY_FILE_PATH,
+  options?: {
+    customLocalAppData?: string;
+    maxRetainedBackups?: number;
+  }
+): MemoryBackupOperationResult {
+  try {
+    if (!sourceFilePath || !fs.existsSync(sourceFilePath)) {
+      return { ok: false, skipped: true, reason: 'SOURCE_MISSING' };
+    }
+    const srcStat = fs.lstatSync(sourceFilePath);
+    if (srcStat.isSymbolicLink() || !srcStat.isFile()) {
+      return {
+        ok: false,
+        skipped: false,
+        reason: 'SOURCE_SYMLINK_OR_NOT_REGULAR_FILE',
+      };
+    }
+
+    const rawBuf = fs.readFileSync(sourceFilePath);
+    const inspection = inspectRawMemoryFileBuffer(rawBuf);
+    if (!inspection.valid || !inspection.sha256 || !inspection.hash12) {
+      const isBenignEmpty =
+        inspection.reason === 'EMPTY_FILE' ||
+        inspection.reason === 'EMPTY_OR_INCOMPLETE_STATE';
+      return {
+        ok: false,
+        skipped: isBenignEmpty,
+        reason: inspection.reason,
+      };
+    }
+
+    const dirRes = resolveVerifiedMemoryBackupDir(
+      options?.customLocalAppData,
+      true
+    );
+    if (!dirRes.ok || !dirRes.backupsDir) {
+      return {
+        ok: false,
+        skipped: false,
+        reason: dirRes.reason || 'BACKUP_DIR_UNAVAILABLE',
+      };
+    }
+
+    const backupsDir = dirRes.backupsDir;
+    const resolvedBackupsDir = path.resolve(backupsDir);
+    const tracker = getMemoryBackupTracker(sourceFilePath);
+
+    // Deduplicação byte a byte: evita criar novo ficheiro se já existir cópia exata verificada
+    const existingEntries = fs.readdirSync(backupsDir);
+    for (const entry of existingEntries) {
+      const m = entry.match(MEMORY_BACKUP_FILE_NAME_RE);
+      if (!m || m[2] !== inspection.hash12) continue;
+      const candidatePath = path.join(backupsDir, entry);
+      try {
+        const st = fs.lstatSync(candidatePath);
+        if (st.isSymbolicLink() || !st.isFile()) continue;
+        const candidateBuf = fs.readFileSync(candidatePath);
+        if (candidateBuf.equals(rawBuf)) {
+          tracker.initialDone = true;
+          tracker.lastSha256 = inspection.sha256;
+          tracker.lastStructuralHash = inspection.structuralHash || null;
+          return {
+            ok: true,
+            deduplicated: true,
+            backupPath: candidatePath,
+            sha256: inspection.sha256,
+            structuralHash: inspection.structuralHash,
+            reason: 'DEDUPLICATED_IDENTICAL',
+          };
+        }
+      } catch {
+        // continue scan
+      }
+    }
+
+    let ts = Date.now();
+    let finalFileName = `jarvis-memory.backup-${ts}-${inspection.hash12}.json`;
+    let finalBackupPath = path.join(backupsDir, finalFileName);
+    while (fs.existsSync(finalBackupPath)) {
+      ts += 1;
+      finalFileName = `jarvis-memory.backup-${ts}-${inspection.hash12}.json`;
+      finalBackupPath = path.join(backupsDir, finalFileName);
+    }
+
+    if (path.dirname(path.resolve(finalBackupPath)) !== resolvedBackupsDir) {
+      return {
+        ok: false,
+        skipped: false,
+        reason: 'TARGET_OUTSIDE_AUTHORIZED_BACKUP_DIR',
+      };
+    }
+
+    const tmpFileName = `.jarvis-memory.backup.tmp-${process.pid}-${ts}-${crypto
+      .randomBytes(6)
+      .toString('hex')}`;
+    const tmpBackupPath = path.join(backupsDir, tmpFileName);
+
+    try {
+      fs.writeFileSync(tmpBackupPath, rawBuf, { mode: 0o600 });
+      const tmpStat = fs.lstatSync(tmpBackupPath);
+      if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
+        throw new Error('TMP_NOT_REGULAR_FILE');
+      }
+      const verifyTmpBuf = fs.readFileSync(tmpBackupPath);
+      if (!verifyTmpBuf.equals(rawBuf)) {
+        throw new Error('TMP_BYTE_MISMATCH');
+      }
+      const verifyTmpHash = crypto
+        .createHash('sha256')
+        .update(verifyTmpBuf)
+        .digest('hex');
+      if (verifyTmpHash !== inspection.sha256) {
+        throw new Error('TMP_SHA256_MISMATCH');
+      }
+      const verifyTmpJson = inspectRawMemoryFileBuffer(verifyTmpBuf);
+      if (!verifyTmpJson.valid) {
+        throw new Error('TMP_JSON_INVALID');
+      }
+      if (fs.existsSync(finalBackupPath)) {
+        throw new Error('FINAL_BACKUP_COLLISION');
+      }
+
+      fs.renameSync(tmpBackupPath, finalBackupPath);
+
+      const finalStat = fs.lstatSync(finalBackupPath);
+      if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+        throw new Error('FINAL_NOT_REGULAR_FILE');
+      }
+      const verifyFinalBuf = fs.readFileSync(finalBackupPath);
+      if (!verifyFinalBuf.equals(rawBuf)) {
+        throw new Error('FINAL_BYTE_MISMATCH');
+      }
+      const verifyFinalHash = crypto
+        .createHash('sha256')
+        .update(verifyFinalBuf)
+        .digest('hex');
+      if (verifyFinalHash !== inspection.sha256) {
+        throw new Error('FINAL_SHA256_MISMATCH');
+      }
+    } catch {
+      try {
+        if (fs.existsSync(tmpBackupPath)) {
+          fs.unlinkSync(tmpBackupPath);
+        }
+      } catch {
+        // ignore cleanup error
+      }
+      console.warn(
+        '[STARK OS] [AVISO] Falha ao gravar ou verificar ficheiro de backup de jarvis-memory.json.'
+      );
+      return {
+        ok: false,
+        skipped: false,
+        reason: 'BACKUP_WRITE_OR_VERIFY_FAILED',
+      };
+    }
+
+    // Só executa rotação após confirmação integral do novo backup
+    rotateVerifiedMemoryBackups(
+      backupsDir,
+      options?.maxRetainedBackups ?? MEMORY_BACKUP_MAX_RETAINED
+    );
+
+    tracker.initialDone = true;
+    tracker.lastSha256 = inspection.sha256;
+    tracker.lastStructuralHash = inspection.structuralHash || null;
+
+    return {
+      ok: true,
+      deduplicated: false,
+      backupPath: finalBackupPath,
+      sha256: inspection.sha256,
+      structuralHash: inspection.structuralHash,
+      reason: 'BACKUP_CREATED_AND_VERIFIED',
+    };
+  } catch {
+    console.warn(
+      '[STARK OS] [AVISO] Não foi possível concluir a rotina de backup de jarvis-memory.json.'
+    );
+    return {
+      ok: false,
+      skipped: false,
+      reason: 'UNEXPECTED_BACKUP_EXCEPTION',
+    };
+  }
+}
+
+export function ensureInitialMemoryBackup(
+  sourceFilePath = MEMORY_FILE_PATH,
+  customLocalAppData?: string
+): MemoryBackupOperationResult {
+  const res = createVerifiedMemoryBackup(sourceFilePath, {
+    customLocalAppData,
+  });
+  if (!res.ok && !res.skipped) {
+    console.warn(
+      `[STARK OS] [AVISO] Backup inicial de jarvis-memory.json não realizado (motivo=${res.reason}).`
+    );
+  }
+  return res;
+}
+
+// Garante o backup inicial de jarvis-memory.json no arranque do módulo antes de qualquer operação de escrita
+ensureInitialMemoryBackup();
+
 function getRamDiskState(): PersistedDiskState {
   if (ramDiskStateCache !== null) {
     return ramDiskStateCache;
+  }
+  const tracker = getMemoryBackupTracker(MEMORY_FILE_PATH);
+  if (!tracker.initialDone) {
+    ensureInitialMemoryBackup();
   }
   try {
     if (fs.existsSync(MEMORY_FILE_PATH)) {
@@ -1268,6 +1820,102 @@ function getAuthorizedCustomCatalogItems(): ScannedPcItem[] {
   return out;
 }
 
+export function saveMemoryStateFileWithVerifiedBackup(
+  sanitizedState: PersistedDiskState,
+  targetMemoryFilePath = MEMORY_FILE_PATH,
+  options?: {
+    customLocalAppData?: string;
+    maxRetainedBackups?: number;
+  }
+): { ok: boolean; reason: string; backupResult?: MemoryBackupOperationResult } {
+  const serialized = JSON.stringify(sanitizedState, null, 2);
+  const nextBuf = Buffer.from(serialized, 'utf-8');
+  let backupResult: MemoryBackupOperationResult | undefined;
+  const tracker = getMemoryBackupTracker(targetMemoryFilePath);
+
+  try {
+    if (fs.existsSync(targetMemoryFilePath)) {
+      const targetStat = fs.lstatSync(targetMemoryFilePath);
+      if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+        console.warn(
+          '[STARK OS] [AVISO] Caminho de jarvis-memory.json inválido (symlink ou diretório); gravação cancelada.'
+        );
+        return { ok: false, reason: 'TARGET_SYMLINK_OR_NOT_FILE' };
+      }
+
+      const existingRawBuf = fs.readFileSync(targetMemoryFilePath);
+      const existingInsp = inspectRawMemoryFileBuffer(existingRawBuf);
+
+      if (existingInsp.valid) {
+        const nextStructHash = computeMemoryStructuralFingerprint(
+          sanitizedState as unknown as Record<string, unknown>
+        );
+        const needsPreWriteBackup =
+          !tracker.initialDone ||
+          tracker.lastStructuralHash === null ||
+          existingInsp.structuralHash !== tracker.lastStructuralHash ||
+          nextStructHash !== existingInsp.structuralHash;
+
+        if (needsPreWriteBackup) {
+          backupResult = createVerifiedMemoryBackup(
+            targetMemoryFilePath,
+            options
+          );
+          if (!backupResult.ok && !existingRawBuf.equals(nextBuf)) {
+            console.warn(
+              `[STARK OS] [AVISO] Backup pré-gravação falhou (motivo=${backupResult.reason}); substituição de jarvis-memory.json suspensa para preservar o ficheiro original intacto.`
+            );
+            return {
+              ok: false,
+              reason: 'PRE_WRITE_BACKUP_FAILED_ABORTED',
+              backupResult,
+            };
+          }
+        }
+      }
+    }
+  } catch {
+    console.warn(
+      '[STARK OS] [AVISO] Erro ao inspecionar jarvis-memory.json antes da gravação; substituição suspensa por segurança.'
+    );
+    return { ok: false, reason: 'PRE_WRITE_INSPECTION_ERROR' };
+  }
+
+  const tmpPath = `${targetMemoryFilePath}.tmp-${process.pid}-${Date.now()}-${crypto
+    .randomBytes(4)
+    .toString('hex')}`;
+  try {
+    // Escrita atómica verificada (ficheiro temporário único + verificação byte a byte + rename)
+    fs.writeFileSync(tmpPath, nextBuf, { mode: 0o600 });
+    const verifyTmp = fs.readFileSync(tmpPath);
+    if (!verifyTmp.equals(nextBuf)) {
+      throw new Error('LOCAL_TMP_VERIFY_MISMATCH');
+    }
+    JSON.parse(verifyTmp.toString('utf-8'));
+    fs.renameSync(tmpPath, targetMemoryFilePath);
+
+    if (!tracker.initialDone) {
+      ensureInitialMemoryBackup(
+        targetMemoryFilePath,
+        options?.customLocalAppData
+      );
+    }
+    return { ok: true, reason: 'SAVED', backupResult };
+  } catch {
+    try {
+      if (fs.existsSync(tmpPath)) {
+        fs.unlinkSync(tmpPath);
+      }
+    } catch {
+      // ignore cleanup error
+    }
+    console.warn(
+      '[STARK OS] [AVISO] Falha ao gravar jarvis-memory.json no disco; ficheiro anterior preservado.'
+    );
+    return { ok: false, reason: 'LOCAL_ATOMIC_WRITE_FAILED', backupResult };
+  }
+}
+
 function updateRamAndSaveDiskState(nextState: PersistedDiskState): void {
   const sanitizedState: PersistedDiskState = {
     updatedAt: nextState.updatedAt || new Date().toISOString(),
@@ -1285,14 +1933,7 @@ function updateRamAndSaveDiskState(nextState: PersistedDiskState): void {
       : undefined,
   };
   ramDiskStateCache = sanitizedState;
-  try {
-    // Escrita atómica (ficheiro temporário + rename) para impedir corrupção em crash/falta de energia
-    const tmpPath = `${MEMORY_FILE_PATH}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(sanitizedState, null, 2), 'utf-8');
-    fs.renameSync(tmpPath, MEMORY_FILE_PATH);
-  } catch {
-    // ignore
-  }
+  saveMemoryStateFileWithVerifiedBackup(sanitizedState, MEMORY_FILE_PATH);
 }
 
 function persistNewMemoryRuleOnServer(
