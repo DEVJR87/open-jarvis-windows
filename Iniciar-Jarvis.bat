@@ -120,9 +120,27 @@ if %errorlevel% neq 0 (
 )
 
 :LAUNCH_EDGE_APP
-REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL (loopback 127.0.0.1) entregando o segredo de uso unico via fragmento URL
-start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app="http://127.0.0.1:3000/#jarvis_bootstrap=%JARVIS_BOOTSTRAP_SECRET%" --start-fullscreen --start-maximized
+REM Troca o segredo principal (apenas em RAM/loopback) por um ticket de lancamento separado (uso unico, TTL 30s)
+REM Assim o segredo principal JARVIS_BOOTSTRAP_SECRET NUNCA aparece em URLs nem na linha de comandos do Edge
+set "JARVIS_LAUNCH_TICKET="
+for /f "usebackq delims=" %%T in (`node -e "const http=require('http');const b=JSON.stringify({bootstrapToken:process.env.JARVIS_BOOTSTRAP_SECRET});const q=http.request({host:'127.0.0.1',port:3000,path:'/api/jarvis/session/launch-ticket',method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(b)}},function(r){let d='';r.on('data',function(c){d+=c});r.on('end',function(){try{const j=JSON.parse(d);if(r.statusCode===200)if(j.ok)if(j.ticket)process.stdout.write(String(j.ticket))}catch(e){}})});q.on('error',function(){});q.write(b);q.end();"`) do set "JARVIS_LAUNCH_TICKET=%%T"
 set "JARVIS_BOOTSTRAP_SECRET="
+
+node -e "if(!/^[a-f0-9]{64}$/.test(String(process.env.JARVIS_LAUNCH_TICKET)))process.exit(1)" >nul 2>nul
+if %errorlevel% neq 0 (
+    set "JARVIS_LAUNCH_TICKET="
+    set "PREV_BOOT_ID="
+    color 0C
+    echo.
+    echo [ERRO] Nao foi possivel emitir o ticket efemero de lancamento do J.A.R.V.I.S.
+    echo Verifique a janela JARVIS_CORE_ENGINE para detalhes.
+    pause
+    exit /b 1
+)
+
+REM Abre o J.A.R.V.I.S. com perfil isolado em TELA CHEIA REAL usando apenas o ticket de lancamento separado (uso unico, 30s)
+start "" msedge --user-data-dir="%LOCALAPPDATA%\JarvisStarkOS_App" --app="http://127.0.0.1:3000/api/jarvis/session/launch?ticket=%JARVIS_LAUNCH_TICKET%" --start-fullscreen --start-maximized
+set "JARVIS_LAUNCH_TICKET="
 set "PREV_BOOT_ID="
 
 echo.

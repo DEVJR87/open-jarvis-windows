@@ -122,6 +122,19 @@ function captureBootstrapHashIfPresent(): void {
   }
 }
 
+function isLocalLoopbackOrigin(): boolean {
+  if (typeof window === 'undefined' || !window.location?.hostname) {
+    return false;
+  }
+  const host = window.location.hostname.trim().toLowerCase();
+  return (
+    host === '127.0.0.1' ||
+    host === 'localhost' ||
+    host === '[::1]' ||
+    host === '::1'
+  );
+}
+
 function isJarvisProtectedApiUrl(input: RequestInfo | URL): boolean {
   try {
     const rawUrl =
@@ -276,8 +289,9 @@ export async function ensureJarvisSession(
         return tokenFromRefresh;
       }
 
-      // 3. No Cloud Preview (1 tentativa única por carregamento), troca o desafio HttpOnly jarvis_boot emitido no GET /
-      if (!cloudBootstrapAttempted) {
+      // 3. Apenas no Cloud Preview (fora de loopback local, 1 tentativa única por carregamento),
+      // troca o desafio HttpOnly jarvis_boot emitido no GET / (NUNCA envia {} em Windows/Unix local!)
+      if (!isLocalLoopbackOrigin() && !cloudBootstrapAttempted) {
         cloudBootstrapAttempted = true;
         const cloudBootRes = await requestSessionEndpoint(
           '/api/jarvis/session/bootstrap',

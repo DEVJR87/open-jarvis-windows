@@ -43,6 +43,7 @@ const SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutos (deslizante)
 const SESSION_ABSOLUTE_MAX_MS = 12 * 60 * 60 * 1000; // 12 horas máximo absoluto
 const ROTATION_GRACE_MS = 15 * 1000; // 15s para pedidos concorrentes em voo da mesma sessão
 const LOCAL_BOOTSTRAP_TTL_MS = 120 * 1000; // 120s (uso único; margem segura para arranque frio do Vite no Windows)
+const LOCAL_LAUNCH_TICKET_TTL_MS = 30 * 1000; // 30s (ticket de lançamento separado, alcance limitado, uso único)
 const CLOUD_BOOTSTRAP_TTL_MS = 60 * 1000; // 60 segundos
 const MAX_ACTIVE_SESSIONS = 32;
 const MAX_CLOUD_BOOT_CHALLENGES = 64;
@@ -168,6 +169,7 @@ const activeSessions = new Map<string, JarvisSessionRecord>();
 const cloudBootChallenges = new Map<string, BootstrapChallengeRecord>();
 
 let localBootstrapRecord: BootstrapChallengeRecord | null = null;
+let localLaunchTicketRecord: BootstrapChallengeRecord | null = null;
 
 function initializeLocalBootstrapFromEnv(): void {
   const rawSecret = String(process.env.JARVIS_BOOTSTRAP_SECRET || '').trim();
@@ -219,10 +221,24 @@ export function registerEphemeralBootstrapForTest(
   };
 }
 
+export function registerEphemeralLaunchTicketForTest(
+  ticket: string,
+  ttlMs = LOCAL_LAUNCH_TICKET_TTL_MS
+): void {
+  const now = Date.now();
+  localLaunchTicketRecord = {
+    token: ticket,
+    createdAt: now,
+    expiresAt: now + ttlMs,
+    used: false,
+  };
+}
+
 export function clearAllSecurityStateForTest(): void {
   activeSessions.clear();
   cloudBootChallenges.clear();
   localBootstrapRecord = null;
+  localLaunchTicketRecord = null;
 }
 
 export function getActiveSessionCount(): number {
@@ -259,6 +275,14 @@ function pruneExpiredSecurityState(now = Date.now()): void {
   ) {
     localBootstrapRecord.token = '';
     localBootstrapRecord.used = true;
+  }
+
+  if (
+    localLaunchTicketRecord &&
+    (localLaunchTicketRecord.used || now >= localLaunchTicketRecord.expiresAt)
+  ) {
+    localLaunchTicketRecord.token = '';
+    localLaunchTicketRecord.used = true;
   }
 }
 
@@ -416,6 +440,57 @@ function consumeLocalBootstrapTokenWithReason(
     return { ok: true, reason: 'ok' };
   }
   return { ok: false, reason: 'mismatch' };
+}
+
+function createLocalLaunchTicket(now = Date.now()): string {
+  const ticket = crypto.randomBytes(32).toString('hex');
+  localLaunchTicketRecord = {
+    token: ticket,
+    createdAt: now,
+    expiresAt: now + LOCAL_LAUNCH_TICKET_TTL_MS,
+    used: false,
+  };
+  return ticket;
+}
+
+function consumeLocalLaunchTicketWithReason(
+  candidate: string,
+  now = Date.now()
+): { ok: boolean; reason: LocalBootstrapConsumeReason } {
+  const clean = String(candidate || '').trim();
+  if (!localLaunchTicketRecord) {
+    return { ok: false, reason: 'missing_server_secret' };
+  }
+  if (
+    localLaunchTicketRecord.used ||
+    now >= localLaunchTicketRecord.expiresAt ||
+    !localLaunchTicketRecord.token
+  ) {
+    localLaunchTicketRecord.token = '';
+    localLaunchTicketRecord.used = true;
+    return { ok: false, reason: 'expired_or_used' };
+  }
+  if (!clean || !/^[a-f0-9]{64}$/i.test(clean)) {
+    return { ok: false, reason: 'mismatch' };
+  }
+  const ok = timingSafeEqualStr(clean, localLaunchTicketRecord.token);
+  if (ok) {
+    localLaunchTicketRecord.used = true;
+    localLaunchTicketRecord.token = '';
+    return { ok: true, reason: 'ok' };
+  }
+  return { ok: false, reason: 'mismatch' };
+}
+
+function isLoopbackRemoteAddress(req: Request): boolean {
+  const remote = String(req.socket?.remoteAddress || req.ip || '')
+    .trim()
+    .toLowerCase();
+  return (
+    remote === '127.0.0.1' ||
+    remote === '::1' ||
+    remote === '::ffff:127.0.0.1'
+  );
 }
 
 function createCloudBootstrapChallenge(now = Date.now()): string {
@@ -1110,6 +1185,193 @@ export function registerJarvisSecurityRoutes(
       expiresAt: session.expiresAt,
       environment: runtimeEnv,
     });
+  });
+
+  // V1.4 (Local apenas): Troca o segredo principal de bootstrap (uso único) por um ticket de lançamento
+  // separado, de alcance limitado (launch_handoff_only), uso único e TTL de 30s.
+  // Impede que o segredo principal JARVIS_BOOTSTRAP_SECRET apareça em qualquer URL ou linha de comandos do Edge.
+  app.post('/api/jarvis/session/launch-ticket', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+
+    if (runtimeEnv === 'cloud_preview') {
+      res.status(404).json({ ok: false, error: 'Endpoint indisponível neste ambiente.' });
+      return;
+    }
+
+    if (!checkRateLimit(req, 'session-launch-ticket', 10)) {
+      res.status(429).json({
+        ok: false,
+        error: 'Limite temporário excedido.',
+      });
+      return;
+    }
+
+    if (
+      !isLoopbackRemoteAddress(req) ||
+      !isAllowedHostHeader(req.headers.host, port, env, platform)
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'Pedido recusado fora de loopback local.',
+      });
+      return;
+    }
+
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '')
+      .trim()
+      .toLowerCase();
+    if (secFetchSite && secFetchSite !== 'none' && secFetchSite !== 'same-origin') {
+      res.status(403).json({
+        ok: false,
+        error: 'Pedido cross-site bloqueado.',
+      });
+      return;
+    }
+
+    if (
+      req.headers.origin &&
+      !isSameOriginRequest(req, port, { requireOrigin: true, env, platform })
+    ) {
+      res.status(403).json({
+        ok: false,
+        error: 'Origem não autorizada.',
+      });
+      return;
+    }
+
+    const ct = String(req.headers['content-type'] || '').toLowerCase();
+    if (!ct.includes('application/json')) {
+      res.status(415).json({
+        ok: false,
+        error: 'Content-Type deve ser application/json.',
+      });
+      return;
+    }
+
+    const now = Date.now();
+    const body = (req.body || {}) as { bootstrapToken?: unknown };
+    const providedBootstrapToken =
+      typeof body.bootstrapToken === 'string' ? body.bootstrapToken.trim() : '';
+
+    if (!providedBootstrapToken) {
+      console.warn('[STARK SECURITY] Ticket de lançamento recusado (motivo: missing_client_token).');
+      res.status(401).json({
+        ok: false,
+        error: 'Segredo de bootstrap ausente.',
+      });
+      return;
+    }
+
+    const outcome = consumeLocalBootstrapTokenWithReason(providedBootstrapToken, now);
+    if (!outcome.ok) {
+      console.warn(`[STARK SECURITY] Ticket de lançamento recusado (motivo: ${outcome.reason}).`);
+      res.status(401).json({
+        ok: false,
+        error: 'Segredo de bootstrap inválido, expirado ou já utilizado.',
+      });
+      return;
+    }
+
+    const ticket = createLocalLaunchTicket(now);
+    res.json({
+      ok: true,
+      ticket,
+      expiresInSec: Math.floor(LOCAL_LAUNCH_TICKET_TTL_MS / 1000),
+    });
+  });
+
+  // V1.4 (Local apenas): Consome o ticket de lançamento separado (uso único, TTL 30s),
+  // instala exclusivamente o cookie HttpOnly jarvis_sid (que sozinho NÃO autoriza escritas!)
+  // e redireciona 303 para / onde o cliente conclui o vínculo via POST /api/jarvis/session/refresh.
+  app.get('/api/jarvis/session/launch', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+
+    if (runtimeEnv === 'cloud_preview') {
+      res.status(404).send('Indisponível neste ambiente.');
+      return;
+    }
+
+    if (!checkRateLimit(req, 'session-launch', 10)) {
+      res.status(429).send('Limite temporário de pedidos excedido.');
+      return;
+    }
+
+    if (
+      !isLoopbackRemoteAddress(req) ||
+      !isAllowedHostHeader(req.headers.host, port, env, platform)
+    ) {
+      res.status(403).send('Pedido recusado fora de loopback local.');
+      return;
+    }
+
+    // Proteção contra prefetch/prerender especulativo do navegador (rejeita SEM consumir o ticket!)
+    const purpose = `${String(req.headers['sec-purpose'] || '')} ${String(req.headers['purpose'] || '')}`.toLowerCase();
+    if (purpose.includes('prefetch') || purpose.includes('prerender')) {
+      res.status(425).send('Prefetch não permitido no arranque autenticado.');
+      return;
+    }
+
+    // Proteção contra navegação cross-site e subrecursos (<img>, <iframe>, fetch) SEM consumir o ticket
+    const secFetchSite = String(req.headers['sec-fetch-site'] || '')
+      .trim()
+      .toLowerCase();
+    if (secFetchSite && secFetchSite !== 'none' && secFetchSite !== 'same-origin') {
+      res.status(403).send('Navegação cross-site bloqueada.');
+      return;
+    }
+
+    const secFetchDest = String(req.headers['sec-fetch-dest'] || '')
+      .trim()
+      .toLowerCase();
+    if (secFetchDest && secFetchDest !== 'document') {
+      res.status(403).send('Destino de navegação inválido.');
+      return;
+    }
+
+    const secFetchMode = String(req.headers['sec-fetch-mode'] || '')
+      .trim()
+      .toLowerCase();
+    if (secFetchMode && secFetchMode !== 'navigate') {
+      res.status(403).send('Modo de navegação inválido.');
+      return;
+    }
+
+    const rawTicket =
+      typeof req.query?.ticket === 'string' ? req.query.ticket.trim() : '';
+    if (!rawTicket) {
+      console.warn('[STARK SECURITY] Arranque local recusado (motivo: missing_launch_ticket).');
+      res
+        .status(401)
+        .type('html')
+        .send(
+          '<!doctype html><html lang="pt"><head><meta charset="utf-8"><title>J.A.R.V.I.S. — Arranque não autorizado</title></head><body style="background:#02060d;color:#e0faff;font-family:sans-serif;padding:32px"><h2>Ticket de arranque ausente.</h2><p>Feche esta janela e inicie o J.A.R.V.I.S. pelo <strong>Iniciar-Jarvis.bat</strong>.</p></body></html>'
+        );
+      return;
+    }
+
+    const now = Date.now();
+    const outcome = consumeLocalLaunchTicketWithReason(rawTicket, now);
+    if (!outcome.ok) {
+      console.warn(`[STARK SECURITY] Arranque local recusado (motivo: ${outcome.reason}).`);
+      res
+        .status(401)
+        .type('html')
+        .send(
+          '<!doctype html><html lang="pt"><head><meta charset="utf-8"><title>J.A.R.V.I.S. — Ticket expirado</title></head><body style="background:#02060d;color:#e0faff;font-family:sans-serif;padding:32px"><h2>Ticket de arranque expirado ou já utilizado.</h2><p>Feche esta janela e inicie o J.A.R.V.I.S. pelo <strong>Iniciar-Jarvis.bat</strong>.</p></body></html>'
+        );
+      return;
+    }
+
+    const session = createClientSession(runtimeEnv, now);
+    setSessionCookie(req, res, session, runtimeEnv);
+    res.redirect(303, '/');
   });
 
   // V1.2: Renovação e rotação segura (EXIGE sessão HttpOnly já válida; nunca cria sessão do zero!)
