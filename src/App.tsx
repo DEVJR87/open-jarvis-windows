@@ -587,6 +587,32 @@ export default function App() {
   );
 
   const hasLoadedDiskStateRef = useRef<boolean>(false);
+  const hydrationPhaseRef = useRef<
+    'idle' | 'awaiting_react_commit' | 'committed' | 'failed'
+  >('idle');
+  const hydrationTokenRef = useRef<string | null>(null);
+  const stateRevisionRef = useRef<number | null>(null);
+  const pendingHydrationCommitRef = useRef<{
+    stateRevision: number;
+    hydrationToken: string;
+    memoriesJson: string;
+    tasksJson: string;
+    timersJson: string;
+    customItemsJson: string;
+  } | null>(null);
+  const lastConfirmedServerSnapshotRef = useRef<{
+    stateRevision: number;
+    hydrationToken: string;
+    memoriesJson: string;
+    tasksJson: string;
+    timersJson: string;
+    customItemsJson: string;
+  } | null>(null);
+  const syncPausedByRevisionConflictRef = useRef<boolean>(false);
+  const pendingUnsavedConflictRef = useRef<Record<string, unknown> | null>(
+    null
+  );
+  const hydrationRetryTimerRef = useRef<number | null>(null);
 
   const sanitizeChefeTextClient = useCallback((rawText: string): string => {
     return sanitizeChefeTextWithMemories(rawText, memoriesRef.current || []);
@@ -677,64 +703,327 @@ export default function App() {
     });
   }, []);
 
-  const handleDeleteMemoryRule = useCallback((id: string) => {
-    setMemories((prev) => {
-      const next = prev.filter((m) => m.id !== id);
-      memoriesRef.current = next;
-      try {
-        localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
-      jarvisFetch('/api/jarvis/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          memories: next,
-          tasks: tasksRef.current,
-          items: itemsRef.current,
-          timers: timersRef.current,
-          replaceMemories: true,
-        }),
-      }).catch(() => {});
-      return next;
-    });
-  }, []);
+  const extractCustomCatalogItemsClient = useCallback(
+    (list: QuickLaunchItem[]): QuickLaunchItem[] => {
+      if (!Array.isArray(list)) return [];
+      return list.filter(
+        (it) =>
+          Boolean(it?.id) &&
+          String(it.id).startsWith('custom-') &&
+          !LEGACY_FACTORY_ITEM_IDS.has(it.id)
+      );
+    },
+    []
+  );
 
-  // Carrega estado persistido em disco (jarvis-memory.json) + sincroniza catálogo real do PC ao iniciar
-  useEffect(() => {
-    jarvisFetch('/api/jarvis/state')
-      .then((r) => (r.ok ? r.json() : null))
-      .then((disk) => {
-        if (disk) {
-          if (Array.isArray(disk.memories) && disk.memories.length > 0) {
-            setMemories((prev) => {
-              const merged: EvolutionaryMemoryItem[] = [];
-              const seen = new Set<string>();
-              for (const m of [...disk.memories, ...prev]) {
-                const rule = String(m?.fatoOuRegra || '').trim();
-                if (!rule || isLegacyDemoMemoryClient(m)) {
-                  continue;
-                }
-                const key = rule.toLowerCase();
-                if (!seen.has(key)) {
-                  seen.add(key);
-                  merged.push(m);
-                }
+  const reconcileStateOnHttp409Client = useCallback(
+    (conflictPayload: Record<string, unknown> | null) => {
+      const currentState = conflictPayload?.currentState as
+        | {
+            stateRevision?: number;
+            hydrationToken?: string;
+            memories?: EvolutionaryMemoryItem[] | null;
+            tasks?: HudTask[] | null;
+            items?: QuickLaunchItem[] | null;
+            timers?: HudTimer[] | null;
+          }
+        | undefined;
+      if (
+        !currentState ||
+        typeof currentState.stateRevision !== 'number' ||
+        typeof currentState.hydrationToken !== 'string'
+      ) {
+        return;
+      }
+
+      const baseline = lastConfirmedServerSnapshotRef.current;
+      const localMem = memoriesRef.current || [];
+      const localTasks = tasksRef.current || [];
+      const localTimers = timersRef.current || [];
+      const localCustom = extractCustomCatalogItemsClient(
+        itemsRef.current || []
+      );
+
+      const serverMem: EvolutionaryMemoryItem[] = Array.isArray(
+        currentState.memories
+      )
+        ? currentState.memories.filter(
+            (m) => m?.fatoOuRegra && !isLegacyDemoMemoryClient(m)
+          )
+        : [];
+      const serverTasks: HudTask[] = Array.isArray(currentState.tasks)
+        ? (currentState.tasks as HudTask[]).filter(
+            (t) => !isLegacyDemoTaskClient(t)
+          )
+        : [];
+      const nowMs = Date.now();
+      const serverTimers: HudTimer[] = Array.isArray(currentState.timers)
+        ? currentState.timers
+            .map((tm: HudTimer) => {
+              if (tm.running && !tm.completed && tm.targetTimestampMs) {
+                const rem = Math.max(
+                  1,
+                  Math.round((tm.targetTimestampMs - nowMs) / 1000)
+                );
+                return { ...tm, remainingSeconds: rem };
               }
-              memoriesRef.current = merged;
-              return merged;
-            });
+              return tm;
+            })
+            .filter((tm: HudTimer) => !tm.completed)
+        : [];
+      const serverCustom = extractCustomCatalogItemsClient(
+        Array.isArray(currentState.items)
+          ? (currentState.items as QuickLaunchItem[])
+          : []
+      );
+
+      const localMemJson = JSON.stringify(localMem);
+      const localTasksJson = JSON.stringify(localTasks);
+      const localTimersJson = JSON.stringify(localTimers);
+      const localCustomJson = JSON.stringify(localCustom);
+
+      const serverMemJson = JSON.stringify(serverMem);
+      const serverTasksJson = JSON.stringify(serverTasks);
+      const serverTimersJson = JSON.stringify(serverTimers);
+      const serverCustomJson = JSON.stringify(serverCustom);
+
+      const dirtyMemories = baseline
+        ? localMemJson !== baseline.memoriesJson &&
+          localMemJson !== serverMemJson
+        : localMem.length > 0 && localMemJson !== serverMemJson;
+      const dirtyTasks = baseline
+        ? localTasksJson !== baseline.tasksJson &&
+          localTasksJson !== serverTasksJson
+        : localTasks.length > 0 && localTasksJson !== serverTasksJson;
+      const dirtyTimers = baseline
+        ? localTimersJson !== baseline.timersJson &&
+          localTimersJson !== serverTimersJson
+        : localTimers.length > 0 && localTimersJson !== serverTimersJson;
+      const dirtyCustom = baseline
+        ? localCustomJson !== baseline.customItemsJson &&
+          localCustomJson !== serverCustomJson
+        : localCustom.length > 0 && localCustomJson !== serverCustomJson;
+
+      const hasPendingLocalChanges =
+        dirtyMemories || dirtyTasks || dirtyTimers || dirtyCustom;
+
+      // Atualiza apenas coleções sem alterações locais pendentes; preserva trabalho local não guardado
+      if (!dirtyMemories) {
+        memoriesRef.current = serverMem;
+        setMemories([...serverMem]);
+      }
+      if (!dirtyTasks) {
+        tasksRef.current = serverTasks;
+        setTasks([...serverTasks]);
+      }
+      if (!dirtyTimers) {
+        timersRef.current = serverTimers;
+        setTimers([...serverTimers]);
+      }
+      if (!dirtyCustom) {
+        setItems((prev) => {
+          const nonCustom = prev.filter(
+            (it) => !String(it?.id || '').startsWith('custom-')
+          );
+          const merged = [...serverCustom, ...nonCustom];
+          itemsRef.current = merged;
+          return merged;
+        });
+      }
+
+      if (hasPendingLocalChanges) {
+        syncPausedByRevisionConflictRef.current = true;
+        const conflictRecord = {
+          detectedAt: new Date().toISOString(),
+          baseRevision: baseline?.stateRevision ?? -1,
+          serverRevision: currentState.stateRevision,
+          dirtyCollections: {
+            memories: dirtyMemories,
+            tasks: dirtyTasks,
+            timers: dirtyTimers,
+            customItems: dirtyCustom,
+          },
+          pendingLocal: {
+            memories: localMem,
+            tasks: localTasks,
+            timers: localTimers,
+            customItems: localCustom,
+          },
+        };
+        pendingUnsavedConflictRef.current = conflictRecord;
+        try {
+          sessionStorage.setItem(
+            'jarvis_pending_conflict_v5b3b2',
+            JSON.stringify(conflictRecord)
+          );
+        } catch {
+          // ignore
+        }
+        setLogs((prev) => [
+          {
+            id: `log-409-${Date.now()}`,
+            timestamp: new Date().toTimeString().slice(0, 8),
+            level: 'WARN',
+            command: 'STATE_SYNC',
+            detail: `Conflito de revisão HTTP 409 (rev ${currentState.stateRevision}): alterações locais pendentes preservadas e sincronização automática pausada.`,
+            latencyMs: 0,
+          },
+          ...prev.slice(0, 49),
+        ]);
+      } else {
+        syncPausedByRevisionConflictRef.current = false;
+        pendingUnsavedConflictRef.current = null;
+        stateRevisionRef.current = currentState.stateRevision;
+        hydrationTokenRef.current = currentState.hydrationToken;
+        lastConfirmedServerSnapshotRef.current = {
+          stateRevision: currentState.stateRevision,
+          hydrationToken: currentState.hydrationToken,
+          memoriesJson: serverMemJson,
+          tasksJson: serverTasksJson,
+          timersJson: serverTimersJson,
+          customItemsJson: serverCustomJson,
+        };
+      }
+    },
+    [extractCustomCatalogItemsClient]
+  );
+
+  const handleDeleteMemoryRule = useCallback(
+    (id: string) => {
+      setMemories((prev) => {
+        const next = prev.filter((m) => m.id !== id);
+        memoriesRef.current = next;
+        try {
+          localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        if (
+          hasLoadedDiskStateRef.current &&
+          hydrationPhaseRef.current === 'committed' &&
+          hydrationTokenRef.current &&
+          stateRevisionRef.current !== null &&
+          !syncPausedByRevisionConflictRef.current
+        ) {
+          const currentTasks = tasksRef.current || [];
+          const currentItems = itemsRef.current || [];
+          const currentTimers = timersRef.current || [];
+          const currentCustom = extractCustomCatalogItemsClient(currentItems);
+          jarvisFetch('/api/jarvis/state', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              memories: next,
+              tasks: currentTasks,
+              items: currentItems,
+              timers: currentTimers,
+              replaceMemories: true,
+              hydrationToken: hydrationTokenRef.current,
+              baseRevision: stateRevisionRef.current,
+              clientHydrated: true,
+              confirmEmptyCollections: {
+                memories: next.length === 0,
+                tasks: currentTasks.length === 0,
+                timers: currentTimers.length === 0,
+                customItems: currentCustom.length === 0,
+              },
+            }),
+          })
+            .then(async (res) => {
+              const data = await res.json().catch(() => null);
+              if (res.status === 409) {
+                reconcileStateOnHttp409Client(data);
+                return;
+              }
+              if (
+                res.ok &&
+                data?.ok === true &&
+                typeof data.stateRevision === 'number' &&
+                typeof data.hydrationToken === 'string'
+              ) {
+                stateRevisionRef.current = data.stateRevision;
+                hydrationTokenRef.current = data.hydrationToken;
+                lastConfirmedServerSnapshotRef.current = {
+                  stateRevision: data.stateRevision,
+                  hydrationToken: data.hydrationToken,
+                  memoriesJson: JSON.stringify(next),
+                  tasksJson: JSON.stringify(currentTasks),
+                  timersJson: JSON.stringify(currentTimers),
+                  customItemsJson: JSON.stringify(currentCustom),
+                };
+              }
+            })
+            .catch(() => {});
+        }
+        return next;
+      });
+    },
+    [extractCustomCatalogItemsClient, reconcileStateOnHttp409Client]
+  );
+
+  // Carrega estado persistido em disco (jarvis-memory.json) + barreira real de hidratação V5-B3-B2
+  useEffect(() => {
+    let unmounted = false;
+
+    const hydrateFromServer = () => {
+      jarvisFetch('/api/jarvis/state')
+        .then((r) => (r.ok ? r.json() : null))
+        .then((disk) => {
+          if (unmounted) return;
+          if (
+            !disk ||
+            disk.ok !== true ||
+            typeof disk.hydrationToken !== 'string' ||
+            !disk.hydrationToken.trim() ||
+            typeof disk.stateRevision !== 'number'
+          ) {
+            // Barreira V5-B3-B2: GET falhou ou devolveu envelope incompleto -> NUNCA autoriza POST!
+            hasLoadedDiskStateRef.current = false;
+            hydrationPhaseRef.current = 'failed';
+            hydrationTokenRef.current = null;
+            stateRevisionRef.current = null;
+            syncRealPcCatalog(false);
+            if (hydrationRetryTimerRef.current) {
+              window.clearTimeout(hydrationRetryTimerRef.current);
+            }
+            hydrationRetryTimerRef.current = window.setTimeout(() => {
+              if (!unmounted && hydrationPhaseRef.current !== 'committed') {
+                hydrateFromServer();
+              }
+            }, 2500);
+            return;
           }
-          if (Array.isArray(disk.tasks)) {
-            const realTasks = (disk.tasks as HudTask[]).filter(
-              (t) => !isLegacyDemoTaskClient(t)
-            );
-            setTasks(realTasks);
+
+          let hydratedMemories: EvolutionaryMemoryItem[] = [
+            ...(memoriesRef.current || []),
+          ];
+          if (Array.isArray(disk.memories) && disk.memories.length > 0) {
+            const merged: EvolutionaryMemoryItem[] = [];
+            const seen = new Set<string>();
+            for (const m of [...disk.memories, ...hydratedMemories]) {
+              const rule = String(m?.fatoOuRegra || '').trim();
+              if (!rule || isLegacyDemoMemoryClient(m)) {
+                continue;
+              }
+              const key = rule.toLowerCase();
+              if (!seen.has(key)) {
+                seen.add(key);
+                merged.push(m);
+              }
+            }
+            hydratedMemories = merged;
           }
+
+          const hydratedTasks: HudTask[] = Array.isArray(disk.tasks)
+            ? (disk.tasks as HudTask[]).filter(
+                (t) => !isLegacyDemoTaskClient(t)
+              )
+            : [];
+
+          let hydratedTimers: HudTimer[] = [];
           if (Array.isArray(disk.timers) && disk.timers.length > 0) {
             const nowMs = Date.now();
-            const restoredTimers: HudTimer[] = disk.timers
+            hydratedTimers = disk.timers
               .map((tm: HudTimer) => {
                 if (tm.running && !tm.completed && tm.targetTimestampMs) {
                   const rem = Math.max(
@@ -746,19 +1035,85 @@ export default function App() {
                 return tm;
               })
               .filter((tm: HudTimer) => !tm.completed);
-            setTimers(restoredTimers);
           }
-        }
-        hasLoadedDiskStateRef.current = true;
-        syncRealPcCatalog(false);
-      })
-      .catch(() => {
-        hasLoadedDiskStateRef.current = true;
-        syncRealPcCatalog(false);
-      });
-  }, [syncRealPcCatalog]);
 
-  // Salva no localStorage + sincroniza com arquivo local jarvis-memory.json (após carregar do disco)
+          const diskCustomItems = extractCustomCatalogItemsClient(
+            Array.isArray(disk.items) ? (disk.items as QuickLaunchItem[]) : []
+          );
+          let hydratedItems = [...(itemsRef.current || [])];
+          if (diskCustomItems.length > 0) {
+            const existingNonCustom = hydratedItems.filter(
+              (it) => !String(it?.id || '').startsWith('custom-')
+            );
+            const seenCustomIds = new Set<string>();
+            const mergedCustom: QuickLaunchItem[] = [];
+            for (const cIt of [
+              ...diskCustomItems,
+              ...extractCustomCatalogItemsClient(hydratedItems),
+            ]) {
+              if (!seenCustomIds.has(cIt.id)) {
+                seenCustomIds.add(cIt.id);
+                mergedCustom.push(cIt);
+              }
+            }
+            hydratedItems = [...mergedCustom, ...existingNonCustom];
+          }
+
+          const hydratedCustomOnly =
+            extractCustomCatalogItemsClient(hydratedItems);
+
+          pendingHydrationCommitRef.current = {
+            stateRevision: disk.stateRevision,
+            hydrationToken: disk.hydrationToken,
+            memoriesJson: JSON.stringify(hydratedMemories),
+            tasksJson: JSON.stringify(hydratedTasks),
+            timersJson: JSON.stringify(hydratedTimers),
+            customItemsJson: JSON.stringify(hydratedCustomOnly),
+          };
+          hydrationPhaseRef.current = 'awaiting_react_commit';
+
+          memoriesRef.current = hydratedMemories;
+          tasksRef.current = hydratedTasks;
+          timersRef.current = hydratedTimers;
+          itemsRef.current = hydratedItems;
+
+          setMemories([...hydratedMemories]);
+          setTasks([...hydratedTasks]);
+          setTimers([...hydratedTimers]);
+          setItems([...hydratedItems]);
+
+          syncRealPcCatalog(false);
+        })
+        .catch(() => {
+          if (unmounted) return;
+          // Barreira V5-B3-B2: erro de rede ou timeout no GET -> NUNCA define hasLoadedDiskStateRef = true!
+          hasLoadedDiskStateRef.current = false;
+          hydrationPhaseRef.current = 'failed';
+          hydrationTokenRef.current = null;
+          stateRevisionRef.current = null;
+          syncRealPcCatalog(false);
+          if (hydrationRetryTimerRef.current) {
+            window.clearTimeout(hydrationRetryTimerRef.current);
+          }
+          hydrationRetryTimerRef.current = window.setTimeout(() => {
+            if (!unmounted && hydrationPhaseRef.current !== 'committed') {
+              hydrateFromServer();
+            }
+          }, 2500);
+        });
+    };
+
+    hydrateFromServer();
+
+    return () => {
+      unmounted = true;
+      if (hydrationRetryTimerRef.current) {
+        window.clearTimeout(hydrationRetryTimerRef.current);
+      }
+    };
+  }, [extractCustomCatalogItemsClient, syncRealPcCatalog]);
+
+  // Salva no localStorage + sincroniza com arquivo local jarvis-memory.json (após commit real da hidratação)
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(items));
@@ -766,16 +1121,114 @@ export default function App() {
     } catch {
       // ignore
     }
+
+    // Estágio 3 da Barreira V5-B3-B2: Confirma o commit efetivo do React antes de desbloquear POST
+    if (
+      hydrationPhaseRef.current === 'awaiting_react_commit' &&
+      pendingHydrationCommitRef.current !== null
+    ) {
+      const pending = pendingHydrationCommitRef.current;
+      const committedCustom = extractCustomCatalogItemsClient(items);
+      hydrationTokenRef.current = pending.hydrationToken;
+      stateRevisionRef.current = pending.stateRevision;
+      lastConfirmedServerSnapshotRef.current = {
+        stateRevision: pending.stateRevision,
+        hydrationToken: pending.hydrationToken,
+        memoriesJson: JSON.stringify(memories),
+        tasksJson: JSON.stringify(tasks),
+        timersJson: JSON.stringify(timers),
+        customItemsJson: JSON.stringify(committedCustom),
+      };
+      pendingHydrationCommitRef.current = null;
+      hydrationPhaseRef.current = 'committed';
+      hasLoadedDiskStateRef.current = true;
+      syncPausedByRevisionConflictRef.current = false;
+      return;
+    }
+
     const syncTimer = window.setTimeout(() => {
-      if (!hasLoadedDiskStateRef.current) return;
+      if (
+        !hasLoadedDiskStateRef.current ||
+        hydrationPhaseRef.current !== 'committed' ||
+        !hydrationTokenRef.current ||
+        stateRevisionRef.current === null ||
+        syncPausedByRevisionConflictRef.current
+      ) {
+        return;
+      }
+
+      const currentCustom = extractCustomCatalogItemsClient(items);
+      const baseline = lastConfirmedServerSnapshotRef.current;
+      const curMemJson = JSON.stringify(memories);
+      const curTasksJson = JSON.stringify(tasks);
+      const curTimersJson = JSON.stringify(timers);
+      const curCustomJson = JSON.stringify(currentCustom);
+
+      // Evita POST redundante se nenhuma coleção persistente sofreu alteração face ao último estado confirmado
+      if (
+        baseline &&
+        curMemJson === baseline.memoriesJson &&
+        curTasksJson === baseline.tasksJson &&
+        curTimersJson === baseline.timersJson &&
+        curCustomJson === baseline.customItemsJson
+      ) {
+        return;
+      }
+
       jarvisFetch('/api/jarvis/state', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ memories, tasks, items, timers }),
-      }).catch(() => {});
+        body: JSON.stringify({
+          memories,
+          tasks,
+          items,
+          timers,
+          hydrationToken: hydrationTokenRef.current,
+          baseRevision: stateRevisionRef.current,
+          clientHydrated: true,
+          confirmEmptyCollections: {
+            memories: memories.length === 0,
+            tasks: tasks.length === 0,
+            timers: timers.length === 0,
+            customItems: currentCustom.length === 0,
+          },
+        }),
+      })
+        .then(async (res) => {
+          const data = await res.json().catch(() => null);
+          if (res.status === 409) {
+            reconcileStateOnHttp409Client(data);
+            return;
+          }
+          if (
+            res.ok &&
+            data?.ok === true &&
+            typeof data.stateRevision === 'number' &&
+            typeof data.hydrationToken === 'string'
+          ) {
+            stateRevisionRef.current = data.stateRevision;
+            hydrationTokenRef.current = data.hydrationToken;
+            lastConfirmedServerSnapshotRef.current = {
+              stateRevision: data.stateRevision,
+              hydrationToken: data.hydrationToken,
+              memoriesJson: curMemJson,
+              tasksJson: curTasksJson,
+              timersJson: curTimersJson,
+              customItemsJson: curCustomJson,
+            };
+          }
+        })
+        .catch(() => {});
     }, 600);
     return () => window.clearTimeout(syncTimer);
-  }, [items, memories, tasks, timers]);
+  }, [
+    extractCustomCatalogItemsClient,
+    items,
+    memories,
+    reconcileStateOnHttp409Client,
+    tasks,
+    timers,
+  ]);
 
   // Cleanup completo no desmonte do componente (Zero Memory Leaks)
   useEffect(() => {
