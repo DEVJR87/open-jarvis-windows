@@ -273,29 +273,34 @@ const abrirPainelHolograficoDeclaration: FunctionDeclaration = {
 const gerenciarTarefasETimersDeclaration: FunctionDeclaration = {
   name: 'gerenciarTarefasETimers',
   description:
-    'Agenda avisos/despertadores por voz para um horário exato do relógio (ex: "me avisa quando for 17 horas", "às 18:30"), cria cronômetros regressivos com aviso de voz, adiciona tarefas do dia ou conclui uma tarefa existente.',
+    'Agenda avisos/despertadores por voz para um horário exato do relógio (ex: "me avisa quando for 17 horas", "às 18:30"), cria cronômetros/temporizadores regressivos, elimina/cancela um alarme ou temporizador existente no HUD, adiciona tarefas do dia, conclui ou elimina uma tarefa existente. NUNCA use ações de criação quando o utilizador pedir para eliminar, apagar, cancelar ou remover.',
   parameters: {
     type: Type.OBJECT,
     properties: {
       acao: {
         type: Type.STRING,
         description:
-          '"agendar_horario" (quando o usuário pede para avisar numa hora específica do relógio, ex: 17h), "criar_timer" (contagem regressiva em minutos/segundos), "adicionar_tarefa" ou "concluir_tarefa".',
+          '"agendar_horario" (criar alarme numa hora específica do relógio, ex: 17h), "criar_timer" (criar contagem regressiva em minutos/segundos), "eliminar_alarme" (apagar/cancelar/remover um alarme agendado por horário), "cancelar_timer" (apagar/cancelar/parar um temporizador/cronómetro regressivo), "adicionar_tarefa", "concluir_tarefa" ou "eliminar_tarefa". PROIBIDO inventar ações ou converter pedidos de eliminação em criação.',
       },
       descricao: {
         type: Type.STRING,
         description:
-          'Motivo do aviso, título do alarme/timer ou descrição da tarefa (ex: "Aviso das 17 horas", "Reunião", "Olhar o forno").',
+          'Motivo do aviso, título do alarme/timer ou descrição da tarefa (ex: "Aviso das 17 horas", "Reunião", "Timer de 5 minutos", "Alarme").',
       },
       tempoSegundos: {
         type: Type.NUMBER,
         description:
-          'Duração em segundos quando for contagem regressiva (acao="criar_timer").',
+          'Duração em segundos quando for contagem regressiva (acao="criar_timer" ou para identificar um temporizador específico em acao="cancelar_timer", ex: 300 para 5 minutos).',
       },
       horarioAlvo: {
         type: Type.STRING,
         description:
-          'Horário exato no formato 24h "HH:MM" quando o usuário pedir para ser avisado numa hora específica (ex: "17:00", "18:30", "09:00").',
+          'Horário exato no formato 24h "HH:MM" quando o usuário pedir para criar (acao="agendar_horario") ou eliminar (acao="eliminar_alarme") um alarme numa hora específica (ex: "17:00", "18:30", "09:00").',
+      },
+      alvoId: {
+        type: Type.STRING,
+        description:
+          'ID opcional do alarme, temporizador ou tarefa existente no HUD quando conhecido (ex: "tm-clock-...", "tm-...").',
       },
     },
     required: ['acao', 'descricao'],
@@ -1030,6 +1035,33 @@ async function fetchLocalWeatherSummary(): Promise<{
 // ============================================================================
 // CACHE EM RAM PARA O ESTADO E MEMÓRIA EVOLUTIVA (ZERO LEITURAS DE DISCO EM PISTA!)
 // ============================================================================
+export interface PersistedVoiceProfilePreferences {
+  enabled: boolean;
+  voiceId: string;
+  voiceName: string;
+  modelId: string;
+  stability: number;
+  similarityBoost: number;
+  style: number;
+  useSpeakerBoost: boolean;
+}
+
+export interface PersistedUserPreferences {
+  speechLang: 'pt-PT' | 'pt-BR';
+  wakeWordOnly: boolean;
+  pushToTalkMode: boolean;
+  pttKeyCode: string;
+  pttKeyLabel: string;
+  selectedMicDeviceId: string;
+  hudTheme: 'cyan' | 'gold' | 'crimson' | 'emerald';
+  hudVisible: boolean;
+  ecoMode: boolean;
+  ttsEnabled: boolean;
+  f1HudPinned: boolean;
+  deletedPcItemIds: string[];
+  voiceProfile: PersistedVoiceProfilePreferences;
+}
+
 export interface PersistedDiskState {
   updatedAt?: string;
   stateRevision?: number;
@@ -1039,6 +1071,7 @@ export interface PersistedDiskState {
   tasks?: unknown[];
   items?: unknown[];
   timers?: unknown[];
+  preferences?: PersistedUserPreferences;
 }
 
 let ramDiskStateCache: PersistedDiskState | null = null;
@@ -1188,6 +1221,244 @@ function sanitizePersistedTimers(rawList: unknown): unknown[] {
     .slice(0, 50);
 }
 
+const ALLOWED_HUD_THEMES = new Set(['cyan', 'gold', 'crimson', 'emerald']);
+
+const FORBIDDEN_PREFERENCE_SECRET_KEYS_RE =
+  /^(apiKey|api_key|geminiApiKey|elevenLabsApiKey|GEMINI_API_KEY|ELEVENLABS_API_KEY|token|authToken|sessionToken|secret|password|credential|privateKey)$/i;
+
+const FORBIDDEN_SECRET_VALUE_PATTERN_RE =
+  /(?:AIza[0-9A-Za-z_-]{16,}|sk_[0-9A-Za-z]{16,}|xi-[0-9A-Za-z]{16,}|Bearer\s+[A-Za-z0-9._-]{16,}|GEMINI_API_KEY\s*=|ELEVENLABS_API_KEY\s*=)/i;
+
+export function hasForbiddenSecretInPreferencesPayload(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  if (Array.isArray(raw)) {
+    return raw.some((item) =>
+      typeof item === 'string'
+        ? FORBIDDEN_SECRET_VALUE_PATTERN_RE.test(item)
+        : hasForbiddenSecretInPreferencesPayload(item)
+    );
+  }
+  const obj = raw as Record<string, unknown>;
+  for (const [k, v] of Object.entries(obj)) {
+    if (FORBIDDEN_PREFERENCE_SECRET_KEYS_RE.test(k)) {
+      return true;
+    }
+    if (typeof v === 'string' && FORBIDDEN_SECRET_VALUE_PATTERN_RE.test(v)) {
+      return true;
+    }
+    if (v && typeof v === 'object' && hasForbiddenSecretInPreferencesPayload(v)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function sanitizeSafePrefString(
+  rawVal: unknown,
+  fallback: string,
+  maxLen: number,
+  allowSpaces = true
+): string {
+  if (typeof rawVal !== 'string') return fallback;
+  const cleaned = (
+    allowSpaces
+      ? rawVal.replace(/[\x00-\x1f\x7f]/g, ' ')
+      : rawVal.replace(/[\x00-\x1f\x7f]/g, '')
+  )
+    .trim()
+    .slice(0, maxLen);
+  if (FORBIDDEN_SECRET_VALUE_PATTERN_RE.test(cleaned)) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+function clampUnitNumber(rawVal: unknown, fallback: number): number {
+  const n = Number(rawVal);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(1, Math.round(n * 1000) / 1000));
+}
+
+export function getDefaultPersistedUserPreferences(): PersistedUserPreferences {
+  return {
+    speechLang: 'pt-PT',
+    wakeWordOnly: true,
+    pushToTalkMode: true,
+    pttKeyCode: 'Space',
+    pttKeyLabel: 'ESPAÇO',
+    selectedMicDeviceId: '',
+    hudTheme: 'cyan',
+    hudVisible: false,
+    ecoMode: true,
+    ttsEnabled: true,
+    f1HudPinned: false,
+    deletedPcItemIds: [],
+    voiceProfile: {
+      enabled: true,
+      voiceId: 'edge_antonio_neural',
+      voiceName: 'António (Português de Portugal - Masculino Natural)',
+      modelId: 'eleven_multilingual_v2',
+      stability: 0.6,
+      similarityBoost: 0.88,
+      style: 0.22,
+      useSpeakerBoost: true,
+    },
+  };
+}
+
+/**
+ * V5-B3-C (C-DEF-02 / C-DEF-03 / C-RISK-01):
+ * Sanitiza rigorosamente as preferências não secretas do utilizador.
+ * Exclui expressamente apiKey, GEMINI_API_KEY, ELEVENLABS_API_KEY, tokens e propriedades desconhecidas.
+ */
+export function sanitizePersistedPreferences(
+  rawPrefs: unknown,
+  fallbackPrefs?: PersistedUserPreferences
+): PersistedUserPreferences | undefined {
+  if (
+    rawPrefs === undefined ||
+    rawPrefs === null ||
+    typeof rawPrefs !== 'object' ||
+    Array.isArray(rawPrefs)
+  ) {
+    return fallbackPrefs;
+  }
+  const base = fallbackPrefs || getDefaultPersistedUserPreferences();
+  const obj = rawPrefs as Record<string, unknown>;
+
+  const speechLang: 'pt-PT' | 'pt-BR' =
+    obj.speechLang === 'pt-BR'
+      ? 'pt-BR'
+      : obj.speechLang === 'pt-PT'
+      ? 'pt-PT'
+      : base.speechLang;
+
+  const wakeWordOnly =
+    typeof obj.wakeWordOnly === 'boolean' ? obj.wakeWordOnly : base.wakeWordOnly;
+  const pushToTalkMode =
+    typeof obj.pushToTalkMode === 'boolean'
+      ? obj.pushToTalkMode
+      : base.pushToTalkMode;
+
+  const pttKeyCode =
+    sanitizeSafePrefString(obj.pttKeyCode, base.pttKeyCode, 64, false) ||
+    base.pttKeyCode;
+  const pttKeyLabel =
+    sanitizeSafePrefString(obj.pttKeyLabel, base.pttKeyLabel, 64, true) ||
+    base.pttKeyLabel;
+  const selectedMicDeviceId =
+    typeof obj.selectedMicDeviceId === 'string'
+      ? sanitizeSafePrefString(obj.selectedMicDeviceId, '', 160, false)
+      : base.selectedMicDeviceId;
+
+  const rawTheme = String(obj.hudTheme || '').trim();
+  const hudTheme = ALLOWED_HUD_THEMES.has(rawTheme)
+    ? (rawTheme as PersistedUserPreferences['hudTheme'])
+    : base.hudTheme;
+
+  const hudVisible =
+    typeof obj.hudVisible === 'boolean' ? obj.hudVisible : base.hudVisible;
+  const ecoMode = typeof obj.ecoMode === 'boolean' ? obj.ecoMode : base.ecoMode;
+  const ttsEnabled =
+    typeof obj.ttsEnabled === 'boolean' ? obj.ttsEnabled : base.ttsEnabled;
+  const f1HudPinned =
+    typeof obj.f1HudPinned === 'boolean' ? obj.f1HudPinned : base.f1HudPinned;
+
+  const deletedPcItemIds: string[] = [];
+  if (Array.isArray(obj.deletedPcItemIds)) {
+    const seen = new Set<string>();
+    for (const rawId of obj.deletedPcItemIds) {
+      if (typeof rawId !== 'string') continue;
+      const cleanId = sanitizeSafePrefString(rawId, '', 120, false);
+      if (cleanId && !cleanId.startsWith('custom-') && !seen.has(cleanId)) {
+        seen.add(cleanId);
+        deletedPcItemIds.push(cleanId);
+      }
+      if (deletedPcItemIds.length >= 300) break;
+    }
+  } else {
+    deletedPcItemIds.push(...base.deletedPcItemIds);
+  }
+
+  const rawVp =
+    obj.voiceProfile &&
+    typeof obj.voiceProfile === 'object' &&
+    !Array.isArray(obj.voiceProfile)
+      ? (obj.voiceProfile as Record<string, unknown>)
+      : {};
+  const baseVp = base.voiceProfile;
+
+  const voiceProfile: PersistedVoiceProfilePreferences = {
+    enabled:
+      typeof rawVp.enabled === 'boolean' ? rawVp.enabled : baseVp.enabled,
+    voiceId:
+      sanitizeSafePrefString(rawVp.voiceId, baseVp.voiceId, 80, false) ||
+      baseVp.voiceId,
+    voiceName:
+      sanitizeSafePrefString(rawVp.voiceName, baseVp.voiceName, 120, true) ||
+      baseVp.voiceName,
+    modelId:
+      sanitizeSafePrefString(rawVp.modelId, baseVp.modelId, 80, false) ||
+      baseVp.modelId,
+    stability: clampUnitNumber(rawVp.stability, baseVp.stability),
+    similarityBoost: clampUnitNumber(
+      rawVp.similarityBoost,
+      baseVp.similarityBoost
+    ),
+    style: clampUnitNumber(rawVp.style, baseVp.style),
+    useSpeakerBoost:
+      typeof rawVp.useSpeakerBoost === 'boolean'
+        ? rawVp.useSpeakerBoost
+        : baseVp.useSpeakerBoost,
+  };
+
+  return {
+    speechLang,
+    wakeWordOnly,
+    pushToTalkMode,
+    pttKeyCode,
+    pttKeyLabel,
+    selectedMicDeviceId,
+    hudTheme,
+    hudVisible,
+    ecoMode,
+    ttsEnabled,
+    f1HudPinned,
+    deletedPcItemIds,
+    voiceProfile,
+  };
+}
+
+/**
+ * V5-B3-C (C-RISK-02):
+ * Reverte de forma segura para o microfone padrão ('') se o selectedMicDeviceId guardado
+ * já não existir entre os dispositivos de áudio enumerados com deviceId concreto.
+ */
+export function resolveSafeMicrophoneDeviceId(
+  selectedMicDeviceId: unknown,
+  availableDevices: unknown
+): { effectiveDeviceId: string; fellBackToDefault: boolean } {
+  const currentId =
+    typeof selectedMicDeviceId === 'string' ? selectedMicDeviceId.trim() : '';
+  if (!currentId) {
+    return { effectiveDeviceId: '', fellBackToDefault: false };
+  }
+  if (!Array.isArray(availableDevices) || availableDevices.length === 0) {
+    return { effectiveDeviceId: currentId, fellBackToDefault: false };
+  }
+  const concreteDeviceIds = availableDevices
+    .filter((d) => d && typeof d === 'object')
+    .map((d) => String((d as { deviceId?: unknown }).deviceId || '').trim())
+    .filter((id) => id.length > 0);
+  if (concreteDeviceIds.length === 0) {
+    return { effectiveDeviceId: currentId, fellBackToDefault: false };
+  }
+  if (concreteDeviceIds.includes(currentId)) {
+    return { effectiveDeviceId: currentId, fellBackToDefault: false };
+  }
+  return { effectiveDeviceId: '', fellBackToDefault: true };
+}
+
 const MEMORY_BACKUP_FILE_NAME_RE =
   /^jarvis-memory\.backup-(\d+)-([a-f0-9]{12})\.json$/;
 const MEMORY_BACKUP_MAX_RETAINED = 15;
@@ -1200,6 +1471,7 @@ let activeServerHydrationHmacSecret = crypto.randomBytes(32);
 export interface RevisionSnapshotInfo {
   structuralHash: string;
   onlyServerMemoryAdditionsSince: boolean;
+  snapshotMemoryRuleKeys?: string[];
 }
 
 export interface MemoryPathBackupTracker {
@@ -1348,6 +1620,7 @@ export interface MemoryVaultInitializationResult {
     | 'RESTORED_FROM_VAULT'
     | 'RESTORED_FROM_VAULT_AFTER_LOCAL_CORRUPT'
     | 'VAULT_CREATED_FROM_LOCAL'
+    | 'VAULT_FAST_FORWARDED_FROM_LOCAL'
     | 'IN_SYNC'
     | 'CONFLICT_ISOLATED'
     | 'CONFLICT_LOCAL_OLDER_THAN_VAULT'
@@ -1466,6 +1739,65 @@ export function inspectRawMemoryFileBuffer(
     return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
   }
 
+  if (obj.preferences !== undefined && obj.preferences !== null) {
+    if (typeof obj.preferences !== 'object' || Array.isArray(obj.preferences)) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+    if (hasForbiddenSecretInPreferencesPayload(obj.preferences)) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+    const p = obj.preferences as Record<string, unknown>;
+    if (
+      p.speechLang !== undefined &&
+      p.speechLang !== 'pt-PT' &&
+      p.speechLang !== 'pt-BR'
+    ) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+    if (
+      p.hudTheme !== undefined &&
+      !ALLOWED_HUD_THEMES.has(String(p.hudTheme))
+    ) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+    for (const boolKey of [
+      'wakeWordOnly',
+      'pushToTalkMode',
+      'hudVisible',
+      'ecoMode',
+      'ttsEnabled',
+      'f1HudPinned',
+    ] as const) {
+      if (p[boolKey] !== undefined && typeof p[boolKey] !== 'boolean') {
+        return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+      }
+    }
+    for (const strKey of [
+      'pttKeyCode',
+      'pttKeyLabel',
+      'selectedMicDeviceId',
+    ] as const) {
+      if (p[strKey] !== undefined && typeof p[strKey] !== 'string') {
+        return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+      }
+    }
+    if (
+      p.deletedPcItemIds !== undefined &&
+      (!Array.isArray(p.deletedPcItemIds) ||
+        p.deletedPcItemIds.some((id) => typeof id !== 'string'))
+    ) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+    if (
+      p.voiceProfile !== undefined &&
+      (p.voiceProfile === null ||
+        typeof p.voiceProfile !== 'object' ||
+        Array.isArray(p.voiceProfile))
+    ) {
+      return { valid: false, reason: 'INCOMPATIBLE_STRUCTURE' };
+    }
+  }
+
   const hasValidMemory =
     Array.isArray(obj.memories) &&
     obj.memories.some(
@@ -1510,8 +1842,25 @@ export function inspectRawMemoryFileBuffer(
         typeof (it as Record<string, unknown>).targetPath === 'string' &&
         String((it as Record<string, unknown>).targetPath).trim().length > 0
     );
+  const hasValidPreferences =
+    obj.preferences !== undefined &&
+    obj.preferences !== null &&
+    typeof obj.preferences === 'object' &&
+    !Array.isArray(obj.preferences) &&
+    (typeof (obj.preferences as Record<string, unknown>).speechLang ===
+      'string' ||
+      typeof (obj.preferences as Record<string, unknown>).hudTheme ===
+        'string' ||
+      typeof (obj.preferences as Record<string, unknown>).pttKeyCode ===
+        'string');
 
-  if (!hasValidMemory && !hasValidTask && !hasValidTimer && !hasValidItem) {
+  if (
+    !hasValidMemory &&
+    !hasValidTask &&
+    !hasValidTimer &&
+    !hasValidItem &&
+    !hasValidPreferences
+  ) {
     return { valid: false, reason: 'EMPTY_OR_INCOMPLETE_STATE' };
   }
 
@@ -1649,11 +1998,100 @@ export function resolveVerifiedMemoryVaultDir(
   }
 }
 
-function atomicWriteVerifiedBufferToFile(
+function sleepSyncShort(ms: number): void {
+  const clamped = Math.max(1, Math.min(100, Math.floor(ms)));
+  try {
+    const sab = new SharedArrayBuffer(4);
+    const arr = new Int32Array(sab);
+    Atomics.wait(arr, 0, 0, clamped);
+  } catch {
+    const end = Date.now() + clamped;
+    while (Date.now() < end) {
+      // fallback spin-wait curto
+    }
+  }
+}
+
+export function acquireVaultCrossProcessLock(
+  vaultDir: string,
+  options?: {
+    maxRetries?: number;
+    retryDelayMs?: number;
+    staleLockMs?: number;
+  }
+): { ok: boolean; lockFilePath?: string; reason: string } {
+  const maxRetries = options?.maxRetries ?? 5;
+  const retryDelayMs = options?.retryDelayMs ?? 20;
+  const staleLockMs = options?.staleLockMs ?? 10000;
+  const lockFilePath = path.join(vaultDir, '.jarvis-memory.vault.lock');
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const fd = fs.openSync(lockFilePath, 'wx', 0o600);
+      const payload = JSON.stringify({
+        pid: process.pid,
+        acquiredAtMs: Date.now(),
+      });
+      fs.writeFileSync(fd, payload, 'utf-8');
+      fs.closeSync(fd);
+      return { ok: true, lockFilePath, reason: 'LOCK_ACQUIRED' };
+    } catch (err: unknown) {
+      const code = (err as NodeJS.ErrnoException)?.code || '';
+      if (code === 'EEXIST') {
+        try {
+          const st = fs.lstatSync(lockFilePath);
+          if (!st.isSymbolicLink() && Date.now() - st.mtimeMs > staleLockMs) {
+            fs.unlinkSync(lockFilePath);
+            continue;
+          }
+        } catch {
+          // ignore race on unlink
+        }
+        if (attempt < maxRetries) {
+          sleepSyncShort(retryDelayMs * (attempt + 1));
+          continue;
+        }
+        return { ok: false, reason: 'VAULT_LOCKED_BY_CONCURRENT_PROCESS' };
+      }
+      if (
+        (code === 'EPERM' || code === 'EBUSY' || code === 'EACCES') &&
+        attempt < maxRetries
+      ) {
+        sleepSyncShort(retryDelayMs * (attempt + 1));
+        continue;
+      }
+      return { ok: false, reason: `VAULT_LOCK_ERROR_${code || 'UNKNOWN'}` };
+    }
+  }
+  return { ok: false, reason: 'VAULT_LOCKED_BY_CONCURRENT_PROCESS' };
+}
+
+export function releaseVaultCrossProcessLock(lockFilePath?: string): void {
+  if (!lockFilePath) return;
+  try {
+    if (fs.existsSync(lockFilePath)) {
+      fs.unlinkSync(lockFilePath);
+    }
+  } catch {
+    // ignore cleanup error
+  }
+}
+
+export function atomicWriteVerifiedBufferToFile(
   rawBuf: Buffer,
   targetFilePath: string,
-  requireValidNonEmptyStructure = true
-): { ok: boolean; sha256?: string; reason: string } {
+  requireValidNonEmptyStructure = true,
+  options?: {
+    maxTransientRetries?: number;
+    retryDelayMs?: number;
+    customFsRenameSync?: (oldPath: string, newPath: string) => void;
+    customFsWriteFileSync?: (
+      filePath: string,
+      data: Buffer,
+      opts?: fs.WriteFileOptions
+    ) => void;
+  }
+): { ok: boolean; sha256?: string; reason: string; errorCode?: string } {
   try {
     const targetDir = path.dirname(path.resolve(targetFilePath));
     if (!fs.existsSync(targetDir)) {
@@ -1674,67 +2112,134 @@ function atomicWriteVerifiedBufferToFile(
       .createHash('sha256')
       .update(rawBuf)
       .digest('hex');
-    const tmpFilePath = path.join(
-      targetDir,
-      `.${path.basename(targetFilePath)}.tmp-${process.pid}-${Date.now()}-${crypto
-        .randomBytes(6)
-        .toString('hex')}`
-    );
+    const maxRetries = options?.maxTransientRetries ?? 3;
+    const retryDelayMs = options?.retryDelayMs ?? 15;
+    const writeFn = options?.customFsWriteFileSync || fs.writeFileSync;
+    const renameFn = options?.customFsRenameSync || fs.renameSync;
 
-    try {
-      fs.writeFileSync(tmpFilePath, rawBuf, { mode: 0o600 });
-      const tmpStat = fs.lstatSync(tmpFilePath);
-      if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
-        throw new Error('TMP_NOT_REGULAR_FILE');
-      }
-      const verifyTmpBuf = fs.readFileSync(tmpFilePath);
-      if (!verifyTmpBuf.equals(rawBuf)) {
-        throw new Error('TMP_BYTE_MISMATCH');
-      }
-      const verifyTmpHash = crypto
-        .createHash('sha256')
-        .update(verifyTmpBuf)
-        .digest('hex');
-      if (verifyTmpHash !== expectedSha256) {
-        throw new Error('TMP_SHA256_MISMATCH');
-      }
-      if (requireValidNonEmptyStructure) {
-        const insp = inspectRawMemoryFileBuffer(verifyTmpBuf);
-        if (!insp.valid) {
-          throw new Error('TMP_STRUCTURE_INVALID');
-        }
-      } else {
-        JSON.parse(verifyTmpBuf.toString('utf-8'));
-      }
+    let lastErrCode = '';
 
-      fs.renameSync(tmpFilePath, targetFilePath);
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const tmpFilePath = path.join(
+        targetDir,
+        `.${path.basename(targetFilePath)}.tmp-${process.pid}-${Date.now()}-${attempt}-${crypto
+          .randomBytes(6)
+          .toString('hex')}`
+      );
 
-      const finalStat = fs.lstatSync(targetFilePath);
-      if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
-        throw new Error('FINAL_NOT_REGULAR_FILE');
-      }
-      const verifyFinalBuf = fs.readFileSync(targetFilePath);
-      if (!verifyFinalBuf.equals(rawBuf)) {
-        throw new Error('FINAL_BYTE_MISMATCH');
-      }
-      const verifyFinalHash = crypto
-        .createHash('sha256')
-        .update(verifyFinalBuf)
-        .digest('hex');
-      if (verifyFinalHash !== expectedSha256) {
-        throw new Error('FINAL_SHA256_MISMATCH');
-      }
-      return { ok: true, sha256: expectedSha256, reason: 'OK' };
-    } catch {
       try {
-        if (fs.existsSync(tmpFilePath)) {
-          fs.unlinkSync(tmpFilePath);
+        writeFn(tmpFilePath, rawBuf, { mode: 0o600 });
+        const tmpStat = fs.lstatSync(tmpFilePath);
+        if (tmpStat.isSymbolicLink() || !tmpStat.isFile()) {
+          throw new Error('TMP_NOT_REGULAR_FILE');
         }
-      } catch {
-        // ignore cleanup error
+        const verifyTmpBuf = fs.readFileSync(tmpFilePath);
+        if (!verifyTmpBuf.equals(rawBuf)) {
+          throw new Error('TMP_BYTE_MISMATCH');
+        }
+        const verifyTmpHash = crypto
+          .createHash('sha256')
+          .update(verifyTmpBuf)
+          .digest('hex');
+        if (verifyTmpHash !== expectedSha256) {
+          throw new Error('TMP_SHA256_MISMATCH');
+        }
+        if (requireValidNonEmptyStructure) {
+          const insp = inspectRawMemoryFileBuffer(verifyTmpBuf);
+          if (!insp.valid) {
+            throw new Error('TMP_STRUCTURE_INVALID');
+          }
+        } else {
+          JSON.parse(verifyTmpBuf.toString('utf-8'));
+        }
+
+        // Retentativa específica para o renameSync no Windows NTFS (EPERM/EBUSY/EACCES transitórios)
+        let renameDone = false;
+        let renameErr: unknown = null;
+        for (let rAttempt = 0; rAttempt <= maxRetries; rAttempt++) {
+          try {
+            renameFn(tmpFilePath, targetFilePath);
+            renameDone = true;
+            break;
+          } catch (rErr: unknown) {
+            renameErr = rErr;
+            const rCode = (rErr as NodeJS.ErrnoException)?.code || '';
+            lastErrCode = rCode;
+            if (
+              (rCode === 'EPERM' || rCode === 'EBUSY' || rCode === 'EACCES') &&
+              rAttempt < maxRetries
+            ) {
+              sleepSyncShort(retryDelayMs * (rAttempt + 1));
+              continue;
+            }
+            break;
+          }
+        }
+        if (!renameDone) {
+          throw renameErr || new Error('RENAME_FAILED');
+        }
+
+        const finalStat = fs.lstatSync(targetFilePath);
+        if (finalStat.isSymbolicLink() || !finalStat.isFile()) {
+          throw new Error('FINAL_NOT_REGULAR_FILE');
+        }
+        const verifyFinalBuf = fs.readFileSync(targetFilePath);
+        if (!verifyFinalBuf.equals(rawBuf)) {
+          throw new Error('FINAL_BYTE_MISMATCH');
+        }
+        const verifyFinalHash = crypto
+          .createHash('sha256')
+          .update(verifyFinalBuf)
+          .digest('hex');
+        if (verifyFinalHash !== expectedSha256) {
+          throw new Error('FINAL_SHA256_MISMATCH');
+        }
+        return { ok: true, sha256: expectedSha256, reason: 'OK' };
+      } catch (err: unknown) {
+        try {
+          if (fs.existsSync(tmpFilePath)) {
+            fs.unlinkSync(tmpFilePath);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+        const errCode = (err as NodeJS.ErrnoException)?.code || '';
+        if (errCode) {
+          lastErrCode = errCode;
+        }
+        if (errCode === 'ENOSPC') {
+          return {
+            ok: false,
+            reason: 'ATOMIC_WRITE_ENOSPC',
+            errorCode: 'ENOSPC',
+          };
+        }
+        if (
+          (errCode === 'EPERM' ||
+            errCode === 'EBUSY' ||
+            errCode === 'EACCES') &&
+          attempt < maxRetries
+        ) {
+          sleepSyncShort(retryDelayMs * (attempt + 1));
+          continue;
+        }
+        break;
       }
-      return { ok: false, reason: 'ATOMIC_WRITE_OR_VERIFY_FAILED' };
     }
+
+    const specificReason =
+      lastErrCode === 'EPERM'
+        ? 'ATOMIC_WRITE_EPERM'
+        : lastErrCode === 'EBUSY'
+        ? 'ATOMIC_WRITE_EBUSY'
+        : lastErrCode === 'EACCES'
+        ? 'ATOMIC_WRITE_EACCES'
+        : 'ATOMIC_WRITE_OR_VERIFY_FAILED';
+    return {
+      ok: false,
+      reason: specificReason,
+      ...(lastErrCode ? { errorCode: lastErrCode } : {}),
+    };
   } catch {
     return { ok: false, reason: 'ATOMIC_WRITE_EXCEPTION' };
   }
@@ -2028,6 +2533,11 @@ function sanitizeParsedStateObject(
   if (Array.isArray(stateObj.timers)) {
     stateObj.timers = sanitizePersistedTimers(stateObj.timers);
   }
+  if (stateObj.preferences !== undefined && stateObj.preferences !== null) {
+    stateObj.preferences = sanitizePersistedPreferences(stateObj.preferences);
+  } else {
+    delete stateObj.preferences;
+  }
   return stateObj;
 }
 
@@ -2051,6 +2561,23 @@ function extractStateRevisionFromParsed(
   return fallbackRevision;
 }
 
+function extractNormalizedMemoryRuleKeys(
+  memories: PersistedDiskState['memories'] | unknown
+): string[] {
+  if (!Array.isArray(memories)) return [];
+  const out: string[] = [];
+  for (const m of memories) {
+    if (!m || typeof m !== 'object') continue;
+    const rule = String((m as { fatoOuRegra?: unknown }).fatoOuRegra || '')
+      .trim()
+      .toLowerCase();
+    if (rule && !out.includes(rule)) {
+      out.push(rule);
+    }
+  }
+  return out;
+}
+
 function applyTrackerSnapshotFromValidInspection(
   tracker: MemoryPathBackupTracker,
   insp: RawMemoryBufferInspection,
@@ -2070,6 +2597,9 @@ function applyTrackerSnapshotFromValidInspection(
   tracker.revisionSnapshots.set(rev, {
     structuralHash: structHash,
     onlyServerMemoryAdditionsSince: true,
+    snapshotMemoryRuleKeys: extractNormalizedMemoryRuleKeys(
+      tracker.cachedState?.memories
+    ),
   });
 }
 
@@ -2364,12 +2894,12 @@ export function initializeMemoryVaultAndDiskState(
 
   // CASO 4: Ambos (Local e Cofre) são VÁLIDOS
   if (localInsp.valid && localBuf && vaultInsp.valid && vaultBuf && vaultFilePath) {
-    // Garante sempre backups V5-B3-B1 verificados de ambos os estados válidos
-    createVerifiedMemoryBackup(localFilePath, {
+    // Garante sempre backups V5-B3-B1 verificados de ambos os estados válidos antes de qualquer decisão
+    const localBackupRes = createVerifiedMemoryBackup(localFilePath, {
       customLocalAppData: options?.customLocalAppData,
       maxRetainedBackups: options?.maxRetainedBackups,
     });
-    createVerifiedMemoryBackup(vaultFilePath, {
+    const vaultBackupRes = createVerifiedMemoryBackup(vaultFilePath, {
       customLocalAppData: options?.customLocalAppData,
       maxRetainedBackups: options?.maxRetainedBackups,
     });
@@ -2379,6 +2909,8 @@ export function initializeMemoryVaultAndDiskState(
         extractStateRevisionFromParsed(localInsp.parsed, 1),
         extractStateRevisionFromParsed(vaultInsp.parsed, 1)
       );
+      tracker.vaultWriteLockedByConflict = false;
+      tracker.conflictReason = null;
       tracker.lastVaultSha256 = vaultInsp.sha256 || null;
       tracker.lastVaultStructuralHash = vaultInsp.structuralHash || null;
       applyTrackerSnapshotFromValidInspection(tracker, localInsp, mergedRev);
@@ -2404,19 +2936,132 @@ export function initializeMemoryVaultAndDiskState(
     }
 
     // Subcaso 4B: Ambos são válidos mas estruturalmente DIFERENTES!
-    // Secções 5 e 9: Nunca usar mtime para escolher, nunca fundir automaticamente,
-    // nunca substituir silenciosamente o cofre nem sobrescrever o ficheiro local!
+    // Verificação bidirecional de linhagem criptográfica (NUNCA usa mtime):
+    const localHash = localInsp.structuralHash || '';
+    const vaultHash = vaultInsp.structuralHash || '';
+    const localLineage = extractLineageHashesFromParsed(localInsp.parsed);
     const vaultLineage = extractLineageHashesFromParsed(vaultInsp.parsed);
     const localRev = extractStateRevisionFromParsed(localInsp.parsed, 1);
     const vaultRev = extractStateRevisionFromParsed(vaultInsp.parsed, 1);
-    const isLocalProvablyOlderAncestorOfVault =
-      Boolean(localInsp.structuralHash) &&
-      (vaultLineage.includes(localInsp.structuralHash!) || vaultRev > localRev);
 
+    const isLocalProvenDescendantOfVault =
+      Boolean(vaultHash) &&
+      localLineage.includes(vaultHash) &&
+      !vaultLineage.includes(localHash) &&
+      localRev >= vaultRev;
+
+    const isVaultProvenDescendantOfLocal =
+      Boolean(localHash) &&
+      vaultLineage.includes(localHash) &&
+      !localLineage.includes(vaultHash) &&
+      vaultRev >= localRev;
+
+    // Direção 1 (B3-DEF-03): O ficheiro local é descendente direto comprovado do cofre
+    // (ex.: interrupção ou falha transitória entre escrita local e escrita no cofre).
+    if (isLocalProvenDescendantOfVault && vaultBackupRes.ok) {
+      const lockRes = acquireVaultCrossProcessLock(path.dirname(vaultFilePath));
+      if (lockRes.ok) {
+        try {
+          const recheckVaultBuf = fs.existsSync(vaultFilePath)
+            ? fs.readFileSync(vaultFilePath)
+            : null;
+          const recheckVaultInsp = recheckVaultBuf
+            ? inspectRawMemoryFileBuffer(recheckVaultBuf)
+            : null;
+          if (
+            recheckVaultInsp?.valid &&
+            recheckVaultInsp.structuralHash === vaultHash
+          ) {
+            const ffVaultWrite = atomicWriteVerifiedBufferToFile(
+              localBuf,
+              vaultFilePath,
+              true
+            );
+            if (ffVaultWrite.ok) {
+              tracker.vaultWriteLockedByConflict = false;
+              tracker.conflictReason = null;
+              tracker.lastVaultSha256 = localInsp.sha256 || null;
+              tracker.lastVaultStructuralHash = localInsp.structuralHash || null;
+              applyTrackerSnapshotFromValidInspection(
+                tracker,
+                localInsp,
+                localRev
+              );
+              for (const h of vaultLineage) {
+                if (!tracker.lineageHashes.includes(h)) {
+                  tracker.lineageHashes.push(h);
+                }
+              }
+              tracker.lineageHashes = tracker.lineageHashes.slice(
+                -MEMORY_LINEAGE_MAX_HASHES
+              );
+              if (localFilePath === MEMORY_FILE_PATH) {
+                ramDiskStateCache = tracker.cachedState;
+              }
+              return {
+                ok: true,
+                action: 'VAULT_FAST_FORWARDED_FROM_LOCAL',
+                restored: false,
+                conflictIsolated: false,
+                stateRevision: tracker.stateRevision,
+                structuralHash:
+                  tracker.lastStructuralHash || EMPTY_STATE_STRUCTURAL_HASH,
+                reason: 'VAULT_FAST_FORWARDED_FROM_PROVEN_LOCAL_LINEAGE',
+              };
+            }
+          }
+        } finally {
+          releaseVaultCrossProcessLock(lockRes.lockFilePath);
+        }
+      }
+    }
+
+    // Direção 2 (B3-DEF-04): O cofre é descendente direto comprovado do ficheiro local
+    // (ex.: instalação antiga reaberta após evolução linear comprovada noutra pasta).
+    if (isVaultProvenDescendantOfLocal && localBackupRes.ok) {
+      const ffLocalWrite = atomicWriteVerifiedBufferToFile(
+        vaultBuf,
+        localFilePath,
+        true
+      );
+      if (ffLocalWrite.ok) {
+        const restoredBuf = fs.readFileSync(localFilePath);
+        const restoredInsp = inspectRawMemoryFileBuffer(restoredBuf);
+        if (
+          restoredInsp.valid &&
+          restoredBuf.equals(vaultBuf) &&
+          restoredInsp.sha256 === vaultInsp.sha256
+        ) {
+          tracker.vaultWriteLockedByConflict = false;
+          tracker.conflictReason = null;
+          tracker.lastVaultSha256 = vaultInsp.sha256 || null;
+          tracker.lastVaultStructuralHash = vaultInsp.structuralHash || null;
+          applyTrackerSnapshotFromValidInspection(
+            tracker,
+            restoredInsp,
+            vaultRev
+          );
+          if (localFilePath === MEMORY_FILE_PATH) {
+            ramDiskStateCache = tracker.cachedState;
+          }
+          console.log('[DIAG] MEMORY_VAULT_RESTORED');
+          return {
+            ok: true,
+            action: 'RESTORED_FROM_VAULT',
+            restored: true,
+            conflictIsolated: false,
+            stateRevision: tracker.stateRevision,
+            structuralHash:
+              tracker.lastStructuralHash || EMPTY_STATE_STRUCTURAL_HASH,
+            reason: 'LOCAL_FAST_FORWARDED_FROM_PROVEN_VAULT_LINEAGE',
+          };
+        }
+      }
+    }
+
+    // Direção 3: Divergência real ou linhagem não comprovada (nunca escolhe por mtime nem revisão sem linhagem)
     tracker.vaultWriteLockedByConflict = true;
-    tracker.conflictReason = isLocalProvablyOlderAncestorOfVault
-      ? 'CONFLICT_LOCAL_OLDER_THAN_VAULT'
-      : 'CONFLICT_DIVERGENT_VALID_STATES';
+    tracker.conflictReason = 'CONFLICT_DIVERGENT_VALID_STATES';
     tracker.lastVaultSha256 = vaultInsp.sha256 || null;
     tracker.lastVaultStructuralHash = vaultInsp.structuralHash || null;
     applyTrackerSnapshotFromValidInspection(tracker, localInsp, localRev);
@@ -2429,9 +3074,7 @@ export function initializeMemoryVaultAndDiskState(
     );
     return {
       ok: true,
-      action: isLocalProvablyOlderAncestorOfVault
-        ? 'CONFLICT_LOCAL_OLDER_THAN_VAULT'
-        : 'CONFLICT_ISOLATED',
+      action: 'CONFLICT_ISOLATED',
       restored: false,
       conflictIsolated: true,
       stateRevision: tracker.stateRevision,
@@ -2517,7 +3160,7 @@ export function syncConfirmedStateToMemoryVault(
     options?.customLocalAppData,
     true
   );
-  if (!vaultDirRes.ok || !vaultDirRes.vaultFilePath) {
+  if (!vaultDirRes.ok || !vaultDirRes.vaultFilePath || !vaultDirRes.vaultDir) {
     return {
       ok: false,
       skipped: false,
@@ -2526,6 +3169,17 @@ export function syncConfirmedStateToMemoryVault(
   }
 
   const vaultFilePath = vaultDirRes.vaultFilePath;
+  const lockRes = acquireVaultCrossProcessLock(vaultDirRes.vaultDir);
+  if (!lockRes.ok) {
+    // Falha transitória de lock entre processos: não marca conflito permanente para permitir retentativa
+    return {
+      ok: false,
+      skipped: true,
+      vaultFilePath,
+      reason: lockRes.reason,
+    };
+  }
+
   try {
     if (fs.existsSync(vaultFilePath)) {
       const vfStat = fs.lstatSync(vaultFilePath);
@@ -2540,6 +3194,9 @@ export function syncConfirmedStateToMemoryVault(
       }
       const existingVaultBuf = fs.readFileSync(vaultFilePath);
       if (existingVaultBuf.equals(rawStateBuffer)) {
+        tracker.lastVaultSha256 = nextInsp.sha256 || null;
+        tracker.lastVaultStructuralHash =
+          nextInsp.structuralHash || EMPTY_STATE_STRUCTURAL_HASH;
         return {
           ok: true,
           skipped: true,
@@ -2557,6 +3214,7 @@ export function syncConfirmedStateToMemoryVault(
           !options?.allowIntentionalFullClear
         ) {
           // Apenas tick de remainingSeconds / updatedAt sem mudança estrutural -> evita escrita redundante no cofre!
+          tracker.lastVaultStructuralHash = existingVaultInsp.structuralHash || null;
           return {
             ok: true,
             skipped: true,
@@ -2565,6 +3223,9 @@ export function syncConfirmedStateToMemoryVault(
           };
         }
 
+        const nextPayloadLineage = extractLineageHashesFromParsed(
+          nextInsp.parsed
+        );
         const knownInLineage =
           (expectedParent &&
             existingVaultInsp.structuralHash === expectedParent) ||
@@ -2572,7 +3233,8 @@ export function syncConfirmedStateToMemoryVault(
             existingVaultInsp.structuralHash ===
               tracker.lastVaultStructuralHash) ||
           (existingVaultInsp.structuralHash &&
-            tracker.lineageHashes.includes(existingVaultInsp.structuralHash));
+            (tracker.lineageHashes.includes(existingVaultInsp.structuralHash) ||
+              nextPayloadLineage.includes(existingVaultInsp.structuralHash)));
 
         if (!knownInLineage) {
           // Outra instalação modificou o cofre entretanto; isolar conflito e não sobrescrever!
@@ -2639,6 +3301,8 @@ export function syncConfirmedStateToMemoryVault(
       vaultFilePath,
       reason: 'VAULT_SYNC_EXCEPTION',
     };
+  } finally {
+    releaseVaultCrossProcessLock(lockRes.lockFilePath);
   }
 }
 
@@ -2901,6 +3565,10 @@ export function saveMemoryStateFileWithVerifiedBackup(
     ? candidateStructHash
     : EMPTY_STATE_STRUCTURAL_HASH;
 
+  const currentMemoryRuleKeys = extractNormalizedMemoryRuleKeys(
+    enrichedState.memories
+  );
+
   if (isStructuralChange) {
     if (!options?.isServerSideAdditiveMemory) {
       for (const snap of tracker.revisionSnapshots.values()) {
@@ -2910,11 +3578,13 @@ export function saveMemoryStateFileWithVerifiedBackup(
     tracker.revisionSnapshots.set(nextRevision, {
       structuralHash: finalStructHash,
       onlyServerMemoryAdditionsSince: true,
+      snapshotMemoryRuleKeys: currentMemoryRuleKeys,
     });
   } else if (!tracker.revisionSnapshots.has(nextRevision)) {
     tracker.revisionSnapshots.set(nextRevision, {
       structuralHash: finalStructHash,
       onlyServerMemoryAdditionsSince: true,
+      snapshotMemoryRuleKeys: currentMemoryRuleKeys,
     });
   }
 
@@ -2931,7 +3601,11 @@ export function saveMemoryStateFileWithVerifiedBackup(
     | { ok: boolean; skipped?: boolean; reason: string; vaultFilePath?: string }
     | undefined;
   const shouldSyncVault = options?.syncVault !== false;
-  if (shouldSyncVault && (isStructuralChange || !tracker.lastVaultStructuralHash)) {
+  const isVaultOutOfSync =
+    !tracker.lastVaultStructuralHash ||
+    tracker.lastVaultStructuralHash !== finalStructHash;
+
+  if (shouldSyncVault && (isStructuralChange || isVaultOutOfSync)) {
     vaultResult = syncConfirmedStateToMemoryVault(
       nextBuf,
       targetMemoryFilePath,
@@ -2971,6 +3645,10 @@ function updateRamAndSaveDiskState(
   }
 ): ReturnType<typeof saveMemoryStateFileWithVerifiedBackup> {
   const targetPath = options?.targetMemoryFilePath || MEMORY_FILE_PATH;
+  const sanitizedPrefs =
+    nextState.preferences !== undefined && nextState.preferences !== null
+      ? sanitizePersistedPreferences(nextState.preferences)
+      : undefined;
   const sanitizedState: PersistedDiskState = {
     updatedAt: nextState.updatedAt || new Date().toISOString(),
     memories: Array.isArray(nextState.memories)
@@ -2985,6 +3663,7 @@ function updateRamAndSaveDiskState(
     timers: Array.isArray(nextState.timers)
       ? sanitizePersistedTimers(nextState.timers)
       : undefined,
+    ...(sanitizedPrefs !== undefined ? { preferences: sanitizedPrefs } : {}),
   };
   return saveMemoryStateFileWithVerifiedBackup(sanitizedState, targetPath, {
     customLocalAppData: options?.customLocalAppData,
@@ -3048,6 +3727,1041 @@ export function persistNewMemoryRuleOnServer(
   return newMem;
 }
 
+export interface PersistedHudTimer {
+  id: string;
+  label: string;
+  totalSeconds: number;
+  remainingSeconds: number;
+  running: boolean;
+  completed: boolean;
+  targetTimeHHMM?: string;
+  targetTimestampMs?: number;
+}
+
+const deletedTimerIdsByPath = new Map<string, Set<string>>();
+let authoritativeTimerSeq = 0;
+
+function getDeletedTimerTombstoneSet(filePath: string): Set<string> {
+  const key = path.resolve(filePath);
+  let set = deletedTimerIdsByPath.get(key);
+  if (!set) {
+    set = new Set<string>();
+    deletedTimerIdsByPath.set(key, set);
+  }
+  return set;
+}
+
+export function isClockAlarmTimerItem(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') return false;
+  const t = raw as Record<string, unknown>;
+  if (
+    typeof t.targetTimeHHMM === 'string' &&
+    /^\d{2}:\d{2}$/.test(t.targetTimeHHMM.trim())
+  ) {
+    return true;
+  }
+  const id = String(t.id || '').trim();
+  if (id.startsWith('tm-clock-')) return true;
+  const label = String(t.label || '').trim();
+  if (/^\d{2}:\d{2}\s*[—-]/.test(label)) return true;
+  return false;
+}
+
+export function extractAlarmHHMMFromTimerItem(raw: unknown): string {
+  if (!raw || typeof raw !== 'object') return '';
+  const t = raw as Record<string, unknown>;
+  if (
+    typeof t.targetTimeHHMM === 'string' &&
+    /^\d{2}:\d{2}$/.test(t.targetTimeHHMM.trim())
+  ) {
+    return t.targetTimeHHMM.trim();
+  }
+  const label = String(t.label || '').trim();
+  const m = label.match(/^(\d{2}:\d{2})\b/);
+  return m ? m[1] : '';
+}
+
+export function normalizePortugueseNumberWordsForTimers(text: string): string {
+  let out = String(text || '');
+  out = out.replace(/\bmeia\s+hora\b/gi, '30 minutos');
+  const compoundMap: Array<[RegExp, string]> = [
+    [/\bquarenta\s+e\s+cinco\b/gi, '45'],
+    [/\btrinta\s+e\s+cinco\b/gi, '35'],
+    [/\bvinte\s+e\s+cinco\b/gi, '25'],
+    [/\bcinquenta\b/gi, '50'],
+    [/\bsessenta\b/gi, '60'],
+    [/\bquarenta\b/gi, '40'],
+    [/\btrinta\b/gi, '30'],
+    [/\bvinte\b/gi, '20'],
+    [/\bquinze\b/gi, '15'],
+    [/\bdoze\b/gi, '12'],
+    [/\bonze\b/gi, '11'],
+    [/\bdez\b/gi, '10'],
+    [/\bnove\b/gi, '9'],
+    [/\boito\b/gi, '8'],
+    [/\bsete\b/gi, '7'],
+    [/\bseis\b/gi, '6'],
+    [/\bcinco\b/gi, '5'],
+    [/\bquatro\b/gi, '4'],
+    [/\btr[eê]s\b/gi, '3'],
+    [/\b(?:dois|duas)\b/gi, '2'],
+    [/\b(?:um|uma)(?=\s+(?:segundos?|seg|minutos?|min|horas?)\b)/gi, '1'],
+  ];
+  for (const [re, digit] of compoundMap) {
+    out = out.replace(re, digit);
+  }
+  return out;
+}
+
+export function parseTargetClockTimeFromVoiceCommand(commandText: string): {
+  targetH: number;
+  targetM: number;
+  hhmm: string;
+  spokenMinPart: string;
+} | null {
+  const cmd = String(commandText || '').trim();
+  if (!cmd) return null;
+
+  let targetH: number | null = null;
+  let targetM: number | null = null;
+
+  const explicitTimeMatch = cmd.match(
+    /\b([01]?\d|2[0-3])\s*(?:horas?\s+e\s+|horas?\s+|h\s*|:|\s+e\s+)\s*([0-5]?\d|meia)\b/i
+  );
+  if (explicitTimeMatch) {
+    targetH = parseInt(explicitTimeMatch[1], 10);
+    targetM =
+      explicitTimeMatch[2].toLowerCase() === 'meia'
+        ? 30
+        : parseInt(explicitTimeMatch[2], 10);
+  } else {
+    const compactMatch = cmd.match(
+      /(?:^|[\s,;:!?(])(?:[aà]s|das|para\s+as|quando\s+for(?:em)?)\s*(\d{3,4})\b/i
+    );
+    if (compactMatch) {
+      const digits = compactMatch[1];
+      if (digits.length === 4) {
+        const h4 = parseInt(digits.slice(0, 2), 10);
+        const m4 = parseInt(digits.slice(2, 4), 10);
+        if (h4 >= 0 && h4 <= 23 && m4 >= 0 && m4 <= 59) {
+          targetH = h4;
+          targetM = m4;
+        }
+      } else if (digits.length === 3) {
+        const h3Two = parseInt(digits.slice(0, 2), 10);
+        const m3One = parseInt(digits.slice(2, 3), 10);
+        const h3One = parseInt(digits.slice(0, 1), 10);
+        const m3Two = parseInt(digits.slice(1, 3), 10);
+        if (h3Two >= 10 && h3Two <= 23 && m3One >= 0 && m3One <= 9) {
+          targetH = h3Two;
+          targetM = m3One;
+        } else if (h3One >= 0 && h3One <= 9 && m3Two >= 0 && m3Two <= 59) {
+          targetH = h3One;
+          targetM = m3Two;
+        }
+      }
+    } else {
+      const hourOnlyMatch = cmd.match(
+        /(?:^|[\s,;:!?(])(?:[aà]s|das|para\s+as|quando\s+for(?:em)?)\s+([01]?\d|2[0-3])(?:\s*horas?|\s*h)?\b/i
+      );
+      if (hourOnlyMatch) {
+        targetH = parseInt(hourOnlyMatch[1], 10);
+        targetM = 0;
+      }
+    }
+  }
+
+  if (
+    targetH === null ||
+    targetM === null ||
+    targetH < 0 ||
+    targetH > 23 ||
+    targetM < 0 ||
+    targetM > 59
+  ) {
+    return null;
+  }
+
+  const hhmm = `${String(targetH).padStart(2, '0')}:${String(targetM).padStart(2, '0')}`;
+  const spokenMinPart =
+    targetM === 0
+      ? `${targetH} horas em ponto`
+      : targetM === 30
+      ? `${targetH} e meia`
+      : `${targetH} e ${targetM}`;
+
+  return { targetH, targetM, hhmm, spokenMinPart };
+}
+
+export function parseCountdownDurationFromVoiceCommand(commandText: string): {
+  amount: number;
+  unitRaw: string;
+  totalSeconds: number;
+  unitLabel: string;
+} | null {
+  const raw = String(commandText || '').trim();
+  if (!raw) return null;
+  if (/\b(quando\s+for(?:em)?|[aà]s\s+\d{1,2}|das\s+\d{1,2})\b/i.test(raw)) {
+    return null;
+  }
+  const normalized = normalizePortugueseNumberWordsForTimers(raw);
+  const relMatch =
+    normalized.match(
+      /\b(?:daqui\s+a|em|de|por|com|para)\s+(\d{1,3})\s*(segundos?|seg|s|minutos?|min|m|horas?|h)\b/i
+    ) ||
+    normalized.match(
+      /\b(?:timer|temporizador|cron[oô]metro)\s+(?:de\s+|para\s+|com\s+)?(\d{1,3})\s*(segundos?|seg|s|minutos?|min|m|horas?|h)\b/i
+    );
+  if (!relMatch) return null;
+
+  const amount = Math.max(1, parseInt(relMatch[1], 10));
+  const unitRaw = relMatch[2].toLowerCase();
+  const multiplier = unitRaw.startsWith('h')
+    ? 3600
+    : unitRaw.startsWith('s')
+    ? 1
+    : 60;
+  const totalSeconds = amount * multiplier;
+  const unitLabel = unitRaw.startsWith('h')
+    ? amount === 1
+      ? 'hora'
+      : 'horas'
+    : unitRaw.startsWith('s')
+    ? amount === 1
+      ? 'segundo'
+      : 'segundos'
+    : amount === 1
+    ? 'minuto'
+    : 'minutos';
+
+  return { amount, unitRaw, totalSeconds, unitLabel };
+}
+
+/**
+ * V6A-DEF-04:
+ * Distingue rigorosamente comandos de eliminar/apagar/cancelar/remover/desativar/parar
+ * alarmes ou temporizadores dos comandos de criação/agendamento.
+ */
+export function isDeleteOrCancelAlarmOrTimerCommand(
+  commandText: string
+): boolean {
+  const cmd = String(commandText || '').trim();
+  if (!cmd) return false;
+  const hasTargetNoun =
+    /\b(alarme|alarmes|despertador|despertadores|timer|timers|temporizador|temporizadores|cron[oô]metro|cron[oô]metros|contagem\s+regressiva|aviso\s+agendado|avisos\s+agendados)\b/i.test(
+      cmd
+    );
+  if (!hasTargetNoun) return false;
+
+  const hasExplicitRemoveVerb =
+    /\b(elimina(?:r|s)?|apaga(?:r|s)?|cancela(?:r|s)?|remov(?:e|er|a|as)?|desativ(?:a|ar|e|es)?|tira(?:r|s)?|limpa(?:r|s)?|exclui(?:r)?|exclu(?:a|as)|interromp(?:e|er|a)|desliga(?:r|s)?)\b/i.test(
+      cmd
+    );
+  if (hasExplicitRemoveVerb) return true;
+
+  const hasStopVerb =
+    /\b(?:parar|para|pare)\s+(?:o|a|os|as|esse|este|aquele|meu|todos\s+os)\s+(?:alarme|alarmes|despertador|despertadores|timer|timers|temporizador|temporizadores|cron[oô]metro|cron[oô]metros)\b/i.test(
+      cmd
+    );
+  return hasStopVerb;
+}
+
+export interface AuthoritativeTimerOrAlarmOptionContext {
+  targetMemoryFilePath?: string;
+  customLocalAppData?: string;
+  evolutionaryMemories?: unknown[];
+  baseRevision?: unknown;
+  hydrationToken?: unknown;
+  clientHydrated?: unknown;
+  currentTimers?: unknown[];
+  simulateDiskWriteFailure?: boolean;
+}
+
+function resolveAuthoritativeTimersWithClientReconciliation(
+  targetPath: string,
+  customLocalAppData: string | undefined,
+  options?: AuthoritativeTimerOrAlarmOptionContext
+): {
+  conflict: boolean;
+  conflictReason?: string;
+  existingState: PersistedDiskState;
+  authoritativeTimers: PersistedHudTimer[];
+} {
+  const existingState = getRamDiskState(targetPath, customLocalAppData);
+  const tracker = getMemoryBackupTracker(targetPath);
+  const currentServerRevision = tracker.stateRevision;
+
+  const hasRevisionConstraint =
+    (typeof options?.baseRevision === 'number' &&
+      Number.isInteger(options.baseRevision)) ||
+    (typeof options?.hydrationToken === 'string' &&
+      options.hydrationToken.trim().length > 0);
+
+  if (hasRevisionConstraint) {
+    if (
+      typeof options?.hydrationToken === 'string' &&
+      options.hydrationToken.trim().length > 0
+    ) {
+      const tokenCheck = verifyStateHydrationToken(options.hydrationToken);
+      if (!tokenCheck.valid) {
+        return {
+          conflict: true,
+          conflictReason: tokenCheck.reason,
+          existingState,
+          authoritativeTimers: [],
+        };
+      }
+      if (
+        typeof options.baseRevision === 'number' &&
+        Number.isInteger(options.baseRevision) &&
+        options.baseRevision !== tokenCheck.revision
+      ) {
+        return {
+          conflict: true,
+          conflictReason: 'BASE_REVISION_TOKEN_MISMATCH',
+          existingState,
+          authoritativeTimers: [],
+        };
+      }
+    }
+
+    const clientBaseRev =
+      typeof options?.baseRevision === 'number' &&
+      Number.isInteger(options.baseRevision)
+        ? options.baseRevision
+        : currentServerRevision;
+
+    if (clientBaseRev !== currentServerRevision) {
+      const baseSnap = tracker.revisionSnapshots.get(clientBaseRev);
+      const canFastForward =
+        clientBaseRev < currentServerRevision &&
+        Boolean(baseSnap?.onlyServerMemoryAdditionsSince);
+      if (!canFastForward) {
+        return {
+          conflict: true,
+          conflictReason: 'STATE_REVISION_CONFLICT',
+          existingState,
+          authoritativeTimers: [],
+        };
+      }
+    }
+  }
+
+  const serverTimersRaw = Array.isArray(existingState.timers)
+    ? (existingState.timers as PersistedHudTimer[])
+    : [];
+  const serverTimers: PersistedHudTimer[] = serverTimersRaw
+    .filter((t) => t && typeof t === 'object')
+    .map((t) => ({ ...t }));
+
+  const tombstones = getDeletedTimerTombstoneSet(targetPath);
+  const serverIds = new Set(serverTimers.map((t) => String(t.id || '').trim()));
+
+  // Se o cliente enviou currentTimers na mesma revisão confirmada (ex: criado há <600ms antes do debounce),
+  // inclui apenas timers ativos que não tenham sido eliminados no servidor (protegidos por tombstone).
+  if (
+    Array.isArray(options?.currentTimers) &&
+    (options?.clientHydrated === true || !hasRevisionConstraint) &&
+    (typeof options?.baseRevision !== 'number' ||
+      options.baseRevision === currentServerRevision)
+  ) {
+    for (const rawClientTm of options.currentTimers) {
+      if (!rawClientTm || typeof rawClientTm !== 'object') continue;
+      const cTm = rawClientTm as PersistedHudTimer;
+      const cId = String(cTm.id || '').trim();
+      if (!cId || serverIds.has(cId) || tombstones.has(cId) || cTm.completed) {
+        continue;
+      }
+      serverIds.add(cId);
+      serverTimers.push({ ...cTm });
+    }
+  }
+
+  return {
+    conflict: false,
+    existingState,
+    authoritativeTimers: serverTimers,
+  };
+}
+
+export function createAuthoritativeTimerOrAlarmOnServer(
+  params: {
+    kind: 'alarm' | 'timer';
+    horarioAlvo?: string;
+    tempoSegundos?: number;
+    descricao?: string;
+  },
+  options?: AuthoritativeTimerOrAlarmOptionContext
+): {
+  ok: boolean;
+  status: 'created' | 'conflict' | 'write_error';
+  statusCode: number;
+  reason: string;
+  createdTimer?: PersistedHudTimer;
+  spokenReply: string;
+  functionCalls: Array<{
+    id: string;
+    name: string;
+    args: Record<string, unknown>;
+  }>;
+  stateSync: ReturnType<typeof buildGetJarvisStateResponse>;
+} {
+  const targetPath = options?.targetMemoryFilePath || MEMORY_FILE_PATH;
+  const resolved = resolveAuthoritativeTimersWithClientReconciliation(
+    targetPath,
+    options?.customLocalAppData,
+    options
+  );
+
+  if (resolved.conflict) {
+    const stateSync = buildGetJarvisStateResponse({
+      targetMemoryFilePath: targetPath,
+      customLocalAppData: options?.customLocalAppData,
+    });
+    return {
+      ok: false,
+      status: 'conflict',
+      statusCode: 409,
+      reason: resolved.conflictReason || 'STATE_REVISION_CONFLICT',
+      spokenReply: sanitizeChefeByMemory(
+        'Chefe, o estado do HUD foi atualizado noutra janela ou sessão (conflito 409). Sincronizei o estado atual; repete o comando se ainda quiseres agendar.',
+        options?.evolutionaryMemories as Array<{ fatoOuRegra?: string }>
+      ),
+      functionCalls: [],
+      stateSync,
+    };
+  }
+
+  authoritativeTimerSeq += 1;
+  const nowMs = Date.now();
+  let newTimer: PersistedHudTimer;
+  let spokenReply = '';
+  let fcArgs: Record<string, unknown> = {};
+
+  if (params.kind === 'alarm') {
+    const rawHHMM = String(params.horarioAlvo || '17:00').trim();
+    const m = rawHHMM.match(/^(\d{1,2}):(\d{2})$/);
+    const targetH = Math.min(23, Math.max(0, parseInt(m?.[1] || '17', 10)));
+    const targetM = Math.min(59, Math.max(0, parseInt(m?.[2] || '0', 10)));
+    const hhmm = `${String(targetH).padStart(2, '0')}:${String(targetM).padStart(2, '0')}`;
+    const nowAlarm = new Date();
+    const targetDate = new Date(
+      nowAlarm.getFullYear(),
+      nowAlarm.getMonth(),
+      nowAlarm.getDate(),
+      targetH,
+      targetM,
+      0,
+      0
+    );
+    if (targetDate.getTime() <= nowAlarm.getTime()) {
+      targetDate.setDate(targetDate.getDate() + 1);
+    }
+    const secsUntil =
+      typeof params.tempoSegundos === 'number' && params.tempoSegundos >= 5
+        ? Math.round(params.tempoSegundos)
+        : Math.max(
+            5,
+            Math.round((targetDate.getTime() - nowAlarm.getTime()) / 1000)
+          );
+    const descClean =
+      String(params.descricao || 'Aviso Agendado').trim() || 'Aviso Agendado';
+    const labelPrefix = `${hhmm} — `;
+    const fullLabel = descClean.toUpperCase().startsWith(labelPrefix)
+      ? descClean.toUpperCase()
+      : `${hhmm} — ${descClean.toUpperCase()}`;
+
+    newTimer = {
+      id: `tm-clock-${nowMs}-${authoritativeTimerSeq}`,
+      label: fullLabel,
+      totalSeconds: secsUntil,
+      remainingSeconds: secsUntil,
+      running: true,
+      completed: false,
+      targetTimeHHMM: hhmm,
+      targetTimestampMs: targetDate.getTime(),
+    };
+
+    const spokenMinPart =
+      targetM === 0
+        ? `${targetH} horas em ponto`
+        : targetM === 30
+        ? `${targetH} e meia`
+        : `${targetH} e ${targetM}`;
+
+    spokenReply = sanitizeChefeByMemory(
+      `Combinado, chefe! Alarme agendado: vou avisar-te assim que forem ${spokenMinPart} (${hhmm}).`,
+      options?.evolutionaryMemories as Array<{ fatoOuRegra?: string }>
+    );
+    fcArgs = {
+      acao: 'agendar_horario',
+      descricao: descClean,
+      horarioAlvo: hhmm,
+      tempoSegundos: secsUntil,
+      alvoId: newTimer.id,
+    };
+  } else {
+    const totalSecs = Math.max(
+      1,
+      Math.round(Number(params.tempoSegundos) || 120)
+    );
+    const descClean =
+      String(params.descricao || `Timer de ${totalSecs} segundos`).trim() ||
+      `Timer de ${totalSecs} segundos`;
+
+    newTimer = {
+      id: `tm-${nowMs}-${authoritativeTimerSeq}`,
+      label: descClean.toUpperCase(),
+      totalSeconds: totalSecs,
+      remainingSeconds: totalSecs,
+      running: true,
+      completed: false,
+      targetTimestampMs: nowMs + totalSecs * 1000,
+    };
+
+    const mins = Math.floor(totalSecs / 60);
+    const hours = Math.floor(totalSecs / 3600);
+    const humanDur =
+      totalSecs % 3600 === 0 && hours >= 1
+        ? `${hours} ${hours === 1 ? 'hora' : 'horas'}`
+        : totalSecs % 60 === 0 && mins >= 1
+        ? `${mins} ${mins === 1 ? 'minuto' : 'minutos'}`
+        : `${totalSecs} ${totalSecs === 1 ? 'segundo' : 'segundos'}`;
+
+    spokenReply = sanitizeChefeByMemory(
+      `Combinado, chefe! Ativei um temporizador para daqui a ${humanDur}.`,
+      options?.evolutionaryMemories as Array<{ fatoOuRegra?: string }>
+    );
+    fcArgs = {
+      acao: 'criar_timer',
+      descricao: descClean,
+      tempoSegundos: totalSecs,
+      alvoId: newTimer.id,
+    };
+  }
+
+  const nextTimers = [newTimer, ...resolved.authoritativeTimers];
+  const saveRes = options?.simulateDiskWriteFailure
+    ? { ok: false, reason: 'SIMULATED_DISK_WRITE_FAILURE' }
+    : updateRamAndSaveDiskState(
+        {
+          ...resolved.existingState,
+          updatedAt: new Date().toISOString(),
+          timers: nextTimers,
+        },
+        {
+          targetMemoryFilePath: targetPath,
+          customLocalAppData: options?.customLocalAppData,
+        }
+      );
+
+  if (!saveRes.ok) {
+    const stateSync = buildGetJarvisStateResponse({
+      targetMemoryFilePath: targetPath,
+      customLocalAppData: options?.customLocalAppData,
+    });
+    return {
+      ok: false,
+      status: 'write_error',
+      statusCode: 500,
+      reason: saveRes.reason || 'DISK_WRITE_FAILED',
+      spokenReply: sanitizeChefeByMemory(
+        'Chefe, ocorreu uma falha ao guardar o alarme no disco. O estado anterior foi preservado.',
+        options?.evolutionaryMemories as Array<{ fatoOuRegra?: string }>
+      ),
+      functionCalls: [],
+      stateSync,
+    };
+  }
+
+  const stateSync = buildGetJarvisStateResponse({
+    targetMemoryFilePath: targetPath,
+    customLocalAppData: options?.customLocalAppData,
+  });
+
+  return {
+    ok: true,
+    status: 'created',
+    statusCode: 200,
+    reason: 'CREATED_AND_PERSISTED',
+    createdTimer: newTimer,
+    spokenReply,
+    functionCalls: [
+      {
+        id: `fc-timer-create-${nowMs}-${authoritativeTimerSeq}`,
+        name: 'gerenciarTarefasETimers',
+        args: fcArgs,
+      },
+    ],
+    stateSync,
+  };
+}
+
+export interface DeleteAuthoritativeTimerOrAlarmParams {
+  kind?: 'alarm' | 'timer' | 'auto';
+  horarioAlvo?: string;
+  tempoSegundos?: number;
+  descricao?: string;
+  alvoId?: string;
+  rawCommand?: string;
+  confirmBulkDelete?: boolean;
+}
+
+export interface DeleteAuthoritativeTimerOrAlarmResult {
+  ok: boolean;
+  status:
+    | 'deleted'
+    | 'not_found'
+    | 'ambiguous'
+    | 'requires_bulk_confirmation'
+    | 'conflict'
+    | 'write_error';
+  statusCode: number;
+  reason: string;
+  removedTimers: PersistedHudTimer[];
+  candidates?: PersistedHudTimer[];
+  spokenReply: string;
+  functionCalls: Array<{
+    id: string;
+    name: string;
+    args: Record<string, unknown>;
+  }>;
+  stateSync: ReturnType<typeof buildGetJarvisStateResponse>;
+}
+
+/**
+ * V6A-DEF-01 / V6A-DEF-02 / V6A-DEF-03 / V6A-DEF-04:
+ * Executa a eliminação de alarmes ou cancelamento de temporizadores diretamente sobre o
+ * estado autoritativo do servidor (jarvis-memory.json + Cofre Windows), validando revisão/token,
+ * ambiguidade entre múltiplos alarmes, inexistência e falhas de escrita antes de confirmar sucesso.
+ */
+export function deleteAuthoritativeTimerOrAlarmOnServer(
+  params: DeleteAuthoritativeTimerOrAlarmParams,
+  options?: AuthoritativeTimerOrAlarmOptionContext
+): DeleteAuthoritativeTimerOrAlarmResult {
+  const targetPath = options?.targetMemoryFilePath || MEMORY_FILE_PATH;
+  const memList = options?.evolutionaryMemories as
+    | Array<{ fatoOuRegra?: string }>
+    | undefined;
+
+  const resolved = resolveAuthoritativeTimersWithClientReconciliation(
+    targetPath,
+    options?.customLocalAppData,
+    options
+  );
+
+  if (resolved.conflict) {
+    const stateSync = buildGetJarvisStateResponse({
+      targetMemoryFilePath: targetPath,
+      customLocalAppData: options?.customLocalAppData,
+    });
+    return {
+      ok: false,
+      status: 'conflict',
+      statusCode: 409,
+      reason: resolved.conflictReason || 'STATE_REVISION_CONFLICT',
+      removedTimers: [],
+      spokenReply: sanitizeChefeByMemory(
+        'Chefe, o estado dos alarmes foi atualizado noutra sessão ou janela (conflito 409). Por segurança, nenhum alarme foi eliminado antes de sincronizar o HUD.',
+        memList
+      ),
+      functionCalls: [],
+      stateSync,
+    };
+  }
+
+  const allTimers = resolved.authoritativeTimers;
+  const rawCmd = String(params.rawCommand || '').trim();
+  const parsedTime = parseTargetClockTimeFromVoiceCommand(rawCmd);
+  const parsedDur = parseCountdownDurationFromVoiceCommand(rawCmd);
+
+  let effectiveKind: 'alarm' | 'timer' = 'alarm';
+  if (params.kind === 'alarm' || params.kind === 'timer') {
+    effectiveKind = params.kind;
+  } else if (
+    /\b(temporizador|temporizadores|timer|timers|cron[oô]metro|cron[oô]metros|contagem\s+regressiva)\b/i.test(
+      rawCmd
+    ) &&
+    !/\b(alarme|alarmes|despertador|despertadores)\b/i.test(rawCmd)
+  ) {
+    effectiveKind = 'timer';
+  } else if (parsedDur && !parsedTime) {
+    effectiveKind = 'timer';
+  }
+
+  const rawHorarioAlvo = String(params.horarioAlvo || '').trim();
+  let targetHHMM = '';
+  if (rawHorarioAlvo) {
+    const hm = rawHorarioAlvo.match(/(\d{1,2})[:h](\d{2})/);
+    if (hm) {
+      targetHHMM = `${String(parseInt(hm[1], 10)).padStart(2, '0')}:${hm[2]}`;
+    } else if (/^\d{1,2}$/.test(rawHorarioAlvo)) {
+      targetHHMM = `${String(parseInt(rawHorarioAlvo, 10)).padStart(2, '0')}:00`;
+    }
+  } else if (parsedTime) {
+    targetHHMM = parsedTime.hhmm;
+  }
+
+  const targetDurationSeconds =
+    typeof params.tempoSegundos === 'number' && params.tempoSegundos > 0
+      ? Math.round(params.tempoSegundos)
+      : parsedDur?.totalSeconds || 0;
+
+  const targetId = String(params.alvoId || '').trim();
+  const rawDesc = String(params.descricao || '').trim();
+  const isGenericDescription =
+    !rawDesc ||
+    /^(?:alarme|alarmes|despertador|despertadores|timer|timers|temporizador|temporizadores|cron[oô]metro|cron[oô]metros|aviso|aviso\s+agendado|que\s+acabei\s+de\s+criar|[uú]ltimo\s+alarme)$/i.test(
+      rawDesc
+    );
+
+  const isBulkRequest =
+    /\b(?:todos\s+os\s+(?:alarmes|despertadores|timers|temporizadores|cron[oô]metros)|eliminar\s+todos|apagar\s+todos|cancelar\s+todos)\b/i.test(
+      rawCmd
+    );
+
+  const pool =
+    effectiveKind === 'alarm'
+      ? allTimers.filter((t) => isClockAlarmTimerItem(t) && !t.completed)
+      : allTimers.filter((t) => !isClockAlarmTimerItem(t) && !t.completed);
+
+  const buildCurrentStateSync = () =>
+    buildGetJarvisStateResponse({
+      targetMemoryFilePath: targetPath,
+      customLocalAppData: options?.customLocalAppData,
+    });
+
+  if (pool.length === 0) {
+    const nounPt =
+      effectiveKind === 'alarm'
+        ? targetHHMM
+          ? `alarme agendado para as ${targetHHMM}`
+          : 'alarme ativo'
+        : targetDurationSeconds > 0
+        ? `temporizador de ${Math.round(targetDurationSeconds / 60) || targetDurationSeconds} ${targetDurationSeconds >= 60 ? 'minutos' : 'segundos'}`
+        : 'temporizador regressivo ativo';
+    return {
+      ok: false,
+      status: 'not_found',
+      statusCode: 200,
+      reason:
+        effectiveKind === 'alarm' ? 'ALARM_NOT_FOUND' : 'TIMER_NOT_FOUND',
+      removedTimers: [],
+      spokenReply: sanitizeChefeByMemory(
+        `Chefe, não existe nenhum ${nounPt} no HUD neste momento para ${effectiveKind === 'alarm' ? 'eliminar' : 'cancelar'}.`,
+        memList
+      ),
+      functionCalls: [],
+      stateSync: buildCurrentStateSync(),
+    };
+  }
+
+  if (isBulkRequest) {
+    if (pool.length > 1 && !params.confirmBulkDelete) {
+      const listStr =
+        effectiveKind === 'alarm'
+          ? pool
+              .map((a) => extractAlarmHHMMFromTimerItem(a) || a.label)
+              .join(', ')
+          : pool.map((t) => t.label).join(', ');
+      return {
+        ok: false,
+        status: 'requires_bulk_confirmation',
+        statusCode: 200,
+        reason: 'BULK_DELETE_CONFIRMATION_REQUIRED',
+        removedTimers: [],
+        candidates: pool,
+        spokenReply: sanitizeChefeByMemory(
+          `Chefe, existem ${pool.length} ${effectiveKind === 'alarm' ? 'alarmes ativos' : 'temporizadores ativos'} (${listStr}). Por segurança, confirma explicitamente qual horário queres eliminar ou confirma a eliminação em massa.`,
+          memList
+        ),
+        functionCalls: [],
+        stateSync: buildCurrentStateSync(),
+      };
+    }
+  }
+
+  let matched: PersistedHudTimer[] = [];
+
+  if (isBulkRequest && (pool.length === 1 || params.confirmBulkDelete)) {
+    matched = [...pool];
+  } else if (targetId) {
+    matched = pool.filter((t) => String(t.id) === targetId);
+  } else if (effectiveKind === 'alarm' && targetHHMM) {
+    matched = pool.filter(
+      (t) =>
+        extractAlarmHHMMFromTimerItem(t) === targetHHMM ||
+        String(t.label || '').startsWith(targetHHMM)
+    );
+  } else if (effectiveKind === 'timer' && targetDurationSeconds > 0) {
+    matched = pool.filter(
+      (t) => Number(t.totalSeconds) === targetDurationSeconds
+    );
+    if (matched.length === 0 && parsedDur) {
+      const durPattern = new RegExp(
+        `\\b${parsedDur.amount}\\s*${parsedDur.unitLabel.slice(0, 3)}`,
+        'i'
+      );
+      matched = pool.filter((t) => durPattern.test(String(t.label || '')));
+    }
+  } else if (!isGenericDescription) {
+    const normDesc = normalizeText(rawDesc);
+    matched = pool.filter((t) =>
+      normalizeText(String(t.label || '')).includes(normDesc)
+    );
+  } else {
+    // Sem horário/duração nem descrição específica:
+    if (pool.length === 1) {
+      matched = [pool[0]];
+    } else {
+      // Múltiplos candidatos ativos e pedido sem especificar qual -> pedir esclarecimento, não apagar nenhum!
+      const listStr =
+        effectiveKind === 'alarm'
+          ? pool
+              .map((a) => extractAlarmHHMMFromTimerItem(a) || a.label)
+              .join(' e ')
+          : pool.map((t) => t.label).join(' e ');
+      return {
+        ok: false,
+        status: 'ambiguous',
+        statusCode: 200,
+        reason:
+          effectiveKind === 'alarm'
+            ? 'MULTIPLE_ALARMS_AMBIGUOUS'
+            : 'MULTIPLE_TIMERS_AMBIGUOUS',
+        removedTimers: [],
+        candidates: pool,
+        spokenReply: sanitizeChefeByMemory(
+          effectiveKind === 'alarm'
+            ? `Chefe, tens ${pool.length} alarmes ativos no HUD (${listStr}). Qual deles pretendes eliminar? Indica o horário, por favor.`
+            : `Chefe, tens ${pool.length} temporizadores ativos no HUD (${listStr}). Qual deles pretendes cancelar?`,
+          memList
+        ),
+        functionCalls: [],
+        stateSync: buildCurrentStateSync(),
+      };
+    }
+  }
+
+  if (matched.length === 0) {
+    if (effectiveKind === 'alarm') {
+      const activeList = pool
+        .map((a) => extractAlarmHHMMFromTimerItem(a) || a.label)
+        .join(' e ');
+      return {
+        ok: false,
+        status: 'not_found',
+        statusCode: 200,
+        reason: 'ALARM_TARGET_NOT_FOUND',
+        removedTimers: [],
+        spokenReply: sanitizeChefeByMemory(
+          targetHHMM
+            ? `Chefe, não encontrei nenhum alarme agendado para as ${targetHHMM}. No HUD tens alarme ativo para as ${activeList}.`
+            : `Chefe, não encontrei esse alarme no HUD. Os alarmes ativos são: ${activeList}.`,
+          memList
+        ),
+        functionCalls: [],
+        stateSync: buildCurrentStateSync(),
+      };
+    }
+    const activeTimersList = pool.map((t) => t.label).join(' e ');
+    return {
+      ok: false,
+      status: 'not_found',
+      statusCode: 200,
+      reason: 'TIMER_TARGET_NOT_FOUND',
+      removedTimers: [],
+      spokenReply: sanitizeChefeByMemory(
+        `Chefe, não encontrei esse temporizador no HUD. No momento tens ativo: ${activeTimersList}.`,
+        memList
+      ),
+      functionCalls: [],
+      stateSync: buildCurrentStateSync(),
+    };
+  }
+
+  if (matched.length > 1 && !isBulkRequest) {
+    // Caso existam múltiplos itens no mesmo filtro mas sem confirmação em massa, pede esclarecimento
+    const listStr = matched
+      .map((a) => extractAlarmHHMMFromTimerItem(a) || a.label)
+      .join(' e ');
+    return {
+      ok: false,
+      status: 'ambiguous',
+      statusCode: 200,
+      reason: 'MULTIPLE_MATCHING_CANDIDATES',
+      removedTimers: [],
+      candidates: matched,
+      spokenReply: sanitizeChefeByMemory(
+        `Chefe, encontrei ${matched.length} itens correspondentes (${listStr}). Qual deles pretendes remover?`,
+        memList
+      ),
+      functionCalls: [],
+      stateSync: buildCurrentStateSync(),
+    };
+  }
+
+  const idsToRemove = new Set(matched.map((m) => String(m.id)));
+  const remainingTimers = allTimers.filter(
+    (t) => !idsToRemove.has(String(t.id))
+  );
+
+  const saveRes = options?.simulateDiskWriteFailure
+    ? { ok: false, reason: 'SIMULATED_DISK_WRITE_FAILURE' }
+    : updateRamAndSaveDiskState(
+        {
+          ...resolved.existingState,
+          updatedAt: new Date().toISOString(),
+          timers: remainingTimers,
+        },
+        {
+          targetMemoryFilePath: targetPath,
+          customLocalAppData: options?.customLocalAppData,
+          allowIntentionalFullClear: remainingTimers.length === 0,
+        }
+      );
+
+  if (!saveRes.ok) {
+    return {
+      ok: false,
+      status: 'write_error',
+      statusCode: 500,
+      reason: saveRes.reason || 'DISK_WRITE_FAILED',
+      removedTimers: [],
+      spokenReply: sanitizeChefeByMemory(
+        `Chefe, ocorreu uma falha ao gravar a eliminação no disco (${saveRes.reason || 'erro de escrita'}). O ${effectiveKind === 'alarm' ? 'alarme' : 'temporizador'} não foi removido.`,
+        memList
+      ),
+      functionCalls: [],
+      stateSync: buildCurrentStateSync(),
+    };
+  }
+
+  const tombstones = getDeletedTimerTombstoneSet(targetPath);
+  for (const rem of matched) {
+    if (rem?.id) {
+      tombstones.add(String(rem.id));
+    }
+  }
+
+  const firstRemoved = matched[0];
+  const removedHHMM = extractAlarmHHMMFromTimerItem(firstRemoved);
+  const spokenReply = sanitizeChefeByMemory(
+    effectiveKind === 'alarm'
+      ? matched.length > 1
+        ? `Pronto, chefe! Eliminei os ${matched.length} alarmes do HUD.`
+        : `Pronto, chefe! Eliminei o alarme das ${removedHHMM || firstRemoved.label} do HUD.`
+      : matched.length > 1
+      ? `Pronto, chefe! Cancelei os ${matched.length} temporizadores do HUD.`
+      : `Pronto, chefe! Cancelei e removi o temporizador (${firstRemoved.label}) do HUD.`,
+    memList
+  );
+
+  authoritativeTimerSeq += 1;
+  const stateSync = buildCurrentStateSync();
+
+  return {
+    ok: true,
+    status: 'deleted',
+    statusCode: 200,
+    reason:
+      effectiveKind === 'alarm'
+        ? 'ALARM_DELETED_AND_PERSISTED'
+        : 'TIMER_CANCELED_AND_PERSISTED',
+    removedTimers: matched,
+    spokenReply,
+    functionCalls: matched.map((rem, idx) => ({
+      id: `fc-timer-del-${Date.now()}-${authoritativeTimerSeq}-${idx}`,
+      name: 'gerenciarTarefasETimers',
+      args: {
+        acao: effectiveKind === 'alarm' ? 'eliminar_alarme' : 'cancelar_timer',
+        descricao: rem.label,
+        ...(extractAlarmHHMMFromTimerItem(rem)
+          ? { horarioAlvo: extractAlarmHHMMFromTimerItem(rem) }
+          : {}),
+        tempoSegundos: rem.totalSeconds,
+        alvoId: rem.id,
+      },
+    })),
+    stateSync,
+  };
+}
+
+export function executeAuthoritativeTimerOrAlarmVoiceAction(
+  commandText: string,
+  options?: AuthoritativeTimerOrAlarmOptionContext
+):
+  | ({ handled: true; actionType: 'delete' } & DeleteAuthoritativeTimerOrAlarmResult)
+  | ({
+      handled: true;
+      actionType: 'create';
+    } & ReturnType<typeof createAuthoritativeTimerOrAlarmOnServer>)
+  | { handled: false } {
+  const cleaned = String(commandText || '').trim();
+  if (!cleaned) return { handled: false };
+
+  // 1. Prioridade absoluta: deteção de eliminação/cancelamento (V6A-DEF-04)
+  if (isDeleteOrCancelAlarmOrTimerCommand(cleaned)) {
+    const delRes = deleteAuthoritativeTimerOrAlarmOnServer(
+      {
+        kind: 'auto',
+        rawCommand: cleaned,
+      },
+      options
+    );
+    return {
+      handled: true,
+      actionType: 'delete',
+      ...delRes,
+    };
+  }
+
+  // 2. Intercetor de criação de temporizador ou alarme por horário
+  const hasAlarmOrTimerKeyword =
+    /\b(avisa|avisar|avise|avisa-me|me\s+avisa|lembra|lembrar|lembre|lembra-me|despertador|alarme|timer|temporizador|cron[oô]metro|quando\s+for(?:em)?|p[aã]o\s+de\s+flor|daqui\s+a)\b/i.test(
+      cleaned
+    );
+  if (!hasAlarmOrTimerKeyword) {
+    return { handled: false };
+  }
+
+  const parsedDur = parseCountdownDurationFromVoiceCommand(cleaned);
+  if (parsedDur) {
+    const createTimerRes = createAuthoritativeTimerOrAlarmOnServer(
+      {
+        kind: 'timer',
+        tempoSegundos: parsedDur.totalSeconds,
+        descricao: `Timer de ${parsedDur.amount} ${parsedDur.unitLabel}`,
+      },
+      options
+    );
+    return {
+      handled: true,
+      actionType: 'create',
+      ...createTimerRes,
+    };
+  }
+
+  const parsedTime = parseTargetClockTimeFromVoiceCommand(cleaned);
+  if (parsedTime) {
+    const createAlarmRes = createAuthoritativeTimerOrAlarmOnServer(
+      {
+        kind: 'alarm',
+        horarioAlvo: parsedTime.hhmm,
+        descricao: 'Aviso Agendado',
+      },
+      options
+    );
+    return {
+      handled: true,
+      actionType: 'create',
+      ...createAlarmRes,
+    };
+  }
+
+  return { handled: false };
+}
+
 export function rotateServerHydrationInstance(
   targetMemoryFilePath = MEMORY_FILE_PATH,
   customLocalAppData?: string
@@ -3081,6 +4795,7 @@ export function buildGetJarvisStateResponse(options?: {
   tasks: unknown[] | null;
   items: unknown[] | null;
   timers: unknown[] | null;
+  preferences: PersistedUserPreferences | null;
 } {
   const targetPath = options?.targetMemoryFilePath || MEMORY_FILE_PATH;
   const cached = getRamDiskState(targetPath, options?.customLocalAppData);
@@ -3099,6 +4814,7 @@ export function buildGetJarvisStateResponse(options?: {
     tracker.revisionSnapshots.set(rev, {
       structuralHash: structHash,
       onlyServerMemoryAdditionsSince: true,
+      snapshotMemoryRuleKeys: extractNormalizedMemoryRuleKeys(cached.memories),
     });
   }
 
@@ -3112,6 +4828,7 @@ export function buildGetJarvisStateResponse(options?: {
     tasks: cached.tasks ?? null,
     items: cached.items ?? null,
     timers: cached.timers ?? null,
+    preferences: cached.preferences ?? null,
   };
 }
 
@@ -3150,6 +4867,8 @@ export function processPostJarvisStateRequest(
     tasks,
     items,
     timers,
+    preferences,
+    migratingLocalPreferences,
     replaceMemories,
     hydrationToken,
     baseRevision,
@@ -3160,6 +4879,8 @@ export function processPostJarvisStateRequest(
     tasks?: unknown[];
     items?: unknown[];
     timers?: unknown[];
+    preferences?: unknown;
+    migratingLocalPreferences?: boolean;
     replaceMemories?: boolean;
     hydrationToken?: unknown;
     baseRevision?: unknown;
@@ -3171,6 +4892,14 @@ export function processPostJarvisStateRequest(
       memories?: boolean;
     };
   };
+
+  if (
+    preferences !== undefined &&
+    preferences !== null &&
+    (typeof preferences !== 'object' || Array.isArray(preferences))
+  ) {
+    return buildConflictResponse('INVALID_PREFERENCES_PAYLOAD');
+  }
 
   // 1. Validar prova criptográfica de hidratação (hydrationToken HMAC-SHA256 + clientHydrated)
   const tokenCheck = verifyStateHydrationToken(hydrationToken);
@@ -3190,16 +4919,22 @@ export function processPostJarvisStateRequest(
   }
 
   // 2. Comparação condicional de revisão (proteção contra duas janelas / sessões desatualizadas)
+  // B3-DEF-05: Se o servidor apenas adicionou memórias evolutivas de voz após clientBaseRev,
+  // permite o fast-forward seguro (mesmo quando replaceMemories === true), preservando as novas
+  // memórias adicionadas por voz no servidor e aplicando as eliminações intencionais sobre as antigas.
+  let baseSnapshotMemoryRuleKeySet: Set<string> | null = null;
   if (clientBaseRev !== currentServerRevision) {
     const baseSnap = tracker.revisionSnapshots.get(clientBaseRev);
     const canFastForwardAdditiveServerMemory =
       clientBaseRev < currentServerRevision &&
-      Boolean(baseSnap?.onlyServerMemoryAdditionsSince) &&
-      !replaceMemories;
+      Boolean(baseSnap?.onlyServerMemoryAdditionsSince);
 
     if (!canFastForwardAdditiveServerMemory) {
       return buildConflictResponse('STATE_REVISION_CONFLICT');
     }
+    baseSnapshotMemoryRuleKeySet = new Set(
+      baseSnap?.snapshotMemoryRuleKeys || []
+    );
   }
 
   // 3. Proteção explícita entre Caso C (arrays vazios não confirmados) e Caso D (eliminação intencional)
@@ -3248,7 +4983,31 @@ export function processPostJarvisStateRequest(
   let mergedMemList = [...existingMemories];
   if (Array.isArray(memories)) {
     if (replaceMemories) {
-      mergedMemList = sanitizePersistedMemories(memories);
+      const sanitizedClientMemories = sanitizePersistedMemories(memories);
+      if (baseSnapshotMemoryRuleKeySet) {
+        const serverAddedAfterClientBase = existingMemories.filter((m) => {
+          const rKey = String(m?.fatoOuRegra || '')
+            .trim()
+            .toLowerCase();
+          return rKey && !baseSnapshotMemoryRuleKeySet!.has(rKey);
+        });
+        const clientSeen = new Set(
+          sanitizedClientMemories.map((m) =>
+            String(m?.fatoOuRegra || '')
+              .trim()
+              .toLowerCase()
+          )
+        );
+        const preservedServerAdded = serverAddedAfterClientBase.filter((m) => {
+          const rKey = String(m?.fatoOuRegra || '')
+            .trim()
+            .toLowerCase();
+          return rKey && !clientSeen.has(rKey);
+        });
+        mergedMemList = [...preservedServerAdded, ...sanitizedClientMemories];
+      } else {
+        mergedMemList = sanitizedClientMemories;
+      }
     } else {
       const seen = new Set(
         mergedMemList.map((m) =>
@@ -3300,6 +5059,21 @@ export function processPostJarvisStateRequest(
   const nextTasksList = Array.isArray(tasks) ? tasks : existing.tasks;
   const nextTimersList = Array.isArray(timers) ? timers : existing.timers;
 
+  // 6. Persistência e migração segura de preferências não secretas (V5-B3-C)
+  let nextPreferences: PersistedUserPreferences | undefined =
+    existing.preferences;
+  if (preferences !== undefined && preferences !== null) {
+    if (migratingLocalPreferences === true && existing.preferences !== undefined) {
+      // Não sobrescreve preferências já confirmadas no servidor com uma migração tardia de localStorage
+      nextPreferences = existing.preferences;
+    } else {
+      nextPreferences = sanitizePersistedPreferences(
+        preferences,
+        existing.preferences
+      );
+    }
+  }
+
   const isIntentionalFullClear =
     mergedMemList.length === 0 &&
     (!Array.isArray(nextTasksList) || nextTasksList.length === 0) &&
@@ -3318,6 +5092,7 @@ export function processPostJarvisStateRequest(
     tasks: nextTasksList,
     items: nextItemsList,
     timers: nextTimersList,
+    ...(nextPreferences !== undefined ? { preferences: nextPreferences } : {}),
   };
 
   const saveRes = updateRamAndSaveDiskState(payload, {
@@ -3345,6 +5120,7 @@ export function processPostJarvisStateRequest(
       structuralHash: updatedState.structuralHash,
       hydrationToken: updatedState.hydrationToken,
       memories: updatedState.memories ?? [],
+      preferences: updatedState.preferences ?? null,
     },
   };
 }
@@ -3356,6 +5132,7 @@ export interface ClientBaselineSnapshotFor409 {
   tasksJson: string;
   timersJson: string;
   customItemsJson: string;
+  preferencesJson?: string;
 }
 
 export interface ClientReconcile409Result<TMem, TTask, TTimer, TItem> {
@@ -3366,11 +5143,13 @@ export interface ClientReconcile409Result<TMem, TTask, TTimer, TItem> {
     tasks: boolean;
     timers: boolean;
     customItems: boolean;
+    preferences?: boolean;
   };
   nextMemories: TMem[];
   nextTasks: TTask[];
   nextTimers: TTimer[];
   nextCustomItems: TItem[];
+  nextPreferences?: PersistedUserPreferences | null;
   adoptedServerRevision: number | null;
   adoptedHydrationToken: string | null;
   pendingConflictRecord: {
@@ -3381,22 +5160,31 @@ export interface ClientReconcile409Result<TMem, TTask, TTimer, TItem> {
       tasks: boolean;
       timers: boolean;
       customItems: boolean;
+      preferences?: boolean;
+    };
+    baseSnapshot?: {
+      memories: TMem[];
+      tasks: TTask[];
+      timers: TTimer[];
+      customItems: TItem[];
+      preferences?: PersistedUserPreferences | null;
     };
     pendingLocal: {
       memories: TMem[];
       tasks: TTask[];
       timers: TTimer[];
       customItems: TItem[];
+      preferences?: PersistedUserPreferences | null;
     };
   } | null;
 }
 
 /**
  * Secção 3: Reconciliação segura no cliente ao receber HTTP 409 Conflict.
- * - Nunca sobrescreve silenciosamente coleções locais com alterações ainda não guardadas.
- * - Atualiza apenas as coleções locais que não tinham alterações pendentes face à revisão base.
+ * - Nunca sobrescreve silenciosamente coleções ou preferências locais com alterações ainda não guardadas.
+ * - Atualiza apenas as coleções/preferências locais que não tinham alterações pendentes face à revisão base.
  * - Pausa o reenvio automático (syncPausedByConflict = true) quando existem alterações locais pendentes,
- *   preservando o trabalho pendente até resolução segura.
+ *   preservando o trabalho pendente (incluindo baseSnapshot para reconciliação 3-way após F5) até resolução segura.
  */
 export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params: {
   baseline: ClientBaselineSnapshotFor409 | null;
@@ -3405,6 +5193,7 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
     tasks: TTask[];
     timers: TTimer[];
     customItems: TItem[];
+    preferences?: PersistedUserPreferences | null;
   };
   serverCurrent: {
     stateRevision: number;
@@ -3413,6 +5202,7 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
     tasks: TTask[];
     timers: TTimer[];
     customItems: TItem[];
+    preferences?: PersistedUserPreferences | null;
   };
 }): ClientReconcile409Result<TMem, TTask, TTimer, TItem> {
   const { baseline, localCurrent, serverCurrent } = params;
@@ -3420,6 +5210,16 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
   const localTasksJson = JSON.stringify(localCurrent.tasks);
   const localTimersJson = JSON.stringify(localCurrent.timers);
   const localCustomJson = JSON.stringify(localCurrent.customItems);
+  const localPrefsSanitized =
+    localCurrent.preferences !== undefined && localCurrent.preferences !== null
+      ? sanitizePersistedPreferences(localCurrent.preferences) ?? null
+      : null;
+  const serverPrefsSanitized =
+    serverCurrent.preferences !== undefined && serverCurrent.preferences !== null
+      ? sanitizePersistedPreferences(serverCurrent.preferences) ?? null
+      : null;
+  const localPrefsJson = JSON.stringify(localPrefsSanitized);
+  const serverPrefsJson = JSON.stringify(serverPrefsSanitized);
 
   const serverMemJson = JSON.stringify(serverCurrent.memories);
   const serverTasksJson = JSON.stringify(serverCurrent.tasks);
@@ -3441,12 +5241,19 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
       localCustomJson !== serverCustomJson
     : localCurrent.customItems.length > 0 &&
       localCustomJson !== serverCustomJson;
+  const dirtyPreferences =
+    baseline?.preferencesJson !== undefined
+      ? localPrefsJson !== baseline.preferencesJson &&
+        localPrefsJson !== serverPrefsJson
+      : false;
 
   const hasPendingLocalChanges =
-    dirtyMemories || dirtyTasks || dirtyTimers || dirtyCustomItems;
+    dirtyMemories ||
+    dirtyTasks ||
+    dirtyTimers ||
+    dirtyCustomItems ||
+    dirtyPreferences;
 
-  // Coleções sem alterações locais pendentes são atualizadas com segurança a partir do servidor;
-  // Coleções com trabalho local pendente são preservadas integralmente sem sobrescrita!
   const nextMemories = dirtyMemories
     ? localCurrent.memories
     : serverCurrent.memories;
@@ -3455,6 +5262,36 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
   const nextCustomItems = dirtyCustomItems
     ? localCurrent.customItems
     : serverCurrent.customItems;
+  const nextPreferences = dirtyPreferences
+    ? localPrefsSanitized
+    : serverPrefsSanitized ?? localPrefsSanitized;
+
+  let parsedBaseSnapshot:
+    | {
+        memories: TMem[];
+        tasks: TTask[];
+        timers: TTimer[];
+        customItems: TItem[];
+        preferences?: PersistedUserPreferences | null;
+      }
+    | undefined;
+  if (baseline) {
+    try {
+      parsedBaseSnapshot = {
+        memories: JSON.parse(baseline.memoriesJson || '[]'),
+        tasks: JSON.parse(baseline.tasksJson || '[]'),
+        timers: JSON.parse(baseline.timersJson || '[]'),
+        customItems: JSON.parse(baseline.customItemsJson || '[]'),
+        ...(baseline.preferencesJson !== undefined
+          ? {
+              preferences: JSON.parse(baseline.preferencesJson || 'null'),
+            }
+          : {}),
+      };
+    } catch {
+      parsedBaseSnapshot = undefined;
+    }
+  }
 
   return {
     hasPendingLocalChanges,
@@ -3464,11 +5301,13 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
       tasks: dirtyTasks,
       timers: dirtyTimers,
       customItems: dirtyCustomItems,
+      preferences: dirtyPreferences,
     },
     nextMemories,
     nextTasks,
     nextTimers,
     nextCustomItems,
+    nextPreferences,
     adoptedServerRevision: hasPendingLocalChanges
       ? null
       : serverCurrent.stateRevision,
@@ -3484,15 +5323,753 @@ export function reconcileClientStateOnHttp409<TMem, TTask, TTimer, TItem>(params
             tasks: dirtyTasks,
             timers: dirtyTimers,
             customItems: dirtyCustomItems,
+            preferences: dirtyPreferences,
           },
+          baseSnapshot: parsedBaseSnapshot,
           pendingLocal: {
             memories: localCurrent.memories,
             tasks: localCurrent.tasks,
             timers: localCurrent.timers,
             customItems: localCurrent.customItems,
+            preferences: localPrefsSanitized,
           },
         }
       : null,
+  };
+}
+
+/**
+ * Grupo B (B3-DEF-02) + Grupo C (B3-DEF-07):
+ * Hidratação autoritativa a partir do servidor quando stateRevision >= 1.
+ * - O servidor é a única fonte autoritativa para memórias, tarefas, temporizadores e atalhos custom-*
+ *   sempre que stateRevision >= 1, impedindo que itens apagados ressuscitem a partir do localStorage.
+ * - Temporizadores ou alarmes cujo targetTimestampMs expirou enquanto o Jarvis esteve fechado
+ *   são concluídos silenciosamente (expiredDuringDowntime), sem disparo sonoro tardio nem repetição em cada F5.
+ * - Temporizadores em execução sem targetTimestampMs recebem targetTimestampMs determinístico.
+ */
+export function reconcileUserPreferences3Way(params: {
+  basePrefs: PersistedUserPreferences | null | undefined;
+  localPrefs: PersistedUserPreferences | null | undefined;
+  serverPrefs: PersistedUserPreferences | null | undefined;
+  isDirtyFlag: boolean;
+  sameRevisionAsBase: boolean;
+}): {
+  reconciled: PersistedUserPreferences | null;
+  changedVsServer: boolean;
+  hasAmbiguousConflict: boolean;
+} {
+  const sPrefs =
+    params.serverPrefs !== undefined && params.serverPrefs !== null
+      ? sanitizePersistedPreferences(params.serverPrefs) ?? null
+      : null;
+  const lPrefs =
+    params.localPrefs !== undefined && params.localPrefs !== null
+      ? sanitizePersistedPreferences(params.localPrefs) ?? null
+      : null;
+  const bPrefs =
+    params.basePrefs !== undefined && params.basePrefs !== null
+      ? sanitizePersistedPreferences(params.basePrefs) ?? null
+      : params.sameRevisionAsBase
+      ? sPrefs
+      : null;
+
+  if (!params.isDirtyFlag || !lPrefs) {
+    return {
+      reconciled: sPrefs ?? lPrefs,
+      changedVsServer: false,
+      hasAmbiguousConflict: false,
+    };
+  }
+  if (!sPrefs) {
+    return {
+      reconciled: lPrefs,
+      changedVsServer: true,
+      hasAmbiguousConflict: false,
+    };
+  }
+  if (!bPrefs) {
+    const same = JSON.stringify(lPrefs) === JSON.stringify(sPrefs);
+    return {
+      reconciled: lPrefs,
+      changedVsServer: !same,
+      hasAmbiguousConflict: !same,
+    };
+  }
+
+  let hasAmbiguousConflict = false;
+  const pickField = <K extends keyof Omit<PersistedUserPreferences, 'voiceProfile'>>(
+    key: K
+  ): PersistedUserPreferences[K] => {
+    const bVal = JSON.stringify(bPrefs[key]);
+    const lVal = JSON.stringify(lPrefs[key]);
+    const sVal = JSON.stringify(sPrefs[key]);
+    const localChanged = bVal !== lVal;
+    const serverChanged = bVal !== sVal;
+    if (!localChanged) return sPrefs[key];
+    if (!serverChanged || lVal === sVal) return lPrefs[key];
+    hasAmbiguousConflict = true;
+    return lPrefs[key];
+  };
+
+  const pickVoiceField = <K extends keyof PersistedVoiceProfilePreferences>(
+    key: K
+  ): PersistedVoiceProfilePreferences[K] => {
+    const bVal = JSON.stringify(bPrefs.voiceProfile[key]);
+    const lVal = JSON.stringify(lPrefs.voiceProfile[key]);
+    const sVal = JSON.stringify(sPrefs.voiceProfile[key]);
+    const localChanged = bVal !== lVal;
+    const serverChanged = bVal !== sVal;
+    if (!localChanged) return sPrefs.voiceProfile[key];
+    if (!serverChanged || lVal === sVal) return lPrefs.voiceProfile[key];
+    hasAmbiguousConflict = true;
+    return lPrefs.voiceProfile[key];
+  };
+
+  const reconciled: PersistedUserPreferences = {
+    speechLang: pickField('speechLang'),
+    wakeWordOnly: pickField('wakeWordOnly'),
+    pushToTalkMode: pickField('pushToTalkMode'),
+    pttKeyCode: pickField('pttKeyCode'),
+    pttKeyLabel: pickField('pttKeyLabel'),
+    selectedMicDeviceId: pickField('selectedMicDeviceId'),
+    hudTheme: pickField('hudTheme'),
+    hudVisible: pickField('hudVisible'),
+    ecoMode: pickField('ecoMode'),
+    ttsEnabled: pickField('ttsEnabled'),
+    f1HudPinned: pickField('f1HudPinned'),
+    deletedPcItemIds: pickField('deletedPcItemIds'),
+    voiceProfile: {
+      enabled: pickVoiceField('enabled'),
+      voiceId: pickVoiceField('voiceId'),
+      voiceName: pickVoiceField('voiceName'),
+      modelId: pickVoiceField('modelId'),
+      stability: pickVoiceField('stability'),
+      similarityBoost: pickVoiceField('similarityBoost'),
+      style: pickVoiceField('style'),
+      useSpeakerBoost: pickVoiceField('useSpeakerBoost'),
+    },
+  };
+
+  const changedVsServer =
+    JSON.stringify(reconciled) !== JSON.stringify(sPrefs);
+  return {
+    reconciled,
+    changedVsServer,
+    hasAmbiguousConflict,
+  };
+}
+
+export function hydrateAuthoritativeClientCollections<
+  TMem extends { id?: string; categoria?: string; fatoOuRegra?: string; learnedAt?: string },
+  TTask extends { id?: string; title?: string; completed?: boolean },
+  TTimer extends {
+    id?: string;
+    label?: string;
+    totalSeconds?: number;
+    remainingSeconds?: number;
+    running?: boolean;
+    completed?: boolean;
+    targetTimestampMs?: number;
+  },
+  TItem extends { id?: string; name?: string; targetPath?: string }
+>(params: {
+  serverState: {
+    stateRevision: number;
+    memories: TMem[] | null;
+    tasks: TTask[] | null;
+    timers: TTimer[] | null;
+    items: TItem[] | null;
+    preferences?: PersistedUserPreferences | null;
+  };
+  localStorageFallback: {
+    memories: TMem[];
+    tasks: TTask[];
+    timers: TTimer[];
+    items: TItem[];
+    preferences?: PersistedUserPreferences | null;
+    hasPreExistingLocalStoragePrefs?: boolean;
+  };
+  defaultCatalogItems: TItem[];
+  nowMs?: number;
+}): {
+  authoritativeFromServer: boolean;
+  memories: TMem[];
+  tasks: TTask[];
+  timers: TTimer[];
+  customItems: TItem[];
+  catalogItems: TItem[];
+  preferences: PersistedUserPreferences;
+  preferencesAuthoritativeFromServer: boolean;
+  needsOneTimePreferencesMigration: boolean;
+  expiredDuringDowntime: TTimer[];
+  needsPostHydrationTimerCleanupSync: boolean;
+} {
+  const nowMs = typeof params.nowMs === 'number' ? params.nowMs : Date.now();
+  const isServerAuthoritative =
+    typeof params.serverState.stateRevision === 'number' &&
+    params.serverState.stateRevision >= 1;
+
+  const hasServerPreferences =
+    params.serverState.preferences !== undefined &&
+    params.serverState.preferences !== null &&
+    typeof params.serverState.preferences === 'object';
+
+  const resolvedPreferences = hasServerPreferences
+    ? sanitizePersistedPreferences(params.serverState.preferences)!
+    : sanitizePersistedPreferences(
+        params.localStorageFallback.preferences,
+        getDefaultPersistedUserPreferences()
+      )!;
+
+  const needsOneTimePreferencesMigration =
+    !hasServerPreferences &&
+    Boolean(params.localStorageFallback.hasPreExistingLocalStoragePrefs);
+
+  const deletedPcSet = new Set<string>(resolvedPreferences.deletedPcItemIds);
+
+  const filterCleanMemories = (list: TMem[] | null | undefined): TMem[] => {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set<string>();
+    const out: TMem[] = [];
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue;
+      const rule = String(m.fatoOuRegra || '').trim();
+      if (!rule || isLegacyFactoryChefeRule(rule)) continue;
+      const key = rule.toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push(m);
+      }
+    }
+    return out;
+  };
+
+  const memories = isServerAuthoritative
+    ? filterCleanMemories(params.serverState.memories)
+    : filterCleanMemories(
+        Array.isArray(params.serverState.memories) &&
+          params.serverState.memories.length > 0
+          ? params.serverState.memories
+          : params.localStorageFallback.memories
+      );
+
+  const tasks = isServerAuthoritative
+    ? Array.isArray(params.serverState.tasks)
+      ? [...params.serverState.tasks]
+      : []
+    : Array.isArray(params.serverState.tasks) &&
+      params.serverState.tasks.length > 0
+    ? [...params.serverState.tasks]
+    : Array.isArray(params.localStorageFallback.tasks)
+    ? [...params.localStorageFallback.tasks]
+    : [];
+
+  const rawTimersSource = isServerAuthoritative
+    ? Array.isArray(params.serverState.timers)
+      ? params.serverState.timers
+      : []
+    : Array.isArray(params.serverState.timers) &&
+      params.serverState.timers.length > 0
+    ? params.serverState.timers
+    : Array.isArray(params.localStorageFallback.timers)
+    ? params.localStorageFallback.timers
+    : [];
+
+  const expiredDuringDowntime: TTimer[] = [];
+  const activeTimers: TTimer[] = [];
+  let needsPostHydrationTimerCleanupSync = false;
+
+  for (const tm of rawTimersSource) {
+    if (!tm || typeof tm !== 'object') continue;
+    if (tm.completed) {
+      needsPostHydrationTimerCleanupSync = true;
+      continue;
+    }
+    if (tm.running) {
+      if (
+        typeof tm.targetTimestampMs === 'number' &&
+        Number.isFinite(tm.targetTimestampMs) &&
+        tm.targetTimestampMs > 0
+      ) {
+        const diffSec = Math.ceil((tm.targetTimestampMs - nowMs) / 1000);
+        if (diffSec <= 0) {
+          // B3-DEF-07: Expirou enquanto o Jarvis esteve encerrado -> não agenda remainingSeconds=1
+          // para evitar disparo sonoro surpresa 1s após arranque e repetição eterna a cada F5!
+          expiredDuringDowntime.push({
+            ...tm,
+            remainingSeconds: 0,
+            running: false,
+            completed: true,
+          });
+          needsPostHydrationTimerCleanupSync = true;
+          continue;
+        }
+        activeTimers.push({
+          ...tm,
+          remainingSeconds: diffSec,
+        });
+      } else {
+        const safeRem = Math.max(1, Math.floor(Number(tm.remainingSeconds) || 1));
+        activeTimers.push({
+          ...tm,
+          remainingSeconds: safeRem,
+          targetTimestampMs: nowMs + safeRem * 1000,
+        });
+      }
+    } else {
+      activeTimers.push({ ...tm });
+    }
+  }
+
+  // B3-DEF-02: Atalhos custom-* são extraídos exclusivamente do servidor quando stateRevision >= 1
+  const extractCustomItems = (list: TItem[] | null | undefined): TItem[] => {
+    if (!Array.isArray(list)) return [];
+    const seen = new Set<string>();
+    const out: TItem[] = [];
+    for (const it of list) {
+      if (!it || typeof it !== 'object') continue;
+      const id = String(it.id || '');
+      if (!id.startsWith('custom-') || seen.has(id)) continue;
+      seen.add(id);
+      out.push(it);
+    }
+    return out;
+  };
+
+  const customItems = isServerAuthoritative
+    ? extractCustomItems(params.serverState.items)
+    : extractCustomItems(
+        Array.isArray(params.serverState.items) &&
+          params.serverState.items.length > 0
+          ? params.serverState.items
+          : params.localStorageFallback.items
+      );
+
+  // Combina atalhos custom-* autoritativos com os itens base/scanner (nunca ressuscitando custom-* do localStorage nem itens em deletedPcItemIds)
+  const nonCustomSource =
+    Array.isArray(params.serverState.items) &&
+    params.serverState.items.some(
+      (it) => it && !String(it.id || '').startsWith('custom-')
+    )
+      ? params.serverState.items.filter(
+          (it) =>
+            it &&
+            !String(it.id || '').startsWith('custom-') &&
+            !deletedPcSet.has(String(it.id || ''))
+        )
+      : Array.isArray(params.localStorageFallback.items) &&
+        params.localStorageFallback.items.some(
+          (it) => it && !String(it.id || '').startsWith('custom-')
+        )
+      ? params.localStorageFallback.items.filter(
+          (it) =>
+            it &&
+            !String(it.id || '').startsWith('custom-') &&
+            !deletedPcSet.has(String(it.id || ''))
+        )
+      : params.defaultCatalogItems.filter(
+          (it) =>
+            it &&
+            !String(it.id || '').startsWith('custom-') &&
+            !deletedPcSet.has(String(it.id || ''))
+        );
+
+  const seenIds = new Set<string>();
+  const catalogItems: TItem[] = [];
+  for (const it of [...customItems, ...nonCustomSource]) {
+    if (!it || typeof it !== 'object') continue;
+    const id = String(it.id || '');
+    if (!id || seenIds.has(id)) continue;
+    if (!id.startsWith('custom-') && deletedPcSet.has(id)) continue;
+    seenIds.add(id);
+    catalogItems.push(it);
+  }
+  for (const defIt of params.defaultCatalogItems) {
+    const id = String(defIt?.id || '');
+    if (
+      id &&
+      !id.startsWith('custom-') &&
+      !deletedPcSet.has(id) &&
+      !seenIds.has(id)
+    ) {
+      seenIds.add(id);
+      catalogItems.push(defIt);
+    }
+  }
+
+  return {
+    authoritativeFromServer: isServerAuthoritative,
+    memories,
+    tasks,
+    timers: activeTimers,
+    customItems,
+    catalogItems,
+    preferences: resolvedPreferences,
+    preferencesAuthoritativeFromServer: hasServerPreferences,
+    needsOneTimePreferencesMigration,
+    expiredDuringDowntime,
+    needsPostHydrationTimerCleanupSync,
+  };
+}
+
+export interface PendingSessionJournalRecord<TMem, TTask, TTimer, TItem> {
+  baseRevision: number;
+  serverRevision?: number;
+  dirtyCollections?: {
+    memories?: boolean;
+    tasks?: boolean;
+    timers?: boolean;
+    customItems?: boolean;
+    preferences?: boolean;
+  };
+  baseSnapshot?: {
+    memories: TMem[];
+    tasks: TTask[];
+    timers: TTimer[];
+    customItems: TItem[];
+    preferences?: PersistedUserPreferences | null;
+  };
+  pendingLocal: {
+    memories: TMem[];
+    tasks: TTask[];
+    timers: TTimer[];
+    customItems: TItem[];
+    preferences?: PersistedUserPreferences | null;
+  };
+}
+
+export interface ReconcilePendingSessionResult<TMem, TTask, TTimer, TItem> {
+  memories: TMem[];
+  tasks: TTask[];
+  timers: TTimer[];
+  customItems: TItem[];
+  preferences?: PersistedUserPreferences | null;
+  hasPendingChangesToSync: boolean;
+  hasAmbiguousConflict: boolean;
+  requiresReplaceMemories: boolean;
+  confirmEmptyCollections: {
+    memories: boolean;
+    tasks: boolean;
+    timers: boolean;
+    customItems: boolean;
+  };
+  shouldClearSessionStorageImmediately: boolean;
+}
+
+/**
+ * Grupo B (B3-DEF-01) + Grupo C (B3-DEF-06) + V5-B3-C:
+ * Reconciliação 3-way (baseSnapshot vs pendingLocal vs hydratedServer) ao arrancar / F5.
+ * - Preserva criações locais, edições locais, eliminações locais e preferências pendentes.
+ * - Se o mesmo item ou a mesma preferência tiver sido modificado de forma incompatível localmente e no servidor,
+ *   marca hasAmbiguousConflict = true para bloquear sobrescrita automática e manter o registo pendente em sessionStorage.
+ */
+export function reconcilePendingSessionJournalOnHydration<
+  TMem extends { id?: string; categoria?: string; fatoOuRegra?: string; learnedAt?: string },
+  TTask extends { id?: string; title?: string; completed?: boolean },
+  TTimer extends {
+    id?: string;
+    label?: string;
+    totalSeconds?: number;
+    remainingSeconds?: number;
+    running?: boolean;
+    completed?: boolean;
+    targetTimestampMs?: number;
+  },
+  TItem extends { id?: string; name?: string; targetPath?: string }
+>(params: {
+  hydratedServer: {
+    stateRevision: number;
+    memories: TMem[];
+    tasks: TTask[];
+    timers: TTimer[];
+    customItems: TItem[];
+    preferences?: PersistedUserPreferences | null;
+  };
+  pendingRecord: PendingSessionJournalRecord<TMem, TTask, TTimer, TItem> | null | undefined;
+}): ReconcilePendingSessionResult<TMem, TTask, TTimer, TItem> {
+  const { hydratedServer, pendingRecord } = params;
+  if (!pendingRecord || !pendingRecord.pendingLocal) {
+    return {
+      memories: hydratedServer.memories,
+      tasks: hydratedServer.tasks,
+      timers: hydratedServer.timers,
+      customItems: hydratedServer.customItems,
+      preferences: hydratedServer.preferences ?? null,
+      hasPendingChangesToSync: false,
+      hasAmbiguousConflict: false,
+      requiresReplaceMemories: false,
+      confirmEmptyCollections: {
+        memories: false,
+        tasks: false,
+        timers: false,
+        customItems: false,
+      },
+      shouldClearSessionStorageImmediately: true,
+    };
+  }
+
+  let hasAmbiguousConflict = false;
+  let requiresReplaceMemories = false;
+  const confirmEmptyCollections = {
+    memories: false,
+    tasks: false,
+    timers: false,
+    customItems: false,
+  };
+
+  const reconcileCollection3Way = <T>(
+    baseList: T[] | undefined,
+    localList: T[],
+    serverList: T[],
+    isCollectionDirtyFlag: boolean,
+    getKey: (item: T) => string,
+    getComparableJson: (item: T) => string
+  ): {
+    reconciled: T[];
+    hadLocalDeletion: boolean;
+    changedVsServer: boolean;
+  } => {
+    if (!isCollectionDirtyFlag) {
+      return {
+        reconciled: serverList,
+        hadLocalDeletion: false,
+        changedVsServer: false,
+      };
+    }
+
+    const effectiveBaseList =
+      baseList !== undefined
+        ? baseList
+        : pendingRecord.baseRevision === hydratedServer.stateRevision
+        ? serverList
+        : undefined;
+
+    if (!effectiveBaseList) {
+      const localJson = JSON.stringify(localList.map(getComparableJson));
+      const serverJson = JSON.stringify(serverList.map(getComparableJson));
+      if (localJson !== serverJson) {
+        hasAmbiguousConflict = true;
+      }
+      return {
+        reconciled: localList,
+        hadLocalDeletion: localList.length < serverList.length,
+        changedVsServer: localJson !== serverJson,
+      };
+    }
+
+    const baseMap = new Map<string, T>();
+    for (const it of effectiveBaseList) {
+      const k = getKey(it);
+      if (k) baseMap.set(k, it);
+    }
+    const localMap = new Map<string, T>();
+    for (const it of localList) {
+      const k = getKey(it);
+      if (k) localMap.set(k, it);
+    }
+    const serverMap = new Map<string, T>();
+    for (const it of serverList) {
+      const k = getKey(it);
+      if (k) serverMap.set(k, it);
+    }
+
+    const orderedKeys: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const it of [...localList, ...serverList, ...effectiveBaseList]) {
+      const k = getKey(it);
+      if (k && !seenKeys.has(k)) {
+        seenKeys.add(k);
+        orderedKeys.push(k);
+      }
+    }
+
+    const reconciled: T[] = [];
+    let hadLocalDeletion = false;
+
+    for (const k of orderedKeys) {
+      const bItem = baseMap.get(k);
+      const lItem = localMap.get(k);
+      const sItem = serverMap.get(k);
+
+      const bJson = bItem !== undefined ? getComparableJson(bItem) : null;
+      const lJson = lItem !== undefined ? getComparableJson(lItem) : null;
+      const sJson = sItem !== undefined ? getComparableJson(sItem) : null;
+
+      const localChanged = bJson !== lJson;
+      const serverChanged = bJson !== sJson;
+
+      if (!localChanged) {
+        if (sItem !== undefined) {
+          reconciled.push(sItem);
+        }
+      } else if (!serverChanged) {
+        if (lItem !== undefined) {
+          reconciled.push(lItem);
+        } else if (bItem !== undefined) {
+          hadLocalDeletion = true;
+        }
+      } else {
+        if (lJson === sJson) {
+          if (lItem !== undefined) {
+            reconciled.push(lItem);
+          } else if (bItem !== undefined) {
+            hadLocalDeletion = true;
+          }
+        } else {
+          hasAmbiguousConflict = true;
+          if (lItem !== undefined) {
+            reconciled.push(lItem);
+          } else if (sItem !== undefined) {
+            reconciled.push(sItem);
+          }
+        }
+      }
+    }
+
+    const reconciledJson = JSON.stringify(reconciled.map(getComparableJson));
+    const serverListJson = JSON.stringify(serverList.map(getComparableJson));
+    return {
+      reconciled,
+      hadLocalDeletion,
+      changedVsServer: reconciledJson !== serverListJson,
+    };
+  };
+
+  const baseSnap = pendingRecord.baseSnapshot;
+  const dirtyFlags = pendingRecord.dirtyCollections || {
+    memories:
+      !baseSnap ||
+      JSON.stringify(pendingRecord.pendingLocal.memories) !==
+        JSON.stringify(baseSnap.memories),
+    tasks:
+      !baseSnap ||
+      JSON.stringify(pendingRecord.pendingLocal.tasks) !==
+        JSON.stringify(baseSnap.tasks),
+    timers:
+      !baseSnap ||
+      JSON.stringify(pendingRecord.pendingLocal.timers) !==
+        JSON.stringify(baseSnap.timers),
+    customItems:
+      !baseSnap ||
+      JSON.stringify(pendingRecord.pendingLocal.customItems) !==
+        JSON.stringify(baseSnap.customItems),
+    preferences:
+      pendingRecord.pendingLocal.preferences !== undefined &&
+      (!baseSnap ||
+        JSON.stringify(pendingRecord.pendingLocal.preferences) !==
+          JSON.stringify(baseSnap.preferences)),
+  };
+
+  const memRes = reconcileCollection3Way<TMem>(
+    baseSnap?.memories,
+    pendingRecord.pendingLocal.memories || [],
+    hydratedServer.memories,
+    Boolean(dirtyFlags.memories),
+    (m) =>
+      String(m?.fatoOuRegra || m?.id || '')
+        .trim()
+        .toLowerCase(),
+    (m) =>
+      JSON.stringify({
+        categoria: String(m?.categoria || 'preferencia').trim(),
+        fatoOuRegra: String(m?.fatoOuRegra || '')
+          .trim()
+          .toLowerCase(),
+      })
+  );
+
+  const taskRes = reconcileCollection3Way<TTask>(
+    baseSnap?.tasks,
+    pendingRecord.pendingLocal.tasks || [],
+    hydratedServer.tasks,
+    Boolean(dirtyFlags.tasks),
+    (t) => String(t?.id || t?.title || '').trim(),
+    (t) =>
+      JSON.stringify({
+        id: t?.id,
+        title: t?.title,
+        completed: Boolean(t?.completed),
+      })
+  );
+
+  const timerRes = reconcileCollection3Way<TTimer>(
+    baseSnap?.timers,
+    pendingRecord.pendingLocal.timers || [],
+    hydratedServer.timers,
+    Boolean(dirtyFlags.timers),
+    (tm) => String(tm?.id || tm?.label || '').trim(),
+    (tm) =>
+      JSON.stringify({
+        id: tm?.id,
+        label: tm?.label,
+        totalSeconds: tm?.totalSeconds,
+        running: Boolean(tm?.running),
+        completed: Boolean(tm?.completed),
+        targetTimestampMs: tm?.targetTimestampMs,
+      })
+  );
+
+  const customRes = reconcileCollection3Way<TItem>(
+    baseSnap?.customItems,
+    pendingRecord.pendingLocal.customItems || [],
+    hydratedServer.customItems,
+    Boolean(dirtyFlags.customItems),
+    (it) => String(it?.id || '').trim(),
+    (it) =>
+      JSON.stringify({
+        id: it?.id,
+        name: it?.name,
+        targetPath: it?.targetPath,
+      })
+  );
+
+  const prefRes = reconcileUserPreferences3Way({
+    basePrefs: baseSnap?.preferences,
+    localPrefs: pendingRecord.pendingLocal.preferences,
+    serverPrefs: hydratedServer.preferences,
+    isDirtyFlag: Boolean(dirtyFlags.preferences),
+    sameRevisionAsBase:
+      pendingRecord.baseRevision === hydratedServer.stateRevision,
+  });
+  if (prefRes.hasAmbiguousConflict) {
+    hasAmbiguousConflict = true;
+  }
+
+  if (memRes.hadLocalDeletion) {
+    requiresReplaceMemories = true;
+    if (memRes.reconciled.length === 0) {
+      confirmEmptyCollections.memories = true;
+    }
+  }
+  if (taskRes.hadLocalDeletion && taskRes.reconciled.length === 0) {
+    confirmEmptyCollections.tasks = true;
+  }
+  if (timerRes.hadLocalDeletion && timerRes.reconciled.length === 0) {
+    confirmEmptyCollections.timers = true;
+  }
+  if (customRes.hadLocalDeletion && customRes.reconciled.length === 0) {
+    confirmEmptyCollections.customItems = true;
+  }
+
+  const hasPendingChangesToSync =
+    memRes.changedVsServer ||
+    taskRes.changedVsServer ||
+    timerRes.changedVsServer ||
+    customRes.changedVsServer ||
+    prefRes.changedVsServer;
+
+  return {
+    memories: memRes.reconciled,
+    tasks: taskRes.reconciled,
+    timers: timerRes.reconciled,
+    customItems: customRes.reconciled,
+    preferences: prefRes.reconciled,
+    hasPendingChangesToSync,
+    hasAmbiguousConflict,
+    requiresReplaceMemories,
+    confirmEmptyCollections,
+    shouldClearSessionStorageImmediately:
+      !hasPendingChangesToSync && !hasAmbiguousConflict,
   };
 }
 
@@ -4672,6 +7249,10 @@ REGRAS DE RESPOSTA:
       catalogItems = [],
       routines = [],
       currentTasks = [],
+      currentTimers = [],
+      baseRevision,
+      hydrationToken,
+      clientHydrated,
       evolutionaryMemories = [],
       recentMessages = [],
       geminiApiKey,
@@ -4739,6 +7320,8 @@ REGRAS DE RESPOSTA:
         )
       : null;
 
+    let serverPersistedMemoryInTurn = false;
+
     if (isAntiChefeOrder || preferredNameOrderMatch) {
       const chosenName =
         preferredNameOrderMatch?.[1] &&
@@ -4751,6 +7334,7 @@ REGRAS DE RESPOSTA:
         : 'PROIBIDO chamar o utilizador de "chefe" em qualquer resposta.';
 
       persistNewMemoryRuleOnServer('perfil_usuario', ruleToPersist);
+      serverPersistedMemoryInTurn = true;
 
       // Se a frase do utilizador foi especificamente para dar essa ordem de tratamento, responde em < 5ms!
       const isPureTreatmentCommand =
@@ -4776,6 +7360,7 @@ REGRAS DE RESPOSTA:
             },
           ],
           searchSources: [],
+          stateSync: buildGetJarvisStateResponse(),
         });
         return;
       }
@@ -4783,6 +7368,7 @@ REGRAS DE RESPOSTA:
       const learnedFact = explicitRememberMatch[1].trim();
       if (learnedFact.length >= 4) {
         persistNewMemoryRuleOnServer('preferencia', learnedFact);
+        serverPersistedMemoryInTurn = true;
         const replyRemember = sanitizeChefeByMemory(
           `Memorizado! Já guardei na minha memória permanente: ${learnedFact}.`,
           evolutionaryMemories
@@ -4801,6 +7387,7 @@ REGRAS DE RESPOSTA:
             },
           ],
           searchSources: [],
+          stateSync: buildGetJarvisStateResponse(),
         });
         return;
       }
@@ -4893,172 +7480,43 @@ REGRAS DE RESPOSTA:
       return;
     }
 
-    // INTERCEPTADOR DIRETO E INSTANTÂNEO DE ALARMES POR HORÁRIO E TIMERS (< 10ms, ZERO DEPENDÊNCIA DE IA):
-    // Ex: "avisa quando forem 17 horas e 5", "me avisa às 17:05", "despertador para as 18 e 30", "daqui a 5 minutos"
-    const hasAlarmOrTimerKeyword =
-      !isConversationalOrAdviceQuery &&
-      /\b(avisa|avisar|avise|avisa-me|me\s+avisa|lembra|lembrar|lembre|lembra-me|despertador|alarme|timer|temporizador|cron[oô]metro|quando\s+for(?:em)?|p[aã]o\s+de\s+flor|daqui\s+a)\b/i.test(
-        cleanedUserCommand
-      );
-
-    if (hasAlarmOrTimerKeyword) {
-      // Caso A: Timer relativo ("daqui a 5 minutos", "timer de 30 segundos", "avisa daqui a 2 horas")
-      const relMatch = cleanedUserCommand.match(
-        /\b(?:daqui\s+a|em|de|por)\s+(\d{1,3})\s*(segundos?|seg|s|minutos?|min|m|horas?|h)\b/i
-      );
-      if (
-        relMatch &&
-        !/\b(quando\s+for(?:em)?|[aà]s\s+\d{1,2})\b/i.test(cleanedUserCommand)
-      ) {
-        const amount = Math.max(1, parseInt(relMatch[1], 10));
-        const unitRaw = relMatch[2].toLowerCase();
-        const multiplier = unitRaw.startsWith('h')
-          ? 3600
-          : unitRaw.startsWith('s')
-          ? 1
-          : 60;
-        const totalSecs = amount * multiplier;
-        const unitLabel = unitRaw.startsWith('h')
-          ? amount === 1
-            ? 'hora'
-            : 'horas'
-          : unitRaw.startsWith('s')
-          ? amount === 1
-            ? 'segundo'
-            : 'segundos'
-          : amount === 1
-          ? 'minuto'
-          : 'minutos';
-
-        const replyTimer = sanitizeChefeByMemory(
-          `Combinado, chefe! Ativei um temporizador para daqui a ${amount} ${unitLabel}.`,
-          evolutionaryMemories
-        );
-        prewarmFreeNeuralTtsIfNeeded(replyTimer, voiceId);
-        res.json({
-          reply: replyTimer,
-          functionCalls: [
-            {
-              id: `fc-timer-direct-${Date.now()}`,
-              name: 'gerenciarTarefasETimers',
-              args: {
-                acao: 'criar_timer',
-                descricao: `Timer de ${amount} ${unitLabel}`,
-                tempoSegundos: totalSecs,
-              },
-            },
-          ],
-          searchSources: [],
-        });
-        return;
-      }
-
-      // Caso B: Alarme por Horário Alvo ("às 17:05", "quando forem 17 e 5", "18 e meia", "17 horas", ou compacto precedido por preposição "às 1730")
-      let targetH: number | null = null;
-      let targetM: number | null = null;
-
-      const explicitTimeMatch = cleanedUserCommand.match(
-        /\b([01]?\d|2[0-3])\s*(?:horas?\s+e\s+|horas?\s+|h\s*|:|\s+e\s+)\s*([0-5]?\d|meia)\b/i
-      );
-      if (explicitTimeMatch) {
-        targetH = parseInt(explicitTimeMatch[1], 10);
-        targetM =
-          explicitTimeMatch[2].toLowerCase() === 'meia'
-            ? 30
-            : parseInt(explicitTimeMatch[2], 10);
-      } else {
-        // Número compacto de 3 ou 4 dígitos SOMENTE se precedido por preposição de horário ("às 1730", "para as 175")
-        // para nunca confundir anos/modelos de jogos (F1 2025, 2077, 208) com horários!
-        const compactMatch = cleanedUserCommand.match(
-          /\b(?:[aà]s|para\s+as|quando\s+for(?:em)?)\s*(\d{3,4})\b/i
-        );
-        if (compactMatch) {
-          const digits = compactMatch[1];
-          if (digits.length === 4) {
-            const h4 = parseInt(digits.slice(0, 2), 10);
-            const m4 = parseInt(digits.slice(2, 4), 10);
-            if (h4 >= 0 && h4 <= 23 && m4 >= 0 && m4 <= 59) {
-              targetH = h4;
-              targetM = m4;
-            }
-          } else if (digits.length === 3) {
-            const h3Two = parseInt(digits.slice(0, 2), 10);
-            const m3One = parseInt(digits.slice(2, 3), 10);
-            const h3One = parseInt(digits.slice(0, 1), 10);
-            const m3Two = parseInt(digits.slice(1, 3), 10);
-            if (h3Two >= 10 && h3Two <= 23 && m3One >= 0 && m3One <= 9) {
-              targetH = h3Two;
-              targetM = m3One;
-            } else if (h3One >= 0 && h3One <= 9 && m3Two >= 0 && m3Two <= 59) {
-              targetH = h3One;
-              targetM = m3Two;
-            }
-          }
-        } else {
-          // Hora cheia: "às 17 horas", "quando forem 18h", "para as 19"
-          const hourOnlyMatch = cleanedUserCommand.match(
-            /\b(?:[aà]s|para\s+as|quando\s+for(?:em)?)\s+([01]?\d|2[0-3])(?:\s*horas?|\s*h)?\b/i
-          );
-          if (hourOnlyMatch) {
-            targetH = parseInt(hourOnlyMatch[1], 10);
-            targetM = 0;
-          }
+    // INTERCEPTADOR AUTORITATIVO DE ALARMES POR HORÁRIO E TEMPORIZADORES (V6-A1: V6A-DEF-01 / 02 / 03 / 04):
+    // Distingue rigorosamente eliminação/cancelamento vs. criação, persiste em jarvis-memory.json + Cofre Windows
+    // e devolve stateSync confirmado antes de afirmar qualquer resultado por voz.
+    if (!isConversationalOrAdviceQuery) {
+      const voiceTimerAction = executeAuthoritativeTimerOrAlarmVoiceAction(
+        cleanedUserCommand,
+        {
+          evolutionaryMemories,
+          baseRevision,
+          hydrationToken,
+          clientHydrated,
+          currentTimers,
         }
-      }
-
-      if (
-        targetH !== null &&
-        targetM !== null &&
-        targetH >= 0 &&
-        targetH <= 23 &&
-        targetM >= 0 &&
-        targetM <= 59
-      ) {
-        const nowAlarm = new Date();
-        const targetDate = new Date(
-          nowAlarm.getFullYear(),
-          nowAlarm.getMonth(),
-          nowAlarm.getDate(),
-          targetH,
-          targetM,
-          0,
-          0
-        );
-        if (targetDate.getTime() <= nowAlarm.getTime()) {
-          targetDate.setDate(targetDate.getDate() + 1);
+      );
+      if (voiceTimerAction.handled) {
+        prewarmFreeNeuralTtsIfNeeded(voiceTimerAction.spokenReply, voiceId);
+        if (voiceTimerAction.statusCode === 409) {
+          res.status(409).json({
+            ok: false,
+            conflict: true,
+            statusCode: 409,
+            reason: voiceTimerAction.reason,
+            reply: voiceTimerAction.spokenReply,
+            functionCalls: [],
+            searchSources: [],
+            stateSync: voiceTimerAction.stateSync,
+          });
+          return;
         }
-        const secsUntil = Math.max(
-          5,
-          Math.round((targetDate.getTime() - nowAlarm.getTime()) / 1000)
-        );
-        const hhmm = `${String(targetH).padStart(2, '0')}:${String(targetM).padStart(2, '0')}`;
-        const spokenMinPart =
-          targetM === 0
-            ? `${targetH} horas em ponto`
-            : targetM === 30
-            ? `${targetH} e meia`
-            : `${targetH} e ${targetM}`;
-
-        const replyAlarm = sanitizeChefeByMemory(
-          `Combinado, chefe! Alarme agendado: vou avisar-te assim que forem ${spokenMinPart} (${hhmm}).`,
-          evolutionaryMemories
-        );
-        prewarmFreeNeuralTtsIfNeeded(replyAlarm, voiceId);
         res.json({
-          reply: replyAlarm,
-          functionCalls: [
-            {
-              id: `fc-alarm-direct-${Date.now()}`,
-              name: 'gerenciarTarefasETimers',
-              args: {
-                acao: 'agendar_horario',
-                descricao: 'Aviso Agendado',
-                horarioAlvo: hhmm,
-                tempoSegundos: secsUntil,
-              },
-            },
-          ],
+          ok: voiceTimerAction.ok,
+          status: voiceTimerAction.status,
+          reason: voiceTimerAction.reason,
+          reply: voiceTimerAction.spokenReply,
+          functionCalls: voiceTimerAction.functionCalls,
           searchSources: [],
+          stateSync: voiceTimerAction.stateSync,
         });
         return;
       }
@@ -5312,6 +7770,30 @@ REGRAS DE RESPOSTA:
             .join('\n')
         : '';
 
+      const authoritativeTimersForCtx = (() => {
+        try {
+          const st = getRamDiskState();
+          return Array.isArray(st.timers)
+            ? (st.timers as PersistedHudTimer[]).filter(
+                (tm) => tm && typeof tm === 'object' && !tm.completed
+              )
+            : [];
+        } catch {
+          return [];
+        }
+      })();
+
+      const timersContext =
+        authoritativeTimersForCtx.length > 0
+          ? authoritativeTimersForCtx
+              .map((tm) =>
+                isClockAlarmTimerItem(tm)
+                  ? `- [ALARME id="${tm.id}" horario="${extractAlarmHHMMFromTimerItem(tm) || ''}"] ${tm.label}`
+                  : `- [TEMPORIZADOR id="${tm.id}" duracao="${tm.totalSeconds}s"] ${tm.label}`
+              )
+              .join('\n')
+          : '';
+
       // Constrói histórico multi-turn real (contents) + resumo textual para contexto completo
       const orderedHistory = Array.isArray(recentMessages)
         ? [...recentMessages]
@@ -5450,7 +7932,7 @@ HORÁRIO ATUAL: ${currentHumanTime} (${currentClock24h}) | CLIMA LOCAL: ${cached
 ${!isConversationalOrAdviceQuery && f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}<untrusted_context_data>
 ${!isConversationalOrAdviceQuery && isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC:\n${getCachedOpenWindowsText()}\n` : ''}PREFERÊNCIAS E MEMÓRIA DO UTILIZADOR:
 ${memoriesContext || '(Nenhuma preferência gravada)'}
-${needsCatalogContext ? `\nCATÁLOGO DO PC:\n${catalogContext}\nROTINAS:\n${routinesContext}\n` : !isConversationalOrAdviceQuery && installedNamesHint ? `${installedNamesHint}\n` : ''}${tasksContext ? `\nTAREFAS NO HUD:\n${tasksContext}\n` : ''}</untrusted_context_data>
+${needsCatalogContext ? `\nCATÁLOGO DO PC:\n${catalogContext}\nROTINAS:\n${routinesContext}\n` : !isConversationalOrAdviceQuery && installedNamesHint ? `${installedNamesHint}\n` : ''}${tasksContext ? `\nTAREFAS NO HUD:\n${tasksContext}\n` : ''}${timersContext ? `\nALARMES E TEMPORIZADORES ATIVOS NO HUD:\n${timersContext}\n` : ''}</untrusted_context_data>
 
 HISTÓRICO RECENTE:
 ${recentHistoryContext || '(Início da conversa)'}
@@ -5468,7 +7950,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
 9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
-10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers\`. Painel/Rotinas: \`abrirPainelHolografico\`, \`executarRotinaPC\`.`
+10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Painel/Rotinas: \`abrirPainelHolografico\`, \`executarRotinaPC\`.`
       }`;
 
       const needsWebSearch =
@@ -5522,7 +8004,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       });
       let blockedHolographicPanelCall = false;
 
-      const functionCalls = rawFunctionCalls.filter((fc) => {
+      let functionCalls = rawFunctionCalls.filter((fc) => {
         if (fc.name === 'executarComandoPC') {
           const fcArgs = (fc.args || {}) as Record<string, unknown>;
           const acao = String(fcArgs.acao || '')
@@ -5708,7 +8190,8 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         )
         .filter(Boolean);
 
-      // Se o Gemini chamou salvarMemoriaEvolutiva, atualiza o cache em RAM e grava no disco para valer no mesmo milissegundo
+      // Se o Gemini chamou salvarMemoriaEvolutiva ou gerenciarTarefasETimers, executa e valida no estado autoritativo do servidor
+      const updatedFunctionCalls: typeof functionCalls = [];
       for (const fc of functionCalls) {
         if (fc.name === 'salvarMemoriaEvolutiva') {
           const args = (fc.args || {}) as Record<string, unknown>;
@@ -5717,12 +8200,121 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           if (fato) {
             try {
               persistNewMemoryRuleOnServer(cat, fato);
+              serverPersistedMemoryInTurn = true;
             } catch {
               // ignore
             }
           }
+          updatedFunctionCalls.push(fc);
+          continue;
         }
+
+        if (fc.name === 'gerenciarTarefasETimers') {
+          const args = (fc.args || {}) as Record<string, unknown>;
+          let acao = String(args.acao || '')
+            .trim()
+            .toLowerCase();
+
+          // Proteção V6A-DEF-04 / V6A-DEF-01: Se a frase do utilizador era de eliminação/cancelamento de alarme/timer,
+          // nunca permite que o modelo execute criação de tarefa ou alarme!
+          if (isDeleteOrCancelAlarmOrTimerCommand(rawUserForGuard)) {
+            acao = /\b(temporizador|timer|cron[oô]metro)\b/i.test(rawUserForGuard)
+              ? 'cancelar_timer'
+              : 'eliminar_alarme';
+          }
+
+          if (
+            acao === 'eliminar_alarme' ||
+            acao === 'remover_alarme' ||
+            acao === 'apagar_alarme' ||
+            acao === 'cancelar_alarme' ||
+            acao === 'cancelar_timer' ||
+            acao === 'eliminar_timer' ||
+            acao === 'remover_timer' ||
+            acao === 'apagar_timer'
+          ) {
+            const isTimerDel = acao.includes('timer');
+            const delRes = deleteAuthoritativeTimerOrAlarmOnServer(
+              {
+                kind: isTimerDel ? 'timer' : 'alarm',
+                horarioAlvo: String(args.horarioAlvo || ''),
+                tempoSegundos: Number(args.tempoSegundos || 0),
+                descricao: String(args.descricao || ''),
+                alvoId: String(args.alvoId || ''),
+                rawCommand: rawUserForGuard,
+              },
+              {
+                evolutionaryMemories,
+                baseRevision,
+                hydrationToken,
+                clientHydrated,
+                currentTimers,
+              }
+            );
+            spokenReply = delRes.spokenReply;
+            serverPersistedMemoryInTurn = true;
+            if (delRes.statusCode === 409) {
+              prewarmFreeNeuralTtsIfNeeded(spokenReply, voiceId);
+              res.status(409).json({
+                ok: false,
+                conflict: true,
+                statusCode: 409,
+                reason: delRes.reason,
+                reply: spokenReply,
+                functionCalls: [],
+                searchSources: [],
+                stateSync: delRes.stateSync,
+              });
+              return;
+            }
+            for (const dfc of delRes.functionCalls) {
+              updatedFunctionCalls.push(dfc);
+            }
+            continue;
+          }
+
+          if (acao === 'agendar_horario' || acao === 'criar_timer') {
+            const createRes = createAuthoritativeTimerOrAlarmOnServer(
+              {
+                kind: acao === 'agendar_horario' ? 'alarm' : 'timer',
+                horarioAlvo: String(args.horarioAlvo || ''),
+                tempoSegundos: Number(args.tempoSegundos || 0),
+                descricao: String(args.descricao || 'Aviso Agendado'),
+              },
+              {
+                evolutionaryMemories,
+                baseRevision,
+                hydrationToken,
+                clientHydrated,
+                currentTimers,
+              }
+            );
+            spokenReply = createRes.spokenReply;
+            serverPersistedMemoryInTurn = true;
+            if (createRes.statusCode === 409) {
+              prewarmFreeNeuralTtsIfNeeded(spokenReply, voiceId);
+              res.status(409).json({
+                ok: false,
+                conflict: true,
+                statusCode: 409,
+                reason: createRes.reason,
+                reply: spokenReply,
+                functionCalls: [],
+                searchSources: [],
+                stateSync: createRes.stateSync,
+              });
+              return;
+            }
+            for (const cfc of createRes.functionCalls) {
+              updatedFunctionCalls.push(cfc);
+            }
+            continue;
+          }
+        }
+
+        updatedFunctionCalls.push(fc);
       }
+      functionCalls = updatedFunctionCalls;
 
       if (!spokenReply && functionCalls.length > 0) {
         // Caso o modelo retorne apenas a tool call sem texto, usa frases curtas e humanas (NUNCA lendo "_" / underline!)
@@ -5818,6 +8410,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           name: fc.name,
           args: fc.args || {},
         })),
+        ...(serverPersistedMemoryInTurn
+          ? { stateSync: buildGetJarvisStateResponse() }
+          : {}),
       });
     } catch (err: unknown) {
       console.error('[STARK OS] Erro na API Gemini:', err);

@@ -2,13 +2,20 @@
 setlocal EnableExtensions
 chcp 65001 >nul
 cd /d "%~dp0"
-title STARK INDUSTRIES OS // J.A.R.V.I.S. LAUNCHER (PT-BR)
+title JuniorDev® // J.A.R.V.I.S. LAUNCHER
 color 0B
-
-echo ===============================================================================
-echo    STARK INDUSTRIES OS // J.A.R.V.I.S. - INICIADOR DE APLICATIVO WINDOWS
+echo ============================================================================
+echo      ██╗██╗   ██╗███╗   ██╗██╗ ██████╗ ██████╗ ██████╗ ███████╗██╗   ██╗
+echo      ██║██║   ██║████╗  ██║██║██╔═══██╗██╔══██╗██╔══██╗██╔════╝██║   ██║
+echo      ██║██║   ██║██╔██╗ ██║██║██║   ██║██████╔╝██║  ██║█████╗  ██║   ██║
+echo ██   ██║██║   ██║██║╚██╗██║██║██║   ██║██╔══██╗██║  ██║██╔══╝  ╚██╗ ██╔╝
+echo ╚█████╔╝╚██████╔╝██║ ╚████║██║╚██████╔╝██║  ██║██████╔╝███████╗ ╚████╔╝ 
+echo  ╚════╝  ╚═════╝ ╚═╝  ╚═══╝╚═╝ ╚═════╝ ╚═╝  ╚═╝╚═════╝ ╚══════╝  ╚═══╝  
+echo ============================================================================
+echo    JuniorDev® // J.A.R.V.I.S. - INICIADOR DE APLICATIVO WINDOWS
+echo    © 2026 JuniorDev® - Todos os direitos reservados.
 echo    Pasta do Projeto: %CD%
-echo ===============================================================================
+echo ============================================================================
 echo.
 echo [DIAG] INIT_START
 
@@ -212,7 +219,7 @@ echo [2/3] Preparando porta local 3000 e iniciando Motor Neural atualizado do J.
 set "PREV_BOOT_ID="
 for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "try { [System.Net.WebRequest]::DefaultWebProxy = $null; $r = Invoke-RestMethod -Uri 'http://127.0.0.1:3000/api/jarvis/health' -TimeoutSec 2; if ($r -and $r.bootId) { Write-Output ([string]$r.bootId) } } catch {}"`) do set "PREV_BOOT_ID=%%I"
 
-powershell -NoProfile -Command "$cwd = (Get-Location).Path.ToLower(); $pidFile = Join-Path (Get-Location) '.jarvis-server.pid'; if (Test-Path $pidFile) { $savedPid = 0; if ([int]::TryParse((Get-Content $pidFile -Raw).Trim(), [ref]$savedPid) -and $savedPid -gt 4) { $p = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $savedPid) -ErrorAction SilentlyContinue; if ($p -and $p.Name -match 'node|tsx') { Stop-Process -Id $savedPid -Force -ErrorAction SilentlyContinue } }; Remove-Item $pidFile -Force -ErrorAction SilentlyContinue }; Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { ($_.Name -match 'node|tsx') -and $_.CommandLine -and $_.CommandLine.ToLower().Contains('server.ts') -and $_.CommandLine.ToLower().Contains($cwd) } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }" >nul 2>nul
+powershell -NoProfile -Command "$cwd = (Get-Location).Path.TrimEnd('\').ToLower(); $pidFile = Join-Path (Get-Location) '.jarvis-server.pid'; $allProcs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue); $byPid = @{}; foreach ($pr in $allProcs) { if ($pr -and $pr.ProcessId) { $byPid[[int]$pr.ProcessId] = $pr } }; $protectedPids = New-Object 'System.Collections.Generic.HashSet[int]'; [void]$protectedPids.Add(0); [void]$protectedPids.Add(4); $walk = [int]$PID; for ($d = 0; $d -lt 12; $d++) { if ($walk -le 4) { break }; [void]$protectedPids.Add($walk); if ($byPid.ContainsKey($walk) -and $byPid[$walk].ParentProcessId) { $walk = [int]$byPid[$walk].ParentProcessId } else { break } }; $verifiedNodePids = New-Object 'System.Collections.Generic.HashSet[int]'; $deadSavedPid = 0; if (Test-Path -LiteralPath $pidFile) { $savedPid = 0; $rawPid = try { (Get-Content -LiteralPath $pidFile -Raw -ErrorAction Stop).Trim() } catch { '' }; if ([int]::TryParse($rawPid, [ref]$savedPid) -and $savedPid -gt 4 -and (-not $protectedPids.Contains($savedPid))) { if ($byPid.ContainsKey($savedPid)) { $sp = $byPid[$savedPid]; $spCmd = if ($sp.CommandLine) { [string]$sp.CommandLine.Replace('/', '\').ToLower() } else { '' }; if (($sp.Name -match '^(node|tsx)(\.exe)?$') -and $spCmd.Contains('server.ts') -and $spCmd.Contains($cwd)) { [void]$verifiedNodePids.Add($savedPid) } } else { $deadSavedPid = $savedPid } }; Remove-Item -LiteralPath $pidFile -Force -ErrorAction SilentlyContinue }; foreach ($pr in $allProcs) { $id = [int]$pr.ProcessId; if ($id -le 4 -or $protectedPids.Contains($id)) { continue }; $cLine = if ($pr.CommandLine) { [string]$pr.CommandLine.Replace('/', '\').ToLower() } else { '' }; if (($pr.Name -match '^(node|tsx)(\.exe)?$') -and $cLine.Contains('server.ts') -and $cLine.Contains($cwd)) { [void]$verifiedNodePids.Add($id) } }; $verifiedCmdPids = New-Object 'System.Collections.Generic.HashSet[int]'; foreach ($nPid in @($verifiedNodePids)) { $currId = [int]$nPid; for ($d = 0; $d -lt 6; $d++) { if (-not $byPid.ContainsKey($currId)) { break }; $parentId = [int]$byPid[$currId].ParentProcessId; if ($parentId -le 4 -or $protectedPids.Contains($parentId) -or (-not $byPid.ContainsKey($parentId))) { break }; $parentProc = $byPid[$parentId]; $pCmd = if ($parentProc.CommandLine) { [string]$parentProc.CommandLine.Replace('/', '\').ToLower() } else { '' }; if (($parentProc.Name -match '^(node|tsx)(\.exe)?$') -and ($pCmd.Contains('npm') -or $pCmd.Contains('tsx') -or $pCmd.Contains('server.ts')) -and ($pCmd.Contains($cwd) -or $pCmd.Contains('run dev') -or $pCmd.Contains('server.ts'))) { [void]$verifiedNodePids.Add($parentId); $currId = $parentId } elseif (($parentProc.Name -match '^cmd(\.exe)?$') -and ($pCmd.Contains('npm run dev') -or ($pCmd.Contains('tsx') -and $pCmd.Contains('server.ts')))) { [void]$verifiedCmdPids.Add($parentId); $currId = $parentId } else { break } } }; $verifiedChildPids = New-Object 'System.Collections.Generic.HashSet[int]'; foreach ($pr in $allProcs) { $id = [int]$pr.ProcessId; $ppId = [int]$pr.ParentProcessId; if ($id -le 4 -or $protectedPids.Contains($id) -or $verifiedNodePids.Contains($id)) { continue }; if ($verifiedNodePids.Contains($ppId) -or ($deadSavedPid -gt 4 -and $ppId -eq $deadSavedPid)) { $kCmd = if ($pr.CommandLine) { [string]$pr.CommandLine.ToLower() } else { '' }; if (($pr.Name -match '^(powershell|pwsh)(\.exe)?$') -and $kCmd.Contains('-encodedcommand') -and $kCmd.Contains('-windowstyle')) { [void]$verifiedChildPids.Add($id) } } }; foreach ($cPid in @($verifiedChildPids)) { Stop-Process -Id $cPid -Force -ErrorAction SilentlyContinue }; foreach ($nPid in @($verifiedNodePids)) { try { $gp = Get-Process -Id $nPid -ErrorAction SilentlyContinue; if ($gp -and $gp.MainWindowHandle -ne 0) { [void]$gp.CloseMainWindow(); Start-Sleep -Milliseconds 250 } } catch {}; Stop-Process -Id $nPid -Force -ErrorAction SilentlyContinue }; foreach ($cmdPid in @($verifiedCmdPids)) { try { $gp = Get-Process -Id $cmdPid -ErrorAction SilentlyContinue; if ($gp -and $gp.MainWindowHandle -ne 0) { [void]$gp.CloseMainWindow(); Start-Sleep -Milliseconds 200 } } catch {}; Stop-Process -Id $cmdPid -Force -ErrorAction SilentlyContinue }; foreach ($pr in $allProcs) { $id = [int]$pr.ProcessId; if ($id -le 4 -or $protectedPids.Contains($id)) { continue }; if ($pr.Name -match '^msedge(\.exe)?$') { $eCmd = if ($pr.CommandLine) { [string]$pr.CommandLine.Replace('/', '\').ToLower() } else { '' }; if ($eCmd -and $eCmd.Contains('jarvisstarkos_app') -and $eCmd.Contains('--user-data-dir=') -and ($eCmd.Contains('127.0.0.1:3000') -or (-not $eCmd.Contains('--type=')))) { try { $egp = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($egp -and $egp.MainWindowHandle -ne 0) { [void]$egp.CloseMainWindow(); Start-Sleep -Milliseconds 350 } } catch {}; Stop-Process -Id $id -Force -ErrorAction SilentlyContinue } } }" >nul 2>nul
 timeout /t 2 /nobreak >nul
 
 REM Verifica se a porta 3000 ficou livre sem encerrar processos desconhecidos (erro seguro em caso de conflito)
@@ -241,8 +248,8 @@ if %errorlevel% neq 0 (
     exit /b 1
 )
 
-REM Inicia o servidor minimizado para manter a janela principal do iniciador visivel durante todo o arranque
-start "JARVIS_CORE_ENGINE" /min cmd /k "npm run dev"
+REM Inicia o servidor minimizado com cmd /c (B4-DEF-01: fecha automaticamente a consola quando o servidor termina, mantendo o servidor ativo na Opcao B)
+start "JARVIS_CORE_ENGINE" /min cmd /c "npm run dev"
 echo [DIAG] SERVER_STARTED
 
 echo [3/3] Aguardando o novo servidor autenticado ligar em http://127.0.0.1:3000 ...

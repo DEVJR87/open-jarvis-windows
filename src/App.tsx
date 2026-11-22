@@ -77,6 +77,134 @@ import { useJarvisMicrophone } from './voice/useJarvisMicrophone';
 const STORAGE_KEY_CATALOG = 'stark_hud_catalog_real_v4';
 const STORAGE_KEY_MEMORIES = 'stark_hud_evolutionary_memory_v1';
 const STORAGE_KEY_DELETED_PC_ITEMS = 'stark_hud_deleted_pc_items_v1';
+const STORAGE_KEY_HUD_VISIBLE = 'stark_hud_visible_v1';
+const STORAGE_KEY_ECO_MODE = 'stark_hud_eco_mode_v1';
+const STORAGE_KEY_TTS_ENABLED = 'stark_hud_tts_enabled_v1';
+const STORAGE_KEY_F1_PINNED = 'stark_hud_f1_pinned_v1';
+const STORAGE_KEY_PREFS_PRE_MIGRATION = 'stark_hud_prefs_pre_migration_v5b3c';
+const STORAGE_KEY_PREFS_MIGRATED = 'stark_hud_prefs_migration_done_v5b3c';
+
+const LOCAL_STORAGE_PREF_KEYS_V5B3C = [
+  'stark_hud_speech_lang_v1',
+  'stark_hud_wake_word_only_v1',
+  'stark_hud_ptt_mode_v1',
+  'stark_hud_ptt_key_code_v1',
+  'stark_hud_ptt_key_label_v1',
+  'stark_hud_mic_device_id_v1',
+  'stark_hud_theme_v1',
+  STORAGE_KEY_HUD_VISIBLE,
+  STORAGE_KEY_ECO_MODE,
+  STORAGE_KEY_TTS_ENABLED,
+  STORAGE_KEY_F1_PINNED,
+  STORAGE_KEY_DELETED_PC_ITEMS,
+  'stark_hud_elevenlabs_v2',
+] as const;
+
+interface PersistedVoiceProfilePreferencesClient {
+  enabled: boolean;
+  voiceId: string;
+  voiceName: string;
+  modelId: string;
+  stability: number;
+  similarityBoost: number;
+  styleExaggeration: number;
+  useSpeakerBoost: boolean;
+}
+
+interface PersistedUserPreferencesClient {
+  speechLang: 'pt-PT' | 'pt-BR';
+  wakeWordOnly: boolean;
+  pushToTalkMode: boolean;
+  pttKeyCode: string;
+  pttKeyLabel: string;
+  selectedMicDeviceId: string;
+  hudTheme: HudThemeId;
+  hudVisible: boolean;
+  ecoMode: boolean;
+  ttsEnabled: boolean;
+  f1HudPinned: boolean;
+  deletedPcItemIds: string[];
+  voiceProfile: PersistedVoiceProfilePreferencesClient;
+}
+
+function detectPreExistingLocalStoragePreferences(): boolean {
+  try {
+    return LOCAL_STORAGE_PREF_KEYS_V5B3C.some(
+      (k) => localStorage.getItem(k) !== null
+    );
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeClientPreferencesSnapshot(input: {
+  speechLang: 'pt-PT' | 'pt-BR';
+  wakeWordOnly: boolean;
+  pushToTalkMode: boolean;
+  pttKeyCode: string;
+  pttKeyLabel: string;
+  selectedMicDeviceId: string;
+  hudTheme: HudThemeId;
+  hudVisible: boolean;
+  ecoMode: boolean;
+  ttsEnabled: boolean;
+  f1HudPinned: boolean;
+  deletedPcItemIds: string[];
+  elevenLabsConfig: ElevenLabsVoiceConfig;
+}): PersistedUserPreferencesClient {
+  const uniqueDeletedIds: string[] = [];
+  const seenDel = new Set<string>();
+  for (const rawId of input.deletedPcItemIds || []) {
+    const id = String(rawId || '').trim();
+    if (!id || seenDel.has(id)) continue;
+    seenDel.add(id);
+    uniqueDeletedIds.push(id);
+  }
+  const cfg = input.elevenLabsConfig;
+  // C-RISK-01: NUNCA inclui cfg.apiKey, GEMINI_API_KEY ou qualquer segredo no payload de preferências!
+  return {
+    speechLang: input.speechLang === 'pt-BR' ? 'pt-BR' : 'pt-PT',
+    wakeWordOnly: Boolean(input.wakeWordOnly),
+    pushToTalkMode: Boolean(input.pushToTalkMode),
+    pttKeyCode: String(input.pttKeyCode || 'Space').trim() || 'Space',
+    pttKeyLabel: String(input.pttKeyLabel || 'ESPAÇO').trim() || 'ESPAÇO',
+    selectedMicDeviceId: String(input.selectedMicDeviceId || '').trim(),
+    hudTheme:
+      input.hudTheme === 'gold' ||
+      input.hudTheme === 'crimson' ||
+      input.hudTheme === 'emerald'
+        ? input.hudTheme
+        : 'cyan',
+    hudVisible: Boolean(input.hudVisible),
+    ecoMode: Boolean(input.ecoMode),
+    ttsEnabled: Boolean(input.ttsEnabled),
+    f1HudPinned: Boolean(input.f1HudPinned),
+    deletedPcItemIds: uniqueDeletedIds,
+    voiceProfile: {
+      enabled: Boolean(cfg?.enabled ?? true),
+      voiceId:
+        String(cfg?.voiceId || 'edge_antonio_neural').trim() ||
+        'edge_antonio_neural',
+      voiceName:
+        String(
+          cfg?.voiceName || 'Antônio Neural (J.A.R.V.I.S. PT-BR Oficial)'
+        ).trim() || 'Antônio Neural (J.A.R.V.I.S. PT-BR Oficial)',
+      modelId:
+        String(cfg?.modelId || 'eleven_multilingual_v2').trim() ||
+        'eleven_multilingual_v2',
+      stability: Number.isFinite(Number(cfg?.stability))
+        ? Math.min(1, Math.max(0, Number(cfg.stability)))
+        : 0.58,
+      similarityBoost: Number.isFinite(Number(cfg?.similarityBoost))
+        ? Math.min(1, Math.max(0, Number(cfg.similarityBoost)))
+        : 0.84,
+      styleExaggeration: Number.isFinite(Number(cfg?.style))
+        ? Math.min(1, Math.max(0, Number(cfg.style)))
+        : 0.22,
+      useSpeakerBoost: Boolean(cfg?.useSpeakerBoost ?? true),
+    },
+  };
+}
 
 const LEGACY_FACTORY_ITEM_IDS = new Set([
   'game-cs2',
@@ -108,8 +236,20 @@ function isLegacyDemoMemoryClient(m: EvolutionaryMemoryItem): boolean {
 }
 
 export default function App() {
-  // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO)
-  const [hudVisible, setHudVisible] = useState<boolean>(false);
+  const hasPreExistingLocalStoragePrefsRef = useRef<boolean>(
+    detectPreExistingLocalStoragePreferences()
+  );
+
+  // 1. ESTADO PADRÃO: TELA 100% LIMPA (MODO PURO J.A.R.V.I.S. / FURTIVO) — Hidratado sem piscar do cache local
+  const [hudVisible, setHudVisible] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_HUD_VISIBLE);
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return false;
+  });
   const [onDemandWing, setOnDemandWing] = useState<'none' | 'left' | 'right'>(
     'none'
   );
@@ -130,7 +270,15 @@ export default function App() {
     isNativeWindows: false,
   });
 
-  const [ecoMode, setEcoMode] = useState<boolean>(true);
+  const [ecoMode, setEcoMode] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_ECO_MODE);
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return true;
+  });
   const [hudTheme, setHudTheme] = useState<HudThemeId>(() => {
     try {
       const saved = localStorage.getItem('stark_hud_theme_v1');
@@ -313,14 +461,48 @@ export default function App() {
   const [voiceState, setVoiceState] = useState<VoiceEngineState>('idle');
   const [alwaysListening, setAlwaysListening] = useState<boolean>(false);
   const [micStreamActive, setMicStreamActive] = useState<boolean>(false);
-  const [ttsEnabled, setTtsEnabled] = useState<boolean>(true);
+  const [ttsEnabled, setTtsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_TTS_ENABLED);
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return true;
+  });
   const [liveTranscript, setLiveTranscript] = useState<string>('');
   const [filteredPreviewText, setFilteredPreviewText] = useState<string>('');
   const [lastSpokenText, setLastSpokenText] = useState<string>('');
   const [commandInput, setCommandInput] = useState<string>('');
 
   const [isBridgeModalOpen, setIsBridgeModalOpen] = useState<boolean>(false);
-  const [f1HudPinned, setF1HudPinned] = useState<boolean>(false);
+  const [f1HudPinned, setF1HudPinned] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_F1_PINNED);
+      if (saved !== null) return saved === 'true';
+    } catch {
+      // ignore
+    }
+    return false;
+  });
+  const [deletedPcItemIds, setDeletedPcItemIds] = useState<string[]>(() => {
+    try {
+      const rawDel = localStorage.getItem(STORAGE_KEY_DELETED_PC_ITEMS);
+      if (rawDel) {
+        const parsed = JSON.parse(rawDel);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .map((x) => String(x || '').trim())
+            .filter(Boolean);
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return [];
+  });
+  const deletedPcItemIdsRef = useRef<string[]>(deletedPcItemIds);
+  deletedPcItemIdsRef.current = deletedPcItemIds;
   const [f1Telemetry, setF1Telemetry] =
     useState<F1ClientTelemetryData | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<{
@@ -366,6 +548,18 @@ export default function App() {
   const lastSpokenJarvisTextRef = useRef<string>('');
   const hudVisibleRef = useRef<boolean>(hudVisible);
   hudVisibleRef.current = hudVisible;
+  const hudThemeRef = useRef<HudThemeId>(hudTheme);
+  hudThemeRef.current = hudTheme;
+  const ecoModeRef = useRef<boolean>(ecoMode);
+  ecoModeRef.current = ecoMode;
+  const ttsEnabledRef = useRef<boolean>(ttsEnabled);
+  ttsEnabledRef.current = ttsEnabled;
+  const f1HudPinnedRef = useRef<boolean>(f1HudPinned);
+  f1HudPinnedRef.current = f1HudPinned;
+  const pttKeyCodeRef = useRef<string>(pttKeyCode);
+  pttKeyCodeRef.current = pttKeyCode;
+  const pttKeyLabelRef = useRef<string>(pttKeyLabel);
+  pttKeyLabelRef.current = pttKeyLabel;
   const elevenLabsConfigRef = useRef<ElevenLabsVoiceConfig>(elevenLabsConfig);
   elevenLabsConfigRef.current = elevenLabsConfig;
   const autoFullscreenTriggeredRef = useRef<boolean>(false);
@@ -586,6 +780,25 @@ export default function App() {
     [startAudioAndVoiceEngine]
   );
 
+  // C-RISK-02: Se o selectedMicDeviceId guardado deixou de existir entre os dispositivos enumerados com deviceId concreto,
+  // reverte de forma segura para o microfone padrão ('') sem loops de atualização nem bloqueio de captura.
+  useEffect(() => {
+    if (!selectedMicDeviceId) return;
+    const concreteDeviceIds = availableMicDevices
+      .map((d) => String(d?.deviceId || '').trim())
+      .filter((id) => id.length > 0);
+    if (concreteDeviceIds.length === 0) return;
+    if (!concreteDeviceIds.includes(selectedMicDeviceId)) {
+      selectedMicDeviceIdRef.current = '';
+      setSelectedMicDeviceId('');
+      try {
+        localStorage.setItem('stark_hud_mic_device_id_v1', '');
+      } catch {
+        // ignore
+      }
+    }
+  }, [availableMicDevices, selectedMicDeviceId]);
+
   const hasLoadedDiskStateRef = useRef<boolean>(false);
   const hydrationPhaseRef = useRef<
     'idle' | 'awaiting_react_commit' | 'committed' | 'failed'
@@ -595,10 +808,11 @@ export default function App() {
   const pendingHydrationCommitRef = useRef<{
     stateRevision: number;
     hydrationToken: string;
-    memoriesJson: string;
-    tasksJson: string;
-    timersJson: string;
-    customItemsJson: string;
+    serverMemoriesJson: string;
+    serverTasksJson: string;
+    serverTimersJson: string;
+    serverCustomItemsJson: string;
+    serverPreferencesJson: string;
   } | null>(null);
   const lastConfirmedServerSnapshotRef = useRef<{
     stateRevision: number;
@@ -607,12 +821,130 @@ export default function App() {
     tasksJson: string;
     timersJson: string;
     customItemsJson: string;
+    preferencesJson: string;
   } | null>(null);
   const syncPausedByRevisionConflictRef = useRef<boolean>(false);
   const pendingUnsavedConflictRef = useRef<Record<string, unknown> | null>(
     null
   );
   const hydrationRetryTimerRef = useRef<number | null>(null);
+  const pendingReplaceMemoriesRef = useRef<boolean>(false);
+  const pendingMigrateLocalPreferencesRef = useRef<boolean>(false);
+  const isSyncPostInFlightRef = useRef<boolean>(false);
+  const hasQueuedSyncPostRef = useRef<boolean>(false);
+  const needsImmediatePostHydrationSyncRef = useRef<boolean>(false);
+  const pendingSessionStorageClearAfterSyncRef = useRef<boolean>(false);
+
+  const buildCurrentPreferencesClient =
+    useCallback((): PersistedUserPreferencesClient => {
+      return sanitizeClientPreferencesSnapshot({
+        speechLang: speechLangRef.current,
+        wakeWordOnly: wakeWordOnlyRef.current,
+        pushToTalkMode: pushToTalkModeRef.current,
+        pttKeyCode: pttKeyCodeRef.current,
+        pttKeyLabel: pttKeyLabelRef.current,
+        selectedMicDeviceId: selectedMicDeviceIdRef.current,
+        hudTheme: hudThemeRef.current,
+        hudVisible: hudVisibleRef.current,
+        ecoMode: ecoModeRef.current,
+        ttsEnabled: ttsEnabledRef.current,
+        f1HudPinned: f1HudPinnedRef.current,
+        deletedPcItemIds: deletedPcItemIdsRef.current,
+        elevenLabsConfig: elevenLabsConfigRef.current,
+      });
+    }, []);
+
+  const applyPersistedPreferencesToClient = useCallback(
+    (prefs: PersistedUserPreferencesClient) => {
+      speechLangRef.current = prefs.speechLang;
+      setSpeechLang(prefs.speechLang);
+
+      wakeWordOnlyRef.current = prefs.wakeWordOnly;
+      setWakeWordOnly(prefs.wakeWordOnly);
+
+      pushToTalkModeRef.current = prefs.pushToTalkMode;
+      setPushToTalkMode(prefs.pushToTalkMode);
+
+      pttKeyCodeRef.current = prefs.pttKeyCode;
+      setPttKeyCode(prefs.pttKeyCode);
+
+      pttKeyLabelRef.current = prefs.pttKeyLabel;
+      setPttKeyLabel(prefs.pttKeyLabel);
+
+      selectedMicDeviceIdRef.current = prefs.selectedMicDeviceId;
+      setSelectedMicDeviceId(prefs.selectedMicDeviceId);
+
+      hudThemeRef.current = prefs.hudTheme;
+      setHudTheme(prefs.hudTheme);
+
+      hudVisibleRef.current = prefs.hudVisible;
+      setHudVisible(prefs.hudVisible);
+
+      ecoModeRef.current = prefs.ecoMode;
+      setEcoMode(prefs.ecoMode);
+
+      ttsEnabledRef.current = prefs.ttsEnabled;
+      setTtsEnabled(prefs.ttsEnabled);
+
+      f1HudPinnedRef.current = prefs.f1HudPinned;
+      setF1HudPinned(prefs.f1HudPinned);
+
+      deletedPcItemIdsRef.current = prefs.deletedPcItemIds;
+      setDeletedPcItemIds([...prefs.deletedPcItemIds]);
+
+      // Preserva apiKey local do utilizador (C-RISK-01: o servidor nunca armazena nem devolve apiKey)
+      const validModelId =
+        prefs.voiceProfile.modelId === 'eleven_flash_v2_5' ||
+        prefs.voiceProfile.modelId === 'eleven_turbo_v2_5' ||
+        prefs.voiceProfile.modelId === 'eleven_multilingual_v2'
+          ? prefs.voiceProfile.modelId
+          : 'eleven_multilingual_v2';
+      const nextElevenConfig: ElevenLabsVoiceConfig = {
+        ...elevenLabsConfigRef.current,
+        enabled: prefs.voiceProfile.enabled,
+        voiceId: prefs.voiceProfile.voiceId,
+        voiceName: prefs.voiceProfile.voiceName,
+        modelId: validModelId,
+        stability: prefs.voiceProfile.stability,
+        similarityBoost: prefs.voiceProfile.similarityBoost,
+        style: prefs.voiceProfile.styleExaggeration,
+        useSpeakerBoost: prefs.voiceProfile.useSpeakerBoost,
+      };
+      elevenLabsConfigRef.current = nextElevenConfig;
+      setElevenLabsConfig(nextElevenConfig);
+      saveElevenLabsConfig(nextElevenConfig);
+
+      try {
+        localStorage.setItem('stark_hud_speech_lang_v1', prefs.speechLang);
+        localStorage.setItem(
+          'stark_hud_wake_word_only_v1',
+          String(prefs.wakeWordOnly)
+        );
+        localStorage.setItem(
+          'stark_hud_ptt_mode_v1',
+          String(prefs.pushToTalkMode)
+        );
+        localStorage.setItem('stark_hud_ptt_key_code_v1', prefs.pttKeyCode);
+        localStorage.setItem('stark_hud_ptt_key_label_v1', prefs.pttKeyLabel);
+        localStorage.setItem(
+          'stark_hud_mic_device_id_v1',
+          prefs.selectedMicDeviceId
+        );
+        localStorage.setItem('stark_hud_theme_v1', prefs.hudTheme);
+        localStorage.setItem(STORAGE_KEY_HUD_VISIBLE, String(prefs.hudVisible));
+        localStorage.setItem(STORAGE_KEY_ECO_MODE, String(prefs.ecoMode));
+        localStorage.setItem(STORAGE_KEY_TTS_ENABLED, String(prefs.ttsEnabled));
+        localStorage.setItem(STORAGE_KEY_F1_PINNED, String(prefs.f1HudPinned));
+        localStorage.setItem(
+          STORAGE_KEY_DELETED_PC_ITEMS,
+          JSON.stringify(prefs.deletedPcItemIds)
+        );
+      } catch {
+        // ignore
+      }
+    },
+    []
+  );
 
   const sanitizeChefeTextClient = useCallback((rawText: string): string => {
     return sanitizeChefeTextWithMemories(rawText, memoriesRef.current || []);
@@ -629,12 +961,17 @@ export default function App() {
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data?.items)) {
-          let deletedIds = new Set<string>();
+          let deletedIds = new Set<string>(deletedPcItemIdsRef.current || []);
           try {
             const rawDel = localStorage.getItem(STORAGE_KEY_DELETED_PC_ITEMS);
             if (rawDel) {
               const arr = JSON.parse(rawDel);
-              if (Array.isArray(arr)) deletedIds = new Set(arr);
+              if (Array.isArray(arr)) {
+                for (const id of arr) {
+                  const cleanId = String(id || '').trim();
+                  if (cleanId) deletedIds.add(cleanId);
+                }
+              }
             }
           } catch {
             // ignore
@@ -642,6 +979,8 @@ export default function App() {
           // Se o utilizador clicou explicitamente em "LER PC" (forceRefresh), limpa os ocultos para reexibir tudo o que está no PC
           if (forceRefresh) {
             deletedIds.clear();
+            deletedPcItemIdsRef.current = [];
+            setDeletedPcItemIds([]);
             try {
               localStorage.removeItem(STORAGE_KEY_DELETED_PC_ITEMS);
             } catch {
@@ -686,18 +1025,26 @@ export default function App() {
   }, []);
 
   const handleDeleteCatalogItem = useCallback((id: string) => {
-    try {
-      const rawDel = localStorage.getItem(STORAGE_KEY_DELETED_PC_ITEMS);
-      const list: string[] = rawDel ? JSON.parse(rawDel) : [];
-      if (!list.includes(id)) {
-        list.push(id);
-        localStorage.setItem(STORAGE_KEY_DELETED_PC_ITEMS, JSON.stringify(list));
-      }
-    } catch {
-      // ignore
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    if (!cleanId.startsWith('custom-')) {
+      setDeletedPcItemIds((prev) => {
+        if (prev.includes(cleanId)) return prev;
+        const next = [...prev, cleanId];
+        deletedPcItemIdsRef.current = next;
+        try {
+          localStorage.setItem(
+            STORAGE_KEY_DELETED_PC_ITEMS,
+            JSON.stringify(next)
+          );
+        } catch {
+          // ignore
+        }
+        return next;
+      });
     }
     setItems((prev) => {
-      const next = prev.filter((item) => item.id !== id);
+      const next = prev.filter((item) => item.id !== cleanId);
       itemsRef.current = next;
       return next;
     });
@@ -726,6 +1073,7 @@ export default function App() {
             tasks?: HudTask[] | null;
             items?: QuickLaunchItem[] | null;
             timers?: HudTimer[] | null;
+            preferences?: PersistedUserPreferencesClient | null;
           }
         | undefined;
       if (
@@ -743,6 +1091,7 @@ export default function App() {
       const localCustom = extractCustomCatalogItemsClient(
         itemsRef.current || []
       );
+      const localPrefs = buildCurrentPreferencesClient();
 
       const serverMem: EvolutionaryMemoryItem[] = Array.isArray(
         currentState.memories
@@ -759,12 +1108,18 @@ export default function App() {
       const nowMs = Date.now();
       const serverTimers: HudTimer[] = Array.isArray(currentState.timers)
         ? currentState.timers
+            .filter((tm: HudTimer) => !tm.completed)
             .map((tm: HudTimer) => {
-              if (tm.running && !tm.completed && tm.targetTimestampMs) {
-                const rem = Math.max(
-                  1,
-                  Math.round((tm.targetTimestampMs - nowMs) / 1000)
-                );
+              if (tm.running && tm.targetTimestampMs) {
+                const rem = Math.ceil((tm.targetTimestampMs - nowMs) / 1000);
+                if (rem <= 0) {
+                  return {
+                    ...tm,
+                    remainingSeconds: 0,
+                    running: false,
+                    completed: true,
+                  };
+                }
                 return { ...tm, remainingSeconds: rem };
               }
               return tm;
@@ -776,16 +1131,23 @@ export default function App() {
           ? (currentState.items as QuickLaunchItem[])
           : []
       );
+      const serverPrefs: PersistedUserPreferencesClient | null =
+        currentState.preferences &&
+        typeof currentState.preferences === 'object'
+          ? currentState.preferences
+          : null;
 
       const localMemJson = JSON.stringify(localMem);
       const localTasksJson = JSON.stringify(localTasks);
       const localTimersJson = JSON.stringify(localTimers);
       const localCustomJson = JSON.stringify(localCustom);
+      const localPrefsJson = JSON.stringify(localPrefs);
 
       const serverMemJson = JSON.stringify(serverMem);
       const serverTasksJson = JSON.stringify(serverTasks);
       const serverTimersJson = JSON.stringify(serverTimers);
       const serverCustomJson = JSON.stringify(serverCustom);
+      const serverPrefsJson = serverPrefs ? JSON.stringify(serverPrefs) : '';
 
       const dirtyMemories = baseline
         ? localMemJson !== baseline.memoriesJson &&
@@ -803,9 +1165,17 @@ export default function App() {
         ? localCustomJson !== baseline.customItemsJson &&
           localCustomJson !== serverCustomJson
         : localCustom.length > 0 && localCustomJson !== serverCustomJson;
+      const dirtyPreferences = baseline
+        ? localPrefsJson !== baseline.preferencesJson &&
+          (serverPrefs === null || localPrefsJson !== serverPrefsJson)
+        : serverPrefs !== null && localPrefsJson !== serverPrefsJson;
 
       const hasPendingLocalChanges =
-        dirtyMemories || dirtyTasks || dirtyTimers || dirtyCustom;
+        dirtyMemories ||
+        dirtyTasks ||
+        dirtyTimers ||
+        dirtyCustom ||
+        dirtyPreferences;
 
       // Atualiza apenas coleções sem alterações locais pendentes; preserva trabalho local não guardado
       if (!dirtyMemories) {
@@ -830,9 +1200,28 @@ export default function App() {
           return merged;
         });
       }
+      if (!dirtyPreferences && serverPrefs) {
+        applyPersistedPreferencesToClient(serverPrefs);
+      }
 
       if (hasPendingLocalChanges) {
         syncPausedByRevisionConflictRef.current = true;
+        let parsedBaseSnapshot: Record<string, unknown> | undefined;
+        if (baseline) {
+          try {
+            parsedBaseSnapshot = {
+              memories: JSON.parse(baseline.memoriesJson || '[]'),
+              tasks: JSON.parse(baseline.tasksJson || '[]'),
+              timers: JSON.parse(baseline.timersJson || '[]'),
+              customItems: JSON.parse(baseline.customItemsJson || '[]'),
+              preferences: baseline.preferencesJson
+                ? JSON.parse(baseline.preferencesJson)
+                : null,
+            };
+          } catch {
+            parsedBaseSnapshot = undefined;
+          }
+        }
         const conflictRecord = {
           detectedAt: new Date().toISOString(),
           baseRevision: baseline?.stateRevision ?? -1,
@@ -842,12 +1231,15 @@ export default function App() {
             tasks: dirtyTasks,
             timers: dirtyTimers,
             customItems: dirtyCustom,
+            preferences: dirtyPreferences,
           },
+          baseSnapshot: parsedBaseSnapshot,
           pendingLocal: {
             memories: localMem,
             tasks: localTasks,
             timers: localTimers,
             customItems: localCustom,
+            preferences: localPrefs,
           },
         };
         pendingUnsavedConflictRef.current = conflictRecord;
@@ -882,86 +1274,203 @@ export default function App() {
           tasksJson: serverTasksJson,
           timersJson: serverTimersJson,
           customItemsJson: serverCustomJson,
+          preferencesJson: serverPrefsJson || localPrefsJson,
         };
-      }
-    },
-    [extractCustomCatalogItemsClient]
-  );
-
-  const handleDeleteMemoryRule = useCallback(
-    (id: string) => {
-      setMemories((prev) => {
-        const next = prev.filter((m) => m.id !== id);
-        memoriesRef.current = next;
         try {
-          localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(next));
+          sessionStorage.removeItem('jarvis_pending_conflict_v5b3b2');
+          sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
         } catch {
           // ignore
         }
-        if (
-          hasLoadedDiskStateRef.current &&
-          hydrationPhaseRef.current === 'committed' &&
-          hydrationTokenRef.current &&
-          stateRevisionRef.current !== null &&
-          !syncPausedByRevisionConflictRef.current
-        ) {
-          const currentTasks = tasksRef.current || [];
-          const currentItems = itemsRef.current || [];
-          const currentTimers = timersRef.current || [];
-          const currentCustom = extractCustomCatalogItemsClient(currentItems);
-          jarvisFetch('/api/jarvis/state', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              memories: next,
-              tasks: currentTasks,
-              items: currentItems,
-              timers: currentTimers,
-              replaceMemories: true,
-              hydrationToken: hydrationTokenRef.current,
-              baseRevision: stateRevisionRef.current,
-              clientHydrated: true,
-              confirmEmptyCollections: {
-                memories: next.length === 0,
-                tasks: currentTasks.length === 0,
-                timers: currentTimers.length === 0,
-                customItems: currentCustom.length === 0,
-              },
-            }),
-          })
-            .then(async (res) => {
-              const data = await res.json().catch(() => null);
-              if (res.status === 409) {
-                reconcileStateOnHttp409Client(data);
-                return;
-              }
-              if (
-                res.ok &&
-                data?.ok === true &&
-                typeof data.stateRevision === 'number' &&
-                typeof data.hydrationToken === 'string'
-              ) {
-                stateRevisionRef.current = data.stateRevision;
-                hydrationTokenRef.current = data.hydrationToken;
-                lastConfirmedServerSnapshotRef.current = {
-                  stateRevision: data.stateRevision,
-                  hydrationToken: data.hydrationToken,
-                  memoriesJson: JSON.stringify(next),
-                  tasksJson: JSON.stringify(currentTasks),
-                  timersJson: JSON.stringify(currentTimers),
-                  customItemsJson: JSON.stringify(currentCustom),
-                };
-              }
-            })
-            .catch(() => {});
-        }
-        return next;
-      });
+      }
     },
-    [extractCustomCatalogItemsClient, reconcileStateOnHttp409Client]
+    [
+      applyPersistedPreferencesToClient,
+      buildCurrentPreferencesClient,
+      extractCustomCatalogItemsClient,
+    ]
   );
 
-  // Carrega estado persistido em disco (jarvis-memory.json) + barreira real de hidratação V5-B3-B2
+  // Grupo C (B3-DEF-05 + B3-RISK-02 + V5-B3-C): Fluxo único e controlado de POST /api/jarvis/state com semáforo in-flight
+  const executeControlledStateSyncPost = useCallback(
+    (options?: { keepalive?: boolean }) => {
+      if (
+        !hasLoadedDiskStateRef.current ||
+        hydrationPhaseRef.current !== 'committed' ||
+        !hydrationTokenRef.current ||
+        stateRevisionRef.current === null ||
+        syncPausedByRevisionConflictRef.current
+      ) {
+        return;
+      }
+
+      if (isSyncPostInFlightRef.current && !options?.keepalive) {
+        hasQueuedSyncPostRef.current = true;
+        return;
+      }
+
+      const currentMemories = memoriesRef.current || [];
+      const currentTasks = tasksRef.current || [];
+      const currentItems = itemsRef.current || [];
+      const currentTimers = timersRef.current || [];
+      const currentCustom = extractCustomCatalogItemsClient(currentItems);
+      const currentPrefs = buildCurrentPreferencesClient();
+
+      const baseline = lastConfirmedServerSnapshotRef.current;
+      const curMemJson = JSON.stringify(currentMemories);
+      const curTasksJson = JSON.stringify(currentTasks);
+      const curTimersJson = JSON.stringify(currentTimers);
+      const curCustomJson = JSON.stringify(currentCustom);
+      const curPrefsJson = JSON.stringify(currentPrefs);
+
+      if (
+        baseline &&
+        !needsImmediatePostHydrationSyncRef.current &&
+        !pendingReplaceMemoriesRef.current &&
+        !pendingMigrateLocalPreferencesRef.current &&
+        curMemJson === baseline.memoriesJson &&
+        curTasksJson === baseline.tasksJson &&
+        curTimersJson === baseline.timersJson &&
+        curCustomJson === baseline.customItemsJson &&
+        curPrefsJson === baseline.preferencesJson
+      ) {
+        try {
+          sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const replaceMemFlag = pendingReplaceMemoriesRef.current;
+      const migrateLocalPrefsFlag = pendingMigrateLocalPreferencesRef.current;
+      if (!options?.keepalive) {
+        isSyncPostInFlightRef.current = true;
+      }
+
+      jarvisFetch('/api/jarvis/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        keepalive: Boolean(options?.keepalive),
+        body: JSON.stringify({
+          memories: currentMemories,
+          tasks: currentTasks,
+          items: currentItems,
+          timers: currentTimers,
+          preferences: currentPrefs,
+          migratingLocalPreferences: migrateLocalPrefsFlag,
+          replaceMemories: replaceMemFlag,
+          hydrationToken: hydrationTokenRef.current,
+          baseRevision: stateRevisionRef.current,
+          clientHydrated: true,
+          confirmEmptyCollections: {
+            memories: currentMemories.length === 0,
+            tasks: currentTasks.length === 0,
+            timers: currentTimers.length === 0,
+            customItems: currentCustom.length === 0,
+          },
+        }),
+      })
+        .then(async (res) => {
+          const data = await res.json().catch(() => null);
+          if (res.status === 409) {
+            reconcileStateOnHttp409Client(data);
+            return;
+          }
+          if (
+            res.ok &&
+            data?.ok === true &&
+            typeof data.stateRevision === 'number' &&
+            typeof data.hydrationToken === 'string'
+          ) {
+            stateRevisionRef.current = data.stateRevision;
+            hydrationTokenRef.current = data.hydrationToken;
+            pendingReplaceMemoriesRef.current = false;
+            pendingMigrateLocalPreferencesRef.current = false;
+            needsImmediatePostHydrationSyncRef.current = false;
+
+            let confirmedMemories = currentMemories;
+            if (Array.isArray(data.memories)) {
+              const serverMergedMemories = (
+                data.memories as EvolutionaryMemoryItem[]
+              ).filter((m) => m?.fatoOuRegra && !isLegacyDemoMemoryClient(m));
+              if (
+                JSON.stringify(serverMergedMemories) !==
+                JSON.stringify(currentMemories)
+              ) {
+                confirmedMemories = serverMergedMemories;
+                memoriesRef.current = serverMergedMemories;
+                setMemories([...serverMergedMemories]);
+              }
+            }
+
+            let confirmedPrefsJson = curPrefsJson;
+            if (data.preferences && typeof data.preferences === 'object') {
+              confirmedPrefsJson = JSON.stringify(data.preferences);
+            }
+
+            const confirmedMemJson = JSON.stringify(confirmedMemories);
+            lastConfirmedServerSnapshotRef.current = {
+              stateRevision: data.stateRevision,
+              hydrationToken: data.hydrationToken,
+              memoriesJson: confirmedMemJson,
+              tasksJson: curTasksJson,
+              timersJson: curTimersJson,
+              customItemsJson: curCustomJson,
+              preferencesJson: confirmedPrefsJson,
+            };
+
+            try {
+              localStorage.setItem(STORAGE_KEY_MEMORIES, confirmedMemJson);
+              localStorage.setItem(
+                STORAGE_KEY_CATALOG,
+                JSON.stringify(currentItems)
+              );
+              localStorage.setItem(STORAGE_KEY_PREFS_MIGRATED, 'true');
+              sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
+              if (pendingSessionStorageClearAfterSyncRef.current) {
+                sessionStorage.removeItem('jarvis_pending_conflict_v5b3b2');
+                pendingSessionStorageClearAfterSyncRef.current = false;
+                pendingUnsavedConflictRef.current = null;
+              }
+            } catch {
+              // ignore
+            }
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!options?.keepalive) {
+            isSyncPostInFlightRef.current = false;
+            if (
+              hasQueuedSyncPostRef.current &&
+              !syncPausedByRevisionConflictRef.current
+            ) {
+              hasQueuedSyncPostRef.current = false;
+              executeControlledStateSyncPost();
+            }
+          }
+        });
+    },
+    [
+      buildCurrentPreferencesClient,
+      extractCustomCatalogItemsClient,
+      reconcileStateOnHttp409Client,
+    ]
+  );
+
+  // B3-DEF-05: handleDeleteMemoryRule nunca faz chamada HTTP dentro do updater setMemories;
+  // sinaliza pendingReplaceMemoriesRef = true e delega ao fluxo único e controlado de POST!
+  const handleDeleteMemoryRule = useCallback((id: string) => {
+    pendingReplaceMemoriesRef.current = true;
+    setMemories((prev) => {
+      const next = prev.filter((m) => m.id !== id);
+      memoriesRef.current = next;
+      return next;
+    });
+  }, []);
+
+  // Carrega estado persistido em disco (jarvis-memory.json) + barreira real de hidratação V5-B3-B2/B3/C
   useEffect(() => {
     let unmounted = false;
 
@@ -994,92 +1503,606 @@ export default function App() {
             return;
           }
 
-          let hydratedMemories: EvolutionaryMemoryItem[] = [
-            ...(memoriesRef.current || []),
-          ];
-          if (Array.isArray(disk.memories) && disk.memories.length > 0) {
-            const merged: EvolutionaryMemoryItem[] = [];
-            const seen = new Set<string>();
-            for (const m of [...disk.memories, ...hydratedMemories]) {
-              const rule = String(m?.fatoOuRegra || '').trim();
-              if (!rule || isLegacyDemoMemoryClient(m)) {
-                continue;
-              }
-              const key = rule.toLowerCase();
-              if (!seen.has(key)) {
-                seen.add(key);
-                merged.push(m);
-              }
+          const isServerAuthoritative = disk.stateRevision >= 1;
+
+          // B3-DEF-02: Quando stateRevision >= 1, o servidor é a única fonte autoritativa!
+          // Memórias ou atalhos custom-* apagados no servidor NUNCA ressuscitam a partir do localStorage.
+          const cleanServerMemories: EvolutionaryMemoryItem[] = [];
+          const seenServerMem = new Set<string>();
+          const rawMemSource: EvolutionaryMemoryItem[] = isServerAuthoritative
+            ? Array.isArray(disk.memories)
+              ? disk.memories
+              : []
+            : Array.isArray(disk.memories) && disk.memories.length > 0
+            ? disk.memories
+            : memoriesRef.current || [];
+
+          for (const m of rawMemSource) {
+            const rule = String(m?.fatoOuRegra || '').trim();
+            if (!rule || isLegacyDemoMemoryClient(m)) continue;
+            const key = rule.toLowerCase();
+            if (!seenServerMem.has(key)) {
+              seenServerMem.add(key);
+              cleanServerMemories.push(m);
             }
-            hydratedMemories = merged;
           }
 
-          const hydratedTasks: HudTask[] = Array.isArray(disk.tasks)
+          const cleanServerTasks: HudTask[] = isServerAuthoritative
+            ? Array.isArray(disk.tasks)
+              ? (disk.tasks as HudTask[]).filter(
+                  (t) => !isLegacyDemoTaskClient(t)
+                )
+              : []
+            : Array.isArray(disk.tasks) && disk.tasks.length > 0
             ? (disk.tasks as HudTask[]).filter(
                 (t) => !isLegacyDemoTaskClient(t)
               )
-            : [];
+            : (tasksRef.current || []).filter(
+                (t) => !isLegacyDemoTaskClient(t)
+              );
 
-          let hydratedTimers: HudTimer[] = [];
-          if (Array.isArray(disk.timers) && disk.timers.length > 0) {
-            const nowMs = Date.now();
-            hydratedTimers = disk.timers
-              .map((tm: HudTimer) => {
-                if (tm.running && !tm.completed && tm.targetTimestampMs) {
-                  const rem = Math.max(
-                    1,
-                    Math.round((tm.targetTimestampMs - nowMs) / 1000)
-                  );
-                  return { ...tm, remainingSeconds: rem };
-                }
-                return tm;
-              })
-              .filter((tm: HudTimer) => !tm.completed);
-          }
+          // B3-DEF-07: Trata alarmes/temporizadores expirados enquanto o Jarvis esteve fechado
+          // sem agendar remainingSeconds = 1 (evita disparo sonoro tardio e repetição a cada F5)
+          const nowMs = Date.now();
+          const expiredDuringDowntime: HudTimer[] = [];
+          const cleanServerTimers: HudTimer[] = [];
+          let needsTimerCleanupSync = false;
+          const rawTimersSource: HudTimer[] = isServerAuthoritative
+            ? Array.isArray(disk.timers)
+              ? disk.timers
+              : []
+            : Array.isArray(disk.timers) && disk.timers.length > 0
+            ? disk.timers
+            : timersRef.current || [];
 
-          const diskCustomItems = extractCustomCatalogItemsClient(
-            Array.isArray(disk.items) ? (disk.items as QuickLaunchItem[]) : []
-          );
-          let hydratedItems = [...(itemsRef.current || [])];
-          if (diskCustomItems.length > 0) {
-            const existingNonCustom = hydratedItems.filter(
-              (it) => !String(it?.id || '').startsWith('custom-')
-            );
-            const seenCustomIds = new Set<string>();
-            const mergedCustom: QuickLaunchItem[] = [];
-            for (const cIt of [
-              ...diskCustomItems,
-              ...extractCustomCatalogItemsClient(hydratedItems),
-            ]) {
-              if (!seenCustomIds.has(cIt.id)) {
-                seenCustomIds.add(cIt.id);
-                mergedCustom.push(cIt);
-              }
+          for (const tm of rawTimersSource) {
+            if (!tm || typeof tm !== 'object') continue;
+            if (tm.completed) {
+              needsTimerCleanupSync = true;
+              continue;
             }
-            hydratedItems = [...mergedCustom, ...existingNonCustom];
+            if (tm.running) {
+              if (
+                typeof tm.targetTimestampMs === 'number' &&
+                Number.isFinite(tm.targetTimestampMs) &&
+                tm.targetTimestampMs > 0
+              ) {
+                const diffSec = Math.ceil((tm.targetTimestampMs - nowMs) / 1000);
+                if (diffSec <= 0) {
+                  expiredDuringDowntime.push({
+                    ...tm,
+                    remainingSeconds: 0,
+                    running: false,
+                    completed: true,
+                  });
+                  needsTimerCleanupSync = true;
+                  continue;
+                }
+                cleanServerTimers.push({
+                  ...tm,
+                  remainingSeconds: diffSec,
+                });
+              } else {
+                const safeRem = Math.max(
+                  1,
+                  Math.floor(Number(tm.remainingSeconds) || 1)
+                );
+                cleanServerTimers.push({
+                  ...tm,
+                  remainingSeconds: safeRem,
+                  targetTimestampMs: nowMs + safeRem * 1000,
+                });
+              }
+            } else {
+              cleanServerTimers.push({ ...tm });
+            }
           }
 
-          const hydratedCustomOnly =
-            extractCustomCatalogItemsClient(hydratedItems);
+          if (expiredDuringDowntime.length > 0) {
+            const labels = expiredDuringDowntime
+              .map((t) => `"${t.label}"`)
+              .join(', ');
+            setLogs((prev) => [
+              {
+                id: `log-expired-timer-${Date.now()}`,
+                timestamp: new Date().toTimeString().slice(0, 8),
+                level: 'INFO',
+                command: 'TIMER_EXPIRED_OFFLINE',
+                detail: `Temporizador/alarme concluído enquanto o Jarvis esteve encerrado: ${labels}.`,
+                latencyMs: 0,
+              },
+              ...prev.slice(0, 49),
+            ]);
+          }
+
+          const cleanServerCustomItems = isServerAuthoritative
+            ? extractCustomCatalogItemsClient(
+                Array.isArray(disk.items)
+                  ? (disk.items as QuickLaunchItem[])
+                  : []
+              )
+            : extractCustomCatalogItemsClient(
+                Array.isArray(disk.items) && disk.items.length > 0
+                  ? (disk.items as QuickLaunchItem[])
+                  : itemsRef.current || []
+              );
+
+          const cleanServerPreferences: PersistedUserPreferencesClient | null =
+            disk.preferences && typeof disk.preferences === 'object'
+              ? (disk.preferences as PersistedUserPreferencesClient)
+              : null;
+
+          const currentLocalPreferences = buildCurrentPreferencesClient();
+          let finalMemories = cleanServerMemories;
+          let finalTasks = cleanServerTasks;
+          let finalTimers = cleanServerTimers;
+          let finalCustomItems = cleanServerCustomItems;
+          let finalPreferences: PersistedUserPreferencesClient =
+            cleanServerPreferences || currentLocalPreferences;
+
+          // C-DEF-02: Se o servidor/cofre ainda não possui preferências (disk.preferences === null),
+          // verifica se existiam preferências válidas no localStorage antes da montagem para migração única e segura.
+          if (!cleanServerPreferences) {
+            let alreadyMigrated = false;
+            try {
+              alreadyMigrated =
+                localStorage.getItem(STORAGE_KEY_PREFS_MIGRATED) === 'true';
+            } catch {
+              alreadyMigrated = false;
+            }
+            if (
+              hasPreExistingLocalStoragePrefsRef.current &&
+              !alreadyMigrated
+            ) {
+              try {
+                if (!localStorage.getItem(STORAGE_KEY_PREFS_PRE_MIGRATION)) {
+                  localStorage.setItem(
+                    STORAGE_KEY_PREFS_PRE_MIGRATION,
+                    JSON.stringify({
+                      capturedAt: new Date().toISOString(),
+                      preferences: currentLocalPreferences,
+                    })
+                  );
+                }
+              } catch {
+                // ignore
+              }
+              pendingMigrateLocalPreferencesRef.current = true;
+              needsImmediatePostHydrationSyncRef.current = true;
+            }
+          }
+
+          if (needsTimerCleanupSync) {
+            needsImmediatePostHydrationSyncRef.current = true;
+          }
+
+          // B3-DEF-01 + B3-DEF-06 + V5-B3-C: Recuperação 3-way de alterações locais pendentes em sessionStorage após F5
+          let rawPendingSession: string | null = null;
+          try {
+            rawPendingSession =
+              sessionStorage.getItem('jarvis_pending_conflict_v5b3b2') ||
+              sessionStorage.getItem('jarvis_pending_journal_v5b3b3');
+          } catch {
+            rawPendingSession = null;
+          }
+
+          if (rawPendingSession) {
+            try {
+              const parsedPending = JSON.parse(rawPendingSession) as {
+                baseRevision?: number;
+                dirtyCollections?: {
+                  memories?: boolean;
+                  tasks?: boolean;
+                  timers?: boolean;
+                  customItems?: boolean;
+                  preferences?: boolean;
+                };
+                baseSnapshot?: {
+                  memories?: EvolutionaryMemoryItem[];
+                  tasks?: HudTask[];
+                  timers?: HudTimer[];
+                  customItems?: QuickLaunchItem[];
+                  preferences?: PersistedUserPreferencesClient | null;
+                };
+                pendingLocal?: {
+                  memories?: EvolutionaryMemoryItem[];
+                  tasks?: HudTask[];
+                  timers?: HudTimer[];
+                  customItems?: QuickLaunchItem[];
+                  preferences?: PersistedUserPreferencesClient | null;
+                };
+              };
+
+              if (parsedPending && parsedPending.pendingLocal) {
+                let hasAmbiguousConflict = false;
+                let hadLocalMemoryDeletion = false;
+
+                const reconcile3WayClient = <T,>(
+                  baseList: T[] | undefined,
+                  localList: T[],
+                  serverList: T[],
+                  isDirtyFlag: boolean,
+                  getKey: (it: T) => string,
+                  getComparableJson: (it: T) => string
+                ): {
+                  reconciled: T[];
+                  hadLocalDeletion: boolean;
+                  changedVsServer: boolean;
+                } => {
+                  if (!isDirtyFlag) {
+                    return {
+                      reconciled: serverList,
+                      hadLocalDeletion: false,
+                      changedVsServer: false,
+                    };
+                  }
+                  const effectiveBase =
+                    baseList !== undefined
+                      ? baseList
+                      : parsedPending.baseRevision === disk.stateRevision
+                      ? serverList
+                      : undefined;
+
+                  if (!effectiveBase) {
+                    const lJson = JSON.stringify(
+                      localList.map(getComparableJson)
+                    );
+                    const sJson = JSON.stringify(
+                      serverList.map(getComparableJson)
+                    );
+                    if (lJson !== sJson) {
+                      hasAmbiguousConflict = true;
+                    }
+                    return {
+                      reconciled: localList,
+                      hadLocalDeletion: localList.length < serverList.length,
+                      changedVsServer: lJson !== sJson,
+                    };
+                  }
+
+                  const baseMap = new Map<string, T>();
+                  for (const it of effectiveBase) {
+                    const k = getKey(it);
+                    if (k) baseMap.set(k, it);
+                  }
+                  const localMap = new Map<string, T>();
+                  for (const it of localList) {
+                    const k = getKey(it);
+                    if (k) localMap.set(k, it);
+                  }
+                  const serverMap = new Map<string, T>();
+                  for (const it of serverList) {
+                    const k = getKey(it);
+                    if (k) serverMap.set(k, it);
+                  }
+
+                  const orderedKeys: string[] = [];
+                  const seenK = new Set<string>();
+                  for (const it of [
+                    ...localList,
+                    ...serverList,
+                    ...effectiveBase,
+                  ]) {
+                    const k = getKey(it);
+                    if (k && !seenK.has(k)) {
+                      seenK.add(k);
+                      orderedKeys.push(k);
+                    }
+                  }
+
+                  const reconciled: T[] = [];
+                  let hadLocalDeletion = false;
+
+                  for (const k of orderedKeys) {
+                    const bIt = baseMap.get(k);
+                    const lIt = localMap.get(k);
+                    const sIt = serverMap.get(k);
+
+                    const bJ = bIt !== undefined ? getComparableJson(bIt) : null;
+                    const lJ = lIt !== undefined ? getComparableJson(lIt) : null;
+                    const sJ = sIt !== undefined ? getComparableJson(sIt) : null;
+
+                    const localChanged = bJ !== lJ;
+                    const serverChanged = bJ !== sJ;
+
+                    if (!localChanged) {
+                      if (sIt !== undefined) reconciled.push(sIt);
+                    } else if (!serverChanged) {
+                      if (lIt !== undefined) {
+                        reconciled.push(lIt);
+                      } else if (bIt !== undefined) {
+                        hadLocalDeletion = true;
+                      }
+                    } else if (lJ === sJ) {
+                      if (lIt !== undefined) {
+                        reconciled.push(lIt);
+                      } else if (bIt !== undefined) {
+                        hadLocalDeletion = true;
+                      }
+                    } else {
+                      hasAmbiguousConflict = true;
+                      if (lIt !== undefined) {
+                        reconciled.push(lIt);
+                      } else if (sIt !== undefined) {
+                        reconciled.push(sIt);
+                      }
+                    }
+                  }
+
+                  const recJ = JSON.stringify(
+                    reconciled.map(getComparableJson)
+                  );
+                  const srvJ = JSON.stringify(
+                    serverList.map(getComparableJson)
+                  );
+                  return {
+                    reconciled,
+                    hadLocalDeletion,
+                    changedVsServer: recJ !== srvJ,
+                  };
+                };
+
+                const bSnap = parsedPending.baseSnapshot;
+                const dFlags = parsedPending.dirtyCollections || {
+                  memories: true,
+                  tasks: true,
+                  timers: true,
+                  customItems: true,
+                };
+
+                const mem3 = reconcile3WayClient<EvolutionaryMemoryItem>(
+                  bSnap?.memories,
+                  Array.isArray(parsedPending.pendingLocal.memories)
+                    ? parsedPending.pendingLocal.memories
+                    : cleanServerMemories,
+                  cleanServerMemories,
+                  Boolean(dFlags.memories),
+                  (m) =>
+                    String(m?.fatoOuRegra || m?.id || '')
+                      .trim()
+                      .toLowerCase(),
+                  (m) =>
+                    JSON.stringify({
+                      categoria: String(m?.categoria || 'preferencia').trim(),
+                      fatoOuRegra: String(m?.fatoOuRegra || '')
+                        .trim()
+                        .toLowerCase(),
+                    })
+                );
+
+                const task3 = reconcile3WayClient<HudTask>(
+                  bSnap?.tasks,
+                  Array.isArray(parsedPending.pendingLocal.tasks)
+                    ? parsedPending.pendingLocal.tasks
+                    : cleanServerTasks,
+                  cleanServerTasks,
+                  Boolean(dFlags.tasks),
+                  (t) => String(t?.id || t?.title || '').trim(),
+                  (t) =>
+                    JSON.stringify({
+                      id: t?.id,
+                      title: t?.title,
+                      done: Boolean(t?.done),
+                    })
+                );
+
+                const timer3 = reconcile3WayClient<HudTimer>(
+                  bSnap?.timers,
+                  Array.isArray(parsedPending.pendingLocal.timers)
+                    ? parsedPending.pendingLocal.timers
+                    : cleanServerTimers,
+                  cleanServerTimers,
+                  Boolean(dFlags.timers),
+                  (tm) => String(tm?.id || tm?.label || '').trim(),
+                  (tm) =>
+                    JSON.stringify({
+                      id: tm?.id,
+                      label: tm?.label,
+                      totalSeconds: tm?.totalSeconds,
+                      running: Boolean(tm?.running),
+                      completed: Boolean(tm?.completed),
+                      targetTimestampMs: tm?.targetTimestampMs,
+                    })
+                );
+
+                const custom3 = reconcile3WayClient<QuickLaunchItem>(
+                  bSnap?.customItems,
+                  Array.isArray(parsedPending.pendingLocal.customItems)
+                    ? parsedPending.pendingLocal.customItems
+                    : cleanServerCustomItems,
+                  cleanServerCustomItems,
+                  Boolean(dFlags.customItems),
+                  (it) => String(it?.id || '').trim(),
+                  (it) =>
+                    JSON.stringify({
+                      id: it?.id,
+                      name: it?.name,
+                      targetPath: it?.targetPath,
+                    })
+                );
+
+                let prefsChangedVsServer = false;
+                if (
+                  dFlags.preferences &&
+                  parsedPending.pendingLocal.preferences
+                ) {
+                  const pLocal = parsedPending.pendingLocal.preferences;
+                  const pBase =
+                    bSnap?.preferences !== undefined
+                      ? bSnap.preferences
+                      : parsedPending.baseRevision === disk.stateRevision
+                      ? cleanServerPreferences
+                      : undefined;
+                  if (!cleanServerPreferences) {
+                    finalPreferences = pLocal;
+                    prefsChangedVsServer = true;
+                  } else if (!pBase) {
+                    if (
+                      JSON.stringify(pLocal) !==
+                      JSON.stringify(cleanServerPreferences)
+                    ) {
+                      hasAmbiguousConflict = true;
+                      finalPreferences = pLocal;
+                      prefsChangedVsServer = true;
+                    }
+                  } else {
+                    const mergedPrefs: PersistedUserPreferencesClient = {
+                      ...cleanServerPreferences,
+                      voiceProfile: { ...cleanServerPreferences.voiceProfile },
+                    };
+                    const topFields: (keyof Omit<
+                      PersistedUserPreferencesClient,
+                      'voiceProfile'
+                    >)[] = [
+                      'speechLang',
+                      'wakeWordOnly',
+                      'pushToTalkMode',
+                      'pttKeyCode',
+                      'pttKeyLabel',
+                      'selectedMicDeviceId',
+                      'hudTheme',
+                      'hudVisible',
+                      'ecoMode',
+                      'ttsEnabled',
+                      'f1HudPinned',
+                      'deletedPcItemIds',
+                    ];
+                    for (const f of topFields) {
+                      const bV = JSON.stringify(pBase[f]);
+                      const lV = JSON.stringify(pLocal[f]);
+                      const sV = JSON.stringify(cleanServerPreferences[f]);
+                      if (bV !== lV && bV === sV) {
+                        (mergedPrefs as unknown as Record<string, unknown>)[f] =
+                          pLocal[f];
+                      } else if (bV !== lV && bV !== sV && lV !== sV) {
+                        hasAmbiguousConflict = true;
+                        (mergedPrefs as unknown as Record<string, unknown>)[f] =
+                          pLocal[f];
+                      }
+                    }
+                    const vpFields: (keyof PersistedVoiceProfilePreferencesClient)[] =
+                      [
+                        'enabled',
+                        'voiceId',
+                        'voiceName',
+                        'modelId',
+                        'stability',
+                        'similarityBoost',
+                        'styleExaggeration',
+                        'useSpeakerBoost',
+                      ];
+                    for (const vf of vpFields) {
+                      const bV = JSON.stringify(pBase.voiceProfile?.[vf]);
+                      const lV = JSON.stringify(pLocal.voiceProfile?.[vf]);
+                      const sV = JSON.stringify(
+                        cleanServerPreferences.voiceProfile?.[vf]
+                      );
+                      if (bV !== lV && bV === sV) {
+                        (
+                          mergedPrefs.voiceProfile as unknown as Record<
+                            string,
+                            unknown
+                          >
+                        )[vf] = pLocal.voiceProfile[vf];
+                      } else if (bV !== lV && bV !== sV && lV !== sV) {
+                        hasAmbiguousConflict = true;
+                        (
+                          mergedPrefs.voiceProfile as unknown as Record<
+                            string,
+                            unknown
+                          >
+                        )[vf] = pLocal.voiceProfile[vf];
+                      }
+                    }
+                    finalPreferences = mergedPrefs;
+                    prefsChangedVsServer =
+                      JSON.stringify(mergedPrefs) !==
+                      JSON.stringify(cleanServerPreferences);
+                  }
+                }
+
+                finalMemories = mem3.reconciled;
+                finalTasks = task3.reconciled;
+                finalTimers = timer3.reconciled;
+                finalCustomItems = custom3.reconciled;
+                hadLocalMemoryDeletion = mem3.hadLocalDeletion;
+
+                const hasPendingToSync =
+                  mem3.changedVsServer ||
+                  task3.changedVsServer ||
+                  timer3.changedVsServer ||
+                  custom3.changedVsServer ||
+                  prefsChangedVsServer;
+
+                if (hasAmbiguousConflict) {
+                  syncPausedByRevisionConflictRef.current = true;
+                  pendingUnsavedConflictRef.current =
+                    parsedPending as unknown as Record<string, unknown>;
+                } else if (hasPendingToSync) {
+                  if (hadLocalMemoryDeletion) {
+                    pendingReplaceMemoriesRef.current = true;
+                  }
+                  needsImmediatePostHydrationSyncRef.current = true;
+                  pendingSessionStorageClearAfterSyncRef.current = true;
+                } else {
+                  try {
+                    sessionStorage.removeItem('jarvis_pending_conflict_v5b3b2');
+                    sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed sessionStorage record
+            }
+          }
+
+          if (
+            cleanServerPreferences ||
+            JSON.stringify(finalPreferences) !==
+              JSON.stringify(currentLocalPreferences)
+          ) {
+            applyPersistedPreferencesToClient(finalPreferences);
+          }
+
+          const activeDeletedPcSet = new Set<string>(
+            finalPreferences.deletedPcItemIds || []
+          );
+
+          // Constrói a lista completa do catálogo sem ressuscitar atalhos custom-* nem itens PC ocultados
+          const existingNonCustom = (itemsRef.current || []).filter(
+            (it) =>
+              !String(it?.id || '').startsWith('custom-') &&
+              !activeDeletedPcSet.has(String(it?.id || ''))
+          );
+          const hydratedItems = [...finalCustomItems, ...existingNonCustom];
+
+          const baselinePreferencesJson = cleanServerPreferences
+            ? JSON.stringify(cleanServerPreferences)
+            : pendingMigrateLocalPreferencesRef.current
+            ? ''
+            : JSON.stringify(finalPreferences);
 
           pendingHydrationCommitRef.current = {
             stateRevision: disk.stateRevision,
             hydrationToken: disk.hydrationToken,
-            memoriesJson: JSON.stringify(hydratedMemories),
-            tasksJson: JSON.stringify(hydratedTasks),
-            timersJson: JSON.stringify(hydratedTimers),
-            customItemsJson: JSON.stringify(hydratedCustomOnly),
+            serverMemoriesJson: JSON.stringify(cleanServerMemories),
+            serverTasksJson: JSON.stringify(cleanServerTasks),
+            serverTimersJson: JSON.stringify(cleanServerTimers),
+            serverCustomItemsJson: JSON.stringify(cleanServerCustomItems),
+            serverPreferencesJson: baselinePreferencesJson,
           };
           hydrationPhaseRef.current = 'awaiting_react_commit';
 
-          memoriesRef.current = hydratedMemories;
-          tasksRef.current = hydratedTasks;
-          timersRef.current = hydratedTimers;
+          memoriesRef.current = finalMemories;
+          tasksRef.current = finalTasks;
+          timersRef.current = finalTimers;
           itemsRef.current = hydratedItems;
 
-          setMemories([...hydratedMemories]);
-          setTasks([...hydratedTasks]);
-          setTimers([...hydratedTimers]);
+          setMemories([...finalMemories]);
+          setTasks([...finalTasks]);
+          setTimers([...finalTimers]);
           setItems([...hydratedItems]);
 
           syncRealPcCatalog(false);
@@ -1111,124 +2134,212 @@ export default function App() {
         window.clearTimeout(hydrationRetryTimerRef.current);
       }
     };
-  }, [extractCustomCatalogItemsClient, syncRealPcCatalog]);
+  }, [
+    applyPersistedPreferencesToClient,
+    buildCurrentPreferencesClient,
+    extractCustomCatalogItemsClient,
+    syncRealPcCatalog,
+  ]);
 
-  // Salva no localStorage + sincroniza com arquivo local jarvis-memory.json (após commit real da hidratação)
+  // Salva no localStorage + journal pré-600ms em sessionStorage + sincroniza com jarvis-memory.json
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(items));
-      localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(memories));
-    } catch {
-      // ignore
-    }
-
-    // Estágio 3 da Barreira V5-B3-B2: Confirma o commit efetivo do React antes de desbloquear POST
+    // Estágio 3 da Barreira V5-B3-B2/B3/C: Confirma o commit efetivo do React antes de desbloquear POST
     if (
       hydrationPhaseRef.current === 'awaiting_react_commit' &&
       pendingHydrationCommitRef.current !== null
     ) {
       const pending = pendingHydrationCommitRef.current;
-      const committedCustom = extractCustomCatalogItemsClient(items);
       hydrationTokenRef.current = pending.hydrationToken;
       stateRevisionRef.current = pending.stateRevision;
       lastConfirmedServerSnapshotRef.current = {
         stateRevision: pending.stateRevision,
         hydrationToken: pending.hydrationToken,
-        memoriesJson: JSON.stringify(memories),
-        tasksJson: JSON.stringify(tasks),
-        timersJson: JSON.stringify(timers),
-        customItemsJson: JSON.stringify(committedCustom),
+        memoriesJson: pending.serverMemoriesJson,
+        tasksJson: pending.serverTasksJson,
+        timersJson: pending.serverTimersJson,
+        customItemsJson: pending.serverCustomItemsJson,
+        preferencesJson: pending.serverPreferencesJson,
       };
       pendingHydrationCommitRef.current = null;
       hydrationPhaseRef.current = 'committed';
       hasLoadedDiskStateRef.current = true;
-      syncPausedByRevisionConflictRef.current = false;
+      try {
+        localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(items));
+        localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(memories));
+        localStorage.setItem(STORAGE_KEY_HUD_VISIBLE, String(hudVisible));
+        localStorage.setItem(STORAGE_KEY_ECO_MODE, String(ecoMode));
+        localStorage.setItem(STORAGE_KEY_TTS_ENABLED, String(ttsEnabled));
+        localStorage.setItem(STORAGE_KEY_F1_PINNED, String(f1HudPinned));
+        localStorage.setItem(
+          STORAGE_KEY_DELETED_PC_ITEMS,
+          JSON.stringify(deletedPcItemIds)
+        );
+      } catch {
+        // ignore
+      }
+      if (
+        needsImmediatePostHydrationSyncRef.current &&
+        !syncPausedByRevisionConflictRef.current
+      ) {
+        executeControlledStateSyncPost();
+      }
+      return;
+    }
+
+    if (
+      !hasLoadedDiskStateRef.current ||
+      hydrationPhaseRef.current !== 'committed'
+    ) {
+      return;
+    }
+
+    try {
+      localStorage.setItem(STORAGE_KEY_CATALOG, JSON.stringify(items));
+      localStorage.setItem(STORAGE_KEY_MEMORIES, JSON.stringify(memories));
+      localStorage.setItem('stark_hud_speech_lang_v1', speechLang);
+      localStorage.setItem('stark_hud_wake_word_only_v1', String(wakeWordOnly));
+      localStorage.setItem('stark_hud_ptt_mode_v1', String(pushToTalkMode));
+      localStorage.setItem('stark_hud_ptt_key_code_v1', pttKeyCode);
+      localStorage.setItem('stark_hud_ptt_key_label_v1', pttKeyLabel);
+      localStorage.setItem('stark_hud_mic_device_id_v1', selectedMicDeviceId);
+      localStorage.setItem('stark_hud_theme_v1', hudTheme);
+      localStorage.setItem(STORAGE_KEY_HUD_VISIBLE, String(hudVisible));
+      localStorage.setItem(STORAGE_KEY_ECO_MODE, String(ecoMode));
+      localStorage.setItem(STORAGE_KEY_TTS_ENABLED, String(ttsEnabled));
+      localStorage.setItem(STORAGE_KEY_F1_PINNED, String(f1HudPinned));
+      localStorage.setItem(
+        STORAGE_KEY_DELETED_PC_ITEMS,
+        JSON.stringify(deletedPcItemIds)
+      );
+    } catch {
+      // ignore
+    }
+
+    const currentCustom = extractCustomCatalogItemsClient(items);
+    const currentPrefs = sanitizeClientPreferencesSnapshot({
+      speechLang,
+      wakeWordOnly,
+      pushToTalkMode,
+      pttKeyCode,
+      pttKeyLabel,
+      selectedMicDeviceId,
+      hudTheme,
+      hudVisible,
+      ecoMode,
+      ttsEnabled,
+      f1HudPinned,
+      deletedPcItemIds,
+      elevenLabsConfig,
+    });
+    const baseline = lastConfirmedServerSnapshotRef.current;
+    const curMemJson = JSON.stringify(memories);
+    const curTasksJson = JSON.stringify(tasks);
+    const curTimersJson = JSON.stringify(timers);
+    const curCustomJson = JSON.stringify(currentCustom);
+    const curPrefsJson = JSON.stringify(currentPrefs);
+
+    const isDirtyVsBaseline =
+      !baseline ||
+      curMemJson !== baseline.memoriesJson ||
+      curTasksJson !== baseline.tasksJson ||
+      curTimersJson !== baseline.timersJson ||
+      curCustomJson !== baseline.customItemsJson ||
+      curPrefsJson !== baseline.preferencesJson;
+
+    // B3-DEF-06 + V5-B3-C: Regista imediatamente (0ms) no journal sessionStorage antes da janela de debounce de 600ms,
+    // protegendo criações, edições, eliminações e preferências caso o utilizador faça F5 antes do POST terminar!
+    if (isDirtyVsBaseline && baseline) {
+      try {
+        const journalRecord = {
+          baseRevision: baseline.stateRevision,
+          dirtyCollections: {
+            memories: curMemJson !== baseline.memoriesJson,
+            tasks: curTasksJson !== baseline.tasksJson,
+            timers: curTimersJson !== baseline.timersJson,
+            customItems: curCustomJson !== baseline.customItemsJson,
+            preferences: curPrefsJson !== baseline.preferencesJson,
+          },
+          baseSnapshot: {
+            memories: JSON.parse(baseline.memoriesJson || '[]'),
+            tasks: JSON.parse(baseline.tasksJson || '[]'),
+            timers: JSON.parse(baseline.timersJson || '[]'),
+            customItems: JSON.parse(baseline.customItemsJson || '[]'),
+            preferences: baseline.preferencesJson
+              ? JSON.parse(baseline.preferencesJson)
+              : null,
+          },
+          pendingLocal: {
+            memories,
+            tasks,
+            timers,
+            customItems: currentCustom,
+            preferences: currentPrefs,
+          },
+        };
+        sessionStorage.setItem(
+          'jarvis_pending_journal_v5b3b3',
+          JSON.stringify(journalRecord)
+        );
+      } catch {
+        // ignore
+      }
+    } else if (
+      !isDirtyVsBaseline &&
+      !pendingSessionStorageClearAfterSyncRef.current
+    ) {
+      try {
+        sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
+      } catch {
+        // ignore
+      }
       return;
     }
 
     const syncTimer = window.setTimeout(() => {
+      executeControlledStateSyncPost();
+    }, 600);
+    return () => window.clearTimeout(syncTimer);
+  }, [
+    deletedPcItemIds,
+    ecoMode,
+    elevenLabsConfig,
+    executeControlledStateSyncPost,
+    extractCustomCatalogItemsClient,
+    f1HudPinned,
+    hudTheme,
+    hudVisible,
+    items,
+    memories,
+    pttKeyCode,
+    pttKeyLabel,
+    pushToTalkMode,
+    selectedMicDeviceId,
+    speechLang,
+    tasks,
+    timers,
+    ttsEnabled,
+    wakeWordOnly,
+  ]);
+
+  // B3-DEF-06: Flush com keepalive=true em pagehide/beforeunload caso exista alteração pendente na janela de 600ms
+  useEffect(() => {
+    const handlePageHideFlush = () => {
       if (
         !hasLoadedDiskStateRef.current ||
         hydrationPhaseRef.current !== 'committed' ||
-        !hydrationTokenRef.current ||
-        stateRevisionRef.current === null ||
         syncPausedByRevisionConflictRef.current
       ) {
         return;
       }
-
-      const currentCustom = extractCustomCatalogItemsClient(items);
-      const baseline = lastConfirmedServerSnapshotRef.current;
-      const curMemJson = JSON.stringify(memories);
-      const curTasksJson = JSON.stringify(tasks);
-      const curTimersJson = JSON.stringify(timers);
-      const curCustomJson = JSON.stringify(currentCustom);
-
-      // Evita POST redundante se nenhuma coleção persistente sofreu alteração face ao último estado confirmado
-      if (
-        baseline &&
-        curMemJson === baseline.memoriesJson &&
-        curTasksJson === baseline.tasksJson &&
-        curTimersJson === baseline.timersJson &&
-        curCustomJson === baseline.customItemsJson
-      ) {
-        return;
-      }
-
-      jarvisFetch('/api/jarvis/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          memories,
-          tasks,
-          items,
-          timers,
-          hydrationToken: hydrationTokenRef.current,
-          baseRevision: stateRevisionRef.current,
-          clientHydrated: true,
-          confirmEmptyCollections: {
-            memories: memories.length === 0,
-            tasks: tasks.length === 0,
-            timers: timers.length === 0,
-            customItems: currentCustom.length === 0,
-          },
-        }),
-      })
-        .then(async (res) => {
-          const data = await res.json().catch(() => null);
-          if (res.status === 409) {
-            reconcileStateOnHttp409Client(data);
-            return;
-          }
-          if (
-            res.ok &&
-            data?.ok === true &&
-            typeof data.stateRevision === 'number' &&
-            typeof data.hydrationToken === 'string'
-          ) {
-            stateRevisionRef.current = data.stateRevision;
-            hydrationTokenRef.current = data.hydrationToken;
-            lastConfirmedServerSnapshotRef.current = {
-              stateRevision: data.stateRevision,
-              hydrationToken: data.hydrationToken,
-              memoriesJson: curMemJson,
-              tasksJson: curTasksJson,
-              timersJson: curTimersJson,
-              customItemsJson: curCustomJson,
-            };
-          }
-        })
-        .catch(() => {});
-    }, 600);
-    return () => window.clearTimeout(syncTimer);
-  }, [
-    extractCustomCatalogItemsClient,
-    items,
-    memories,
-    reconcileStateOnHttp409Client,
-    tasks,
-    timers,
-  ]);
+      executeControlledStateSyncPost({ keepalive: true });
+    };
+    window.addEventListener('pagehide', handlePageHideFlush);
+    window.addEventListener('beforeunload', handlePageHideFlush);
+    return () => {
+      window.removeEventListener('pagehide', handlePageHideFlush);
+      window.removeEventListener('beforeunload', handlePageHideFlush);
+    };
+  }, [executeControlledStateSyncPost]);
 
   // Cleanup completo no desmonte do componente (Zero Memory Leaks)
   useEffect(() => {
@@ -2317,6 +3428,12 @@ export default function App() {
             }),
             routines,
             currentTasks: tasksRef.current,
+            currentTimers: timersRef.current,
+            baseRevision: stateRevisionRef.current,
+            hydrationToken: hydrationTokenRef.current,
+            clientHydrated:
+              hasLoadedDiskStateRef.current &&
+              hydrationPhaseRef.current === 'committed',
             evolutionaryMemories: memoriesRef.current,
             recentMessages: previousHistory,
             voiceId:
@@ -2326,7 +3443,11 @@ export default function App() {
         window.clearTimeout(cmdTimeout);
 
         const data = await res.json();
-        if (!res.ok || data.error) {
+        const isAuthoritativeConflictWithReply =
+          res.status === 409 &&
+          data?.conflict === true &&
+          typeof data?.reply === 'string';
+        if ((!res.ok && !isAuthoritativeConflictWithReply) || data.error) {
           throw new Error(
             data.error ||
               `Chefe, houve uma falha na conexão com o núcleo Gemini (HTTP ${res.status}). Verifique a chave nas configurações.`
@@ -2368,6 +3489,60 @@ export default function App() {
             'Aguardando confirmação explícita do utilizador (2 passos).',
             Math.round(performance.now() - t0)
           );
+        }
+
+        // B3-DEF-05 + V6-A1 (V6A-DEF-02 / V6A-DEF-03): Se o servidor persistiu memórias, alarmes ou temporizadores
+        // neste turno (via voz ou texto), adota imediatamente stateRevision, hydrationToken, memórias e timers confirmados
+        // pelo servidor para que o HUD reflita a operação no mesmo milissegundo e nunca ocorra conflito 409 nem ressuscitação após F5.
+        if (
+          data?.stateSync &&
+          typeof data.stateSync.stateRevision === 'number' &&
+          typeof data.stateSync.hydrationToken === 'string'
+        ) {
+          stateRevisionRef.current = data.stateSync.stateRevision;
+          hydrationTokenRef.current = data.stateSync.hydrationToken;
+          let nextMemoriesJson =
+            lastConfirmedServerSnapshotRef.current?.memoriesJson;
+          let nextTimersJson =
+            lastConfirmedServerSnapshotRef.current?.timersJson;
+
+          if (Array.isArray(data.stateSync.memories)) {
+            const syncedMemories = (
+              data.stateSync.memories as EvolutionaryMemoryItem[]
+            ).filter((m) => m?.fatoOuRegra && !isLegacyDemoMemoryClient(m));
+            memoriesRef.current = syncedMemories;
+            setMemories([...syncedMemories]);
+            nextMemoriesJson = JSON.stringify(syncedMemories);
+          }
+
+          if (Array.isArray(data.stateSync.timers)) {
+            const syncedTimers = (data.stateSync.timers as HudTimer[]).filter(
+              (tm) => tm && typeof tm === 'object' && !tm.completed
+            );
+            timersRef.current = syncedTimers;
+            setTimers([...syncedTimers]);
+            nextTimersJson = JSON.stringify(syncedTimers);
+          }
+
+          if (lastConfirmedServerSnapshotRef.current) {
+            lastConfirmedServerSnapshotRef.current = {
+              ...lastConfirmedServerSnapshotRef.current,
+              stateRevision: data.stateSync.stateRevision,
+              hydrationToken: data.stateSync.hydrationToken,
+              ...(nextMemoriesJson !== undefined
+                ? { memoriesJson: nextMemoriesJson }
+                : {}),
+              ...(nextTimersJson !== undefined
+                ? { timersJson: nextTimersJson }
+                : {}),
+            };
+          }
+
+          try {
+            sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
+          } catch {
+            // ignore
+          }
         }
 
         // Aguarda o resultado real do Windows antes de falar para ferramentas que retornam diagnóstico/relatório dinâmico
@@ -2936,74 +4111,110 @@ export default function App() {
             }
 
             case 'gerenciarTarefasETimers': {
-              const acao = String(args.acao || 'adicionar_tarefa');
+              const acao = String(args.acao || '')
+                .trim()
+                .toLowerCase();
               const descricao = String(args.descricao || 'Aviso Agendado');
               const tempoSegundos = Number(args.tempoSegundos || 0);
               const horarioAlvoRaw = String(args.horarioAlvo || '').trim();
+              const alvoId = String(args.alvoId || '').trim();
+              const serverAlreadySyncedTimers = Boolean(
+                data?.stateSync && Array.isArray(data.stateSync.timers)
+              );
 
-              // Verifica se há um horário exato "HH:MM" ou "17 horas" no parâmetro ou no próprio comando
-              const timeMatch =
-                horarioAlvoRaw.match(/(\d{1,2})(?:[:h](\d{2}))?/) ||
-                (acao === 'agendar_horario'
-                  ? cleanCmd.match(/\b(\d{1,2})\s*(?:horas?|h|:)\s*(\d{2})?\b/i)
-                  : null);
-
-              if (acao === 'agendar_horario' || (horarioAlvoRaw && timeMatch)) {
-                const targetHour = Math.min(
-                  23,
-                  Math.max(0, parseInt(timeMatch?.[1] || '17', 10))
-                );
-                const targetMin = Math.min(
-                  59,
-                  Math.max(0, parseInt(timeMatch?.[2] || '0', 10))
-                );
-                const nowDate = new Date();
-                const targetDate = new Date(
-                  nowDate.getFullYear(),
-                  nowDate.getMonth(),
-                  nowDate.getDate(),
-                  targetHour,
-                  targetMin,
-                  0,
-                  0
-                );
-                // Se o horário já passou hoje, agenda para amanhã nesse mesmo horário
-                if (targetDate.getTime() <= nowDate.getTime()) {
-                  targetDate.setDate(targetDate.getDate() + 1);
+              if (
+                acao === 'eliminar_alarme' ||
+                acao === 'remover_alarme' ||
+                acao === 'apagar_alarme' ||
+                acao === 'cancelar_alarme' ||
+                acao === 'cancelar_timer' ||
+                acao === 'eliminar_timer' ||
+                acao === 'remover_timer' ||
+                acao === 'apagar_timer'
+              ) {
+                if (!serverAlreadySyncedTimers && alvoId) {
+                  setTimers((prev) => {
+                    const next = prev.filter((tm) => tm.id !== alvoId);
+                    timersRef.current = next;
+                    return next;
+                  });
                 }
-                const secsUntilTarget = Math.max(
-                  5,
-                  Math.round((targetDate.getTime() - nowDate.getTime()) / 1000)
-                );
-                const hhmmStr = `${String(targetHour).padStart(2, '0')}:${String(targetMin).padStart(2, '0')}`;
+              } else if (acao === 'agendar_horario') {
+                if (
+                  !serverAlreadySyncedTimers &&
+                  (!alvoId || !timersRef.current.some((tm) => tm.id === alvoId))
+                ) {
+                  const timeMatch =
+                    horarioAlvoRaw.match(/(\d{1,2})(?:[:h](\d{2}))?/) ||
+                    cleanCmd.match(/\b(\d{1,2})\s*(?:horas?|h|:)\s*(\d{2})?\b/i);
+                  const targetHour = Math.min(
+                    23,
+                    Math.max(0, parseInt(timeMatch?.[1] || '17', 10))
+                  );
+                  const targetMin = Math.min(
+                    59,
+                    Math.max(0, parseInt(timeMatch?.[2] || '0', 10))
+                  );
+                  const nowDate = new Date();
+                  const targetDate = new Date(
+                    nowDate.getFullYear(),
+                    nowDate.getMonth(),
+                    nowDate.getDate(),
+                    targetHour,
+                    targetMin,
+                    0,
+                    0
+                  );
+                  if (targetDate.getTime() <= nowDate.getTime()) {
+                    targetDate.setDate(targetDate.getDate() + 1);
+                  }
+                  const secsUntilTarget = Math.max(
+                    5,
+                    Math.round((targetDate.getTime() - nowDate.getTime()) / 1000)
+                  );
+                  const hhmmStr = `${String(targetHour).padStart(2, '0')}:${String(targetMin).padStart(2, '0')}`;
 
-                setTimers((prev) => [
-                  {
-                    id: `tm-clock-${Date.now()}`,
-                    label: `${hhmmStr} — ${descricao.toUpperCase()}`,
-                    totalSeconds: secsUntilTarget,
-                    remainingSeconds: secsUntilTarget,
-                    running: true,
-                    completed: false,
-                    targetTimeHHMM: hhmmStr,
-                    targetTimestampMs: targetDate.getTime(),
-                  },
-                  ...prev,
-                ]);
-              } else if (acao === 'criar_timer' || tempoSegundos > 0) {
-                const secs = tempoSegundos > 0 ? tempoSegundos : 120;
-                setTimers((prev) => [
-                  {
-                    id: `tm-${Date.now()}`,
-                    label: descricao.toUpperCase(),
-                    totalSeconds: secs,
-                    remainingSeconds: secs,
-                    running: true,
-                    completed: false,
-                    targetTimestampMs: Date.now() + secs * 1000,
-                  },
-                  ...prev,
-                ]);
+                  setTimers((prev) => {
+                    const next = [
+                      {
+                        id: alvoId || `tm-clock-${Date.now()}`,
+                        label: `${hhmmStr} — ${descricao.toUpperCase()}`,
+                        totalSeconds: secsUntilTarget,
+                        remainingSeconds: secsUntilTarget,
+                        running: true,
+                        completed: false,
+                        targetTimeHHMM: hhmmStr,
+                        targetTimestampMs: targetDate.getTime(),
+                      },
+                      ...prev,
+                    ];
+                    timersRef.current = next;
+                    return next;
+                  });
+                }
+              } else if (acao === 'criar_timer') {
+                if (
+                  !serverAlreadySyncedTimers &&
+                  (!alvoId || !timersRef.current.some((tm) => tm.id === alvoId))
+                ) {
+                  const secs = tempoSegundos > 0 ? tempoSegundos : 120;
+                  setTimers((prev) => {
+                    const next = [
+                      {
+                        id: alvoId || `tm-${Date.now()}`,
+                        label: descricao.toUpperCase(),
+                        totalSeconds: secs,
+                        remainingSeconds: secs,
+                        running: true,
+                        completed: false,
+                        targetTimestampMs: Date.now() + secs * 1000,
+                      },
+                      ...prev,
+                    ];
+                    timersRef.current = next;
+                    return next;
+                  });
+                }
               } else if (acao === 'concluir_tarefa') {
                 setTasks((prev) =>
                   prev.map((t) =>
@@ -3012,7 +4223,14 @@ export default function App() {
                       : t
                   )
                 );
-              } else {
+              } else if (acao === 'eliminar_tarefa') {
+                setTasks((prev) =>
+                  prev.filter(
+                    (t) =>
+                      !t.title.toLowerCase().includes(descricao.toLowerCase())
+                  )
+                );
+              } else if (acao === 'adicionar_tarefa') {
                 setTasks((prev) => [
                   {
                     id: `tk-${Date.now()}`,
@@ -3028,7 +4246,7 @@ export default function App() {
                 id: `fc-task-${Date.now()}`,
                 name: 'gerenciarTarefasETimers',
                 args,
-                windowsCommand: `HUD.TIMER_TASK(${acao}, "${descricao}")`,
+                windowsCommand: `HUD.TIMER_TASK(${acao || 'noop'}, "${descricao}")`,
                 executionMode: 'hud_interno',
                 status: 'sucesso',
                 timestamp: now,
@@ -3679,17 +4897,25 @@ export default function App() {
                       remainingSeconds: secs,
                       running: true,
                       completed: false,
+                      targetTimestampMs: Date.now() + secs * 1000,
                     },
                     ...prev,
                   ])
                 }
                 onToggleTimer={(id) =>
                   setTimers((prev) =>
-                    prev.map((t) =>
-                      t.id === id
-                        ? { ...t, running: !t.running, completed: false }
-                        : t
-                    )
+                    prev.map((t) => {
+                      if (t.id !== id) return t;
+                      const nextRunning = !t.running;
+                      return {
+                        ...t,
+                        running: nextRunning,
+                        completed: false,
+                        targetTimestampMs: nextRunning
+                          ? Date.now() + Math.max(1, t.remainingSeconds) * 1000
+                          : undefined,
+                      };
+                    })
                   )
                 }
                 onDeleteTimer={(id) =>
@@ -4010,17 +5236,25 @@ export default function App() {
                       remainingSeconds: secs,
                       running: true,
                       completed: false,
+                      targetTimestampMs: Date.now() + secs * 1000,
                     },
                     ...prev,
                   ])
                 }
                 onToggleTimer={(id) =>
                   setTimers((prev) =>
-                    prev.map((t) =>
-                      t.id === id
-                        ? { ...t, running: !t.running, completed: false }
-                        : t
-                    )
+                    prev.map((t) => {
+                      if (t.id !== id) return t;
+                      const nextRunning = !t.running;
+                      return {
+                        ...t,
+                        running: nextRunning,
+                        completed: false,
+                        targetTimestampMs: nextRunning
+                          ? Date.now() + Math.max(1, t.remainingSeconds) * 1000
+                          : undefined,
+                      };
+                    })
                   )
                 }
                 onDeleteTimer={(id) =>
@@ -4434,10 +5668,14 @@ export default function App() {
         bridgeOnline={telemetry.isNativeWindows}
         isNativeWindowsServer={telemetry.isNativeWindows}
         onCheckBridge={async () => telemetry.isNativeWindows}
-        onSaveItem={(newItem) => setItems((prev) => [newItem, ...prev])}
-        onDeleteItem={(id) =>
-          setItems((prev) => prev.filter((item) => item.id !== id))
+        onSaveItem={(newItem) =>
+          setItems((prev) => {
+            const next = [newItem, ...prev];
+            itemsRef.current = next;
+            return next;
+          })
         }
+        onDeleteItem={handleDeleteCatalogItem}
       />
     </div>
   );
