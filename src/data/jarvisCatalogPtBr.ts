@@ -79,20 +79,17 @@ export const INITIAL_EVOLUTIONARY_MEMORIES: EvolutionaryMemoryItem[] = [
 
 export const INITIAL_HOLOGRAPHIC_PANEL: HolographicPanelData = {
   id: 'holo-init',
-  modulo: 'roteiro',
-  titulo: 'STARK OS // NÚCLEO EVOLUTIVO & ECO GPU ATIVO',
+  modulo: 'sistema',
+  titulo: 'STARK OS // MÓDULO DE PROJEÇÃO',
   linguagem: 'markdown',
-  timestamp: 'Ativo',
-  conteudo: `# J.A.R.V.I.S. // SUPERPODERES ATIVOS NO SEU PC
+  timestamp: 'PRONTO',
+  conteudo: `CANAL HOLOGRÁFICO // EM ESPERA
 
-1. **Controlo Físico Real do Windows:**
-   - *"Jarvis, abre o F1 25"* ou qualquer jogo/app real instalado no seu PC
-   - *"Jarvis, cria um ficheiro notas.txt no Ambiente de Trabalho"*
-   - *"Jarvis, aumenta o volume do PC"* ou *"Fecha o Bloco de Notas"*
-2. **Memória Evolutiva Permanente:**
-   - *"Jarvis, lembra-te desta preferência..."* (fica gravado em disco no seu PC)
-3. **Pesquisa Google em Tempo Real + Visão da Tela:**
-   - Pergunte qualquer notícia/cotação atual ou diga **"Jarvis, analisa a minha tela"**!`,
+Estado: PRONTO
+Modo: PROJEÇÃO SOB COMANDO
+Segurança: AUTORIZAÇÃO ATIVA
+
+A aguardar conteúdo solicitado pelo operador.`,
 };
 
 export const INITIAL_TIMERS: HudTimer[] = [];
