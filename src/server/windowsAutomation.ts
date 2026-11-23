@@ -758,7 +758,7 @@ export function getScannedPcItems(forceRefresh = false): ScannedPcItem[] {
     {
       id: 'sys-edge',
       name: 'Microsoft Edge',
-      normalizedName: 'microsoft edge navegador browser',
+      normalizedName: 'microsoft edge',
       category: 'app',
       targetPath: 'msedge',
       source: 'Windows System Fallback',
@@ -767,7 +767,7 @@ export function getScannedPcItems(forceRefresh = false): ScannedPcItem[] {
     {
       id: 'sys-chrome',
       name: 'Google Chrome',
-      normalizedName: 'google chrome navegador',
+      normalizedName: 'google chrome',
       category: 'app',
       targetPath: 'chrome',
       source: 'Windows System Fallback',
@@ -776,7 +776,7 @@ export function getScannedPcItems(forceRefresh = false): ScannedPcItem[] {
     {
       id: 'sys-youtube',
       name: 'YouTube',
-      normalizedName: 'youtube videos',
+      normalizedName: 'youtube',
       category: 'app',
       targetPath: 'https://www.youtube.com',
       source: 'Web App Fallback',
@@ -785,7 +785,7 @@ export function getScannedPcItems(forceRefresh = false): ScannedPcItem[] {
     {
       id: 'sys-whatsapp',
       name: 'WhatsApp',
-      normalizedName: 'whatsapp web mensagens',
+      normalizedName: 'whatsapp',
       category: 'app',
       targetPath: 'https://web.whatsapp.com',
       source: 'Web App Fallback',
@@ -818,6 +818,41 @@ export function buildRealUiCatalogItems(forceRefresh = false): RealUiCatalogItem
       isSystemDefault: true,
     }));
 }
+
+const BUILTIN_FALLBACK_EXACT_ALIASES: Record<string, string[]> = {
+  'sys-edge': [
+    'microsoft edge',
+    'edge',
+    'msedge',
+    'navegador',
+    'browser',
+    'navegador edge',
+    'navegador microsoft edge',
+  ],
+  'sys-chrome': [
+    'google chrome',
+    'chrome',
+    'navegador chrome',
+    'navegador google chrome',
+  ],
+  'sys-youtube': ['youtube', 'site youtube'],
+  'sys-whatsapp': ['whatsapp', 'whatsapp web'],
+};
+
+const VENDOR_OR_WRAPPER_ONLY_TOKENS = new Set([
+  'microsoft',
+  'google',
+  'launcher',
+  'client',
+  'studio',
+  'player',
+  'desktop',
+  'windows',
+  'web',
+  'app',
+  'game',
+  'online',
+]);
 
 export function findBestPcMatchWithScore(
   query: string,
@@ -864,7 +899,7 @@ export function findBestPcMatchWithScore(
 
   const normQuery = normalizeText(rawTrimmedQuery)
     .replace(
-      /\b(abrir|abre|iniciar|inicia|executar|executa|jogar|joga|explorar|explora|pasta|diretorio|aplicativo|programa|jogo|game|app|folder|no|na|do|da|de|dos|das|o|a|os|as|meu|minha|por|favor)\b/g,
+      /\b(abrir|abre|abra|abro|iniciar|inicia|executar|executa|jogar|joga|explorar|explora|pasta|diretorio|aplicativo|programa|jogo|game|app|folder|no|na|do|da|de|dos|das|o|a|os|as|meu|minha|por|favor|gentileza|se|faz|chefe|jarvis|agora|ja|la|ai)\b/g,
       ' '
     )
     .replace(/\s+/g, ' ')
@@ -896,22 +931,49 @@ export function findBestPcMatchWithScore(
       continue;
     }
 
+    // V6-B3 (V6B3-DEF-03): Para fallbacks nativos de voz (sys-edge, sys-chrome, sys-youtube, sys-whatsapp),
+    // exige correspondência exata com os aliases autorizados — impede que "Microsoft Word" abra o Edge
+    // ou que "Google Earth" abra o Chrome por partilharem apenas o nome do fabricante.
+    const fallbackAliases = BUILTIN_FALLBACK_EXACT_ALIASES[item.id];
+    if (item.isFallbackOnly || fallbackAliases) {
+      const allowedAliases = fallbackAliases || [itemNorm];
+      const isExactFallbackAlias = allowedAliases.some(
+        (alias) =>
+          normQuery === alias ||
+          phoneticQuery === normalizePhoneticPt(alias)
+      );
+      if (!isExactFallbackAlias) {
+        continue;
+      }
+      score = 120;
+      if (score > bestScore) {
+        bestScore = score;
+        bestItem = item;
+      }
+      continue;
+    }
+
+    const paddedItemNorm = ` ${itemNorm} `;
+    const paddedNormQuery = ` ${normQuery} `;
+    const paddedItemPhonetic = ` ${itemPhonetic} `;
+    const paddedPhoneticQuery = ` ${phoneticQuery} `;
+
     if (itemNorm === normQuery || itemPhonetic === phoneticQuery) {
       score += 100;
     } else if (
-      itemNorm.startsWith(normQuery) ||
-      normQuery.startsWith(itemNorm) ||
+      itemNorm.startsWith(normQuery + ' ') ||
+      normQuery.startsWith(itemNorm + ' ') ||
       (phoneticQuery.length >= 3 &&
-        (itemPhonetic.startsWith(phoneticQuery) ||
-          phoneticQuery.startsWith(itemPhonetic)))
+        (itemPhonetic.startsWith(phoneticQuery + ' ') ||
+          phoneticQuery.startsWith(itemPhonetic + ' ')))
     ) {
       score += 75;
     } else if (
-      itemNorm.includes(normQuery) ||
-      normQuery.includes(itemNorm) ||
+      paddedItemNorm.includes(paddedNormQuery) ||
+      paddedNormQuery.includes(paddedItemNorm) ||
       (phoneticQuery.length >= 4 &&
-        (itemPhonetic.includes(phoneticQuery) ||
-          phoneticQuery.includes(itemPhonetic)))
+        (paddedItemPhonetic.includes(paddedPhoneticQuery) ||
+          paddedPhoneticQuery.includes(paddedItemPhonetic)))
     ) {
       score += 55;
     }
@@ -935,35 +997,73 @@ export function findBestPcMatchWithScore(
     const itemTokens = itemNorm
       .split(' ')
       .filter((t) => t.length >= 2 && !itemStopwords.has(t));
-    for (const qt of queryTokens) {
-      if (itemTokens.includes(qt)) {
-        score += 22;
-      } else if (
-        qt.length >= 3 &&
-        itemTokens.some(
-          (it) => it.length >= 3 && (it.startsWith(qt) || qt.startsWith(it))
-        )
-      ) {
-        score += 10;
-      }
-    }
-
-    // Bônus fonético PT-BR/PT-PT (ex: "Robô", "Roblox", "Hobby Run" -> "Rob Run")
     const itemPhoneticTokens = itemPhonetic
       .split(' ')
       .filter((t) => t.length >= 2 && !itemStopwords.has(t));
-    for (const pqt of phoneticQueryTokens) {
-      if (itemPhoneticTokens.includes(pqt)) {
-        score += 24;
-      } else if (
-        pqt.length >= 3 &&
-        itemPhoneticTokens.some(
-          (ipt) =>
-            ipt.length >= 3 && (ipt.startsWith(pqt) || pqt.startsWith(ipt))
-        )
-      ) {
-        score += 14;
+
+    const matchedItemTokens = new Set<string>();
+    let unmatchedQueryTokenCount = 0;
+
+    for (let idx = 0; idx < queryTokens.length; idx++) {
+      const qt = queryTokens[idx];
+      const pqt = phoneticQueryTokens[idx] || normalizePhoneticPt(qt);
+      let tokenMatched = false;
+
+      if (itemTokens.includes(qt)) {
+        score += 22;
+        matchedItemTokens.add(qt);
+        tokenMatched = true;
+      } else if (qt.length >= 4) {
+        const prefixHit = itemTokens.find(
+          (it) =>
+            it.length >= 4 &&
+            (it.startsWith(qt) ||
+              (qt.startsWith(it) && qt.length - it.length <= 2))
+        );
+        if (prefixHit) {
+          score += 10;
+          matchedItemTokens.add(prefixHit);
+          tokenMatched = true;
+        }
       }
+
+      if (pqt && itemPhoneticTokens.includes(pqt)) {
+        score += 24;
+        matchedItemTokens.add(pqt);
+        tokenMatched = true;
+      } else if (pqt && pqt.length >= 4) {
+        const phoneticPrefixHit = itemPhoneticTokens.find(
+          (ipt) =>
+            ipt.length >= 4 &&
+            (ipt.startsWith(pqt) ||
+              (pqt.startsWith(ipt) && pqt.length - ipt.length <= 2))
+        );
+        if (phoneticPrefixHit) {
+          score += 14;
+          matchedItemTokens.add(phoneticPrefixHit);
+          tokenMatched = true;
+        }
+      }
+
+      if (!tokenMatched) {
+        unmatchedQueryTokenCount++;
+      }
+    }
+
+    // Se os únicos tokens correspondidos forem nomes genéricos de fabricante/wrapper (ex: "microsoft", "google", "launcher")
+    // e o token principal do produto não coincidir, invalida o match (previne "Microsoft Word" -> "Microsoft Edge").
+    if (
+      matchedItemTokens.size > 0 &&
+      Array.from(matchedItemTokens).every((t) =>
+        VENDOR_OR_WRAPPER_ONLY_TOKENS.has(t)
+      )
+    ) {
+      continue;
+    }
+
+    // Penaliza palavras na query do utilizador que não pertencem ao nome da aplicação (ex: "Steampunk 2099" vs "Steam")
+    if (unmatchedQueryTokenCount > 0) {
+      score -= unmatchedQueryTokenCount * 35;
     }
 
     if (preferredType && item.category === preferredType && score > 0) {
@@ -992,7 +1092,7 @@ export function findBestPcMatchWithScore(
     }
   }
 
-  if (!bestItem || bestScore < 22) {
+  if (!bestItem || bestScore < 45) {
     return null;
   }
 
@@ -1006,7 +1106,8 @@ export function findBestPcMatch(
   query: string,
   preferredType?: string
 ): ScannedPcItem | null {
-  return findBestPcMatchWithScore(query, preferredType)?.item || null;
+  const match = findBestPcMatchWithScore(query, preferredType);
+  return match && match.score >= 72 ? match.item : null;
 }
 
 // ============================================================================
@@ -1249,13 +1350,18 @@ function pruneExpiredConfirmations(): void {
 
 export function createForceCloseConfirmation(
   displayName: string,
-  targets: ForceCloseProcessTarget[]
+  targets: ForceCloseProcessTarget[],
+  options?: { ttlMs?: number }
 ): { token: string; expiresAt: number; label: string } {
   pruneExpiredConfirmations();
   const token = crypto.randomBytes(16).toString('hex');
   const safeName = String(displayName || 'a aplicação').trim() || 'a aplicação';
   const label = `forçar o encerramento de ${safeName} (atenção: trabalho não guardado pode ser perdido)`;
-  const expiresAt = Date.now() + 45_000;
+  const ttlMs =
+    typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs)
+      ? Math.trunc(options.ttlMs)
+      : 45_000;
+  const expiresAt = Date.now() + ttlMs;
   pendingDestructiveConfirmations.set(token, {
     token,
     kind: 'force_close_process',
@@ -1307,10 +1413,38 @@ export interface WindowsAutomationTestMock {
 
 let activeAutomationTestMock: WindowsAutomationTestMock | null = null;
 
+const SMART_CLOSE_DEDUP_COOLDOWN_MS = 1200;
+const inFlightSmartCloseCallbacks = new Map<
+  string,
+  Array<(result: SmartCloseResult) => void>
+>();
+const recentSmartCloseResults = new Map<
+  string,
+  { timestamp: number; result: SmartCloseResult }
+>();
+
+const OPEN_EXEC_DEDUP_COOLDOWN_MS = 1200;
+const inFlightOpenCallbacks = new Map<
+  string,
+  Array<(statusCode: number, payload: Record<string, unknown>) => void>
+>();
+const recentOpenResults = new Map<
+  string,
+  { timestamp: number; statusCode: number; payload: Record<string, unknown> }
+>();
+
+export function resetWindowsAutomationConcurrencyState(): void {
+  inFlightSmartCloseCallbacks.clear();
+  recentSmartCloseResults.clear();
+  inFlightOpenCallbacks.clear();
+  recentOpenResults.clear();
+}
+
 export function setWindowsAutomationTestMock(
   mock: WindowsAutomationTestMock | null
 ): void {
   activeAutomationTestMock = mock;
+  resetWindowsAutomationConcurrencyState();
 }
 
 function isEffectiveWin32Platform(): boolean {
@@ -1881,12 +2015,11 @@ export function validateOpenCommandIntent(
     .replace(/\s+/g, ' ')
     .trim()
     .replace(
-      /^(?:ei|ola|hey|ok|entao|sim|claro|certo|por\s+favor|por\s+gentileza|bom\s+dia|boa\s+tarde|boa\s+noite)\s*,?\s+/i,
+      /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao|sim|claro|certo|por\s+favor|por\s+gentileza|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
       ''
     )
-    .replace(/^(?:jarvis|javis|jarbas|javes)\s*,?\s*/i, '')
     .replace(
-      /^(?:sim|claro|certo|ok|entao|por\s+favor|por\s+gentileza)\s*,?\s+/i,
+      /^(?:ei|oi|ola|hey|ok|entao|sim|claro|certo|por\s+favor|por\s+gentileza|bom\s+dia|boa\s+tarde|boa\s+noite)\s*,?\s+/i,
       ''
     )
     .trim();
@@ -1896,7 +2029,7 @@ export function validateOpenCommandIntent(
   }
 
   const normalizedNoPunct = normalized
-    .replace(/[?!.,;:]+/g, ' ')
+    .replace(/[?!.,;:-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -1913,7 +2046,7 @@ export function validateOpenCommandIntent(
   }
 
   if (
-    /\b(?:nao|nunca|jamais|evita|evite|evitar|sem|nao\s+quero|nao\s+e\s+para|nao\s+va[is]?|nao\s+precisa[s]?)\b(?:\s+\w+){0,4}\s+\b(?:abr\w*|inici\w*|execut\w*|rod\w*|jog\w*|lanc\w*|lig\w*|open|launch|start)\b/i.test(
+    /\b(?:nao|nunca|jamais|evita|evite|evitar|sem|nao\s+quero|nao\s+e\s+para|nao\s+va[is]?|nao\s+precisa[s]?)\b(?:\s+\w+){0,4}\s+\b(?:abr\w*|inici\w*|execut\w*|rod\w*|jog\w*|lanc\w*|lig\w*|pesquis\w*|procur\w*|busc\w*|reproduz\w*|toc\w*|open|launch|start)\b/i.test(
       normalizedNoPunct
     )
   ) {
@@ -1947,7 +2080,7 @@ export function validateOpenCommandIntent(
   }
 
   const isPoliteOpenRequest =
-    /^(?:por\s+favor\s*,?\s*)?(?:podes|pode|poderia|poderias|consegues|consegue|da\s+para)\s+(?:abrir|iniciar|jogar|executar|rodar|ligar|lancar|colocar|botar|meter|entrar\s+(?:no|na)|carregar|pesquisar)\b/i.test(
+    /^(?:(?:por\s+favor|por\s+gentileza|chefe)\s*,?\s*)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)\s+(?:abrir|iniciar|jogar|executar|rodar|ligar|lancar|colocar|botar|meter|entrar\s+(?:no|na)|carregar|pesquisar|procurar|buscar|reproduzir|tocar)\b/i.test(
       normalizedNoPunct
     );
 
@@ -1960,7 +2093,7 @@ export function validateOpenCommandIntent(
 
   // 3. Valida ordem explícita de abertura / execução / pesquisa / rotina
   const hasDirectOpenCommand =
-    /^(?:(?:por\s+favor|chefe|agora|entao|ja|bora|vamos|ok|pronto|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|consegues|consegue|da\s+para|quero\s+(?:que\s+(?:tu\s+|voce\s+)?)?|preciso\s+(?:que\s+(?:tu\s+|voce\s+)?)?|faz\s+(?:o\s+)?favor\s+de|vai|va)\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lancar|lanca|carregar|carrega|pesquisar|pesquisa|procurar|procura|aceder\s+(?:ao|a)|acessar|acessa|ir\s+(?:para|ao|a)|open|launch|start)\b/i.test(
+    /^(?:(?:por\s+favor|chefe|agora|entao|ja|bora|vamos|ok|pronto|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero\s+(?:que\s+(?:tu\s+|voce\s+)?)?|preciso\s+(?:que\s+(?:tu\s+|voce\s+)?)?|faz\s+(?:o\s+)?favor\s+de|vai|va)\s+)?(?:abrir|abre|abra|abro|iniciar|inicia|inicie|jogar|joga|jogue|executar|executa|execute|rodar|roda|rode|ligar|liga|ligue|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta|entrar\s+(?:no|na)|entra\s+(?:no|na)|lancar|lanca|lance|carregar|carrega|carregue|pesquisar|pesquisa|pesquise|procurar|procura|procure|buscar|busca|busque|reproduzir|reproduz|reproduza|tocar|toca|toque|aceder\s+(?:ao|a)|acessar|acessa|ir\s+(?:para|ao|a)|open|launch|start)(?:\s+(?:me|la|ai|ja|agora))*\b/i.test(
       normalizedNoPunct
     );
 
@@ -2550,6 +2683,7 @@ export async function searchFirstYouTubeVideo(
 export type SmartCloseScope =
   | 'current_tab'
   | 'named_tab'
+  | 'named_browser_window'
   | 'browser_window'
   | 'browser_app'
   | 'folder'
@@ -2676,7 +2810,10 @@ export interface ParsedSmartCloseIntent {
   cleanTarget: string;
   tabKeyword?: string;
   browserTarget?: string;
+  /** HOTFIX 04: identificador de página web; exige título que comece/termine com a identidade do site. */
+  webPageSiteTarget?: string;
   wantsCompleteTermination?: boolean;
+  closeAllBrowserWindows?: boolean;
   folderFilterTokens: string[];
   rawQuery: string;
 }
@@ -2685,6 +2822,7 @@ export interface SmartCloseResolutionPlan {
   scope: SmartCloseScope;
   displayName: string;
   allowBrowsers: boolean;
+  closeAllBrowserWindows?: boolean;
   exactProcessNames: string[];
   compactProcessNames: string[];
   conditionalProcessRules: Array<{
@@ -2727,6 +2865,68 @@ const SMART_CLOSE_BROWSER_SPOKEN_MAP: Record<string, string[]> = {
   firefox: ['firefox'],
   'mozilla firefox': ['firefox'],
 };
+
+/**
+ * HOTFIX 04 — classifica pedidos explícitos por páginas web ANTES da busca de
+ * aplicações. A identificação do alvo continua dependente de um título ativo
+ * inequívoco; não inferir URLs ou separadores ocultos por heurísticas.
+ */
+const WEB_PAGE_CLOSE_ALIASES: Record<string, string> = {
+  perplexity: 'Perplexity',
+  perplexiti: 'Perplexity',
+  perplecty: 'Perplexity',
+  'google gemini': 'Google Gemini',
+  gemini: 'Google Gemini',
+  chatgpt: 'ChatGPT',
+  'chat gpt': 'ChatGPT',
+  github: 'GitHub',
+};
+
+/** Recebe o alvo depois da remoção validada do verbo de fecho. */
+export function resolveNamedWebPageCloseTarget(withoutLead: string): {
+  label: string;
+  titleKeyword: string;
+  browserTarget?: string;
+} | null {
+  // HOTFIX 06: normaliza a intenção completa SEM converter pedidos de fechar
+  // janelas em pedidos de fechar separadores. Só aceita um site inequívoco.
+  let clean = normalizeCloseText(withoutLead)
+    .replace(/[.,!?;:]+\s*$/g, '')
+    .replace(/\s+(?:por favor|agora)$/i, '')
+    .trim();
+  if (!clean || /\b(?:janelas|todas|todos|completamente|totalmente|processos)\b/.test(clean)) return null;
+
+  let browserTarget: string | undefined;
+  const edgeName = '(?:microsoft\\s+)?edge';
+  // «janela do Microsoft Edge do Gemini» / «janela do Edge onde está o Gemini»
+  const windowBrowserPrefix = new RegExp(`^(?:(?:o|a|um|uma)\\s+)?janela\\s+(?:do|da|de)\\s+(${edgeName}|google\\s+chrome|chrome)\\s+(?:(?:do|da|de|com)\\s+|onde\\s+(?:(?:esta|está|tenho)\\s+)?(?:(?:aberto|aberta)\\s+)?)(.+)$`, 'i');
+  const windowBrowserMatch = clean.match(windowBrowserPrefix);
+  if (windowBrowserMatch) {
+    browserTarget = /edge/.test(windowBrowserMatch[1]) ? 'microsoft edge' : 'google chrome';
+    clean = windowBrowserMatch[2].trim();
+  } else {
+    clean = clean.replace(/^(?:(?:o|a|um|uma)\s+)?(?:site|pagina|separador|aba|guia|janela)\s+(?:(?:do|da|de)\s+)?/i, '');
+    clean = clean.replace(/^(?:o|a|do|da|de)\s+/i, '');
+  }
+  const browserSuffix = clean.match(/\s+(?:(?:no|na|do|da|de)\s+)?(?:(?:aba|separador|guia|janela)\s+(?:do|da|de|no|na)\s+)?((?:microsoft\s+)?edge|google\s+chrome|chrome|navegador|browser)$/i);
+  if (browserSuffix) {
+    const matched = browserSuffix[1];
+    if (/edge/.test(matched)) browserTarget = 'microsoft edge';
+    else if (/chrome/.test(matched)) browserTarget = 'google chrome';
+    clean = clean.slice(0, -browserSuffix[0].length).trim();
+  }
+  clean = clean.replace(/^(?:o|a|do|da|de)\s+/i, '').replace(/\s+/g, ' ').trim();
+  const alias = WEB_PAGE_CLOSE_ALIASES[clean];
+  if (alias) return { label: alias, titleKeyword: alias.toLowerCase(), browserTarget };
+  // Para títulos não catalogados, exigir pedido explícito de site/página e
+  // correspondência conservadora com o título ativo.
+  if (/^(?:(?:o|a|um|uma)\s+)?(?:site|pagina)\s+/i.test(withoutLead) &&
+      clean.length >= 3 && clean.length <= 70 &&
+      !/\b(?:todas|todos|tudo|processos|windows|computador)\b/i.test(clean)) {
+    return { label: clean, titleKeyword: clean, browserTarget };
+  }
+  return null;
+}
 
 const SMART_CLOSE_PROTECTED_PROCESSES = new Set([
   'explorer',
@@ -2930,7 +3130,7 @@ export function validateCloseCommandIntent(
 
   const normalized = normalizeCloseText(originalTrimmed)
     .replace(
-      /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
+      /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
       ''
     )
     .replace(/^(?:ei|oi|ola|hey|ok|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s*,?\s+/i, '')
@@ -3003,7 +3203,7 @@ export function validateCloseCommandIntent(
   }
 
   const isPoliteRequestQuestion =
-    /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s*,?\s*)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
+    /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s*,?\s*)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
       normalizedNoPunct
     );
 
@@ -3028,7 +3228,7 @@ export function validateCloseCommandIntent(
 
   // 4. Valida autorização explícita (imperativo, pedido educado, coalescência fonética STT "fecho o" ou correção explícita)
   const hasDirectCloseCommand =
-    /^(?:(?:por\s+favor|chefe|agora|entao|ja|ta\s+bom|ok|pronto|acabei|terminei|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:\s+(?:me|la|ai|ja|agora))*\b/i.test(
+    /^(?:(?:por\s+favor|chefe|agora|entao|ja|ta\s+bom|ok|pronto|acabei|terminei|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:\s+(?:me|la|ai|ja|agora|para\s+mim|por\s+mim|por\s+favor))*\b/i.test(
       normalizedNoPunct
     );
 
@@ -3088,7 +3288,7 @@ export function isRejectedDirectCloseQuery(rawQuery: string): boolean {
   }
   if (trimmed.endsWith('?')) {
     const isPoliteClose =
-      /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s+)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
+      /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s+)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
         norm
       );
     const hasCloseVerb =
@@ -3105,7 +3305,9 @@ export function isRejectedDirectCloseQuery(rawQuery: string): boolean {
 }
 
 /**
- * V3.4 + V6-B2 — Interpreta a intenção original ANTES de remover palavras como "aba" ou "janela".
+ * V3.4 + V6-B2 + V6-B3 Hotfix 01 — Interpreta a intenção original ANTES de remover palavras como "aba" ou "janela".
+ * Distingue rigorosamente pedidos singulares ("Fecha a janela do Edge", "Fecha o Edge") de pedidos plurais explícitos
+ * ("Fecha as janelas do Edge", "Fecha todas as janelas do Edge").
  */
 export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent {
   let normRaw = normalizeCloseText(rawQuery)
@@ -3146,7 +3348,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
   // Remove apenas palavras de cortesia / verbo inicial preservando "aba", "janela", "esta", "atual", "pasta"
   let withoutLead = normRaw
     .replace(
-      /^(?:(?:jarvis|por\s+favor|por\s+gentileza|chefe|entao|ja|agora|ok|pronto)\s+)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|matar|mata|desligar|desliga|parar|para|pare|close)(?:(?:\s+|-)(?:me|la|ai|ja|agora))*\s+/i,
+      /^(?:(?:jarvis|por\s+favor|por\s+gentileza|chefe|entao|ja|agora|ok|pronto)\s+)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)(?:(?:\s+|-)(?:me))?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|matar|mata|desligar|desliga|parar|para|pare|close)(?:(?:\s+|-)(?:me|la|ai|ja|agora|para\s+mim|por\s+mim|por\s+favor))*\s+/i,
       ''
     )
     .trim();
@@ -3160,6 +3362,25 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
       )
       .trim();
     if (withoutLead === prev) break;
+  }
+
+  // HOTFIX 04 — nomes de sites conhecidos ou pedido explícito por página.
+  // Sem esta rota, "fecha o Google Gemini" / "fecha o Perplexity" caíam no
+  // resolvedor de executáveis Windows e respondiam "programa não está aberto".
+  // Um pedido de FECHO DE JANELA não é silenciosamente convertido em fecho de
+  // separador: a seleção por título da janela exige outra operação específica.
+  const webPageClose = resolveNamedWebPageCloseTarget(withoutLead);
+  if (webPageClose) {
+    const explicitWindow = /\bjanela\b/i.test(withoutLead);
+    return {
+      scope: explicitWindow ? 'named_browser_window' : 'named_tab',
+      cleanTarget: webPageClose.label,
+      tabKeyword: webPageClose.titleKeyword,
+      webPageSiteTarget: webPageClose.titleKeyword,
+      ...(webPageClose.browserTarget ? { browserTarget: webPageClose.browserTarget } : {}),
+      folderFilterTokens: [],
+      rawQuery,
+    };
   }
 
   // 1. Pastas / Explorador de Ficheiros
@@ -3212,9 +3433,11 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
   const isYoutubeOrWhatsapp = /\b(youtube|whatsapp)\b/i.test(withoutLead);
 
   if (hasExplicitTabWord || isYoutubeOrWhatsapp) {
+    const hasExplicitCurrentTabWord =
+      /\b(atual|ativo|ativa|corrente|esta|essa)\b/i.test(withoutLead);
     const tabRemainder = withoutLead
       .replace(
-        /\b(o|a|os|as|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|atual|ativa|corrente|aqui|aba|abas|separador|separadores|tab|tabs|guia|guias|janela|navegador|browser)\b/g,
+        /\b(o|a|os|as|um|uma|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|atual|ativo|ativa|corrente|aqui|aba|abas|separador|separadores|tab|tabs|guia|guias|janela|navegador|browser)\b/g,
         ' '
       )
       .replace(/\s+/g, ' ')
@@ -3222,7 +3445,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
 
     if (
       !tabRemainder ||
-      /^(atual|ativa|esta|essa|corrente)$/i.test(tabRemainder)
+      /^(atual|ativo|ativa|esta|essa|corrente)$/i.test(tabRemainder)
     ) {
       return {
         scope: 'current_tab',
@@ -3232,7 +3455,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
       };
     }
 
-    // Ex.: "fecha a aba do Edge" / "fecha a aba do YouTube no Edge" -> NUNCA fecha o browser inteiro!
+    // Ex.: "fecha a aba do Edge" / "fecha a aba atual do Edge" / "fecha a aba do YouTube no Edge" -> NUNCA fecha o browser inteiro!
     const browserKeysDesc = Object.keys(SMART_CLOSE_BROWSER_SPOKEN_MAP).sort(
       (a, b) => b.length - a.length
     );
@@ -3252,6 +3475,16 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
         )
         .replace(/\s+/g, ' ')
         .trim();
+
+      if (!remainingAfterBrowser && hasExplicitCurrentTabWord) {
+        return {
+          scope: 'current_tab',
+          cleanTarget: 'aba atual',
+          browserTarget: matchedBrowserKey,
+          folderFilterTokens: [],
+          rawQuery,
+        };
+      }
 
       return {
         scope: 'named_tab',
@@ -3291,21 +3524,42 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
     };
   }
 
-  // 3. Limpeza controlada de alvo (agora sabendo se pediu "janela")
+  // 3. Limpeza controlada de alvo (agora sabendo se pediu "janela" singular vs "janelas" / quantificador plural explícito)
   const hasExplicitWindowWord = /\bjanela\b/i.test(withoutLead);
   const hasPluralWindowWord = /\bjanelas\b/i.test(withoutLead);
+  const hasExplicitPluralBrowserQuantifier =
+    /\b(todas|todos|tudo|inteiro|todo|ambas|duas|tres|quatro|varias|multiplas)\b/i.test(
+      withoutLead
+    ) || wantsCompleteTermination;
+  const closeAllBrowserWindows =
+    hasPluralWindowWord ||
+    (hasExplicitPluralBrowserQuantifier && !hasExplicitWindowWord);
 
-  const cleanTarget = withoutLead
+  let cleanTarget = withoutLead
     .replace(
       /\b(completamente|totalmente|por\s+completo|de\s+vez|da\s+bandeja|na\s+bandeja|em\s+segundo\s+plano|todos\s+os\s+processos)\b/gi,
       ' '
     )
     .replace(
-      /\b(o|a|os|as|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|todas|todos|jogo|game|aplicativo|app|programa|janela|janelas)\b/g,
+      /\b(o|a|os|as|um|uma|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|todas|todos|tudo|inteiro|todo|ambas|varias|multiplas|externa|externas|normal|normais|aberta|abertas|ativa|ativas|atual|jogo|game|aplicativo|app|programa|janela|janelas)\b/g,
       ' '
     )
     .replace(/\s+/g, ' ')
     .trim();
+
+  if (/^(?:navegador|browser)\s+(.+)$/i.test(cleanTarget)) {
+    const strippedBrowserPrefix = cleanTarget
+      .replace(/^(?:navegador|browser)\s+/i, '')
+      .trim();
+    if (
+      Object.prototype.hasOwnProperty.call(
+        SMART_CLOSE_BROWSER_SPOKEN_MAP,
+        strippedBrowserPrefix
+      )
+    ) {
+      cleanTarget = strippedBrowserPrefix;
+    }
+  }
 
   // 4. Janela específica de navegador vs Navegador completo
   const matchedBrowserKey = Object.keys(SMART_CLOSE_BROWSER_SPOKEN_MAP).find(
@@ -3319,6 +3573,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
         cleanTarget: matchedBrowserKey,
         browserTarget: matchedBrowserKey,
         wantsCompleteTermination,
+        closeAllBrowserWindows: false,
         folderFilterTokens: [],
         rawQuery,
       };
@@ -3328,6 +3583,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
       cleanTarget: matchedBrowserKey,
       browserTarget: matchedBrowserKey,
       wantsCompleteTermination,
+      closeAllBrowserWindows,
       folderFilterTokens: [],
       rawQuery,
     };
@@ -3338,6 +3594,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
     cleanTarget,
     wantsCompleteTermination:
       wantsCompleteTermination && !hasExplicitWindowWord,
+    closeAllBrowserWindows: false,
     folderFilterTokens: [],
     rawQuery,
   };
@@ -3366,7 +3623,11 @@ export function resolveSmartCloseTarget(
     ? normalizedBrowserTarget
     : null;
   const effectiveScope =
-    parsed.scope === 'application' && browserAlias ? 'browser_app' : parsed.scope;
+    parsed.scope === 'application' && browserAlias
+      ? parsed.closeAllBrowserWindows
+        ? 'browser_app'
+        : 'browser_window'
+      : parsed.scope;
   const effectiveBrowserTarget = parsed.browserTarget || browserAlias;
   const cleanTarget = browserAlias || parsed.cleanTarget;
   const exactProcessNames = new Set<string>();
@@ -3385,10 +3646,14 @@ export function resolveSmartCloseTarget(
   if (allowBrowsers && effectiveBrowserTarget) {
     const procs = SMART_CLOSE_BROWSER_SPOKEN_MAP[effectiveBrowserTarget] || [];
     for (const p of procs) exactProcessNames.add(p);
+    const closeAllBrowserWindows =
+      effectiveScope === 'browser_app' &&
+      Boolean(parsed.closeAllBrowserWindows);
     return {
       scope: effectiveScope,
       displayName: effectiveBrowserTarget,
       allowBrowsers: true,
+      closeAllBrowserWindows,
       exactProcessNames: Array.from(exactProcessNames),
       compactProcessNames: [],
       conditionalProcessRules: [],
@@ -3682,11 +3947,11 @@ export function evaluateSmartCloseGracefulOutcome(
     return SMART_CLOSE_TRAY_RESIDENT_PROCESSES.has(pName);
   });
 
-  // Estado 5: Processo sem janela principal visível desde o início (ou pedido explícito de terminação completa da bandeja antes de fechar janela)
-  if (!hadMainWindow) {
+  // Estado 5: Processo sem janela principal visível desde o início OU pedido explícito de terminação completa (ex.: "Fecha o Discord completamente")
+  if (!hadMainWindow || options?.wantsCompleteTermination) {
     const trayHint = isTrayResidentApp
-      ? `A janela de ${safeName} já está fechada, mas a aplicação continua ativa em segundo plano na bandeja do sistema.`
-      : `${safeName} está em execução em segundo plano sem janela principal e não pode ser encerrado normalmente.`;
+      ? `A janela de ${safeName} já está fechada ou a aplicação encontra-se ativa na bandeja do sistema.`
+      : `${safeName} está em execução em segundo plano e o encerramento completo de todos os processos requer confirmação.`;
     return {
       outcomeState: 'headless_requires_force',
       ok: false,
@@ -3771,7 +4036,8 @@ export function filterSafeBrowserWindowsForClose(
   options: {
     targetBrowsers: string[];
     protectedPids: Set<number>;
-    scope: 'browser_app' | 'browser_window';
+    scope?: 'browser_app' | 'browser_window';
+    closeAllBrowserWindows?: boolean;
   }
 ): SafeBrowserWindowFilterResult {
   const allowedBrowsers = new Set(
@@ -3785,6 +4051,7 @@ export function filterSafeBrowserWindowsForClose(
   const closableWindows: BrowserWindowInspectionRecord[] = [];
   const protectedWindows: BrowserWindowInspectionRecord[] = [];
   const skippedAmbiguousWindows: BrowserWindowInspectionRecord[] = [];
+  const seenHwnds = new Set<string>();
 
   for (const w of Array.isArray(windows) ? windows : []) {
     if (!w || !w.isVisible) continue;
@@ -3798,6 +4065,11 @@ export function filterSafeBrowserWindowsForClose(
     const title = String(w.windowTitle || '').trim();
     const hWndStr = String(w.hWnd ?? '').trim();
     const cmd = String(w.commandLine || '').trim();
+
+    if (hWndStr && hWndStr !== '0') {
+      if (seenHwnds.has(hWndStr)) continue;
+      seenHwnds.add(hWndStr);
+    }
 
     // Fail-closed: qualquer ambiguidade de handle, PID, título vazio ou CommandLine ausente no Edge impede o fecho
     if (
@@ -3827,12 +4099,27 @@ export function filterSafeBrowserWindowsForClose(
     closableWindows.push(w);
   }
 
-  if (options.scope === 'browser_window' && closableWindows.length > 1) {
+  // V6-B3 HOTFIX 01: Bloqueio fail-closed obrigatório para qualquer pedido singular de fecho de janela/navegador
+  // ("Fecha a janela do Edge", "Fecha o Edge", "Podes fechar a janela do Edge?", etc.) quando existem 2 ou mais janelas normais abertas,
+  // ou quando existe 1 janela normal válida mas outra janela visível do mesmo navegador falhou a inspeção (skippedAmbiguousWindows).
+  const isSingularWindowClose =
+    options.scope === 'browser_window' ||
+    options.closeAllBrowserWindows === false;
+
+  if (
+    isSingularWindowClose &&
+    (closableWindows.length > 1 ||
+      (closableWindows.length === 1 && skippedAmbiguousWindows.length > 0))
+  ) {
+    const candidates =
+      closableWindows.length > 1
+        ? closableWindows
+        : [...closableWindows, ...skippedAmbiguousWindows];
     return {
       closableWindows: [],
       protectedWindows,
       skippedAmbiguousWindows,
-      ambiguousCandidates: closableWindows,
+      ambiguousCandidates: candidates,
     };
   }
 
@@ -3852,6 +4139,29 @@ export function filterSafeBrowserWindowsForClose(
  * - Se existirem múltiplos alvos possíveis (ex.: 2 janelas normais abertas e o utilizador pede "Fecha a aba do Edge" ou "Fecha esta aba" a partir do HUD,
  *   ou 2 janelas normais ambas com a mesma aba ativa), devolve 'ambiguous' e solicita esclarecimento sem fechar nada.
  */
+/**
+ * HOTFIX 05: separa o título real do separador do sufixo do navegador.
+ * Só aceita o nome de um serviço se for uma identidade completa delimitada:
+ * um artigo como "Tutorial sobre Google Gemini" não prova ser o Gemini.
+ * A mesma verificação de título é repetida ANTES do Ctrl+W.
+ */
+export function browserWindowTitleMatchesNamedTab(
+  rawWindowTitle: string,
+  rawKeyword: string,
+  rawSiteIdentity?: string
+): boolean {
+  const title = normalizeCloseText(rawWindowTitle).replace(/\s+/g, ' ').trim();
+  const keyword = normalizeCloseText(rawKeyword).replace(/\s+/g, ' ').trim();
+  if (!title || !keyword) return false;
+  if (!rawSiteIdentity) return title.includes(keyword);
+  const identity = normalizeCloseText(rawSiteIdentity).replace(/\s+/g, ' ').trim();
+  if (!identity || identity !== keyword) return false;
+  const escaped = identity.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // Identidade exata ou delimitada por traço/ponto médio/barra vertical.
+  return new RegExp(`^(?:${escaped})(?:\\s*[-–—|·]\\s*.+)?$`, 'i').test(title) ||
+    new RegExp(`^.+\\s*[-–—|·]\\s*(?:${escaped})$`, 'i').test(title);
+}
+
 export function selectSafeBrowserTabOrWindowTarget(
   windows: BrowserWindowInspectionRecord[],
   options: {
@@ -3859,6 +4169,8 @@ export function selectSafeBrowserTabOrWindowTarget(
     targetBrowsers: string[];
     protectedPids: Set<number>;
     tabKeyword?: string;
+    /** Match conservador para nomes de sites; nunca por simples menção no meio de um título. */
+    webPageSiteTarget?: string;
     foregroundHwnd?: number | string | null;
   }
 ): BrowserTabOrWindowSelectionResult {
@@ -3870,6 +4182,18 @@ export function selectSafeBrowserTabOrWindowTarget(
 
   const safeWindows = baseFilter.closableWindows;
   const protectedWindows = baseFilter.protectedWindows;
+
+  // HOTFIX 06: com uma janela cuja identidade não pôde ser validada,
+  // não é possível excluir outra correspondência com o mesmo site.
+  if (baseFilter.skippedAmbiguousWindows.length > 0 &&
+      (options.scope === 'named_tab' || options.scope === 'browser_window')) {
+    return {
+      status: 'ambiguous',
+      candidates: [...safeWindows, ...baseFilter.skippedAmbiguousWindows],
+      protectedWindows,
+      reason: 'Há janelas do navegador cuja identidade não foi possível confirmar.',
+    };
+  }
 
   if (safeWindows.length === 0) {
     if (protectedWindows.length > 0) {
@@ -3971,8 +4295,7 @@ export function selectSafeBrowserTabOrWindowTarget(
   }
 
   const matchingWindows = safeWindows.filter((w) => {
-    const normTitle = normalizeCloseText(w.windowTitle || '');
-    return normTitle.includes(normKw);
+    return browserWindowTitleMatchesNamedTab(w.windowTitle || '', normKw, options.webPageSiteTarget);
   });
 
   if (matchingWindows.length === 0) {
@@ -5060,10 +5383,26 @@ $queue = New-Object 'System.Collections.Queue'
 foreach ($seedPid in @($jarvisProtectedPids)) { $queue.Enqueue([int]$seedPid) }
 while ($queue.Count -gt 0) {
   $currPid = [int]$queue.Dequeue()
+  $currName = if ($cimByPid.ContainsKey($currPid)) { ([string]$cimByPid[$currPid].Name).ToLower() } else { '' }
   if ($childrenByParent.ContainsKey($currPid)) {
     foreach ($childId in $childrenByParent[$currPid]) {
-      if ($jarvisProtectedPids.Add([int]$childId)) {
-        $queue.Enqueue([int]$childId)
+      $cIdInt = [int]$childId
+      if ($cimByPid.ContainsKey($cIdInt)) {
+        $childName = ([string]$cimByPid[$cIdInt].Name).ToLower()
+        $childCmd = [string]$cimByPid[$cIdInt].CommandLine
+        # V6-B3 HOTFIX 01: Se node.exe/cmd.exe lançou uma janela normal externa do msedge.exe para o utilizador,
+        # não propagar proteção do servidor para uma árvore normal do Edge que não pertence ao perfil JarvisStarkOS_App.
+        # Processos filhos de um msedge.exe já protegido (HUD) continuam 100% protegidos.
+        if ($childName -eq 'msedge.exe' -and $currName -ne 'msedge.exe') {
+          if (-not [string]::IsNullOrWhiteSpace($childCmd) -and
+              $childCmd -notmatch 'JarvisStarkOS_App' -and
+              $childCmd -notmatch '--app\s*=\s*"?https?://(127\.0\.0\.1|localhost):3000') {
+            continue
+          }
+        }
+      }
+      if ($jarvisProtectedPids.Add($cIdInt)) {
+        $queue.Enqueue($cIdInt)
       }
     }
   }
@@ -5115,6 +5454,18 @@ export function executeConfirmedForceCloseOnWindows(
       spokenReply: sanitizeFn(
         `Não existem processos pendentes de ${displayName} para forçar o encerramento.`
       ),
+    });
+    return;
+  }
+
+  // Defesa em profundidade: a suspensão do fecho global do Edge também
+  // impede Stop-Process -Force por uma confirmação criada noutra rota.
+  if (targets.some((t) => /^msedge(?:\.exe)?$/i.test(String(t.processName || '').trim()))) {
+    sendResponse(200, {
+      ok: false,
+      nativeExecuted: false,
+      command: 'SMART_CLOSE.EDGE_FORCE_TEMPORARILY_DISABLED()',
+      spokenReply: sanitizeFn('Por segurança, o encerramento forçado do Microsoft Edge está temporariamente suspenso.'),
     });
     return;
   }
@@ -5249,6 +5600,57 @@ export function executeSmartCloseOnWindows(
     return;
   }
 
+  // V6-B3 (V6B3-DEF-06) + Hotfix 01: Coalescência de chamadas concorrentes em voo e deduplicação por janela curta (1200ms)
+  // para impedir que chamadas duplicadas de voz/HTTP disparem múltiplos processos PowerShell ou enviem Ctrl+W / WM_CLOSE em duplicado.
+  const dedupKey = [
+    parsed.scope,
+    parsed.browserTarget || '',
+    parsed.tabKeyword || '',
+    normalizeText(parsed.cleanTarget || rawQuery),
+    parsed.wantsCompleteTermination ? 'full' : 'norm',
+    parsed.closeAllBrowserWindows ? 'all' : 'single',
+  ].join(':');
+
+  const nowTs = Date.now();
+  const recentHit = recentSmartCloseResults.get(dedupKey);
+  if (recentHit && nowTs - recentHit.timestamp < SMART_CLOSE_DEDUP_COOLDOWN_MS) {
+    onDone({ ...recentHit.result });
+    return;
+  }
+
+  const existingInFlight = inFlightSmartCloseCallbacks.get(dedupKey);
+  if (existingInFlight) {
+    existingInFlight.push(onDone);
+    return;
+  }
+
+  inFlightSmartCloseCallbacks.set(dedupKey, [onDone]);
+  let settled = false;
+  const originalOnDone = (result: SmartCloseResult) => {
+    if (settled) return;
+    settled = true;
+    const subscribers = inFlightSmartCloseCallbacks.get(dedupKey) || [onDone];
+    inFlightSmartCloseCallbacks.delete(dedupKey);
+    if (
+      result.ok ||
+      result.requiresConfirmation ||
+      (result.ambiguousCandidates && result.ambiguousCandidates.length > 1)
+    ) {
+      recentSmartCloseResults.set(dedupKey, {
+        timestamp: Date.now(),
+        result: { ...result },
+      });
+    }
+    for (const sub of subscribers) {
+      try {
+        sub({ ...result });
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  };
+  onDone = originalOnDone;
+
   // 1. Fecho seletivo de pastas no Explorador de Ficheiros
   if (parsed.scope === 'folder') {
     const filterJsonB64 = Buffer.from(
@@ -5325,7 +5727,7 @@ Write-Output ("CLOSED_FOLDERS:" + $count)
   // 2. Fecho seguro de ABA atual ("fecha esta aba") ou ABA nomeada ("fecha a aba do YouTube / WhatsApp / Edge")
   // V6-B1 (Frente C): Enumera janelas por HWND (EnumWindows), usa selectSafeBrowserTabOrWindowTarget,
   // impede encerramento em alvos ambíguos ou abas em segundo plano, e revalida GetForegroundWindow() == targetHwnd antes de ^w.
-  if (parsed.scope === 'current_tab' || parsed.scope === 'named_tab') {
+  if (parsed.scope === 'current_tab' || parsed.scope === 'named_tab' || parsed.scope === 'named_browser_window') {
     const browserFilter = parsed.browserTarget
       ? SMART_CLOSE_BROWSER_SPOKEN_MAP[parsed.browserTarget] || []
       : Array.from(SMART_CLOSE_BROWSER_NAMES);
@@ -5478,6 +5880,7 @@ Write-Output ("TAB_WINDOWS_B64:" + $b64Out)
           targetBrowsers: browserFilter,
           protectedPids: protectedSet,
           tabKeyword: parsed.tabKeyword,
+          webPageSiteTarget: parsed.webPageSiteTarget,
           foregroundHwnd: enumParsed.foregroundHwnd,
         });
 
@@ -5510,7 +5913,7 @@ Write-Output ("TAB_WINDOWS_B64:" + $b64Out)
             closeOutcomeState: 'not_found',
             command: `SMART_CLOSE.TAB_NOT_ACTIVE("${label}")`,
             spokenReply: sanitizeFn(
-              `Não encontrei nenhuma janela do navegador com o separador "${label}" visível em primeiro plano, chefe. Se estiver oculto noutra aba em segundo plano, por segurança não fecho abas às cegas.`
+              `Procurei ${label} em ${selection.candidates.length} ${selection.candidates.length === 1 ? 'janela normal aberta' : 'janelas normais abertas'} do navegador, mas não encontrei esse título ativo com segurança. Não fechei nada. Se a página estiver em segundo plano, seleciona primeiro o separador pretendido.`
             ),
           });
           return;
@@ -5529,7 +5932,7 @@ Write-Output ("TAB_WINDOWS_B64:" + $b64Out)
                 ? 'Não encontrei nenhuma janela externa do navegador aberta além da interface protegida do J.A.R.V.I.S., chefe.'
                 : parsed.scope === 'current_tab'
                 ? 'Não encontrei nenhuma aba de navegador externa ativa para fechar, chefe.'
-                : `Não encontrei nenhuma aba ativa de ${parsed.tabKeyword || parsed.browserTarget || parsed.cleanTarget}, chefe.`
+                : `Não encontrei um separador identificado como ${parsed.tabKeyword || parsed.browserTarget || parsed.cleanTarget}. Não fechei nada; podes indicar o título visível da aba.`
             ),
           });
           return;
@@ -5544,6 +5947,8 @@ Write-Output ("TAB_WINDOWS_B64:" + $b64Out)
             processName: String(targetWin.processName).toLowerCase(),
             creationDate: String(targetWin.creationDate || ''),
             expectedKeyword: String(parsed.tabKeyword || '').toLowerCase(),
+            expectedTitle: String(targetWin.windowTitle || ''),
+            closeNamedWindow: parsed.scope === 'named_browser_window',
           }),
           'utf8'
         ).toString('base64');
@@ -5566,6 +5971,8 @@ public static class JarvisTabFocus {
   public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")]
   public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
   [DllImport("user32.dll")]
   public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")]
@@ -5622,6 +6029,39 @@ if ([string]::IsNullOrWhiteSpace($liveTitle)) {
   Write-Output "FOCUS_FAILED"
   exit 0
 }
+# HOTFIX 05: o título completo observado na enumeração deve continuar
+# rigorosamente igual no instante do fecho; se mudou a aba, não enviar Ctrl+W.
+if ($liveTitle -cne [string]$cfg.expectedTitle) {
+  Write-Output "FOCUS_FAILED"
+  exit 0
+}
+$expectedKw = [string]$cfg.expectedKeyword
+if (-not [string]::IsNullOrWhiteSpace($expectedKw)) {
+  $normLive = ($liveTitle.Normalize([System.Text.NormalizationForm]::FormD) -replace '\\p{Mn}', '').ToLower()
+  $normKw = ($expectedKw.Normalize([System.Text.NormalizationForm]::FormD) -replace '\\p{Mn}', '').ToLower().Trim()
+  if ($normKw.Length -gt 0 -and (-not $normLive.Contains($normKw))) {
+    Write-Output "FOCUS_FAILED"
+    exit 0
+  }
+}
+if ([bool]$cfg.closeNamedWindow) {
+  # Pedido explícito de fechar UMA janela identificada: nunca matar processos.
+  # Só considera sucesso se o HWND específico deixar de existir.
+  if (-not [JarvisTabFocus]::PostMessage($hPtr, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    Write-Output 'FOCUS_FAILED'
+    exit 0
+  }
+  Start-Sleep -Milliseconds 250
+  if ([JarvisTabFocus]::IsWindow($hPtr)) {
+    Start-Sleep -Milliseconds 500
+  }
+  if ([JarvisTabFocus]::IsWindow($hPtr)) {
+    Write-Output 'CLOSE_PENDING'
+  } else {
+    Write-Output ('CLOSED_OK:Janela ' + $liveTitle)
+  }
+  exit 0
+}
 $wsh = New-Object -ComObject WScript.Shell
 $wsh.SendKeys('^w')
 Write-Output ("CLOSED_OK:Aba " + $liveTitle)
@@ -5645,6 +6085,17 @@ Write-Output ("CLOSED_OK:Aba " + $liveTitle)
               });
               return;
             }
+            if (out.includes('CLOSE_PENDING')) {
+              onDone({
+                ok: false,
+                nativeExecuted: true,
+                closedCount: 0,
+                query: parsed.cleanTarget,
+                command: 'SMART_CLOSE.WINDOW_PENDING()',
+                spokenReply: sanitizeFn('Pedi ao Edge para fechar essa janela, mas ainda não consegui confirmar que fechou. Pode haver uma confirmação pendente no navegador.'),
+              });
+              return;
+            }
             if (out.includes('CLOSED_OK:')) {
               const closedTitle =
                 out.split('CLOSED_OK:')[1]?.trim() || targetWin.windowTitle;
@@ -5654,10 +6105,14 @@ Write-Output ("CLOSED_OK:Aba " + $liveTitle)
                 closedCount: 1,
                 closedName: closedTitle,
                 query: parsed.cleanTarget,
-                command: `SMART_CLOSE.TAB("${parsed.cleanTarget}")`,
+                command: parsed.scope === 'named_browser_window'
+                  ? `SMART_CLOSE.NAMED_WINDOW("${parsed.cleanTarget}")`
+                  : `SMART_CLOSE.TAB("${parsed.cleanTarget}")`,
                 spokenReply: sanitizeFn(
                   parsed.scope === 'current_tab'
                     ? 'Pronto, chefe! Fechei a aba atual mantendo o restante navegador intacto.'
+                    : parsed.scope === 'named_browser_window'
+                    ? `Pronto! Fechei apenas a janela de ${parsed.cleanTarget}, mantendo as outras janelas e o J.A.R.V.I.S. protegidos.`
                     : `Pronto, chefe! Fechei a aba de ${parsed.tabKeyword || parsed.browserTarget || parsed.cleanTarget} mantendo o resto do navegador intacto.`
                 ),
               });
@@ -5704,6 +6159,10 @@ Write-Output ("CLOSED_OK:Aba " + $liveTitle)
     return;
   }
 
+  // V6-B3 / DIAGNÓSTICO INTERNO: o Edge é inspecionado no fluxo normal,
+  // mas NENHUM pedido de fecho de janelas pode alcançar WM_CLOSE.
+  // O retorno de diagnóstico está mais abaixo, depois da enumeração e filtro.
+
   // 3A. V6-B1 (V6B-DEF-03 / V6B-DEF-04 / Frente C): Fecho multi-janela por HWND (EnumWindows + WM_CLOSE) para Microsoft Edge e navegadores
   // Deteta todas as janelas visíveis de topo mesmo quando múltiplas janelas partilham o mesmo PID ou coexistem com o HUD isolado do Jarvis.
   if (plan.scope === 'browser_app' || plan.scope === 'browser_window') {
@@ -5731,6 +6190,12 @@ public static class JarvisBrowserWinEnum {
   public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
   [DllImport("user32.dll")]
   public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")]
+  public static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+  [DllImport("user32.dll")]
+  public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+  public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -5742,22 +6207,31 @@ public static class JarvisBrowserWinEnum {
     public long Hwnd;
     public int Pid;
     public string Title;
+    public string ClassName;
   }
 
   public static List<WinEntry> GetTopLevelVisibleWindows() {
     var list = new List<WinEntry>();
+    var seen = new HashSet<long>();
     EnumWindows((hWnd, lParam) => {
       if (!IsWindowVisible(hWnd)) return true;
+      if (GetWindow(hWnd, 4) != IntPtr.Zero) return true;
+      int exStyle = GetWindowLong(hWnd, -20);
+      if ((exStyle & 0x00000080) != 0) return true;
       int len = GetWindowTextLength(hWnd);
       if (len <= 0) return true;
       var sb = new StringBuilder(len + 2);
       GetWindowText(hWnd, sb, sb.Capacity);
       string title = sb.ToString();
       if (string.IsNullOrWhiteSpace(title)) return true;
+      var csb = new StringBuilder(128);
+      GetClassName(hWnd, csb, csb.Capacity);
+      string cls = csb.ToString();
       uint pid = 0;
       GetWindowThreadProcessId(hWnd, out pid);
-      if (pid > 4) {
-        list.Add(new WinEntry { Hwnd = hWnd.ToInt64(), Pid = (int)pid, Title = title });
+      long hVal = hWnd.ToInt64();
+      if (pid > 4 && hVal > 0 && seen.Add(hVal)) {
+        list.Add(new WinEntry { Hwnd = hVal, Pid = (int)pid, Title = title, ClassName = cls });
       }
       return true;
     }, IntPtr.Zero);
@@ -5774,6 +6248,8 @@ foreach ($w in $rawWins) {
   $cimRec = $cimByPid[$wPid]
   $pName = ([System.IO.Path]::GetFileNameWithoutExtension([string]$cimRec.Name)).ToLower()
   if ($pName -notin $allowedBrowsers) { continue }
+  $wClass = [string]$w.ClassName
+  if ($pName -in @('msedge', 'chrome', 'brave', 'opera') -and $wClass -and $wClass -ne 'Chrome_WidgetWin_1') { continue }
   $cmdLine = [string]$cimRec.CommandLine
   $cDate = if ($cimRec.CreationDate) { [string]$cimRec.CreationDate } else { '' }
   $winRecords += [PSCustomObject]@{
@@ -5861,11 +6337,113 @@ Write-Output ("BROWSER_WINDOWS_B64:" + $b64Out)
             : getOwnProtectedPids()
         );
 
+        // V6-B3 HOTFIX 01: Apenas comandos explicitamente plurais/totais (plan.closeAllBrowserWindows === true)
+        // estão autorizados a fechar múltiplas janelas de uma só vez.
+        const isSingularBrowserClose =
+          plan.scope === 'browser_window' || !plan.closeAllBrowserWindows;
+
         const filterRes = filterSafeBrowserWindowsForClose(rawWindows, {
           targetBrowsers: plan.exactProcessNames,
           protectedPids: protectedSet,
-          scope: plan.scope === 'browser_window' ? 'browser_window' : 'browser_app',
+          scope: isSingularBrowserClose ? 'browser_window' : 'browser_app',
+          closeAllBrowserWindows: Boolean(plan.closeAllBrowserWindows),
         });
+
+        // HOTFIX 03 — Interface natural e guarda de segurança validada no Windows.
+        // A enumeração interna já distinguiu 4 janelas normais e 1 HUD protegido.
+        // Em pedidos singulares ambíguos, recusar ANTES de qualquer WM_CLOSE;
+        // não expor contadores, PIDs, HWNDs ou códigos técnicos na voz.
+        const isMicrosoftEdgeClose = plan.exactProcessNames.some((name) =>
+          /^msedge(?:\.exe)?$/i.test(String(name || '').trim())
+        );
+        if (isMicrosoftEdgeClose) {
+          const ambiguousCount = filterRes.ambiguousCandidates?.length || 0;
+          const closableCount = filterRes.closableWindows.length;
+          const protectedCount = filterRes.protectedWindows.length;
+          const uncertainCount = filterRes.skippedAmbiguousWindows.length;
+          const distinctVisibleHwnds = new Set(
+            rawWindows
+              .filter((w) => Boolean(w?.isVisible))
+              .map((w) => String(w.hWnd ?? '').trim())
+              .filter((hwnd) => hwnd && hwnd !== '0')
+          ).size;
+          const diagnosticSummary =
+            `visiveis=${distinctVisibleHwnds};elegiveis=${closableCount};` +
+            `protegidas=${protectedCount};incertas=${uncertainCount};` +
+            `ambiguas=${ambiguousCount};plural=${Boolean(plan.closeAllBrowserWindows)}`;
+
+          // Não autorizar múltiplos encerramentos nesta versão de recuperação:
+          // esta função só volta a executar uma janela quando for a ÚNICA
+          // janela externa identificada e houver zero identidades incertas.
+          if (plan.closeAllBrowserWindows === true) {
+            onDone({
+              ok: false,
+              nativeExecuted: false,
+              closedCount: 0,
+              query: parsed.cleanTarget,
+              command: `SMART_CLOSE.EDGE_GLOBAL_SAFETY_HOLD(${diagnosticSummary})`,
+              spokenReply: sanitizeFn(
+                'Percebi que queres fechar todas as janelas do Edge, mas essa opção está temporariamente suspensa para proteger as tuas páginas. Não fechei nenhuma.'
+              ),
+            });
+            return;
+          }
+
+          // A contagem bruta deve ser explicável por janelas verificadas,
+          // protegidas ou incertas. Caso contrário, bloqueio preventivo.
+          const fullyAccountedFor =
+            distinctVisibleHwnds ===
+            closableCount + protectedCount + uncertainCount + ambiguousCount ||
+            (ambiguousCount > 0 && distinctVisibleHwnds ===
+              ambiguousCount + protectedCount + uncertainCount);
+          if (ambiguousCount > 1 || (!fullyAccountedFor && distinctVisibleHwnds > 0)) {
+            const normalWindowCount = ambiguousCount > 1
+              ? ambiguousCount
+              : Math.max(2, distinctVisibleHwnds - protectedCount);
+            onDone({
+              ok: false,
+              nativeExecuted: false,
+              closedCount: 0,
+              query: parsed.cleanTarget,
+              command: `SMART_CLOSE.EDGE_AMBIGUOUS_NO_EXECUTION(${diagnosticSummary})`,
+              spokenReply: sanitizeFn(
+                `Encontrei ${normalWindowCount} janelas do Edge abertas. Qual delas queres fechar? Não fechei nenhuma para não escolher por ti.`
+              ),
+            });
+            return;
+          }
+          if (uncertainCount > 0 || closableCount > 1) {
+            onDone({
+              ok: false,
+              nativeExecuted: false,
+              closedCount: 0,
+              query: parsed.cleanTarget,
+              command: `SMART_CLOSE.EDGE_UNCERTAIN_NO_EXECUTION(${diagnosticSummary})`,
+              spokenReply: sanitizeFn(
+                'Encontrei várias janelas do Edge ou não consegui identificar todas com segurança. Não fechei nenhuma. Diz-me qual queres fechar.'
+              ),
+            });
+            return;
+          }
+          if (closableCount === 0) {
+            onDone({
+              ok: false,
+              nativeExecuted: false,
+              closedCount: 0,
+              query: parsed.cleanTarget,
+              command: `SMART_CLOSE.EDGE_NO_ELIGIBLE_WINDOW(${diagnosticSummary})`,
+              spokenReply: sanitizeFn(
+                protectedCount > 0
+                  ? 'Não encontrei uma janela normal do Edge que possa fechar com segurança. Mantive o Jarvis aberto.'
+                  : 'Não encontrei nenhuma janela normal do Edge aberta.'
+              ),
+            });
+            return;
+          }
+          // Com exatamente uma janela normal, uma identidade de processo
+          // verificável e zero incertezas, continua para a segunda validação
+          // nativa do Windows, imediatamente antes de enviar um único WM_CLOSE.
+        }
 
         if (
           filterRes.ambiguousCandidates &&
@@ -5909,11 +6487,14 @@ Write-Output ("BROWSER_WINDOWS_B64:" + $b64Out)
         const closeHwndPayloadB64 = Buffer.from(
           JSON.stringify({
             ownPids: getOwnProtectedPids(),
+            scope: isSingularBrowserClose ? 'browser_window' : 'browser_app',
+            allowedBrowsers: plan.exactProcessNames,
             targets: filterRes.closableWindows.map((w) => ({
               hwnd: String(w.hWnd),
               pid: Number(w.pid),
               processName: String(w.processName).toLowerCase(),
               creationDate: String(w.creationDate || ''),
+              windowTitle: String(w.windowTitle || ''),
             })),
           }),
           'utf8'
@@ -5925,6 +6506,7 @@ ${buildJarvisProtectionPsHeader()}
 $wmCloseCode = @"
 using System;
 using System.Text;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
 public static class JarvisWinClose {
   [DllImport("user32.dll")]
@@ -5934,14 +6516,72 @@ public static class JarvisWinClose {
   [DllImport("user32.dll")]
   public static extern bool IsWindowVisible(IntPtr hWnd);
   [DllImport("user32.dll")]
+  public static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")]
   public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll", CharSet = CharSet.Unicode)]
   public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+  // Auditoria independente imediatamente antes de WM_CLOSE. Sem confiar na lista inicial.
+  public class WinCandidate { public long Hwnd; public uint Pid; }
+  public static List<WinCandidate> EnumerateVisibleTitledWindows() {
+    var found = new List<WinCandidate>();
+    if (!EnumWindows((hWnd, unused) => {
+      if (!IsWindowVisible(hWnd)) return true;
+      var title = new StringBuilder(512);
+      GetWindowText(hWnd, title, title.Capacity);
+      if (string.IsNullOrWhiteSpace(title.ToString())) return true;
+      uint pid = 0;
+      GetWindowThreadProcessId(hWnd, out pid);
+      if (pid > 4) found.Add(new WinCandidate { Hwnd = hWnd.ToInt64(), Pid = pid });
+      return true;
+    }, IntPtr.Zero)) throw new InvalidOperationException("EnumWindows failed");
+    return found;
+  }
 }
 "@
-Add-Type -TypeDefinition $wmCloseCode -ErrorAction SilentlyContinue
+Add-Type -TypeDefinition $wmCloseCode -ErrorAction Stop
+$targetList = @($cfg.targets)
+if ([string]$cfg.scope -eq 'browser_window') {
+  # HOTFIX 02: independentemente de quantos HWND o primeiro scanner encontrou,
+  # recontar todas as janelas visíveis pertencentes aos executáveis-alvo.
+  # Qualquer HWND adicional, PID/cmdline desconhecido ou falha de enumeração
+  # bloqueia o fecho singular: nunca enviar WM_CLOSE nesta situação.
+  if ($targetList.Count -ne 1) {
+    Write-Output ("AMBIGUOUS_LIVE_WINDOWS:" + $targetList.Count)
+    exit 0
+  }
+  try {
+    $liveCandidates = @([JarvisWinClose]::EnumerateVisibleTitledWindows())
+    $browserWindowHandles = New-Object 'System.Collections.Generic.HashSet[long]'
+    foreach ($candidate in $liveCandidates) {
+      $candidatePid = [int]$candidate.Pid
+      if (-not $cimByPid.ContainsKey($candidatePid)) {
+        # A enumeração de processos pode estar obsoleta: reconsultar o PID.
+        $p = Get-CimInstance Win32_Process -Filter "ProcessId = $candidatePid" -ErrorAction Stop
+      } else { $p = $cimByPid[$candidatePid] }
+      if ($null -eq $p) { throw 'PID_UNVERIFIED' }
+      $candidateName = ([System.IO.Path]::GetFileNameWithoutExtension([string]$p.Name)).ToLower()
+      if ($candidateName -notin @($cfg.allowedBrowsers)) { continue }
+      $candidateCmd = [string]$p.CommandLine
+      # Apenas o perfil isolado do HUD pode ser excluído. PID protegido com
+      # CommandLine não identificada continua a contar como potencial janela normal.
+      if ($candidateCmd -match 'JarvisStarkOS_App' -or
+          $candidateCmd -match '--app\\s*=\\s*"?https?://(127\\.0\\.0\\.1|localhost):3000') { continue }
+      [void]$browserWindowHandles.Add([long]$candidate.Hwnd)
+    }
+    $expectedOnlyHwnd = [long]$targetList[0].hwnd
+    if ($browserWindowHandles.Count -ne 1 -or -not $browserWindowHandles.Contains($expectedOnlyHwnd)) {
+      Write-Output ("AMBIGUOUS_LIVE_WINDOWS:" + $browserWindowHandles.Count)
+      exit 0
+    }
+  } catch {
+    Write-Output 'LIVE_BROWSER_INSPECTION_FAILED'
+    exit 0
+  }
+}
 $postedHwnds = @()
-foreach ($t in @($cfg.targets)) {
+foreach ($t in $targetList) {
   $hVal = [int64]$t.hwnd
   $expectedPid = [int]$t.pid
   if ($hVal -le 0 -or $expectedPid -le 4) { continue }
@@ -5964,8 +6604,14 @@ foreach ($t in @($cfg.targets)) {
   $sb = New-Object System.Text.StringBuilder 512
   $null = [JarvisWinClose]::GetWindowText($hPtr, $sb, $sb.Capacity)
   if ([string]::IsNullOrWhiteSpace($sb.ToString())) { continue }
+  # Não agir se a janela passou a mostrar outro separador/título.
+  if ([string]$cfg.scope -eq 'browser_window' -and $sb.ToString() -ne [string]$t.windowTitle) {
+    Write-Output 'LIVE_BROWSER_INSPECTION_FAILED'
+    exit 0
+  }
   $null = [JarvisWinClose]::PostMessage($hPtr, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
   $postedHwnds += $hPtr
+  if ([string]$cfg.scope -eq 'browser_window') { break }
 }
 if ($postedHwnds.Count -eq 0) {
   Write-Output "NO_SAFE_HWND_CLOSED"
@@ -6000,13 +6646,42 @@ Write-Output ("CLOSED_HWNDS:" + $closedCount + ":" + $remainingCount)
           { timeout: 6500 },
           (_closeErr, closeStdout) => {
             const closeOut = String(closeStdout || '').trim();
+            if (closeOut.includes('LIVE_BROWSER_INSPECTION_FAILED')) {
+              onDone({
+                ok: false,
+                nativeExecuted: false,
+                closedCount: 0,
+                query: parsed.cleanTarget,
+                command: `SMART_CLOSE.LIVE_INSPECTION_FAILED("${plan.displayName}")`,
+                spokenReply: sanitizeFn(
+                  'Por segurança, não fechei nenhuma janela: não foi possível confirmar de forma independente todas as janelas do navegador.'
+                ),
+              });
+              return;
+            }
+            if (closeOut.includes('AMBIGUOUS_LIVE_WINDOWS:')) {
+              const liveTotal = Number(
+                closeOut.split('AMBIGUOUS_LIVE_WINDOWS:')[1]?.trim() || '2'
+              );
+              onDone({
+                ok: false,
+                nativeExecuted: false,
+                closedCount: 0,
+                query: parsed.cleanTarget,
+                command: `SMART_CLOSE.AMBIGUOUS_BROWSER_WINDOWS("${plan.displayName}")`,
+                spokenReply: sanitizeFn(
+                  `Existem ${liveTotal} janelas normais de ${plan.displayName} abertas. Por segurança, não fechei nenhuma — diga o nome do separador que pretende fechar ou peça para fechar todas as janelas do ${plan.displayName}, chefe.`
+                ),
+              });
+              return;
+            }
             if (closeOut.includes('CLOSED_HWNDS:')) {
               const parts = closeOut.split('CLOSED_HWNDS:')[1]?.trim().split(':') || [];
               const closedCount = Number(parts[0] || 0);
               const remainingCount = Number(parts[1] || 0);
               if (closedCount > 0 && remainingCount === 0) {
                 const winLabel =
-                  plan.scope === 'browser_window'
+                  isSingularBrowserClose && closedCount === 1
                     ? `a janela externa de ${plan.displayName}`
                     : closedCount === 1
                     ? `a janela de ${plan.displayName}`
@@ -6204,9 +6879,9 @@ $windowTargets = @($matchedProcs | Where-Object { Test-HasVisibleMainWindow $_ }
 $hadMainWindow = ($windowTargets.Count -gt 0)
 $initialWindowPids = @($windowTargets | ForEach-Object { [int]$_.Id })
 
-# Se o utilizador pediu explicitamente para terminar completamente uma aplicação de bandeja (ex.: "Fecha o Discord completamente"),
+# Se o utilizador pediu explicitamente para terminar completamente uma aplicação (ex.: "Fecha o Discord completamente"),
 # NÃO enviamos CloseMainWindow() antes da confirmação para que a janela não feche antes do pedido de confirmação!
-if ($wantsCompleteTermination -and $isTrayAppTarget) {
+if ($wantsCompleteTermination) {
   $hadMainWindow = $false
 } elseif ($hadMainWindow) {
   foreach ($wp in $windowTargets) {
@@ -7365,10 +8040,55 @@ export function executeOnWindows(
     return;
   }
 
+  // V6-B3 (V6B3-DEF-06): Coalescência e deduplicação de abertura nativa (1200ms) para evitar lançamento duplicado
+  const openDedupKey = `open:${normalizeText(
+    spec.displayCommand || resolvedTargetPath || target
+  )}`;
+  const nowOpenTs = Date.now();
+  const recentOpenHit = recentOpenResults.get(openDedupKey);
+  if (
+    recentOpenHit &&
+    nowOpenTs - recentOpenHit.timestamp < OPEN_EXEC_DEDUP_COOLDOWN_MS
+  ) {
+    sendResponse(recentOpenHit.statusCode, { ...recentOpenHit.payload });
+    return;
+  }
+
+  const existingOpenInFlight = inFlightOpenCallbacks.get(openDedupKey);
+  if (existingOpenInFlight) {
+    existingOpenInFlight.push(sendResponse);
+    return;
+  }
+
+  inFlightOpenCallbacks.set(openDedupKey, [sendResponse]);
+  const finishOpenSubscribers = (
+    statusCode: number,
+    payload: Record<string, unknown>
+  ) => {
+    const subscribers = inFlightOpenCallbacks.get(openDedupKey) || [
+      sendResponse,
+    ];
+    inFlightOpenCallbacks.delete(openDedupKey);
+    if (statusCode === 200 && payload.ok) {
+      recentOpenResults.set(openDedupKey, {
+        timestamp: Date.now(),
+        statusCode,
+        payload: { ...payload },
+      });
+    }
+    for (const sub of subscribers) {
+      try {
+        sub(statusCode, { ...payload });
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  };
+
   runWindowsExecSpec(spec, (error) => {
     if (error) {
       console.warn('[STARK OS] Erro ao abrir alvo no Windows:', error.message);
-      sendResponse(500, {
+      finishOpenSubscribers(500, {
         ok: false,
         nativeExecuted: false,
         command: spec.displayCommand,
@@ -7376,7 +8096,7 @@ export function executeOnWindows(
       });
       return;
     }
-    sendResponse(200, {
+    finishOpenSubscribers(200, {
       ok: true,
       nativeExecuted: true,
       command: spec.displayCommand,
