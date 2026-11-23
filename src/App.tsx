@@ -453,6 +453,12 @@ export default function App() {
   const [panelHistory, setPanelHistory] = useState<HolographicPanelData[]>([
     INITIAL_HOLOGRAPHIC_PANEL,
   ]);
+  const lastSearchGroundingsRef = useRef<{
+    query: string;
+    reply: string;
+    sources: { title: string; uri: string }[];
+    timestamp: string;
+  } | null>(null);
   const [timers, setTimers] = useState<HudTimer[]>(INITIAL_TIMERS);
   const [tasks, setTasks] = useState<HudTask[]>(INITIAL_TASKS);
 
@@ -3182,6 +3188,58 @@ export default function App() {
         return true;
       }
 
+      // 5. V6-A2 (V6A-DEF-07): Mostrar no painel holográfico as fontes verificadas da última pesquisa da sessão atual
+      if (
+        !/\b(?:nao|nunca|sem)\s+(?:abras?|abrir|mostres?|mostrar|projetes?|projetar|exibas?|exibir|uses?|usar)\b/i.test(
+          norm
+        ) &&
+        /^(?:por\s+favor\s+)?(?:mostrar|mostra|mostre|abrir|abre|abra|exibir|exibe|exiba|projetar|projeta|projete|ver|ve)\s+(?:as\s+|os\s+|o\s+)?(?:fontes(?:\s+da\s+(?:ultima\s+)?pesquisa)?(?:\s+no\s+painel(?:\s+holografico)?)?|painel\s+de\s+pesquisa(?:\s+da\s+ultima\s+pesquisa)?|(?:ultima\s+)?pesquisa\s+no\s+painel(?:\s+holografico)?)(?:\s+por\s+favor)?$/.test(
+          norm
+        )
+      ) {
+        const lastSearch = lastSearchGroundingsRef.current;
+        if (
+          lastSearch &&
+          Array.isArray(lastSearch.sources) &&
+          lastSearch.sources.length > 0
+        ) {
+          const searchPanel: HolographicPanelData = {
+            id: `holo-search-${Date.now()}`,
+            modulo: 'pesquisa',
+            titulo: 'PESQUISA GOOGLE EM TEMPO REAL // J.A.R.V.I.S.',
+            conteudo: lastSearch.reply,
+            timestamp: lastSearch.timestamp || now.slice(0, 5),
+            sources: lastSearch.sources,
+          };
+          setActivePanel(searchPanel);
+          setPanelHistory((prev) => [searchPanel, ...prev.slice(0, 7)]);
+          if (!hudVisibleRef.current) {
+            setOnDemandWing('right');
+          }
+          appendLog(
+            'INFO',
+            'HUD.SEARCH_SOURCES("SHOW")',
+            `Fontes verificadas da última pesquisa projetadas no painel (${lastSearch.sources.length} fonte(s)).`,
+            1
+          );
+          replyAndRecord(
+            'Pronto, chefe! Projetei no painel holográfico as fontes verificadas da última pesquisa.'
+          );
+          return true;
+        }
+
+        appendLog(
+          'INFO',
+          'HUD.SEARCH_SOURCES("EMPTY")',
+          'Pedido de painel de fontes sem pesquisa recente com fontes verificadas nesta sessão.',
+          1
+        );
+        replyAndRecord(
+          'Chefe, ainda não existem fontes verificadas de uma pesquisa recente nesta sessão para mostrar no painel.'
+        );
+        return true;
+      }
+
       return false;
     },
     [appendLog, speakWithJarvis]
@@ -4266,24 +4324,46 @@ export default function App() {
 
         if (
           Array.isArray(data.searchSources) &&
-          data.searchSources.length > 0 &&
-          !rawCalls.some(
-            (c: { name: string }) => c.name === 'abrirPainelHolografico'
-          )
+          data.searchSources.length > 0
         ) {
-          const searchPanel: HolographicPanelData = {
-            id: `holo-search-${Date.now()}`,
-            modulo: 'pesquisa',
-            titulo: 'PESQUISA GOOGLE EM TEMPO REAL // J.A.R.V.I.S.',
-            conteudo: reply,
-            timestamp: now.slice(0, 5),
+          lastSearchGroundingsRef.current = {
+            query: cleanCmd,
+            reply,
             sources: data.searchSources,
+            timestamp: now.slice(0, 5),
           };
-          setActivePanel(searchPanel);
-          setPanelHistory((prev) => [searchPanel, ...prev.slice(0, 7)]);
-          if (!hudVisibleRef.current) {
-            setOnDemandWing('right');
+          const normCmdForSearchPanel = stripLeadingWakeWord(cleanCmd);
+          const explicitPanelRequestedInSearch =
+            !/\b(?:(?:nao|nunca|sem)\s+(?:abras?|abrir|mostres?|mostrar|projetes?|projetar|exibas?|exibir|uses?|usar)\s+(?:o\s+|no\s+)?painel|sem\s+(?:o\s+)?painel(?:\s+holografico)?)\b/i.test(
+              normCmdForSearchPanel
+            ) &&
+            /\b(?:painel(?:\s+holografico|\s+de\s+calculo|\s+de\s+pesquisa|\s+lateral)?|holografic[oa]|projet(?:a|e|ar)\s+(?:no\s+painel|na\s+tela|no\s+hud)|mostr(?:a|e|ar)\s+.*\bno\s+painel|exib(?:e|a|ir)\s+.*\bno\s+painel|abr(?:e|a|ir)\s+(?:o\s+)?painel)\b/i.test(
+              normCmdForSearchPanel
+            );
+          if (
+            explicitPanelRequestedInSearch &&
+            !rawCalls.some(
+              (c: { name: string }) => c.name === 'abrirPainelHolografico'
+            )
+          ) {
+            const searchPanel: HolographicPanelData = {
+              id: `holo-search-${Date.now()}`,
+              modulo: 'pesquisa',
+              titulo: 'PESQUISA GOOGLE EM TEMPO REAL // J.A.R.V.I.S.',
+              conteudo: reply,
+              timestamp: now.slice(0, 5),
+              sources: data.searchSources,
+            };
+            setActivePanel(searchPanel);
+            setPanelHistory((prev) => [searchPanel, ...prev.slice(0, 7)]);
+            if (!hudVisibleRef.current) {
+              setOnDemandWing('right');
+            }
           }
+        } else {
+          // V6-A2 (V6A-DEF-07): Limpa fontes antigas quando ocorre uma nova consulta sem fontes
+          // para nunca apresentar fontes de uma pesquisa antiga como pertencendo a uma nova pesquisa.
+          lastSearchGroundingsRef.current = null;
         }
 
         appendLog(

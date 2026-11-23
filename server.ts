@@ -52,6 +52,9 @@ import {
   extractDiscordSquirrelLaunch,
   isSafePersistedCustomItemPath,
   validateOpenCommandIntent,
+  matchWindowsPowerCommandIntent,
+  validateWindowsPowerOperationGuard,
+  resolveContextualFollowUpOpenIntent,
 } from './src/server/windowsAutomation';
 import { globalWindowsPttManager } from './src/server/globalPttEngine';
 import {
@@ -122,7 +125,7 @@ const executarRotinaPCDeclaration: FunctionDeclaration = {
 const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   name: 'controlarSistemaWindows',
   description:
-    'Executa controles avançados, produtividade e energia no Windows: suspender/dormir o PC, reiniciar, desligar, cancelar desligamento, bloquear tela (Win+L), minimizar tudo, alternar janela (Alt+Tab), maximizar janela, dividir tela à esquerda/direita, ativar FPS/painel NVIDIA, controlar volume ou definir % exata, gerar relatório do sistema, fechar programas, criar arquivos na Área de Trabalho, digitar/colar texto automaticamente na janela ativa onde está o cursor (WhatsApp, Discord, Notas, Navegador), abrir o último arquivo baixado na pasta Downloads, organizar a pasta Downloads em subpastas ou ativar o Engenheiro de Corrida F1 (avisos de posição).',
+    'Executa controles avançados, produtividade e energia no Windows: suspender/dormir/colocar o computador em suspensão (suspender_pc), hibernar o computador (hibernar_pc), reiniciar/recomeçar o computador (reiniciar_pc), desligar/encerrar o computador ou fechar o Windows (desligar_pc), cancelar desligamento (cancelar_desligamento), bloquear tela (Win+L), minimizar tudo, alternar janela (Alt+Tab), maximizar janela, dividir tela à esquerda/direita, ativar FPS/painel NVIDIA, controlar volume ou definir % exata, gerar relatório do sistema, fechar programas, criar arquivos na Área de Trabalho, digitar/colar texto automaticamente na janela ativa onde está o cursor (WhatsApp, Discord, Notas, Navegador), abrir o último arquivo baixado na pasta Downloads, organizar a pasta Downloads em subpastas ou ativar o Engenheiro de Corrida F1 (avisos de posição).',
   parameters: {
     type: Type.OBJECT,
     properties: {
@@ -244,14 +247,14 @@ const analisarTelaWindowsDeclaration: FunctionDeclaration = {
 const abrirPainelHolograficoDeclaration: FunctionDeclaration = {
   name: 'abrirPainelHolografico',
   description:
-    'Projeta na tela um painel holográfico flutuante com textos gerados, roteiros de vídeo, códigos, cálculos, traduções, pesquisas ou notas formatadas prontas para copiar.',
+    'Projeta na tela um painel holográfico flutuante EXCLUSIVAMENTE quando o utilizador pedir explicitamente para abrir, mostrar ou projetar no painel holográfico OU quando pedir explicitamente para criar, escrever, redigir ou gerar um conteúdo extenso/estruturado (código, script, roteiro de vídeo, relatório, documento, tabela ou nota formatada). PROIBIDO chamar esta ferramenta em perguntas informativas, factuais, curiosidades, explicações sobre locais, restaurantes ou pessoas (ex: "fala-me sobre o Restaurante O Júnior, em Viseu", "o que é a fotossíntese?", "quem foi Fernando Pessoa?") ou quando o utilizador pedir para não abrir o painel.',
   parameters: {
     type: Type.OBJECT,
     properties: {
       modulo: {
         type: Type.STRING,
         description:
-          'Tipo: "roteiro", "codigo", "calculo", "traducao", "pesquisa" ou "nota".',
+          'Tipo: "roteiro", "codigo", "calculo", "traducao", "pesquisa" ou "nota". Usar "pesquisa" ou "calculo" APENAS se o utilizador pediu explicitamente para mostrar/abrir no painel.',
       },
       titulo: {
         type: Type.STRING,
@@ -909,18 +912,18 @@ export function validateHolographicPanelIntent(
 
   const norm = normalizeText(cmd);
 
-  // 1. Negação explícita sobre abrir/mostrar painel
+  // 1. Negação explícita sobre abrir/mostrar painel (prevalece sempre, mesmo em pedidos de código/roteiro)
   if (
-    /\b(?:nao|nunca|sem)\s+(?:abras?|abrir|mostres?|mostrar|projetes?|projetar|exibas?|exibir)\s+(?:o\s+|no\s+)?painel\b/i.test(
+    /\b(?:(?:nao|nunca|sem)\s+(?:abras?|abrir|mostres?|mostrar|projetes?|projetar|exibas?|exibir|uses?|usar)\s+(?:o\s+|no\s+)?painel|sem\s+(?:o\s+)?painel(?:\s+holografico)?)\b/i.test(
       norm
     )
   ) {
     return { authorized: false, reason: 'negacao_explicita_painel' };
   }
 
-  // 2. Pedido explícito para abrir, mostrar ou projetar no painel holográfico
+  // 2. Pedido explícito para abrir, mostrar ou projetar no painel holográfico (incluindo painel de pesquisa / fontes no painel)
   if (
-    /\b(?:painel(?:\s+holografico|\s+de\s+calculo|\s+lateral)?|holografic[oa]|projet(?:a|e|ar)\s+(?:no\s+painel|na\s+tela|no\s+hud)|mostr(?:a|e|ar)\s+.*\bno\s+painel|exib(?:e|a|ir)\s+.*\bno\s+painel|abr(?:e|a|ir)\s+(?:o\s+)?painel)\b/i.test(
+    /\b(?:painel(?:\s+holografico|\s+de\s+calculo|\s+de\s+pesquisa|\s+lateral)?|holografic[oa]|projet(?:a|e|ar)\s+(?:no\s+painel|na\s+tela|no\s+hud)|mostr(?:a|e|ar)\s+.*\bno\s+painel|exib(?:e|a|ir)\s+.*\bno\s+painel|abr(?:e|a|ir)\s+(?:o\s+)?painel)\b/i.test(
       norm
     )
   ) {
@@ -928,12 +931,13 @@ export function validateHolographicPanelIntent(
   }
 
   // 3. Preserva criação solicitada de conteúdos extensos/estruturados (roteiros, código, notas, documentos, tabelas),
-  // exceto para o módulo 'calculo' quando o utilizador apenas fez uma pergunta matemática sem pedir painel
+  // exceto para os módulos 'calculo' e 'pesquisa' quando o utilizador apenas fez uma pergunta sem pedir painel
   const modulo = String(panelArgs?.modulo || '')
     .trim()
     .toLowerCase();
   if (
     modulo !== 'calculo' &&
+    modulo !== 'pesquisa' &&
     /\b(?:escrev(?:e|a|er)|cri(?:a|e|ar)|ger(?:a|e|ar)|redig(?:e|a|ir)|mont(?:a|e|ar)|elabor(?:a|e|ar)|prepar(?:a|e|ar)|faz(?:er)?\s+um(?:a)?|anot(?:a|e|ar))\s+(?:um\s+|uma\s+|o\s+|a\s+|meu\s+|minha\s+)?(?:roteiro|guiao|codigo|script|funcao|programa\s+em|documento|relatorio|nota|lista|tabela|resumo|texto|artigo|email|carta)\b/i.test(
       norm
     )
@@ -942,6 +946,289 @@ export function validateHolographicPanelIntent(
   }
 
   return { authorized: false, reason: 'ausencia_intencao_painel' };
+}
+
+const FALSE_PANEL_CLAIM_SENTENCE_REGEX =
+  /\b(?:projetando|projetei|projetado|abri\s+o\s+painel|abrindo\s+o\s+painel|painel\s+aberto|deixei\s+no\s+painel|coloquei\s+no\s+painel|mostrei\s+no\s+painel|exibi\s+no\s+painel|est[aá]\s+no\s+painel|confira\s+no\s+painel|veja\s+no\s+painel|no\s+painel\s+hologr[aá]fico|no\s+painel\s+ao\s+lado|no\s+painel\s+lateral)\b/i;
+
+const PURE_FILLER_GREETING_REGEX =
+  /^(?:pronto|claro|com\s+certeza|certo|entendido|ok|feito|aqui\s+est[aá]|olha\s+s[oó]|perfeito)(?:,\s*(?:chefe|senhor|comandante))?[!?.]*$/i;
+
+export function stripFalsePanelClaimsFromText(rawText: string): string {
+  const text = String(rawText || '').trim();
+  if (!text) return '';
+
+  const sentences = text
+    .split(/(?<=[.!?])\s+|\r?\n+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const keptSentences: string[] = [];
+  for (const sentence of sentences) {
+    if (!FALSE_PANEL_CLAIM_SENTENCE_REGEX.test(sentence)) {
+      keptSentences.push(sentence);
+      continue;
+    }
+    const clauseCleaned = sentence
+      .replace(
+        /[,;—–-]\s*(?:e\s+)?(?:j[aá]\s+)?(?:projetei|projetando|abri|abrindo|coloquei|deixei|mostrei|exibi|est[aá]|confira|veja)\b[^.!?]*\bpainel\b[^.!?]*/gi,
+        ''
+      )
+      .replace(
+        /^(?:pronto(?:,\s*chefe)?[!.,]?\s*)?(?:j[aá]\s+)?(?:projetei|projetando|abri|abrindo|coloquei|deixei|mostrei|exibi)\b[^,.;!?]*\bpainel(?:\s+hologr[aá]fico|\s+ao\s+lado|\s+lateral)?\b[,;—–-]\s*/i,
+        ''
+      )
+      .trim();
+
+    if (
+      clauseCleaned &&
+      clauseCleaned.length >= 12 &&
+      !FALSE_PANEL_CLAIM_SENTENCE_REGEX.test(clauseCleaned) &&
+      !PURE_FILLER_GREETING_REGEX.test(clauseCleaned)
+    ) {
+      keptSentences.push(
+        /[.!?]$/.test(clauseCleaned) ? clauseCleaned : `${clauseCleaned}.`
+      );
+    }
+  }
+
+  // Se após remover a frase falsa de painel restarem apenas cumprimentos genéricos sem conteúdo ("Pronto, chefe!"), devolve vazio
+  const informativeSentences = keptSentences.filter(
+    (s) => !PURE_FILLER_GREETING_REGEX.test(s)
+  );
+  if (informativeSentences.length === 0) {
+    return '';
+  }
+
+  return keptSentences.join(' ').replace(/\s{2,}/g, ' ').trim();
+}
+
+function extractConciseInformativeTextFromPanelContent(
+  rawContent: unknown
+): string {
+  const dataStr = String(rawContent ?? '')
+    .replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+    .trim();
+  if (!dataStr) return '';
+
+  // Trata panelArgs.conteudo estritamente como dados: remove cercas de código markdown, cabeçalhos e marcadores de lista
+  const withoutFenceMarkers = dataStr
+    .replace(/```[a-zA-Z0-9_-]*\s*/g, '')
+    .replace(/```/g, '');
+
+  const cleanedLines = withoutFenceMarkers
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*#{1,6}\s+/, '')
+        .replace(/^\s*[-*•]\s+/, '')
+        .replace(/\*\*|__/g, '')
+        .trim()
+    )
+    .filter((line) => {
+      if (!line) return false;
+      // Ignora linhas divisórias de tabelas markdown
+      if (/^\|?[\s:-]+\|[\s|:-]*$/.test(line)) return false;
+      return true;
+    });
+
+  if (cleanedLines.length === 0) return '';
+
+  // Se a primeira linha for apenas um título curto sem pontuação final e houver mais linhas informativas, prioriza o corpo informativo
+  let bodyLines = cleanedLines;
+  if (
+    bodyLines.length > 1 &&
+    bodyLines[0].length <= 65 &&
+    !/[.!?:;]$/.test(bodyLines[0])
+  ) {
+    bodyLines = bodyLines.slice(1);
+  }
+
+  const joined = bodyLines
+    .map((line) => (/[.!?:;]$/.test(line) ? line : `${line}.`))
+    .join(' ');
+
+  const strippedClaims = stripFalsePanelClaimsFromText(joined);
+  if (!strippedClaims) return '';
+
+  const sentences = strippedClaims
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const selected: string[] = [];
+  let totalLen = 0;
+  for (const s of sentences) {
+    if (selected.length >= 3) break;
+    if (selected.length > 0 && totalLen + s.length > 380) break;
+    selected.push(s);
+    totalLen += s.length + 1;
+  }
+
+  const concise = (selected.length > 0 ? selected.join(' ') : strippedClaims)
+    .slice(0, 420)
+    .trim();
+
+  if (concise.length < 8) return '';
+  return /[.!?]$/.test(concise) ? concise : `${concise}.`;
+}
+
+export function recoverInformativeReplyFromBlockedPanel(params: {
+  rawSpokenReply: string;
+  blockedPanelArgs?: Record<string, unknown> | null;
+  evolutionaryMemories?: Array<{ fatoOuRegra?: string }>;
+}): string {
+  const cleanedSpoken = stripFalsePanelClaimsFromText(params.rawSpokenReply);
+  if (cleanedSpoken.length >= 8) {
+    return sanitizeChefeByMemory(
+      cleanedSpoken,
+      params.evolutionaryMemories || []
+    );
+  }
+
+  const recoveredFromContent = extractConciseInformativeTextFromPanelContent(
+    params.blockedPanelArgs?.conteudo
+  );
+  if (recoveredFromContent.length >= 8) {
+    return sanitizeChefeByMemory(
+      recoveredFromContent,
+      params.evolutionaryMemories || []
+    );
+  }
+
+  return sanitizeChefeByMemory(
+    'Chefe, podes especificar melhor o que gostarias de saber sobre esse tema?',
+    params.evolutionaryMemories || []
+  );
+}
+
+export interface SessionSearchGroundingState {
+  query: string;
+  reply: string;
+  sources: Array<{ title: string; uri: string }>;
+  timestamp: string;
+}
+
+export function isShowLastSearchSourcesPanelCommand(
+  rawCommand: string
+): boolean {
+  const norm = normalizeText(
+    String(rawCommand || '').replace(/^jarvis[\s,:-]*/i, '')
+  );
+  if (!norm) return false;
+  if (
+    /\b(?:nao|nunca|sem)\s+(?:abras?|abrir|mostres?|mostrar|projetes?|projetar|exibas?|exibir|uses?|usar)\b/i.test(
+      norm
+    )
+  ) {
+    return false;
+  }
+  return /^(?:por\s+favor\s+)?(?:mostrar|mostra|mostre|abrir|abre|abra|exibir|exibe|exiba|projetar|projeta|projete|ver|ve)\s+(?:as\s+|os\s+|o\s+)?(?:fontes(?:\s+da\s+(?:ultima\s+)?pesquisa)?(?:\s+no\s+painel(?:\s+holografico)?)?|painel\s+de\s+pesquisa(?:\s+da\s+ultima\s+pesquisa)?|(?:ultima\s+)?pesquisa\s+no\s+painel(?:\s+holografico)?)(?:\s+por\s+favor)?$/i.test(
+    norm
+  );
+}
+
+export function evaluateSearchSourcesPanelPolicy(params: {
+  userCommand: string;
+  responseReply?: string;
+  responseSearchSources?: Array<{ title: string; uri: string }>;
+  currentSessionSearch: SessionSearchGroundingState | null;
+  timestamp?: string;
+}): {
+  handledLocallyAsShowSourcesCommand: boolean;
+  shouldOpenPanel: boolean;
+  panelData: {
+    modulo: 'pesquisa';
+    titulo: string;
+    conteudo: string;
+    timestamp: string;
+    sources: Array<{ title: string; uri: string }>;
+  } | null;
+  spokenReply: string;
+  nextSessionSearch: SessionSearchGroundingState | null;
+} {
+  const ts = params.timestamp || '12:00';
+  const rawCmd = String(params.userCommand || '').trim();
+
+  if (isShowLastSearchSourcesPanelCommand(rawCmd)) {
+    const existing = params.currentSessionSearch;
+    if (
+      existing &&
+      Array.isArray(existing.sources) &&
+      existing.sources.length > 0
+    ) {
+      return {
+        handledLocallyAsShowSourcesCommand: true,
+        shouldOpenPanel: true,
+        panelData: {
+          modulo: 'pesquisa',
+          titulo: 'PESQUISA GOOGLE EM TEMPO REAL // J.A.R.V.I.S.',
+          conteudo: existing.reply,
+          timestamp: existing.timestamp || ts,
+          sources: existing.sources,
+        },
+        spokenReply:
+          'Pronto, chefe! Projetei no painel holográfico as fontes verificadas da última pesquisa.',
+        nextSessionSearch: existing,
+      };
+    }
+    return {
+      handledLocallyAsShowSourcesCommand: true,
+      shouldOpenPanel: false,
+      panelData: null,
+      spokenReply:
+        'Chefe, ainda não existem fontes verificadas de uma pesquisa recente nesta sessão para mostrar no painel.',
+      nextSessionSearch: null,
+    };
+  }
+
+  const incomingSources = Array.isArray(params.responseSearchSources)
+    ? params.responseSearchSources.filter((s) => s && s.uri)
+    : [];
+  const replyText = String(params.responseReply || 'Entendido, chefe.').trim();
+
+  if (incomingSources.length > 0) {
+    const updatedSession: SessionSearchGroundingState = {
+      query: rawCmd,
+      reply: replyText,
+      sources: incomingSources,
+      timestamp: ts,
+    };
+    const panelIntent = validateHolographicPanelIntent(rawCmd, {
+      modulo: 'pesquisa',
+    });
+    if (panelIntent.authorized) {
+      return {
+        handledLocallyAsShowSourcesCommand: false,
+        shouldOpenPanel: true,
+        panelData: {
+          modulo: 'pesquisa',
+          titulo: 'PESQUISA GOOGLE EM TEMPO REAL // J.A.R.V.I.S.',
+          conteudo: replyText,
+          timestamp: ts,
+          sources: incomingSources,
+        },
+        spokenReply: replyText,
+        nextSessionSearch: updatedSession,
+      };
+    }
+    return {
+      handledLocallyAsShowSourcesCommand: false,
+      shouldOpenPanel: false,
+      panelData: null,
+      spokenReply: replyText,
+      nextSessionSearch: updatedSession,
+    };
+  }
+
+  // Nova consulta sem searchSources: limpa fontes anteriores para nunca atribuir fontes antigas a uma nova pesquisa
+  return {
+    handledLocallyAsShowSourcesCommand: false,
+    shouldOpenPanel: false,
+    panelData: null,
+    spokenReply: replyText,
+    nextSessionSearch: null,
+  };
 }
 
 // ============================================================================
@@ -7522,6 +7809,114 @@ REGRAS DE RESPOSTA:
       }
     }
 
+    // INTERCEPTADOR DE SEGUIMENTO CONTEXTUAL ("Sim", "Sim, por favor", "Claro", "Pode abrir") — V6-B1 (V6B-DEF-06):
+    // Autoriza apenas abertura de aplicação segura explicitamente oferecida pelo próprio Jarvis na mensagem imediatamente anterior.
+    const contextualFollowUp = resolveContextualFollowUpOpenIntent(
+      cleanedUserCommand,
+      Array.isArray(recentMessages) ? recentMessages : []
+    );
+    if (
+      contextualFollowUp.authorized &&
+      contextualFollowUp.resolvedYouTube &&
+      contextualFollowUp.resolvedYouTube.query
+    ) {
+      const ytQuery = contextualFollowUp.resolvedYouTube.query;
+      const ytAction =
+        contextualFollowUp.resolvedYouTube.action === 'reproduzir'
+          ? 'reproduzir'
+          : 'pesquisar';
+      const replyFollowUpYt = sanitizeChefeByMemory(
+        `Com certeza, chefe! Abrindo o YouTube e a pesquisar por ${ytQuery} agora mesmo.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyFollowUpYt, voiceId);
+      res.json({
+        reply: replyFollowUpYt,
+        functionCalls: [
+          {
+            id: `fc-yt-followup-${Date.now()}`,
+            name: 'buscarOuAbrirYouTube',
+            args: {
+              termo: ytQuery,
+              acao: ytAction,
+            },
+          },
+        ],
+        searchSources: [],
+      });
+      return;
+    }
+    if (contextualFollowUp.authorized && contextualFollowUp.resolvedApp) {
+      const appToOpen = contextualFollowUp.resolvedApp;
+      const replyFollowUpOpen = sanitizeChefeByMemory(
+        `Com certeza, chefe! Abrindo ${appToOpen.name} agora mesmo.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyFollowUpOpen, voiceId);
+      res.json({
+        reply: replyFollowUpOpen,
+        functionCalls: [
+          {
+            id: `fc-open-followup-${Date.now()}`,
+            name: 'executarComandoPC',
+            args: {
+              acao: 'abrir',
+              alvo: appToOpen.name,
+              tipo: appToOpen.category,
+              caminho: appToOpen.targetPath,
+            },
+          },
+        ],
+        searchSources: [],
+      });
+      return;
+    }
+    if (contextualFollowUp.isNegativeFollowUp) {
+      const replyNoFollowUp = sanitizeChefeByMemory(
+        'Combinado, chefe. Mantive tudo como está.',
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyNoFollowUp, voiceId);
+      res.json({
+        reply: replyNoFollowUp,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    // INTERCEPTADOR DETERMINÍSTICO DE ENERGIA DO WINDOWS (V6-B1: V6B-DEF-05):
+    // Reconhece sinónimos naturais ("Desliga o computador", "Encerra o computador", "Fecha o Windows",
+    // "Reinicia o PC", "Recomeça o computador", "Suspende o computador", "Coloca o computador em suspensão", "Hiberna o computador")
+    // e encaminha para controlarSistemaWindows mantendo obrigatoriamente a confirmação em 2 passos antes da execução nativa.
+    const powerCommandMatch = !isConversationalOrAdviceQuery
+      ? matchWindowsPowerCommandIntent(cleanedUserCommand)
+      : null;
+    if (powerCommandMatch) {
+      const replyPower = sanitizeChefeByMemory(
+        powerCommandMatch.requiresTwoStepConfirmation
+          ? `Solicitando confirmação de segurança para ${powerCommandMatch.label}, chefe.`
+          : 'Cancelando o desligamento agendado agora mesmo, chefe.',
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyPower, voiceId);
+      res.json({
+        reply: replyPower,
+        functionCalls: [
+          {
+            id: `fc-power-${Date.now()}`,
+            name: 'controlarSistemaWindows',
+            args: {
+              operacao: powerCommandMatch.operacao,
+              parametro: '',
+            },
+          },
+        ],
+        searchSources: [],
+      });
+      return;
+    }
+
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
     // V2.5: exige intenção explícita de abertura (bloqueia negações, perguntas informativas e hipóteses).
     const directOpenAuth = validateOpenCommandIntent(cleanedUserCommand);
@@ -7586,10 +7981,17 @@ REGRAS DE RESPOSTA:
     }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS, ABAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
-    // V3.4 + V3.5: valida intenção explícita de fecho (bloqueia negações, perguntas e hipóteses) e preserva "aba"/"janela"/"pasta"!
+    // V3.4 + V3.5 + V6-B1: valida intenção explícita de fecho (bloqueia negações, perguntas e hipóteses), preserva "aba"/"janela"/"pasta"
+    // e não emite tool call artificial desfazerOuFecharUltimaAcao(alvo: 'nenhum') (V6B-DEF-07).
+    const isUndoMistakenOpenPhrase =
+      /\b(abriste|abriu|engano|enganado|errado|ultima\s+a[cç][aã]o|[uú]ltimo\s+comando)\b/i.test(
+        cleanedUserCommand
+      );
     const directCloseAuth = validateCloseCommandIntent(cleanedUserCommand);
     const closeIntentMatch =
-      !isConversationalOrAdviceQuery && directCloseAuth.authorized
+      !isConversationalOrAdviceQuery &&
+      !isUndoMistakenOpenPhrase &&
+      directCloseAuth.authorized
         ? cleanedUserCommand.match(
             /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|poderia\s+|consegue\s+|consegues\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da|de)|sai\s+(?:do|da|de))\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|separador|tab|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
           )
@@ -7616,9 +8018,36 @@ REGRAS DE RESPOSTA:
           ? explicitCloseKind
           : rawCloseRemainder;
       const isSystemOrHudClose =
-        /\b(pc|computador|sistema|m[aá]quina|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro|fase|n[ií]vel|miss[aã]o|partida)\b/i.test(
+        /\b(pc|computador|sistema|m[aá]quina|windows|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro|fase|n[ií]vel|miss[aã]o|partida)\b/i.test(
           rawCloseRemainder
         );
+
+      if (
+        isSystemOrHudClose &&
+        /\b(pc|computador|sistema|m[aá]quina|windows)\b/i.test(rawCloseRemainder) &&
+        validateWindowsPowerOperationGuard('desligar_pc', cleanedUserCommand)
+      ) {
+        const replyPowerFallback = sanitizeChefeByMemory(
+          'Solicitando confirmação de segurança para desligar o computador, chefe.',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyPowerFallback, voiceId);
+        res.json({
+          reply: replyPowerFallback,
+          functionCalls: [
+            {
+              id: `fc-power-${Date.now()}`,
+              name: 'controlarSistemaWindows',
+              args: {
+                operacao: 'desligar_pc',
+                parametro: '',
+              },
+            },
+          ],
+          searchSources: [],
+        });
+        return;
+      }
 
       if (preservedCloseQuery && !isSystemOrHudClose) {
         await new Promise<void>((resolve) => {
@@ -7632,20 +8061,17 @@ REGRAS DE RESPOSTA:
               );
               prewarmFreeNeuralTtsIfNeeded(replyClose, voiceId);
               res.json({
+                ok: closeResult.ok,
                 reply: replyClose,
+                closeOutcomeState: closeResult.closeOutcomeState,
+                closedCount: closeResult.closedCount,
+                closedName: closeResult.closedName,
+                command: closeResult.command,
                 requiresConfirmation: Boolean(closeResult.requiresConfirmation),
                 confirmationKind: closeResult.confirmationKind,
                 confirmToken: closeResult.confirmToken,
                 pendingAction: closeResult.pendingAction,
-                functionCalls: [
-                  {
-                    id: `fc-close-direct-${Date.now()}`,
-                    name: 'desfazerOuFecharUltimaAcao',
-                    args: {
-                      alvo: 'nenhum',
-                    },
-                  },
-                ],
+                functionCalls: [],
                 searchSources: [],
               });
               resolve();
@@ -7950,7 +8376,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
 9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
-10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Painel/Rotinas: \`abrirPainelHolografico\`, \`executarRotinaPC\`.`
+10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Rotinas: \`executarRotinaPC\`. Painel Holográfico (\`abrirPainelHolografico\`): usar APENAS em pedido explícito para mostrar/abrir no painel OU pedido explícito de criação de conteúdo estruturado/extenso (código, script, roteiro, relatório, documento, tabela, nota). PROIBIDO chamar \`abrirPainelHolografico\` em perguntas informativas, factuais, locais, restaurantes ou pessoas (responde diretamente no diálogo/voz sem abrir painel) ou se o utilizador pedir para não abrir o painel.`
       }`;
 
       const needsWebSearch =
@@ -8003,6 +8429,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         allowUndoCorrection: true,
       });
       let blockedHolographicPanelCall = false;
+      let blockedHolographicPanelArgs: Record<string, unknown> | null = null;
 
       let functionCalls = rawFunctionCalls.filter((fc) => {
         if (fc.name === 'executarComandoPC') {
@@ -8015,6 +8442,24 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
               acao
             )
           ) {
+            const rawTargetForPowerCheck = String(
+              fcArgs.alvo || fcArgs.caminho || ''
+            )
+              .trim()
+              .toLowerCase();
+            if (
+              /\b(pc|computador|sistema|m[aá]quina|windows)\b/i.test(
+                rawTargetForPowerCheck
+              ) &&
+              validateWindowsPowerOperationGuard(
+                'desligar_pc',
+                rawUserForGuard
+              )
+            ) {
+              fc.name = 'controlarSistemaWindows';
+              fc.args = { operacao: 'desligar_pc', parametro: '' };
+              return true;
+            }
             if (!closeIntentCheck.authorized) {
               console.warn(
                 `[STARK SECURITY] Bloqueado executarComandoPC(${acao}) sem intenção explícita de fecho (${closeIntentCheck.reason}).`
@@ -8024,8 +8469,8 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             return true;
           }
 
-          // V2.5: Exige intenção explícita de abertura para qualquer ação de abertura/execução
-          if (!openIntentCheck.authorized) {
+          // V2.5 + V6-B1: Exige intenção explícita de abertura (ou seguimento contextual autorizado) para qualquer ação de abertura/execução
+          if (!openIntentCheck.authorized && !contextualFollowUp.authorized) {
             console.warn(
               `[STARK SECURITY] Bloqueado executarComandoPC(${acao || 'abrir'}) sem intenção explícita de abertura (${openIntentCheck.reason}).`
             );
@@ -8104,6 +8549,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           );
           if (!panelIntent.authorized) {
             blockedHolographicPanelCall = true;
+            if (!blockedHolographicPanelArgs) {
+              blockedHolographicPanelArgs = panelArgs;
+            }
             console.warn(
               `[STARK SECURITY] Bloqueado abrirPainelHolografico(modulo="${String(panelArgs.modulo || '')}") sem intenção explícita de painel (${panelIntent.reason}).`
             );
@@ -8123,25 +8571,21 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           return false;
         }
         if (
-          op === 'desligar_pc' &&
-          !/\b(deslig|encerr|apag|shutdown|desliga)\b/i.test(normUserForGuard)
+          op === 'desligar_pc' ||
+          op === 'reiniciar_pc' ||
+          op === 'hibernar_pc' ||
+          op === 'suspender_pc'
         ) {
-          console.warn('[STARK SECURITY] Bloqueado desligar_pc sem intenção explícita.');
-          return false;
-        }
-        if (
-          op === 'reiniciar_pc' &&
-          !/\b(reinici|restart|reboot)\b/i.test(normUserForGuard)
-        ) {
-          console.warn('[STARK SECURITY] Bloqueado reiniciar_pc sem intenção explícita.');
-          return false;
-        }
-        if (
-          (op === 'hibernar_pc' || op === 'suspender_pc') &&
-          !/\b(hibern|suspend|dormir|adormec|sleep)\b/i.test(normUserForGuard)
-        ) {
-          console.warn(`[STARK SECURITY] Bloqueado ${op} sem intenção explícita.`);
-          return false;
+          const powerAuthorized = validateWindowsPowerOperationGuard(
+            op,
+            rawUserForGuard
+          );
+          if (!powerAuthorized) {
+            console.warn(
+              `[STARK SECURITY] Bloqueado ${op} sem intenção explícita de energia.`
+            );
+            return false;
+          }
         }
         if (
           op === 'organizar_downloads' &&
@@ -8166,17 +8610,19 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 
       let spokenReply = (response.text || '').trim();
       if (blockedHolographicPanelCall) {
-        // Nunca devolve confirmação falsa de painel aberto quando a ferramenta abrirPainelHolografico foi bloqueada
-        if (
-          /\b(projetando|projetei|abri\s+o\s+painel|abrindo\s+o\s+painel|no\s+painel\s+hologr[aá]fico|no\s+painel\s+ao\s+lado)\b/i.test(
-            spokenReply
-          )
-        ) {
+        // V6-A2 (V6A-DEF-06): Nunca afirma falsamente que abriu o painel, preserva conteúdo informativo útil em response.text
+        // ou recupera resposta informativa concisa de panelArgs.conteudo (tratado estritamente como dados).
+        const cleanedSpoken = stripFalsePanelClaimsFromText(spokenReply);
+        if (cleanedSpoken.length >= 8) {
+          spokenReply = cleanedSpoken;
+        } else if (functionCalls.length === 0) {
+          spokenReply = recoverInformativeReplyFromBlockedPanel({
+            rawSpokenReply: spokenReply,
+            blockedPanelArgs: blockedHolographicPanelArgs,
+            evolutionaryMemories: mergedMemories,
+          });
+        } else {
           spokenReply = '';
-        }
-        if (!spokenReply && functionCalls.length === 0) {
-          spokenReply =
-            'Chefe, não abri o painel holográfico porque não foi solicitado. Pode reformular a pergunta?';
         }
       }
 
@@ -8336,10 +8782,10 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             diminuir_volume: 'diminuindo o volume',
             ajustar_volume_nivel: 'ajustando o volume',
             mutar_volume: 'silenciando o áudio',
-            suspender_pc: 'colocando o PC em suspensão',
-            hibernar_pc: 'hibernando o PC',
-            reiniciar_pc: 'reiniciando o PC',
-            desligar_pc: 'desligando o PC',
+            suspender_pc: 'solicitando confirmação para colocar o PC em suspensão',
+            hibernar_pc: 'solicitando confirmação para hibernar o PC',
+            reiniciar_pc: 'solicitando confirmação para reiniciar o PC',
+            desligar_pc: 'solicitando confirmação para desligar o PC',
             cancelar_desligamento: 'cancelando o desligamento',
             bloquear_pc: 'bloqueando a tela',
             relatorio_sistema: 'gerando o relatório do sistema',
