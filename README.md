@@ -2,7 +2,7 @@
 <div align="center">
 
 # 🤖 J.A.R.V.I.S.
-## STARK INDUSTRIES OS
+## BY JUNIORDEV
 
 ### 🎙️ Assistente Pessoal de Inteligência Artificial e Automação para Windows
 
