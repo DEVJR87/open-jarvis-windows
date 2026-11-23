@@ -2,7 +2,7 @@
 <div align="center">
 
 # 🤖 J.A.R.V.I.S.
-## BY JUNIORDEV
+## ### ⚡ DEVELOPED BY JUNIORDEV®
 
 ### 🎙️ Assistente Pessoal de Inteligência Artificial e Automação para Windows
 
