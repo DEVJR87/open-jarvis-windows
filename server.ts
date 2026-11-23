@@ -7813,7 +7813,9 @@ REGRAS DE RESPOSTA:
     // Autoriza apenas abertura de aplicação segura explicitamente oferecida pelo próprio Jarvis na mensagem imediatamente anterior.
     const contextualFollowUp = resolveContextualFollowUpOpenIntent(
       cleanedUserCommand,
-      Array.isArray(recentMessages) ? recentMessages : []
+      Array.isArray(recentMessages) ? recentMessages : [],
+      undefined,
+      { historyOrder: 'newest_first' }
     );
     if (
       contextualFollowUp.authorized &&
@@ -7993,7 +7995,7 @@ REGRAS DE RESPOSTA:
       !isUndoMistakenOpenPhrase &&
       directCloseAuth.authorized
         ? cleanedUserCommand.match(
-            /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+|poderia\s+|consegue\s+|consegues\s+)?(?:fechar|fecha|feche|encerrar|encerra|encerre|sair\s+(?:do|da|de)|sai\s+(?:do|da|de))\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+)?(?:(jogo|game|programa|aplicativo|app|janela|aba|separador|tab|pasta|explorador)(?:\s+(.+?))?|(.+?))(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+            /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+o\s+favor\s+de)\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+|todas\s+as\s+|todos\s+os\s+)?(?:(jogo|game|programa|aplicativo|app|janela|janelas|aba|abas|separador|separadores|tab|tabs|pasta|pastas|explorador|processo|processos)(?:\s+(.+?))?|(.+?))[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
           )
         : null;
 
@@ -8003,16 +8005,18 @@ REGRAS DE RESPOSTA:
         closeIntentMatch[2] ||
         closeIntentMatch[3] ||
         explicitCloseKind
-      ).trim();
+      )
+        .replace(/[?.!,;:]+\s*$/g, '')
+        .trim();
       const preservedCloseQuery =
         explicitCloseKind &&
-        /^(aba|separador|tab|janela|pasta|explorador)$/i.test(
+        /^(aba|abas|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador|processo|processos)$/i.test(
           explicitCloseKind
         ) &&
         closeIntentMatch[2]
           ? `${explicitCloseKind} ${closeIntentMatch[2].trim()}`
           : explicitCloseKind &&
-            /^(aba|separador|tab|janela|pasta|explorador)$/i.test(
+            /^(aba|abas|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador)$/i.test(
               explicitCloseKind
             )
           ? explicitCloseKind
@@ -8052,7 +8056,7 @@ REGRAS DE RESPOSTA:
       if (preservedCloseQuery && !isSystemOrHudClose) {
         await new Promise<void>((resolve) => {
           executeSmartCloseOnWindows(
-            preservedCloseQuery,
+            cleanedUserCommand,
             (closeResult) => {
               const replyClose = sanitizeChefeByMemory(
                 closeResult.spokenReply ||
@@ -8466,6 +8470,11 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
               );
               return false;
             }
+            fc.name = 'controlarSistemaWindows';
+            fc.args = {
+              operacao: 'fechar_programa',
+              parametro: String(fcArgs.alvo || fcArgs.caminho || '').trim(),
+            };
             return true;
           }
 

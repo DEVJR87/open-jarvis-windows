@@ -2929,8 +2929,11 @@ export function validateCloseCommandIntent(
   }
 
   const normalized = normalizeCloseText(originalTrimmed)
-    .replace(/^(?:ei|ola|hey|ok|entao|bom dia|boa tarde|boa noite)\s*,?\s+/i, '')
-    .replace(/^(?:jarvis|javis|jarbas|javes)\s*,?\s*/i, '')
+    .replace(
+      /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
+      ''
+    )
+    .replace(/^(?:ei|oi|ola|hey|ok|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s*,?\s+/i, '')
     .trim();
 
   if (!normalized || normalized.length < 3) {
@@ -2938,7 +2941,7 @@ export function validateCloseCommandIntent(
   }
 
   const normalizedNoPunct = normalized
-    .replace(/[?!.,;:]+/g, ' ')
+    .replace(/[?!.,;:-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -2955,7 +2958,7 @@ export function validateCloseCommandIntent(
   }
 
   if (
-    /\b(?:nao|nunca|jamais|evita|evite|evitar|sem|nao\s+quero|nao\s+e\s+para|nao\s+va[is]?|nao\s+precisa[s]?)\b(?:\s+\w+){0,4}\s+\b(?:fech\w*|encerr\w*|sair|sai|matar|mata|parar|para|deslig\w*|close|kill)\b/i.test(
+    /\b(?:nao|nunca|jamais|evita|evite|evitar|sem|nao\s+quero|nao\s+e\s+para|nao\s+va[is]?|nao\s+precisa[s]?)\b(?:\s+\w+){0,4}\s+\b(?:fech\w*|encerr\w*|termin\w*|finaliz\w*|sair|sai|matar|mata|parar|para|deslig\w*|close|kill)\b/i.test(
       normalizedNoPunct
     )
   ) {
@@ -2989,7 +2992,7 @@ export function validateCloseCommandIntent(
   }
 
   if (
-    /\b(?:o\s+que\s+acontece\s+se|como\s+(?:posso|faco|fazer|se\s+fecha|fechar|encerrar|sair)|caso\s+eu\s+feche|se\s+eu\s+fechar|se\s+fechar|se\s+encerrar|se\s+sair|perco\s+algo\s+se\s+fechar|estraga\s+se\s+fechar)\b/i.test(
+    /\b(?:o\s+que\s+acontece\s+se|como\s+(?:posso|faco|fazer|se\s+fecha|fecho|fechar|encerrar|terminar|sair)|caso\s+eu\s+feche|se\s+eu\s+(?:fechar|fecho|encerrar|terminar)|se\s+(?:fechar|encerrar|terminar|sair)|perco\s+algo\s+se\s+fechar|estraga\s+se\s+fechar)\b/i.test(
       normalizedNoPunct
     )
   ) {
@@ -3000,7 +3003,7 @@ export function validateCloseCommandIntent(
   }
 
   const isPoliteRequestQuestion =
-    /^(?:por\s+favor\s*,?\s*)?(?:podes|pode|poderia|poderias|consegues|consegue|da\s+para)\s+(?:fechar|encerrar|sair\s+(?:do|da|de))\b/i.test(
+    /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s*,?\s*)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
       normalizedNoPunct
     );
 
@@ -3013,7 +3016,7 @@ export function validateCloseCommandIntent(
 
   // 3. Rejeita frases sobre mecânicas de jogo / conversa genérica
   if (
-    /\b(?:como\s+matar|matar\s+o\s+boss|matar\s+inimigo|encerrar\s+a\s+conversa|fechar\s+negocio|fechar\s+acordo|fechar\s+contrato)\b/i.test(
+    /\b(?:como\s+matar|matar\s+o\s+boss|matar\s+inimigo|encerrar\s+a\s+conversa|fechar\s+negocio|fechar\s+acordo|fechar\s+contrato|fecho\s+uma\s+fase)\b/i.test(
       normalizedNoPunct
     )
   ) {
@@ -3023,9 +3026,9 @@ export function validateCloseCommandIntent(
     };
   }
 
-  // 4. Valida autorização explícita (imperativo, pedido educado ou correção explícita)
+  // 4. Valida autorização explícita (imperativo, pedido educado, coalescência fonética STT "fecho o" ou correção explícita)
   const hasDirectCloseCommand =
-    /^(?:(?:por\s+favor|chefe|agora|entao|ja|ta\s+bom|ok|pronto|acabei|terminei|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|consegues|consegue|da\s+para|quero\s+que\s+(?:tu\s+|voce\s+)?|preciso\s+que\s+(?:tu\s+|voce\s+)?|faz\s+(?:o\s+)?favor\s+de|vai|va)\s+)?(?:fechar|fecha|feche|feches|encerrar|encerra|encerre|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)\b/i.test(
+    /^(?:(?:por\s+favor|chefe|agora|entao|ja|ta\s+bom|ok|pronto|acabei|terminei|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:\s+(?:me|la|ai|ja|agora))*\b/i.test(
       normalizedNoPunct
     );
 
@@ -3054,51 +3057,86 @@ export function validateCloseCommandIntent(
 
 /**
  * Validação leve usada quando um endpoint recebe apenas o nome do alvo ou uma frase direta.
- * Rejeita perguntas/negações óbvias preservando contratos diretos como { query: "discord" }.
+ * Rejeita perguntas/negações óbvias preservando contratos diretos como { query: "discord" }
+ * e pedidos educados como "Podes fechar o Discord?".
  */
 export function isRejectedDirectCloseQuery(rawQuery: string): boolean {
   const trimmed = String(rawQuery || '').trim();
   if (!trimmed) return true;
   const norm = normalizeCloseText(trimmed)
-    .replace(/[?!.,;:]+/g, ' ')
+    .replace(
+      /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
+      ''
+    )
+    .replace(/[?!.,;:-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
   if (!norm) return true;
   if (
-    /^(?:nao|nunca|jamais|como|qual|quais|quando|onde|por\s*que|porque|o\s+que|sera\s+que|e\s+se|se\s+eu|posso|devo)\b/i.test(
+    /^(?:nao|nunca|jamais|evita|evite|como|qual|quais|quando|onde|por\s*que|porque|o\s+que|sera\s+que|e\s+se|se\s+eu|caso\s+eu|posso|devo|vale\s+a\s+pena|tem\s+problema|faz\s+mal)\b/i.test(
       norm
     )
   ) {
     return true;
   }
   if (
-    /\b(?:nao\s+(?:fech|encerr|sair)|o\s+que\s+acontece|como\s+(?:posso\s+)?fechar)\b/i.test(
+    /\b(?:nao\s+(?:fech|encerr|termin|finaliz|sair)|o\s+que\s+acontece|como\s+(?:posso\s+|se\s+)?(?:fechar|encerrar|terminar))\b/i.test(
       norm
     )
   ) {
     return true;
   }
-  if (
-    trimmed.endsWith('?') &&
-    !/^(?:podes|pode|poderia|consegues|consegue)\s+(?:fechar|encerrar)/i.test(
-      norm
-    )
-  ) {
-    return true;
+  if (trimmed.endsWith('?')) {
+    const isPoliteClose =
+      /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s+)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
+        norm
+      );
+    const hasCloseVerb =
+      /\b(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair|sai|close)\b/i.test(
+        norm
+      );
+    // Se contém verbo de fecho e termina em '?', só aceita se for pedido educado ("Podes fechar o Discord?").
+    // Se era apenas o nome do alvo já extraído ("Discord?"), não rejeita a menos que contenha palavras interrogativas (já filtradas acima).
+    if (hasCloseVerb && !isPoliteClose) {
+      return true;
+    }
   }
   return false;
 }
 
 /**
- * V3.4 — Interpreta a intenção original ANTES de remover palavras como "aba" ou "janela".
+ * V3.4 + V6-B2 — Interpreta a intenção original ANTES de remover palavras como "aba" ou "janela".
  */
 export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent {
-  const normRaw = normalizeCloseText(rawQuery)
+  let normRaw = normalizeCloseText(rawQuery)
     // STT frequentemente termina comandos com pontuação; não a incluir no nome do alvo.
     .replace(/[.,!?;:]+\s*$/g, '')
     .replace(/[^a-z0-9\s._-]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+
+  // Remove prefixo de wake-word ("jarvis, ...") e sufixos iterativos de cortesia/tempo ("agora, por favor")
+  normRaw = normRaw
+    .replace(
+      /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao|bom\s+dia|boa\s+tarde|boa\s+noite)\s+)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\s+/i,
+      ''
+    )
+    .trim();
+
+  for (let i = 0; i < 4; i++) {
+    const prev = normRaw;
+    normRaw = normRaw
+      .replace(
+        /^(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja|entao|ok|pronto)\s+/i,
+        ''
+      )
+      .replace(
+        /\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja|para\s+mim|por\s+mim)$/i,
+        ''
+      )
+      .trim();
+    if (normRaw === prev) break;
+  }
 
   const wantsCompleteTermination =
     /\b(completamente|totalmente|por\s+completo|de\s+vez|da\s+bandeja|na\s+bandeja|em\s+segundo\s+plano|todos\s+os\s+processos)\b/i.test(
@@ -3106,16 +3144,23 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
     );
 
   // Remove apenas palavras de cortesia / verbo inicial preservando "aba", "janela", "esta", "atual", "pasta"
-  const withoutLead = normRaw
+  let withoutLead = normRaw
     .replace(
-      /^(?:(?:jarvis|por\s+favor|por\s+gentileza|chefe|entao|ja|agora)\s+)*(?:(?:podes|pode|poderia|poderias|consegues|consegue)\s+)?(?:fechar|fecha|feche|feches|encerrar|encerra|encerre|encerres|terminar|termina|termine|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|matar|mata|desligar|desliga|parar|para|pare|close)(?:\s+me)?\s+/i,
-      ''
-    )
-    .replace(
-      /(?:\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja))+$/i,
+      /^(?:(?:jarvis|por\s+favor|por\s+gentileza|chefe|entao|ja|agora|ok|pronto)\s+)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|matar|mata|desligar|desliga|parar|para|pare|close)(?:(?:\s+|-)(?:me|la|ai|ja|agora))*\s+/i,
       ''
     )
     .trim();
+
+  for (let i = 0; i < 3; i++) {
+    const prev = withoutLead;
+    withoutLead = withoutLead
+      .replace(
+        /\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja|para\s+mim|por\s+mim)$/i,
+        ''
+      )
+      .trim();
+    if (withoutLead === prev) break;
+  }
 
   // 1. Pastas / Explorador de Ficheiros
   if (
@@ -4353,8 +4398,16 @@ function extractYouTubeTopicFromConversation(
  */
 export function resolveContextualFollowUpOpenIntent(
   rawUserCommand: string,
-  recentMessages: Array<{ sender?: string; role?: string; text?: string }>,
-  catalogOverride?: ScannedPcItem[]
+  recentMessages: Array<{
+    id?: string;
+    sender?: string;
+    role?: string;
+    text?: string;
+  }>,
+  catalogOverride?: ScannedPcItem[],
+  options?: {
+    historyOrder?: 'newest_first' | 'chronological' | 'auto';
+  }
 ): ContextualFollowUpOpenResult {
   const originalTrimmed = String(rawUserCommand || '').trim();
   if (!originalTrimmed) {
@@ -4370,7 +4423,7 @@ export function resolveContextualFollowUpOpenIntent(
       /^(?:(?:ei|oi|ola|hey|ok|fala|ouve|escuta|entao)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
       ''
     )
-    .replace(/[?!.,;:]+/g, ' ')
+    .replace(/[?!.,;:-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -4383,11 +4436,11 @@ export function resolveContextualFollowUpOpenIntent(
   }
 
   const isShortNegative =
-    /^(?:nao|nao\s+obrigado|nao\s+obrigada|agora\s+nao|nao\s+precisa|nao\s+quero|deixa\s+estar|esquece|negativo)(?:\s+(?:chefe|jarvis|por\s+favor))*$/i.test(
+    /^(?:nao|nao\s+obrigado|nao\s+obrigada|agora\s+nao|nao\s+precisa|nao\s+quero|deixa\s+estar|deixa\s+para\s+la|deixa\s+pra\s+la|esquece|negativo|cancela|cancelar|cancele|nao\s+cancela|melhor\s+nao|nao\s+faz\s+mal)(?:\s+(?:chefe|jarvis|por\s+favor|obrigado|obrigada))*$/i.test(
       normUser
     );
   const isShortAffirmative =
-    /^(?:sim|claro|claro\s+que\s+sim|pode\s+ser|podes|pode|sim\s+podes|sim\s+pode|podes\s+abrir|pode\s+abrir|podes\s+pesquisar|pode\s+pesquisar|abre|abrir|sim\s+abre|sim\s+podes\s+abrir|sim\s+pode\s+abrir|sim\s+por\s+favor|claro\s+por\s+favor|com\s+certeza|ok|ok\s+abre|ok\s+podes|ok\s+pode\s+abrir|bora|vai\s+em\s+frente|avanca|faz\s+isso|mostra|pode\s+mostrar|podes\s+mostrar)(?:\s+(?:por\s+favor|por\s+gentileza|chefe|jarvis|agora|ja))*$/i.test(
+    /^(?:sim|claro|claro\s+que\s+sim|claro\s+que\s+podes|claro\s+que\s+pode|pode\s+ser|podes|pode|sim\s+podes|sim\s+pode|podes\s+abrir|pode\s+abrir|podes\s+pesquisar|pode\s+pesquisar|podes\s+avancar|pode\s+avancar|abre|abrir|sim\s+abre|sim\s+podes\s+abrir|sim\s+pode\s+abrir|sim\s+por\s+favor|claro\s+por\s+favor|por\s+favor|com\s+certeza|sim\s+com\s+certeza|sim\s+claro|sim\s+pode\s+ser|esta\s+bem|ta\s+bem|esta\s+bom|ta\s+bom|tudo\s+bem|sim\s+esta\s+bem|sim\s+ta\s+bem|ok|ok\s+abre|ok\s+podes|ok\s+pode\s+abrir|bora|vai\s+em\s+frente|avanca|sim\s+avanca|faz\s+isso|sim\s+faz\s+isso|mostra|sim\s+mostra|pode\s+mostrar|podes\s+mostrar)(?:\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja))*$/i.test(
       normUser
     );
 
@@ -4398,6 +4451,11 @@ export function resolveContextualFollowUpOpenIntent(
       reason: 'A mensagem atual não é uma resposta curta de seguimento.',
     };
   }
+
+  const extractMsgIdEpoch = (idRaw?: string): number | null => {
+    const m = String(idRaw || '').match(/(\d{10,})/);
+    return m ? Number(m[1]) : null;
+  };
 
   const validMsgs = Array.isArray(recentMessages)
     ? recentMessages
@@ -4410,6 +4468,7 @@ export function resolveContextualFollowUpOpenIntent(
               ? 'user'
               : '';
           return {
+            idEpoch: extractMsgIdEpoch(m?.id),
             sender: normSender,
             text: typeof m?.text === 'string' ? m.text.trim() : '',
           };
@@ -4429,13 +4488,50 @@ export function resolveContextualFollowUpOpenIntent(
   }
 
   // Determinação estrita do turno imediatamente anterior (e da mensagem anterior do utilizador) sem aceitar ofertas antigas/expiradas:
-  // - No frontend (src/App.tsx), recentMessages vem ordenado do mais recente (índice 0) para o mais antigo: [jarvis_latest, user_prev, ...].
-  // - Em chamadas cronológicas [user_prev, jarvis_latest], o índice 0 é 'user' e o último é 'jarvis'.
-  // - Se houver um turno posterior que invalide a oferta (ex.: [jarvis_old_offer, user_other, jarvis_statement]), a oferta antiga é rejeitada.
+  // - No frontend (src/App.tsx) / server.ts (historyOrder: 'newest_first'), recentMessages vem ordenado do mais recente (índice 0) para o mais antigo: [jarvis_latest, user_prev, ...].
+  // - Em chamadas de teste cronológicas [user_prev, jarvis_latest], o índice 0 é 'user' e o último é 'jarvis'.
+  // - Se a última mensagem da conversa NÃO for do Jarvis com uma pergunta de oferta (ex.: oferta já consumida no turno anterior ou mudança de assunto), a confirmação é rejeitada.
   let immediateTurn: { sender: string; text: string } | null = null;
   let priorUserTurn: { sender: string; text: string } | null = null;
 
-  if (
+  const firstEpoch = validMsgs[0].idEpoch;
+  const lastEpoch = validMsgs[validMsgs.length - 1].idEpoch;
+  const isConfirmedNewestFirst =
+    options?.historyOrder === 'newest_first' ||
+    (firstEpoch !== null &&
+      lastEpoch !== null &&
+      validMsgs.length >= 2 &&
+      firstEpoch >= lastEpoch);
+  const isConfirmedChronological =
+    options?.historyOrder === 'chronological' ||
+    (firstEpoch !== null &&
+      lastEpoch !== null &&
+      validMsgs.length >= 2 &&
+      firstEpoch < lastEpoch);
+
+  if (isConfirmedNewestFirst) {
+    if (validMsgs[0].sender === 'jarvis') {
+      immediateTurn = validMsgs[0];
+      priorUserTurn =
+        validMsgs.length > 1 && validMsgs[1].sender === 'user'
+          ? validMsgs[1]
+          : null;
+    } else {
+      immediateTurn = null;
+    }
+  } else if (isConfirmedChronological) {
+    const lastMsg = validMsgs[validMsgs.length - 1];
+    if (lastMsg.sender === 'jarvis') {
+      immediateTurn = lastMsg;
+      priorUserTurn =
+        validMsgs.length >= 2 &&
+        validMsgs[validMsgs.length - 2].sender === 'user'
+          ? validMsgs[validMsgs.length - 2]
+          : null;
+    } else {
+      immediateTurn = null;
+    }
+  } else if (
     validMsgs.length >= 3 &&
     validMsgs[0].sender === 'jarvis' &&
     validMsgs[validMsgs.length - 1].sender === 'jarvis' &&
@@ -4445,20 +4541,22 @@ export function resolveContextualFollowUpOpenIntent(
       validMsgs[validMsgs.length - 1].text
     )
   ) {
-    // Array cronológico [jarvis_old_offer, user_turn, jarvis_latest_non_question] -> o turno mais recente é o último
+    // Array cronológico de teste sem IDs [jarvis_old_offer, user_turn, jarvis_latest_non_question] -> o turno mais recente é o último
     immediateTurn = validMsgs[validMsgs.length - 1];
     priorUserTurn =
       validMsgs[validMsgs.length - 2]?.sender === 'user'
         ? validMsgs[validMsgs.length - 2]
         : null;
   } else if (validMsgs[0].sender === 'jarvis') {
-    // Ordem padrão do frontend (mais recente no índice 0)
     if (
       validMsgs.length === 2 &&
       validMsgs[1].sender === 'user' &&
-      /\?\s*["')»]*$/.test(validMsgs[1].text)
+      /\?\s*["')»]*$/.test(validMsgs[1].text) &&
+      !/\b(not[ií]cia|youtube|v[ií]deo|m[uú]sica|site|p[aá]gina|navegador|edge|chrome|discord|steam|spotify|calculadora|bloco\s+de\s+notas|jogo|programa|app)\b/i.test(
+        validMsgs[1].text
+      )
     ) {
-      // Caso [jarvis_old_offer, user_question]: o utilizador fez uma nova pergunta após a oferta do Jarvis -> oferta expirada!
+      // Caso de teste cronológico [jarvis_old_offer, user_unrelated_question]: mudança de assunto após a oferta -> expirada!
       immediateTurn = null;
     } else {
       immediateTurn = validMsgs[0];
@@ -4514,15 +4612,17 @@ export function resolveContextualFollowUpOpenIntent(
     };
   }
 
-  // 1. Verifica se a oferta explícita do Jarvis é para abrir / pesquisar / reproduzir conteúdo no YouTube
-  const hasExplicitYouTubeOffer =
-    /\byoutube\b/i.test(normJarvis) &&
-    (/\b(?:queres|quer|desejas|deseja|gostarias|gostaria|preferes|prefere)\s+que\s+(?:eu\s+)?(?:abra|inicie|lance|carregue|pesquise|procure|busque|mostre|coloque|ponha|reproduza)\b/i.test(
+  const hasExplicitOfferVerbInJarvis =
+    /\b(?:queres|quer|desejas|deseja|gostarias|gostaria|preferes|prefere)\s+que\s+(?:eu\s+)?(?:abra|inicie|lance|carregue|pesquise|procure|busque|mostre|coloque|ponha|reproduza)\b/i.test(
       normJarvis
     ) ||
-      /\b(?:posso|devo|queres|quer|vamos)\s+(?:abrir|iniciar|lancar|carregar|pesquisar|procurar|buscar|mostrar|colocar|por|reproduzir)\b/i.test(
-        normJarvis
-      ));
+    /\b(?:posso|devo|queres|quer|vamos)\s+(?:abrir|iniciar|lancar|carregar|pesquisar|procurar|buscar|mostrar|colocar|por|reproduzir)\b/i.test(
+      normJarvis
+    );
+
+  // 1. Verifica se a oferta explícita do Jarvis é para abrir / pesquisar / reproduzir conteúdo no YouTube
+  const hasExplicitYouTubeOffer =
+    /\byoutube\b/i.test(normJarvis) && hasExplicitOfferVerbInJarvis;
 
   if (hasExplicitYouTubeOffer) {
     if (isShortNegative) {
@@ -4580,13 +4680,46 @@ export function resolveContextualFollowUpOpenIntent(
     };
   }
 
+  // 1.5. Verifica se a oferta explícita do Jarvis é para abrir uma página/site de notícias no navegador
+  const hasExplicitNewsPageOffer =
+    hasExplicitOfferVerbInJarvis &&
+    /\b(?:not[ií]cia|not[ií]cias)\b/i.test(normJarvis) &&
+    /\b(?:p[aá]gina|site|portal|aba|separador|navegador|browser|microsoft\s+edge|edge|chrome|not[ií]cia|not[ií]cias)\b/i.test(
+      normJarvis
+    );
+
+  if (hasExplicitNewsPageOffer) {
+    if (isShortNegative) {
+      return {
+        authorized: false,
+        isNegativeFollowUp: true,
+        offeredTarget: 'Página de Notícias',
+        reason:
+          'O utilizador recusou a oferta contextual de abrir a página de notícias.',
+      };
+    }
+
+    return {
+      authorized: true,
+      isNegativeFollowUp: false,
+      offeredTarget: 'Página de Notícias',
+      resolvedApp: {
+        name: 'Página de Notícias',
+        category: 'app',
+        targetPath: 'https://news.google.com/?hl=pt-PT&gl=PT&ceid=PT:pt-150',
+      },
+      reason:
+        'Autorização contextual explícita para abrir a página de notícias no navegador.',
+    };
+  }
+
   // 2. Extrai a pergunta de oferta explícita de abertura de aplicação ("Queres que eu abra o Microsoft Edge para...?")
   const offerMatch =
     jarvisText.match(
-      /\b(?:queres|quer|desejas|deseja|gostarias|gostaria|preferes|prefere)\s+que\s+(?:eu\s+)?(?:abra|inicie|lance|carregue)\s+(?:o\s+|a\s+)?([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9\s._-]{1,42}?)(?:\s+(?:para\b|no\s+teu\b|no\s+seu\b|agora\b|por\s+ti\b|para\s+ti\b|para\s+si\b|com\s+mais\s+detalhe\w*)|\s*[?.,!]|$)/i
+      /\b(?:queres|quer|desejas|deseja|gostarias|gostaria|preferes|prefere)\s+que\s+(?:eu\s+)?(?:abra|inicie|lance|carregue)\s+(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+|este\s+|esta\s+|esse\s+|essa\s+)?([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9\s._-]{1,42}?)(?:\s+(?:para\b|no\s+teu\b|no\s+seu\b|agora\b|por\s+ti\b|para\s+ti\b|para\s+si\b|com\s+mais\s+detalhe\w*)|\s*[?.,!]|$)/i
     ) ||
     jarvisText.match(
-      /\b(?:posso|devo|queres|quer|vamos)\s+abrir\s+(?:o\s+|a\s+)?([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9\s._-]{1,42}?)(?:\s+(?:para\b|no\s+teu\b|no\s+seu\b|agora\b|por\s+ti\b|para\s+ti\b|para\s+si\b|com\s+mais\s+detalhe\w*)|\s*[?.,!]|$)/i
+      /\b(?:posso|devo|queres|quer|vamos)\s+abrir\s+(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+|este\s+|esta\s+|esse\s+|essa\s+)?([A-Za-zÀ-ÿ0-9][A-Za-zÀ-ÿ0-9\s._-]{1,42}?)(?:\s+(?:para\b|no\s+teu\b|no\s+seu\b|agora\b|por\s+ti\b|para\s+ti\b|para\s+si\b|com\s+mais\s+detalhe\w*)|\s*[?.,!]|$)/i
     );
 
   if (!offerMatch || !offerMatch[1]) {
@@ -4687,6 +4820,16 @@ export function resolveContextualFollowUpOpenIntent(
       name: 'Bloco de Notas',
       category: 'app',
       targetPath: 'notepad.exe',
+    },
+    'pagina de noticias': {
+      name: 'Página de Notícias',
+      category: 'app',
+      targetPath: 'https://news.google.com/?hl=pt-PT&gl=PT&ceid=PT:pt-150',
+    },
+    'site de noticias': {
+      name: 'Página de Notícias',
+      category: 'app',
+      targetPath: 'https://news.google.com/?hl=pt-PT&gl=PT&ceid=PT:pt-150',
     },
   };
 
