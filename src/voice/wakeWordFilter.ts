@@ -203,6 +203,40 @@ export function checkIsEchoFromJarvisSpeakers(
   );
 }
 
+// V6-B4 / Etapa 1.1 — Seleção da preferência de tratamento sem apagar o histórico.
+// A lista recebida deve estar ordenada da mais recente para a mais antiga.
+export function isUserTreatmentMemoryRule(rawRule: string): boolean {
+  const normalized = String(rawRule || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return /\b(?:tratad[oa]|tratar|tratamento|chamad[oa]|chamar|chama-me|chame-me|meu nome|nome preferido|referir-se ao utilizador)\b/.test(normalized) &&
+    /\b(?:utilizador|usuario|operador|me|mim|meu|chefe|junior|jorge|sempre)\b/.test(normalized);
+}
+
+export function getEffectiveUserTreatmentMemory(
+  memories: Array<{ fatoOuRegra?: string }> | null | undefined
+): { rule: string; preferredName: string } | null {
+  for (const entry of memories || []) {
+    const rule = String(entry?.fatoOuRegra || '').trim();
+    if (!isUserTreatmentMemoryRule(rule)) continue;
+    // Identifica apenas nomes afirmativos: «não por Jorge» nunca pode definir Jorge.
+    const match = rule.match(
+      /(?:quer\s+ser\s+tratad[oa]\s+(?:exclusivamente\s+|apenas\s+|s[oó]\s+)?por|tratar\s+(?:o\s+(?:utilizador|usu[aá]rio|operador)\s+)?(?:exclusivamente\s+|apenas\s+|s[oó]\s+)?(?:como|por)|(?:quer|prefere|aceita)\s+ser\s+chamad[oa]\s+(?:exclusivamente\s+|apenas\s+)?(?:de|por)|cham(?:a-me|e-me|ar-me|e|a)\s+(?:apenas\s+)?(?:de\s+|por\s+)?|meu\s+nome\s+[eé]\s+|nome\s+preferido\s+[eé]\s+)\s*['"“”]?([A-Za-zÀ-ÿ]{2,20})/i
+    );
+    const candidate = String(match?.[1] || '').trim();
+    const normalizedCandidate = candidate.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    const blocked = new Set(['chefe', 'jarvis', 'carlos', 'mim', 'assim', 'isso', 'mais', 'nunca', 'sempre', 'pelo', 'pela', 'meu', 'nome', 'utilizador', 'usuario', 'operador', 'nao', 'nem', 'apenas', 'so', 'exclusivamente']);
+    return {
+      rule,
+      preferredName: candidate && !blocked.has(normalizedCandidate)
+        ? candidate.charAt(0).toUpperCase() + candidate.slice(1)
+        : '',
+    };
+  }
+  return null;
+}
+
 export function sanitizeChefeTextWithMemories(
   rawText: string,
   list: EvolutionaryMemoryItem[]
@@ -214,21 +248,8 @@ export function sanitizeChefeTextWithMemories(
     );
   if (rules.length === 0) return rawText;
 
-  let preferredName = '';
-  for (const r of rules) {
-    const m = r.match(
-      /(?:cham(?:a-me|e-me|ar-me|ar|e|a)\s+(?:apenas\s+)?(?:de\s+|por\s+)?|tratar\s+(?:o\s+(?:utilizador|usu[aá]rio|operador)\s+)?(?:apenas\s+)?(?:como|por)\s+|meu\s+nome\s+[eé]\s+|prefere\s+ser\s+chamado\s+de\s+)["']?([A-Za-zÀ-ÿ]{2,20})["']?/i
-    );
-    if (
-      m?.[1] &&
-      !/^(chefe|jarvis|carlos|mim|assim|isso|mais|nunca|sempre|pelo|pela|meu|nome|utilizador|usuario|operador)$/i.test(
-        m[1]
-      )
-    ) {
-      preferredName = m[1].charAt(0).toUpperCase() + m[1].slice(1);
-      break;
-    }
-  }
+  const effectiveTreatment = getEffectiveUserTreatmentMemory(rules.map((fatoOuRegra) => ({ fatoOuRegra })));
+  const preferredName = effectiveTreatment?.preferredName || '';
 
   const combined = rules
     .join(' | ')

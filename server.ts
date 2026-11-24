@@ -45,6 +45,7 @@ import {
   executeOnWindows,
   runPowerShellEncoded,
   validateCloseCommandIntent,
+  parseSmartCloseIntent,
   isDangerousOrUncWindowsPath,
   isBlockedRawInterpreterOrScript,
   isApprovedGameOrAppProtocol,
@@ -55,7 +56,9 @@ import {
   matchWindowsPowerCommandIntent,
   validateWindowsPowerOperationGuard,
   resolveContextualFollowUpOpenIntent,
+  buildWindowsNativeSpec,
 } from './src/server/windowsAutomation';
+import { getEffectiveUserTreatmentMemory, isUserTreatmentMemoryRule } from './src/voice/wakeWordFilter';
 import { globalWindowsPttManager } from './src/server/globalPttEngine';
 import {
   resolveBindHost,
@@ -6363,68 +6366,46 @@ export function reconcilePendingSessionJournalOnHydration<
 function collectAllMemoryRulesText(
   extraMemories?: Array<{ fatoOuRegra?: string }>
 ): string[] {
-  const rules: string[] = [];
-  if (Array.isArray(extraMemories)) {
-    for (const m of extraMemories) {
-      if (m?.fatoOuRegra && !isLegacyFactoryChefeRule(m.fatoOuRegra)) {
-        rules.push(String(m.fatoOuRegra));
-      }
-    }
-  }
+  // A memória persistida no servidor é a fonte autoritativa. A memória
+  // local do cliente só complementa o que ainda não foi gravado no servidor.
+  const collected: Array<{ fatoOuRegra: string }> = [];
   const diskCached = getRamDiskState();
   if (Array.isArray(diskCached?.memories)) {
     for (const m of diskCached.memories) {
       if (m?.fatoOuRegra && !isLegacyFactoryChefeRule(m.fatoOuRegra)) {
-        rules.push(String(m.fatoOuRegra));
+        collected.push({ fatoOuRegra: String(m.fatoOuRegra) });
       }
     }
   }
-  return rules;
+  if (Array.isArray(extraMemories)) {
+    for (const m of extraMemories) {
+      if (m?.fatoOuRegra && !isLegacyFactoryChefeRule(m.fatoOuRegra)) {
+        collected.push({ fatoOuRegra: String(m.fatoOuRegra) });
+      }
+    }
+  }
+  const effective = getEffectiveUserTreatmentMemory(collected);
+  const output: string[] = [];
+  const seen = new Set<string>();
+  for (const item of collected) {
+    const rule = item.fatoOuRegra;
+    // Apenas a preferência de tratamento mais recente é efetiva; as entradas
+    // antigas continuam guardadas e visíveis na memória, sem instruir o Gemini.
+    if (effective && isUserTreatmentMemoryRule(rule) && rule !== effective.rule) continue;
+    const key = rule.trim().toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      output.push(rule);
+    }
+  }
+  return output;
 }
 
 function extractPreferredUserName(
   extraMemories?: Array<{ fatoOuRegra?: string }>
 ): string {
-  try {
-    const rules = collectAllMemoryRulesText(extraMemories);
-    for (const rawRule of rules) {
-      const m = rawRule.match(
-        /(?:cham(?:a-me|e-me|ar-me|ar|e|a)\s+(?:apenas\s+)?(?:de\s+|por\s+)?|tratar\s+(?:o\s+(?:utilizador|usu[aá]rio|operador)\s+)?(?:apenas\s+)?(?:como|por)\s+|meu\s+nome\s+[eé]\s+|prefere\s+ser\s+chamado\s+de\s+)["']?([A-Za-zÀ-ÿ]{2,20})["']?/i
-      );
-      if (m && m[1]) {
-        const candidate = m[1].trim();
-        const normCand = candidate
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '');
-        if (
-          ![
-            'chefe',
-            'jarvis',
-            'carlos',
-            'mim',
-            'assim',
-            'isso',
-            'mais',
-            'nunca',
-            'sempre',
-            'pelo',
-            'pela',
-            'meu',
-            'nome',
-            'utilizador',
-            'usuario',
-            'operador',
-          ].includes(normCand)
-        ) {
-          return candidate.charAt(0).toUpperCase() + candidate.slice(1);
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-  return '';
+  const rules = collectAllMemoryRulesText(extraMemories);
+  return getEffectiveUserTreatmentMemory(rules.map((fatoOuRegra) => ({ fatoOuRegra })))?.preferredName || '';
 }
 
 // Lê as memórias diretamente da RAM (0ms, zero I/O de disco durante a corrida!)
@@ -6747,8 +6728,37 @@ async function startServer() {
       }
     }
 
+    let effectiveCloseQuery = String(query || '').trim();
+    if (
+      typeof sourceCommand === 'string' &&
+      sourceCommand.trim().length > 0 &&
+      !allowUndoCorrection &&
+      !/\b(abriste|abriu|engano|enganado|errado|ultima\s+a[cç][aã]o|[uú]ltimo\s+comando)\b/i.test(
+        sourceCommand
+      )
+    ) {
+      const parsedSource = parseSmartCloseIntent(sourceCommand);
+      const parsedQuery = parseSmartCloseIntent(effectiveCloseQuery);
+      const sourceHasTarget =
+        Boolean(parsedSource.cleanTarget) ||
+        Boolean(parsedSource.browserTarget) ||
+        Boolean(parsedSource.tabKeyword);
+      const targetsAligned =
+        !effectiveCloseQuery ||
+        (parsedSource.browserTarget &&
+          (!parsedQuery.browserTarget ||
+            parsedSource.browserTarget === parsedQuery.browserTarget)) ||
+        (parsedSource.cleanTarget &&
+          parsedQuery.cleanTarget &&
+          (parsedSource.cleanTarget.includes(parsedQuery.cleanTarget) ||
+            parsedQuery.cleanTarget.includes(parsedSource.cleanTarget)));
+      if (sourceHasTarget && targetsAligned) {
+        effectiveCloseQuery = sourceCommand.trim();
+      }
+    }
+
     executeSmartCloseOnWindows(
-      String(query),
+      effectiveCloseQuery || String(query),
       (result) => {
         res.json(result);
       },
@@ -7565,11 +7575,11 @@ REGRAS DE RESPOSTA:
     const cleanedUserCommand = userMessage
       .trim()
       .replace(
-        /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i,
+        /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i,
         ''
       )
       .replace(
-        /[,.\s!:-]*\b(?:jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i,
+        /[,.\s!:-]*\b(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i,
         ''
       )
       .trim();
@@ -7682,7 +7692,7 @@ REGRAS DE RESPOSTA:
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO DE HORAS (< 5ms, ZERO IA):
     if (
-      /^(?:que\s+horas\s+s[aã]o|que\s+horas\s+temos|diz(?:-me)?\s+as\s+horas|me\s+diz\s+as\s+horas|horas\s+por\s+favor|qual\s+[eé]\s+a\s+hora)\??$/i.test(
+      /^(?:por\s+favor\s*,?\s*)?(?:que\s+horas\s+s[aã]o|que\s+horas\s+temos|diz(?:-me)?\s+as\s+horas|me\s+diz\s+as\s+horas|horas\s+por\s+favor|qual\s+[eé]\s+a\s+hora)(?:[,.\s]*(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora))*[?.!,;:]*$/i.test(
         cleanedUserCommand
       )
     ) {
@@ -7919,19 +7929,74 @@ REGRAS DE RESPOSTA:
       return;
     }
 
-    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
-    // V2.5: exige intenção explícita de abertura (bloqueia negações, perguntas informativas e hipóteses).
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA PESQUISA / REPRODUÇÃO NO YOUTUBE (< 5ms, ZERO DEPENDÊNCIA DE IA — V6-B3: V6B3-DEF-05):
+    // Reconhece ordens diretas como "Pesquisa vídeos de futebol no YouTube.", "Procura música rock no YouTube.",
+    // "Busca tutorial de Python no YouTube.", "Toca jazz no YouTube.", "Podes pesquisar Fórmula 1 no YouTube?"
     const directOpenAuth = validateOpenCommandIntent(cleanedUserCommand);
+    if (!isConversationalOrAdviceQuery && directOpenAuth.authorized) {
+      const ytDirectMatch =
+        cleanedUserCommand.match(
+          /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:(reproduzir|reproduz|reproduza|tocar|toca|toque|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta)|(pesquisar|pesquisa|pesquise|procurar|procura|procure|buscar|busca|busque|abrir|abre|abra))(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:por\s+|sobre\s+)?(.+?)\s+no\s+youtube[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+        ) ||
+        cleanedUserCommand.match(
+          /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:(reproduzir|reproduz|reproduza|tocar|toca|toque)|(pesquisar|pesquisa|pesquise|procurar|procura|procure|buscar|busca|busque))(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+no\s+youtube\s+(?:por\s+|sobre\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+        ) ||
+        cleanedUserCommand.match(
+          /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para)\s+)?(?:abrir|abre|abra)(?:-me)?\s+o\s+youtube\s+e\s+(?:(reproduzir|reproduz|reproduza|tocar|toca|toque|colocar|coloca|botar|bota)|(pesquisar|pesquisa|pesquise|procurar|procura|procure|buscar|busca|busque))\s+(?:por\s+|sobre\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+        );
+
+      if (ytDirectMatch && ytDirectMatch[3]) {
+        const isPlayVerb = Boolean(ytDirectMatch[1]);
+        const cleanYtQuery = ytDirectMatch[3]
+          .replace(/[?.!,;:]+\s*$/g, '')
+          .replace(/^(?:por|sobre)\s+/i, '')
+          .trim();
+
+        if (
+          cleanYtQuery.length >= 2 &&
+          !/^(?:o\s+|a\s+)?(?:separador|aba|tab|janela)\b/i.test(cleanYtQuery)
+        ) {
+          const ytAction = isPlayVerb ? 'reproduzir' : 'pesquisar';
+          const replyYtDirect = sanitizeChefeByMemory(
+            ytAction === 'reproduzir'
+              ? `Bora lá, chefe! A reproduzir ${cleanYtQuery} no YouTube agora mesmo.`
+              : `Com certeza, chefe! Abrindo o YouTube e a pesquisar por ${cleanYtQuery} agora mesmo.`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyYtDirect, voiceId);
+          res.json({
+            reply: replyYtDirect,
+            functionCalls: [
+              {
+                id: `fc-yt-direct-${Date.now()}`,
+                name: 'buscarOuAbrirYouTube',
+                args: {
+                  termo: cleanYtQuery,
+                  acao: ytAction,
+                },
+              },
+            ],
+            searchSources: [],
+          });
+          return;
+        }
+      }
+    }
+
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
+    // V2.5 + V6-B3 (V6B3-DEF-04): exige intenção explícita de abertura (bloqueia negações, perguntas informativas e hipóteses)
+    // e suporta modais de cortesia PT-PT/PT-BR ("Podias abrir...", "Podes abrir..."), enclíticos ("Abre-me...") e pontuação final.
     const openIntentMatch =
       !isConversationalOrAdviceQuery && directOpenAuth.authorized
         ? cleanedUserCommand.match(
-            /^(?:por\s+favor\s*,?\s*)?(?:pode\s+|podes\s+)?(?:abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|ligar|liga|colocar|coloca|botar|bota|meter|mete|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|carregar|carrega)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)(?:\s+por\s+favor|\s+chefe|\s+agora)?$/i
+            /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:abrir|abre|abra|abro|iniciar|inicia|inicie|jogar|joga|jogue|executar|executa|execute|rodar|roda|rode|ligar|liga|ligue|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|lance|carregar|carrega|carregue)(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
           )
         : null;
 
     if (openIntentMatch && openIntentMatch[2]) {
       const explicitKind = (openIntentMatch[1] || '').toLowerCase();
       const rawTarget = openIntentMatch[2]
+        .replace(/[?.!,;:]+\s*$/g, '')
         .replace(/^(?:de|do|da|dos|das)\s+/i, '')
         .trim();
       const wantsFolderExplicitly =
@@ -7941,8 +8006,10 @@ REGRAS DE RESPOSTA:
         /\b(pasta|diret[oó]rio|downloads|transfer[eê]ncias|ambiente\s+de\s+trabalho|[aá]rea\s+de\s+trabalho|documentos|imagens|v[ií]deos|m[uú]sicas|disco\s+[cd])\b/i.test(
           cleanedUserCommand
         );
+      const isPureYouTubeOpen = /^youtube$/i.test(rawTarget);
       const isYoutubeOrWebOrSpecial =
-        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|navegador|ultimo\s+download|[uú]ltimo\s+arquivo|[uú]ltimo\s+ficheiro|painel|relat[oó]rio|engenheiro|hud|tela|ecr[aã])\b/i.test(
+        !isPureYouTubeOpen &&
+        /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|ultimo\s+download|[uú]ltimo\s+arquivo|[uú]ltimo\s+ficheiro|painel|relat[oó]rio|engenheiro|hud|tela|ecr[aã])\b/i.test(
           rawTarget
         );
 
@@ -7979,6 +8046,74 @@ REGRAS DE RESPOSTA:
           });
           return;
         }
+
+        // Verifica também os atalhos personalizados autorizados do utilizador antes de rejeitar
+        const normRawTarget = normalizeText(rawTarget);
+        const authorizedCustomList = getAuthorizedCustomCatalogItems();
+        const customMatch = authorizedCustomList.find((it) => {
+          const nName = it.normalizedName || normalizeText(it.name);
+          return Boolean(nName && nName === normRawTarget);
+        });
+        if (customMatch) {
+          const replyOpenCustom = sanitizeChefeByMemory(
+            `Bora lá, chefe! Abrindo ${customMatch.name} agora mesmo.`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyOpenCustom, voiceId);
+          res.json({
+            reply: replyOpenCustom,
+            functionCalls: [
+              {
+                id: `fc-open-custom-${Date.now()}`,
+                name: 'executarComandoPC',
+                args: {
+                  acao: 'abrir',
+                  alvo: customMatch.name,
+                  tipo: customMatch.category,
+                  caminho: customMatch.targetPath,
+                },
+              },
+            ],
+            searchSources: [],
+          });
+          return;
+        }
+
+        // Verifica se corresponde a uma rotina configurada ou comando especial do sistema/HUD
+        const matchesConfiguredRoutine =
+          Array.isArray(routines) &&
+          routines.some((r: { name?: string; triggerPhrase?: string }) => {
+            const rName = normalizeText(String(r?.name || ''));
+            const rTrig = normalizeText(String(r?.triggerPhrase || ''));
+            return (
+              (rName &&
+                (normRawTarget.includes(rName) ||
+                  rName.includes(normRawTarget))) ||
+              (rTrig &&
+                (normRawTarget.includes(rTrig) ||
+                  rTrig.includes(normRawTarget)))
+            );
+          });
+        const isSystemOrRoutineOrHudKeyword =
+          /\b(rotina|modo|volume|som|audio|[aá]udio|janela|tudo|ecra|ecr[aã]|tela|computador|pc|sistema|alarme|timer|temporizador|despertador|lembrete|tarefa|musica|m[uú]sica|f1|telemetria|fps|nvidia|download|transferencia|transfer[eê]ncia|arquivo|ficheiro|nota|relatorio|relat[oó]rio|horas|data|dia|clima|tempo)\b/i.test(
+            rawTarget
+          );
+
+        if (!matchesConfiguredRoutine && !isSystemOrRoutineOrHudKeyword) {
+          // V6-B3 (V6B3-DEF-07): Nunca deixa cair para o modelo para dizer falsamente "Estou abrindo..." ou "Entendido."
+          // quando o utilizador pediu explicitamente para abrir um programa/jogo/pasta que não existe no catálogo.
+          const replyNotFound = sanitizeChefeByMemory(
+            `Não encontrei "${rawTarget}" instalado ou autorizado no catálogo do J.A.R.V.I.S., chefe. Se estiver instalado no PC, pode adicioná-lo no gestor de atalhos.`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyNotFound, voiceId);
+          res.json({
+            reply: replyNotFound,
+            functionCalls: [],
+            searchSources: [],
+          });
+          return;
+        }
       }
     }
 
@@ -7995,7 +8130,7 @@ REGRAS DE RESPOSTA:
       !isUndoMistakenOpenPhrase &&
       directCloseAuth.authorized
         ? cleanedUserCommand.match(
-            /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+o\s+favor\s+de)\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+|todas\s+as\s+|todos\s+os\s+)?(?:(jogo|game|programa|aplicativo|app|janela|janelas|aba|abas|separador|separadores|tab|tabs|pasta|pastas|explorador|processo|processos)(?:\s+(.+?))?|(.+?))[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+            /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero(?:\s+que)?|preciso(?:\s+que)?|faz\s+o\s+favor\s+de)(?:-me|\s+me)?\s+(?:por\s+favor\s*,?\s*)?)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:-me|\s+me)?(?:\s*,?\s*por\s+favor\s*,?)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+|todas\s+as\s+|todos\s+os\s+|ambas\s+as\s+)?(?:(jogo|game|programa|aplicativo|app|janela|janelas|aba|abas|guia|guias|separador|separadores|tab|tabs|pasta|pastas|explorador|processo|processos)(?:\s+(.+?))?|(.+?))[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|para\s+mim|por\s+mim|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
           )
         : null;
 
@@ -8010,13 +8145,13 @@ REGRAS DE RESPOSTA:
         .trim();
       const preservedCloseQuery =
         explicitCloseKind &&
-        /^(aba|abas|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador|processo|processos)$/i.test(
+        /^(aba|abas|guia|guias|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador|processo|processos)$/i.test(
           explicitCloseKind
         ) &&
         closeIntentMatch[2]
           ? `${explicitCloseKind} ${closeIntentMatch[2].trim()}`
           : explicitCloseKind &&
-            /^(aba|abas|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador)$/i.test(
+            /^(aba|abas|guia|guias|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador)$/i.test(
               explicitCloseKind
             )
           ? explicitCloseKind
@@ -8184,7 +8319,11 @@ REGRAS DE RESPOSTA:
         // ignore
       }
 
+      // Não injetar regras antigas e contraditórias de tratamento no Gemini.
+      // As memórias são preservadas fisicamente; apenas o contexto é filtrado.
+      const effectiveMemoryRules = new Set(collectAllMemoryRulesText(evolutionaryMemories));
       const memoriesContext = mergedMemories
+        .filter((m) => effectiveMemoryRules.has(String(m.fatoOuRegra || '')))
         .map(
           (m: { categoria: string; fatoOuRegra: string }) =>
             `- [${String(m.categoria || 'preferencia').toUpperCase()}] ${m.fatoOuRegra}`
@@ -8434,6 +8573,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       });
       let blockedHolographicPanelCall = false;
       let blockedHolographicPanelArgs: Record<string, unknown> | null = null;
+      let blockedUnauthorizedOpenTarget = '';
+      let blockedSecurityToolCallCount = 0;
+      const authorizedCustomItemsForGuard = getAuthorizedCustomCatalogItems();
 
       let functionCalls = rawFunctionCalls.filter((fc) => {
         if (fc.name === 'executarComandoPC') {
@@ -8465,6 +8607,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
               return true;
             }
             if (!closeIntentCheck.authorized) {
+              blockedSecurityToolCallCount++;
               console.warn(
                 `[STARK SECURITY] Bloqueado executarComandoPC(${acao}) sem intenção explícita de fecho (${closeIntentCheck.reason}).`
               );
@@ -8480,6 +8623,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 
           // V2.5 + V6-B1: Exige intenção explícita de abertura (ou seguimento contextual autorizado) para qualquer ação de abertura/execução
           if (!openIntentCheck.authorized && !contextualFollowUp.authorized) {
+            blockedSecurityToolCallCount++;
             console.warn(
               `[STARK SECURITY] Bloqueado executarComandoPC(${acao || 'abrir'}) sem intenção explícita de abertura (${openIntentCheck.reason}).`
             );
@@ -8497,12 +8641,14 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           ) {
             const pathDanger = isDangerousOrUncWindowsPath(rawCaminho);
             if (pathDanger.dangerous) {
+              blockedSecurityToolCallCount++;
               console.warn(
                 `[STARK SECURITY] Bloqueado executarComandoPC com caminho perigoso (${pathDanger.reason}).`
               );
               return false;
             }
             if (isBlockedRawInterpreterOrScript(rawCaminho)) {
+              blockedSecurityToolCallCount++;
               console.warn(
                 `[STARK SECURITY] Bloqueado executarComandoPC com interpretador/script bloqueado.`
               );
@@ -8514,8 +8660,26 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             (isDangerousOrUncWindowsPath(rawAlvo).dangerous ||
               isBlockedRawInterpreterOrScript(rawAlvo))
           ) {
+            blockedSecurityToolCallCount++;
             console.warn(
               `[STARK SECURITY] Bloqueado executarComandoPC com alvo perigoso/interpretador.`
+            );
+            return false;
+          }
+
+          // V6-B3 (V6B3-DEF-07): Verifica se o alvo existe e está autorizado no catálogo real antes de permitir a tool call
+          const candidateSpec = buildWindowsNativeSpec({
+            target: rawAlvo,
+            targetType: String(fcArgs.tipo || 'app'),
+            targetPath: rawCaminho,
+            authorizedCustomItems: authorizedCustomItemsForGuard,
+          });
+          if (!candidateSpec) {
+            blockedUnauthorizedOpenTarget =
+              rawAlvo || rawCaminho || 'a aplicação solicitada';
+            blockedSecurityToolCallCount++;
+            console.warn(
+              `[STARK SECURITY] Bloqueado executarComandoPC para alvo inexistente ou não autorizado no catálogo ("${blockedUnauthorizedOpenTarget}").`
             );
             return false;
           }
@@ -8529,6 +8693,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
               openIntentCheck.reason
             )
           ) {
+            blockedSecurityToolCallCount++;
             console.warn(
               `[STARK SECURITY] Bloqueado executarRotinaPC (${openIntentCheck.reason}).`
             );
@@ -8542,6 +8707,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             .trim()
             .toLowerCase();
           if (alvo && alvo !== 'nenhum' && !undoCloseIntentCheck.authorized) {
+            blockedSecurityToolCallCount++;
             console.warn(
               `[STARK SECURITY] Bloqueado desfazerOuFecharUltimaAcao(${alvo}) sem intenção explícita (${undoCloseIntentCheck.reason}).`
             );
@@ -8574,6 +8740,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           .trim()
           .toLowerCase();
         if (op === 'fechar_programa' && !closeIntentCheck.authorized) {
+          blockedSecurityToolCallCount++;
           console.warn(
             `[STARK SECURITY] Bloqueado fechar_programa sem intenção explícita (${closeIntentCheck.reason}).`
           );
@@ -8590,6 +8757,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             rawUserForGuard
           );
           if (!powerAuthorized) {
+            blockedSecurityToolCallCount++;
             console.warn(
               `[STARK SECURITY] Bloqueado ${op} sem intenção explícita de energia.`
             );
@@ -8602,6 +8770,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             normUserForGuard
           )
         ) {
+          blockedSecurityToolCallCount++;
           console.warn('[STARK SECURITY] Bloqueado organizar_downloads sem intenção explícita.');
           return false;
         }
@@ -8611,6 +8780,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             normUserForGuard
           )
         ) {
+          blockedSecurityToolCallCount++;
           console.warn('[STARK SECURITY] Bloqueado criar_arquivo_desktop sem intenção explícita.');
           return false;
         }
@@ -8843,8 +9013,23 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           });
           spokenReply = `Pronto, chefe! Estou ${parts.join(' e ')}.`;
         }
-      } else if (!spokenReply) {
-        spokenReply = 'Entendido, chefe.';
+      } else if (functionCalls.length === 0) {
+        if (blockedUnauthorizedOpenTarget) {
+          spokenReply = `Não encontrei "${blockedUnauthorizedOpenTarget}" instalado ou autorizado no catálogo do J.A.R.V.I.S., chefe. Se estiver instalado no PC, pode adicioná-lo no gestor de atalhos.`;
+        } else if (
+          blockedSecurityToolCallCount > 0 &&
+          !blockedHolographicPanelCall &&
+          (!spokenReply ||
+            /\b(estou\s+a\s+abrir|estou\s+abrindo|abrindo|a\s+fechar|fechando|estou\s+a\s+fechar|a\s+desligar|desligando|a\s+reiniciar|reiniciando)\b/i.test(
+              spokenReply
+            ))
+        ) {
+          spokenReply =
+            'Por segurança, não executei essa ação porque o comando não continha uma ordem direta e válida, chefe.';
+        } else if (!spokenReply) {
+          spokenReply =
+            'Não consegui identificar uma ação válida para executar, chefe. Pode repetir o comando de forma direta?';
+        }
       }
 
       // Garante que nenhum "_" (underline) residual seja lido pelo sintetizador de voz e respeita caso o usuário tenha pedido para não ser chamado de "chefe"
