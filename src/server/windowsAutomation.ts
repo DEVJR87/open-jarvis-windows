@@ -74,10 +74,17 @@ export function normalizeText(str: string): string {
 
 export function normalizePhoneticPt(str: string): string {
   return normalizeText(str)
-    .replace(/\b(robo|roblox|rob|hobby|hobi|roby|robi)\b/g, 'rob')
+    .replace(/\b(robo|rob|roby|robi)\b/g, 'rob')
     .replace(/\b(ran|ram|rum|rumm|runn|ron)\b/g, 'run')
     .replace(/\brob\s*run\b/g, 'robrun')
-    .replace(/\broblox\b/g, 'robrun')
+    .replace(
+      /\b(?:e|i|y|eh|ee)\s*(?:football|foot\s*ball|futebol|fute\s*bol|futbol|fut\s*bol|fotball)\b/g,
+      'efootball'
+    )
+    .replace(
+      /\b(?:efootball|efutebol|ifutebol|ifootball|efutbol|ifutbol)\b/g,
+      'efootball'
+    )
     .replace(/\b(ark|arque|arqui)\b/g, 'arc')
     .replace(/\b(raider|raiders|reider|reiders|rider|riders)\b/g, 'raiders')
     .replace(/\b(counter|conter)\s*(strike|straik)\b/g, 'cs2');
@@ -100,7 +107,7 @@ function classifyShortcutCategory(
   }
 
   if (
-    /\b(steam|epic games|xbox|riot|battle net|ubisoft|ea app|gog|arc raiders|counter strike|cs2|cyberpunk|forza|gta|valorant|fortnite|minecraft|elden ring|call of duty|warzone|fifa|fc 24|fc 25|f1 24|f1 25|dota|league of legends|apex legends|overwatch|diablo|starfield|baldur|helldivers|palworld|roblox|rob run|robrun)\b/i.test(
+    /\b(steam|epic games|xbox|riot|battle net|ubisoft|ea app|gog|arc raiders|counter strike|cs2|cyberpunk|forza|gta|valorant|fortnite|minecraft|elden ring|call of duty|warzone|fifa|fc 24|fc 25|efootball|e football|efutebol|f1 24|f1 25|dota|league of legends|apex legends|overwatch|diablo|starfield|baldur|helldivers|palworld|roblox|rob run|robrun)\b/i.test(
       norm
     )
   ) {
@@ -957,8 +964,20 @@ export function findBestPcMatchWithScore(
     const paddedNormQuery = ` ${normQuery} `;
     const paddedItemPhonetic = ` ${itemPhonetic} `;
     const paddedPhoneticQuery = ` ${phoneticQuery} `;
+    const itemCompact = itemNorm.replace(/\s+/g, '');
+    const queryCompact = normQuery.replace(/\s+/g, '');
+    const itemPhoneticCompact = itemPhonetic.replace(/\s+/g, '');
+    const queryPhoneticCompact = phoneticQuery.replace(/\s+/g, '');
+    const isCompactExactMatch =
+      (queryCompact.length >= 4 && itemCompact === queryCompact) ||
+      (queryPhoneticCompact.length >= 4 &&
+        itemPhoneticCompact === queryPhoneticCompact);
 
-    if (itemNorm === normQuery || itemPhonetic === phoneticQuery) {
+    if (
+      itemNorm === normQuery ||
+      itemPhonetic === phoneticQuery ||
+      isCompactExactMatch
+    ) {
       score += 100;
     } else if (
       itemNorm.startsWith(normQuery + ' ') ||
@@ -1004,49 +1023,54 @@ export function findBestPcMatchWithScore(
     const matchedItemTokens = new Set<string>();
     let unmatchedQueryTokenCount = 0;
 
-    for (let idx = 0; idx < queryTokens.length; idx++) {
-      const qt = queryTokens[idx];
-      const pqt = phoneticQueryTokens[idx] || normalizePhoneticPt(qt);
-      let tokenMatched = false;
+    if (isCompactExactMatch) {
+      matchedItemTokens.add(itemCompact);
+      score += 24;
+    } else {
+      for (let idx = 0; idx < queryTokens.length; idx++) {
+        const qt = queryTokens[idx];
+        const pqt = phoneticQueryTokens[idx] || normalizePhoneticPt(qt);
+        let tokenMatched = false;
 
-      if (itemTokens.includes(qt)) {
-        score += 22;
-        matchedItemTokens.add(qt);
-        tokenMatched = true;
-      } else if (qt.length >= 4) {
-        const prefixHit = itemTokens.find(
-          (it) =>
-            it.length >= 4 &&
-            (it.startsWith(qt) ||
-              (qt.startsWith(it) && qt.length - it.length <= 2))
-        );
-        if (prefixHit) {
-          score += 10;
-          matchedItemTokens.add(prefixHit);
+        if (itemTokens.includes(qt)) {
+          score += 22;
+          matchedItemTokens.add(qt);
           tokenMatched = true;
+        } else if (qt.length >= 4) {
+          const prefixHit = itemTokens.find(
+            (it) =>
+              it.length >= 4 &&
+              (it.startsWith(qt) ||
+                (qt.startsWith(it) && qt.length - it.length <= 2))
+          );
+          if (prefixHit) {
+            score += 10;
+            matchedItemTokens.add(prefixHit);
+            tokenMatched = true;
+          }
         }
-      }
 
-      if (pqt && itemPhoneticTokens.includes(pqt)) {
-        score += 24;
-        matchedItemTokens.add(pqt);
-        tokenMatched = true;
-      } else if (pqt && pqt.length >= 4) {
-        const phoneticPrefixHit = itemPhoneticTokens.find(
-          (ipt) =>
-            ipt.length >= 4 &&
-            (ipt.startsWith(pqt) ||
-              (pqt.startsWith(ipt) && pqt.length - ipt.length <= 2))
-        );
-        if (phoneticPrefixHit) {
-          score += 14;
-          matchedItemTokens.add(phoneticPrefixHit);
+        if (pqt && itemPhoneticTokens.includes(pqt)) {
+          score += 24;
+          matchedItemTokens.add(pqt);
           tokenMatched = true;
+        } else if (pqt && pqt.length >= 4) {
+          const phoneticPrefixHit = itemPhoneticTokens.find(
+            (ipt) =>
+              ipt.length >= 4 &&
+              (ipt.startsWith(pqt) ||
+                (pqt.startsWith(ipt) && pqt.length - ipt.length <= 2))
+          );
+          if (phoneticPrefixHit) {
+            score += 14;
+            matchedItemTokens.add(phoneticPrefixHit);
+            tokenMatched = true;
+          }
         }
-      }
 
-      if (!tokenMatched) {
-        unmatchedQueryTokenCount++;
+        if (!tokenMatched) {
+          unmatchedQueryTokenCount++;
+        }
       }
     }
 
@@ -1469,20 +1493,64 @@ export function runPowerShellEncoded(
     }
     return;
   }
-  execFile(
-    'powershell.exe',
-    encodePowerShellArgs(script),
-    {
-      windowsHide: true,
-      timeout: options.timeout ?? 12000,
-      maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
-    },
-    (err, stdout, stderr) => {
-      if (callback) {
-        callback(err, String(stdout || ''), String(stderr || ''));
-      }
+  // HOTFIX 03 — Windows has a finite process command-line length. A large
+  // -EncodedCommand (notably SMART_CLOSE with native window inspection) can
+  // trigger spawn ENAMETOOLONG and terminate Node if the error is unhandled.
+  // For large scripts use a private, ephemeral .ps1 file instead of putting
+  // the whole script on the process command line. Preserve encoded mode for
+  // small calls and the existing mocked-test path above.
+  const encodedArgs = encodePowerShellArgs(script);
+  const mustUseTempFile = encodedArgs[encodedArgs.length - 1].length > 7000;
+  let tempDir: string | null = null;
+  let args = encodedArgs;
+  let settled = false;
+
+  const cleanup = () => {
+    if (!tempDir) return;
+    try {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    } catch (cleanupError) {
+      console.warn('[STARK WINDOWS] Não foi possível eliminar o script PowerShell temporário.');
     }
-  );
+    tempDir = null;
+  };
+
+  const finish = (err: Error | null, stdout = '', stderr = '') => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    callback?.(err, String(stdout || ''), String(stderr || ''));
+  };
+
+  try {
+    if (mustUseTempFile) {
+      tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'jarvis-ps-'));
+      const scriptPath = path.join(tempDir, 'automation.ps1');
+      // BOM guarantees correct PT-PT/PT-BR accented text in Windows PowerShell 5.1.
+      fs.writeFileSync(scriptPath, '\uFEFF' + script, { encoding: 'utf8', mode: 0o600 });
+      args = [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle', 'Hidden',
+        '-ExecutionPolicy', 'Bypass',
+        '-File', scriptPath,
+      ];
+    }
+
+    execFile(
+      'powershell.exe',
+      args,
+      {
+        windowsHide: true,
+        timeout: options.timeout ?? 12000,
+        maxBuffer: options.maxBuffer ?? 2 * 1024 * 1024,
+      },
+      (err, stdout, stderr) => finish(err, stdout, stderr)
+    );
+  } catch (error) {
+    // A failed spawn must never bring down the HTTP server.
+    finish(error instanceof Error ? error : new Error(String(error)));
+  }
 }
 
 export function buildSafeStartProcessSpec(
@@ -2930,6 +2998,7 @@ export function resolveNamedWebPageCloseTarget(withoutLead: string): {
 
 const SMART_CLOSE_PROTECTED_PROCESSES = new Set([
   'explorer',
+  'explorador',
   'node',
   'tsx',
   'cmd',
@@ -2978,7 +3047,18 @@ const SMART_CLOSE_PROCESS_ALIASES: Record<string, string[]> = {
     'pioneergame',
     'pioneergame-win64-shipping',
   ],
-  'rob run': ['robrun'],
+  'rob run': ['rob run', 'robrun'],
+  robrun: ['rob run', 'robrun'],
+  'rob run.exe': ['rob run', 'robrun'],
+  'robrun.exe': ['rob run', 'robrun'],
+  rob: ['rob run', 'robrun'],
+  efootball: ['efootball'],
+  'e football': ['efootball'],
+  'efootball.exe': ['efootball'],
+  efutebol: ['efootball'],
+  'e futebol': ['efootball'],
+  ifutebol: ['efootball'],
+  'i futebol': ['efootball'],
   roblox: ['robloxplayerbeta', 'robloxplayerlauncher'],
   cs2: ['cs2'],
   'counter strike': ['cs2'],
@@ -3000,8 +3080,14 @@ const SMART_CLOSE_PROCESS_ALIASES: Record<string, string[]> = {
   'visual studio': ['devenv'],
   obs: ['obs64', 'obs32'],
   'obs studio': ['obs64', 'obs32'],
-  calculadora: ['calculatorapp', 'calc'],
-  calculator: ['calculatorapp', 'calc'],
+  // HOTFIX 02: calc.exe é o lançador da Calculadora; no Windows 11 o processo real
+  // é CalculatorApp.exe. Encaminhar só aliases EXATOS para o processo real.
+  calculadora: ['calculatorapp'],
+  calculator: ['calculatorapp'],
+  calc: ['calculatorapp'],
+  'calc.exe': ['calculatorapp'],
+  calculatorapp: ['calculatorapp'],
+  'calculatorapp.exe': ['calculatorapp'],
   'bloco de notas': ['notepad'],
   notepad: ['notepad'],
   word: ['winword'],
@@ -3029,6 +3115,7 @@ const SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS = new Set([
   'app',
   'aplicativo',
   'programa',
+  'processo',
   'janela',
   'aba',
   'pasta',
@@ -3203,7 +3290,7 @@ export function validateCloseCommandIntent(
   }
 
   const isPoliteRequestQuestion =
-    /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s*,?\s*)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
+    /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s*,?\s*)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+(?:fechar|encerrar|terminar|finalizar|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|sair\s+(?:do|da|de))\b/i.test(
       normalizedNoPunct
     );
 
@@ -3228,7 +3315,7 @@ export function validateCloseCommandIntent(
 
   // 4. Valida autorização explícita (imperativo, pedido educado, coalescência fonética STT "fecho o" ou correção explícita)
   const hasDirectCloseCommand =
-    /^(?:(?:por\s+favor|chefe|agora|entao|ja|ta\s+bom|ok|pronto|acabei|terminei|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:\s+(?:me|la|ai|ja|agora|para\s+mim|por\s+mim|por\s+favor))*\b/i.test(
+    /^(?:(?:por\s+favor|chefe|junior|agora|entao|ja|ta\s+bom|ok|pronto|acabei|terminei|por\s+gentileza)\s*,?\s*)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|forca\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|force\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|matar|mata|mate|desligar|desliga|desligue|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:\s+(?:me|la|ai|ja|agora|para\s+mim|por\s+mim|por\s+favor))*\b/i.test(
       normalizedNoPunct
     );
 
@@ -3280,7 +3367,7 @@ export function isRejectedDirectCloseQuery(rawQuery: string): boolean {
     return true;
   }
   if (
-    /\b(?:nao\s+(?:fech|encerr|termin|finaliz|sair)|o\s+que\s+acontece|como\s+(?:posso\s+|se\s+)?(?:fechar|encerrar|terminar))\b/i.test(
+    /\b(?:nao\s+(?:fech|encerr|termin|finaliz|forca|forcar|sair)|o\s+que\s+acontece|como\s+(?:posso\s+|se\s+)?(?:fechar|encerrar|terminar|forcar))\b/i.test(
       norm
     )
   ) {
@@ -3288,11 +3375,11 @@ export function isRejectedDirectCloseQuery(rawQuery: string): boolean {
   }
   if (trimmed.endsWith('?')) {
     const isPoliteClose =
-      /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s+)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+(?:fechar|encerrar|terminar|finalizar|sair\s+(?:do|da|de))\b/i.test(
+      /^(?:(?:por\s+favor|por\s+gentileza|chefe|agora|ja|entao)\s+)*(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para)(?:\s+me)?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+(?:fechar|encerrar|terminar|finalizar|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|sair\s+(?:do|da|de))\b/i.test(
         norm
       );
     const hasCloseVerb =
-      /\b(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair|sai|close)\b/i.test(
+      /\b(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|forca\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|sair|sai|close)\b/i.test(
         norm
       );
     // Se contém verbo de fecho e termina em '?', só aceita se for pedido educado ("Podes fechar o Discord?").
@@ -3305,9 +3392,11 @@ export function isRejectedDirectCloseQuery(rawQuery: string): boolean {
 }
 
 /**
- * V3.4 + V6-B2 + V6-B3 Hotfix 01 — Interpreta a intenção original ANTES de remover palavras como "aba" ou "janela".
+ * V3.4 + V6-B2 + V6-B3 Hotfix 01 + V6-B4 Etapa 1.3 — Interpreta a intenção original ANTES de remover palavras como "aba" ou "janela".
  * Distingue rigorosamente pedidos singulares ("Fecha a janela do Edge", "Fecha o Edge") de pedidos plurais explícitos
- * ("Fecha as janelas do Edge", "Fecha todas as janelas do Edge").
+ * ("Fecha as janelas do Edge", "Fecha todas as janelas do Edge"), e separa intenções de encerramento forçado
+ * ("termina à força o processo calc.exe", "força o encerramento do jogo ROB RUN", "encerra à força a Calculadora")
+ * do identificador limpo do alvo, exigindo sempre confirmação em 2 passos para fecho forçado.
  */
 export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent {
   let normRaw = normalizeCloseText(rawQuery)
@@ -3329,18 +3418,24 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
     const prev = normRaw;
     normRaw = normRaw
       .replace(
-        /^(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja|entao|ok|pronto)\s+/i,
+        /^(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|junior|jarvis|agora|ja|entao|ok|pronto)\s+/i,
         ''
       )
       .replace(
-        /\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja|para\s+mim|por\s+mim)$/i,
+        /\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|junior|jarvis|agora|ja|para\s+mim|por\s+mim)$/i,
         ''
       )
       .trim();
     if (normRaw === prev) break;
   }
 
+  const wantsForceClose =
+    /\b(a\s+forca|com\s+forca|forcadamente|de\s+forma\s+forcada|de\s+modo\s+forcado|por\s+forca|forca\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|force\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|encerramento\s+forcado|fecho\s+forcado|fechamento\s+forcado)\b/i.test(
+      normRaw
+    );
+
   const wantsCompleteTermination =
+    wantsForceClose ||
     /\b(completamente|totalmente|por\s+completo|de\s+vez|da\s+bandeja|na\s+bandeja|em\s+segundo\s+plano|todos\s+os\s+processos)\b/i.test(
       normRaw
     );
@@ -3348,16 +3443,30 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
   // Remove apenas palavras de cortesia / verbo inicial preservando "aba", "janela", "esta", "atual", "pasta"
   let withoutLead = normRaw
     .replace(
-      /^(?:(?:jarvis|por\s+favor|por\s+gentileza|chefe|entao|ja|agora|ok|pronto)\s+)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)(?:(?:\s+|-)(?:me))?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|matar|mata|desligar|desliga|parar|para|pare|close)(?:(?:\s+|-)(?:me|la|ai|ja|agora|para\s+mim|por\s+mim|por\s+favor))*\s+/i,
+      /^(?:(?:jarvis|por\s+favor|por\s+gentileza|chefe|junior|entao|ja|agora|ok|pronto)\s+)*(?:(?:podes|pode|poderia|poderias|podias|consegues|consegue|da\s+para|quero(?:\s+que(?:\s+(?:tu|voce))?)?|preciso(?:\s+que(?:\s+(?:tu|voce))?)?|faz\s+(?:o\s+)?favor\s+de|vai(?:\s+e)?|va)(?:(?:\s+|-)(?:me))?(?:\s+(?:por\s+favor|por\s+gentileza))?\s+)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|forca\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)(?:\s+(?:do|da|dos|das|de))?|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)(?:\s+(?:do|da|dos|das|de))?|force\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)(?:\s+(?:do|da|dos|das|de))?|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|matar|mata|mate|desligar|desliga|desligue|parar|para|pare|close)(?:(?:\s+|-)(?:me|la|ai|ja|agora|para\s+mim|por\s+mim|por\s+favor))*\s+/i,
       ''
     )
     .trim();
 
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const prev = withoutLead;
     withoutLead = withoutLead
       .replace(
-        /\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|ja|para\s+mim|por\s+mim)$/i,
+        /\s+(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|junior|jarvis|agora|ja|para\s+mim|por\s+mim)$/i,
+        ''
+      )
+      // V6-B4 HOTFIX 04 + Etapa 1.3: a intenção de forçar e o classificador "processo/executável"
+      // nunca fazem parte do nome do alvo, quer surjam no início (mesmo após artigo/preposição) quer no fim.
+      .replace(
+        /^(?:(?:o|a|os|as|do|da|dos|das|de)\s+)*(?:a\s+forca|com\s+forca|forcadamente|de\s+forma\s+forcada|de\s+modo\s+forcado|por\s+forca)\b\s*/i,
+        ''
+      )
+      .replace(
+        /\s+\b(?:a\s+forca|com\s+forca|forcadamente|de\s+forma\s+forcada|de\s+modo\s+forcado|por\s+forca)$/i,
+        ''
+      )
+      .replace(
+        /^(?:(?:o|a|os|as|um|uma|este|esta|esse|essa|meu|minha|do|da|dos|das|de)\s+)*(?:processo|processos|executavel|ficheiro\s+executavel|arquivo\s+executavel)(?:\s+(?:do|da|dos|das|de|chamado|chamada))?\s+/i,
         ''
       )
       .trim();
@@ -3384,6 +3493,35 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
   }
 
   // 1. Pastas / Explorador de Ficheiros
+  // V6-B4 Etapa 1.3 (Auditoria Final — Falha C):
+  // Comandos dirigidos ao processo "explorer.exe" / "processo explorer" / "termina à força o explorer"
+  // NUNCA podem ser convertidos em fecho de pasta (scope: 'folder')! Devem seguir como processo
+  // para serem explicitamente recusados por SMART_CLOSE_PROTECTED_PROCESSES.
+  const hasExplicitProcessOrExeForExplorer =
+    /\b(processo|processos|executavel|ficheiro\s+executavel|arquivo\s+executavel)\b/i.test(
+      normRaw
+    ) || /\b(?:explorer|explorador)\.exe\b/i.test(normRaw);
+  const hasKillVerbForExplorer = /\b(matar|mata|mate|kill)\b/i.test(normRaw);
+  const isProtectedExplorerProcessTarget =
+    /\b(explorer|explorador)\b/i.test(normRaw) &&
+    (wantsCompleteTermination ||
+      hasExplicitProcessOrExeForExplorer ||
+      hasKillVerbForExplorer) &&
+    !/\b(pasta|pastas|transferencias|downloads|documentos|ambiente de trabalho|area de trabalho|desktop|imagens|videos|musicas)\b/i.test(
+      withoutLead
+    );
+
+  if (isProtectedExplorerProcessTarget) {
+    return {
+      scope: 'application',
+      cleanTarget: 'explorer.exe',
+      wantsCompleteTermination: true,
+      closeAllBrowserWindows: false,
+      folderFilterTokens: [],
+      rawQuery,
+    };
+  }
+
   if (
     /\b(pasta|pastas|transferencias|downloads|documentos|ambiente de trabalho|area de trabalho|desktop|imagens|videos|musicas|explorador|explorer)\b/i.test(
       withoutLead
@@ -3412,9 +3550,13 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
       withoutLead.includes('picture')
     ) {
       folderFilterTokens.push('pictures', 'imagens');
-    } else if (withoutLead.includes('video')) {
+    } else if (
+      withoutLead.includes('video')
+    ) {
       folderFilterTokens.push('videos', 'vídeos');
-    } else if (withoutLead.includes('music')) {
+    } else if (
+      withoutLead.includes('music')
+    ) {
       folderFilterTokens.push('music', 'musicas', 'músicas');
     }
 
@@ -3530,18 +3672,19 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
   const hasExplicitPluralBrowserQuantifier =
     /\b(todas|todos|tudo|inteiro|todo|ambas|duas|tres|quatro|varias|multiplas)\b/i.test(
       withoutLead
-    ) || wantsCompleteTermination;
+    ) ||
+    (wantsCompleteTermination && !wantsForceClose);
   const closeAllBrowserWindows =
     hasPluralWindowWord ||
     (hasExplicitPluralBrowserQuantifier && !hasExplicitWindowWord);
 
   let cleanTarget = withoutLead
     .replace(
-      /\b(completamente|totalmente|por\s+completo|de\s+vez|da\s+bandeja|na\s+bandeja|em\s+segundo\s+plano|todos\s+os\s+processos)\b/gi,
+      /\b(completamente|totalmente|por\s+completo|de\s+vez|da\s+bandeja|na\s+bandeja|em\s+segundo\s+plano|todos\s+os\s+processos|a\s+forca|com\s+forca|forcadamente|de\s+forma\s+forcada|de\s+modo\s+forcado|por\s+forca|forca|forcado|forcada|encerramento|fecho|fechamento|termino)\b/gi,
       ' '
     )
     .replace(
-      /\b(o|a|os|as|um|uma|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|todas|todos|tudo|inteiro|todo|ambas|varias|multiplas|externa|externas|normal|normais|aberta|abertas|ativa|ativas|atual|jogo|game|aplicativo|app|programa|janela|janelas)\b/g,
+      /\b(o|a|os|as|um|uma|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|todas|todos|tudo|inteiro|todo|ambas|varias|multiplas|externa|externas|normal|normais|aberta|abertas|ativa|ativas|atual|jogo|game|aplicativo|aplicacao|app|programa|processo|processos|executavel|janela|janelas)\b/g,
       ' '
     )
     .replace(/\s+/g, ' ')
@@ -3600,6 +3743,41 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
   };
 }
 
+const SMART_CLOSE_CANONICAL_DISPLAY_NAMES: Record<string, string> = {
+  calculadora: 'Calculadora',
+  calculator: 'Calculadora',
+  calc: 'Calculadora',
+  'calc.exe': 'Calculadora',
+  calculatorapp: 'Calculadora',
+  'calculatorapp.exe': 'Calculadora',
+  'rob run': 'Rob Run',
+  robrun: 'Rob Run',
+  'rob run.exe': 'Rob Run',
+  'robrun.exe': 'Rob Run',
+  rob: 'Rob Run',
+  efootball: 'eFootball',
+  'e football': 'eFootball',
+  'efootball.exe': 'eFootball',
+  efutebol: 'eFootball',
+  'e futebol': 'eFootball',
+  ifutebol: 'eFootball',
+  'i futebol': 'eFootball',
+  'bloco de notas': 'Bloco de Notas',
+  notepad: 'Bloco de Notas',
+  discord: 'Discord',
+  spotify: 'Spotify',
+  steam: 'Steam',
+  vscode: 'Visual Studio Code',
+  'vs code': 'Visual Studio Code',
+  'visual studio code': 'Visual Studio Code',
+  obs: 'OBS Studio',
+  'obs studio': 'OBS Studio',
+  'arc raiders': 'ARC Raiders',
+  cs2: 'Counter-Strike 2',
+  'counter strike': 'Counter-Strike 2',
+  'counter strike 2': 'Counter-Strike 2',
+};
+
 /**
  * V3.3 — Hierarquia segura de identificação de processos:
  * 1. Executável conhecido / alias validado (sem tokens genéricos).
@@ -3630,6 +3808,7 @@ export function resolveSmartCloseTarget(
       : parsed.scope;
   const effectiveBrowserTarget = parsed.browserTarget || browserAlias;
   const cleanTarget = browserAlias || parsed.cleanTarget;
+  const targetBase = cleanTarget.replace(/\.exe$/i, '').trim();
   const exactProcessNames = new Set<string>();
   const compactProcessNames = new Set<string>();
   const conditionalProcessRules: Array<{
@@ -3641,7 +3820,11 @@ export function resolveSmartCloseTarget(
   const allowBrowsers =
     effectiveScope === 'browser_app' || effectiveScope === 'browser_window';
 
-  let displayName = cleanTarget || 'o aplicativo';
+  let displayName =
+    SMART_CLOSE_CANONICAL_DISPLAY_NAMES[cleanTarget] ||
+    SMART_CLOSE_CANONICAL_DISPLAY_NAMES[targetBase] ||
+    cleanTarget ||
+    'o aplicativo';
 
   if (allowBrowsers && effectiveBrowserTarget) {
     const procs = SMART_CLOSE_BROWSER_SPOKEN_MAP[effectiveBrowserTarget] || [];
@@ -3665,7 +3848,7 @@ export function resolveSmartCloseTarget(
     };
   }
 
-  if (!cleanTarget || cleanTarget.length < 2) {
+  if (!cleanTarget || cleanTarget.length < 2 || !targetBase || targetBase.length < 2) {
     return {
       scope: parsed.scope,
       displayName,
@@ -3680,10 +3863,31 @@ export function resolveSmartCloseTarget(
     };
   }
 
-  // Rejeita palavras genéricas isoladas (ex.: "studio", "code", "javaw", "discovery", "jogo", "programa")
+  // Bloqueia processos críticos protegidos do Windows / J.A.R.V.I.S. mesmo se pedidos com sufixo .exe
   if (
-    SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS.has(cleanTarget) &&
-    !SMART_CLOSE_PROCESS_ALIASES[cleanTarget]
+    SMART_CLOSE_PROTECTED_PROCESSES.has(cleanTarget) ||
+    SMART_CLOSE_PROTECTED_PROCESSES.has(targetBase)
+  ) {
+    return {
+      scope: parsed.scope,
+      displayName,
+      allowBrowsers: false,
+      exactProcessNames: [],
+      compactProcessNames: [],
+      conditionalProcessRules: [],
+      strictTitlePhrases: [],
+      excludeTitleMatchForEditorsAndBrowsers: true,
+      allowMultipleDistinctApps: false,
+      ambiguousReason: `Por segurança, o processo de sistema "${cleanTarget}" é protegido e não pode ser encerrado pelo J.A.R.V.I.S.`,
+    };
+  }
+
+  // Rejeita palavras genéricas isoladas (ex.: "studio", "code", "javaw", "discovery", "jogo", "programa", "processo")
+  if (
+    (SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS.has(cleanTarget) ||
+      SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS.has(targetBase)) &&
+    !SMART_CLOSE_PROCESS_ALIASES[cleanTarget] &&
+    !SMART_CLOSE_PROCESS_ALIASES[targetBase]
   ) {
     return {
       scope: parsed.scope,
@@ -3700,7 +3904,7 @@ export function resolveSmartCloseTarget(
   }
 
   // Caso especial seguro para Minecraft: nunca mata javaw arbitrário!
-  if (cleanTarget === 'minecraft' || cleanTarget.startsWith('minecraft ')) {
+  if (targetBase === 'minecraft' || targetBase.startsWith('minecraft ')) {
     exactProcessNames.add('minecraft.windows');
     exactProcessNames.add('minecraftlauncher');
     conditionalProcessRules.push(
@@ -3722,23 +3926,42 @@ export function resolveSmartCloseTarget(
   }
 
   // Tier 1: Alias exato validado (sem correspondência parcial perigosa!)
-  const directAlias = SMART_CLOSE_PROCESS_ALIASES[cleanTarget];
+  const directAlias =
+    SMART_CLOSE_PROCESS_ALIASES[cleanTarget] ||
+    SMART_CLOSE_PROCESS_ALIASES[targetBase];
   if (directAlias) {
     for (const proc of directAlias) {
-      exactProcessNames.add(proc.toLowerCase());
+      const lowerProc = proc.toLowerCase().trim();
+      exactProcessNames.add(lowerProc);
+      const compactProc = lowerProc.replace(/[^a-z0-9]/g, '');
+      if (
+        compactProc.length >= 4 &&
+        !SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS.has(compactProc) &&
+        !SMART_CLOSE_PROTECTED_PROCESSES.has(compactProc)
+      ) {
+        compactProcessNames.add(compactProc);
+      }
     }
+    const isRobRunTarget =
+      targetBase === 'rob run' ||
+      targetBase === 'robrun' ||
+      targetBase === 'rob';
     return {
       scope: parsed.scope,
       displayName,
       allowBrowsers: false,
       exactProcessNames: Array.from(exactProcessNames),
-      compactProcessNames: [],
+      compactProcessNames: Array.from(compactProcessNames),
       conditionalProcessRules: [],
       // Para aliases conhecidos (ex.: Steam, Discord, VS Code), NUNCA casar por título de janela
       // para evitar fechar documentos Word/Notepad com "Steam" ou "Discord" no título!
-      // Exceção: jogos modernos (F1, Arc Raiders) podem também ter título inequívoco se o executável variar.
+      // Exceção: jogos modernos (ARC Raiders, ROB RUN) podem também ter título inequívoco se o executável variar.
       strictTitlePhrases:
-        cleanTarget === 'arc raiders' ? ['arc raiders'] : [],
+        targetBase === 'arc raiders'
+          ? ['arc raiders']
+          : isRobRunTarget
+          ? ['rob run']
+          : [],
       excludeTitleMatchForEditorsAndBrowsers: true,
       allowMultipleDistinctApps: false,
     };
@@ -3747,7 +3970,7 @@ export function resolveSmartCloseTarget(
   // Tier 2: Catálogo de aplicações existente (apenas match de alta confiança >= 78)
   let catalogHit: { item: ScannedPcItem; score: number } | null = null;
   if (catalogOverride) {
-    const normQuery = normalizeCloseText(cleanTarget);
+    const normQuery = normalizeCloseText(targetBase);
     for (const item of catalogOverride) {
       if (item.category === 'folder') continue;
       const normName = normalizeCloseText(item.name);
@@ -3764,7 +3987,7 @@ export function resolveSmartCloseTarget(
       }
     }
   } else {
-    const found = findBestPcMatchWithScore(cleanTarget, {
+    const found = findBestPcMatchWithScore(targetBase, {
       excludeFolders: true,
     });
     if (found && found.score >= 78) {
@@ -3817,8 +4040,8 @@ export function resolveSmartCloseTarget(
     }
   }
 
-  // Tier 3 & 4: Nome completo normalizado (NUNCA partir em palavras genéricas soltas!)
-  const compactQuery = cleanTarget.replace(/[^a-z0-9]/g, '');
+  // Tier 3 & 4: Nome completo normalizado sem sufixo .exe (NUNCA partir em palavras genéricas soltas!)
+  const compactQuery = targetBase.replace(/[^a-z0-9]/g, '');
   if (
     exactProcessNames.size === 0 &&
     compactQuery.length >= 4 &&
@@ -3831,17 +4054,17 @@ export function resolveSmartCloseTarget(
 
   if (
     exactProcessNames.size === 0 &&
-    cleanTarget.length >= 4 &&
-    !SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS.has(cleanTarget)
+    targetBase.length >= 4 &&
+    !SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS.has(targetBase)
   ) {
-    strictTitlePhrases.add(cleanTarget);
+    strictTitlePhrases.add(targetBase);
   } else if (
     catalogHit &&
     strictTitlePhrases.size === 0 &&
     exactProcessNames.size === 0 &&
-    cleanTarget.length >= 4
+    targetBase.length >= 4
   ) {
-    strictTitlePhrases.add(cleanTarget);
+    strictTitlePhrases.add(targetBase);
   }
 
   return {
@@ -5589,6 +5812,21 @@ export function executeSmartCloseOnWindows(
 
   const parsed = parseSmartCloseIntent(rawQuery);
 
+  if (parsed.scope === 'application') {
+    const preCheckPlan = resolveSmartCloseTarget(parsed);
+    if (preCheckPlan.ambiguousReason) {
+      onDone({
+        ok: false,
+        nativeExecuted: false,
+        closedCount: 0,
+        query: parsed.cleanTarget,
+        command: `SMART_CLOSE.AMBIGUOUS_OR_BLOCKED("${parsed.cleanTarget}")`,
+        spokenReply: sanitizeFn(preCheckPlan.ambiguousReason),
+      });
+      return;
+    }
+  }
+
   if (!isEffectiveWin32Platform()) {
     onDone({
       ok: false,
@@ -6865,6 +7103,61 @@ if (-not $allowMultipleDistinctApps -and $uniqueApps.Count -gt 1) {
   exit 0
 }
 
+# V6-B4 Etapa 1.3 HOTFIX 01 — Windows 11 Calculadora (UWP / ApplicationFrameHost).
+# CalculatorApp.exe pode estar vivo sem MainWindowHandle; a janela visível pertence
+# ao ApplicationFrameHost. NUNCA termina o processo anfitrião ou usa Stop-Process.
+# O pedido genérico 'fecha a calculadora' tenta EXCLUSIVAMENTE WM_CLOSE na
+# janela de título EXATO e só se houver um único alvo inequívoco e autorizado.
+$isCalculatorOnly = (
+  (-not $wantsCompleteTermination) -and
+  (-not $isWindowOnly) -and
+  $matchedProcs.Count -eq 1 -and
+  ([string]$matchedProcs[0].ProcessName).ToLower() -eq 'calculatorapp' -and
+  $exact -contains 'calculatorapp'
+)
+if ($isCalculatorOnly) {
+  $frameMatches = @(Get-Process -Name 'ApplicationFrameHost' -ErrorAction SilentlyContinue | Where-Object {
+    (-not $jarvisProtectedPids.Contains([int]$_.Id)) -and
+    ([string]$_.MainWindowTitle -in @('Calculadora', 'Calculator')) -and
+    (Test-HasVisibleMainWindow $_)
+  })
+  if ($frameMatches.Count -ne 1) {
+    Write-Output $(if ($frameMatches.Count -gt 1) { 'CALC_FRAME_AMBIGUOUS' } else { 'CALC_FRAME_NOT_FOUND' })
+    exit 0
+  }
+  $frame = $frameMatches[0]
+  $frameHandle = [IntPtr]$frame.MainWindowHandle
+  $calcWinCode = @"
+using System;
+using System.Runtime.InteropServices;
+public static class JarvisCalculatorCloseWin {
+  [DllImport("user32.dll", SetLastError = true)]
+  public static extern bool PostMessage(IntPtr hwnd, UInt32 msg, IntPtr wparam, IntPtr lparam);
+}
+"@
+  Add-Type -TypeDefinition $calcWinCode -ErrorAction Stop
+  if (-not [JarvisCalculatorCloseWin]::PostMessage($frameHandle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)) {
+    Write-Output 'CALC_FRAME_POST_FAILED'
+    exit 0
+  }
+  $calcDeadline = [DateTime]::UtcNow.AddMilliseconds(4000)
+  while ([DateTime]::UtcNow -lt $calcDeadline) {
+    Start-Sleep -Milliseconds 150
+    $stillThere = @(Get-Process -Name 'ApplicationFrameHost' -ErrorAction SilentlyContinue | Where-Object {
+      [int]$_.Id -eq [int]$frame.Id -and
+      [IntPtr]$_.MainWindowHandle -eq $frameHandle -and
+      (Test-HasVisibleMainWindow $_) -and
+      ([string]$_.MainWindowTitle -in @('Calculadora', 'Calculator'))
+    })
+    if ($stillThere.Count -eq 0) {
+      Write-Output 'CALC_FRAME_CLOSED_OK'
+      exit 0
+    }
+  }
+  Write-Output 'CALC_FRAME_STILL_OPEN'
+  exit 0
+}
+
 # V3.4: Em "fecha a janela do Edge", atua apenas na primeira janela principal do navegador externo
 if ($isWindowOnly -and $matchedProcs.Count -gt 1) {
   $matchedProcs = @($matchedProcs | Select-Object -First 1)
@@ -6995,6 +7288,36 @@ Write-Output ("SMART_CLOSE_OUTCOME_B64:" + $b64Out)
           spokenReply: sanitizeFn(
             `Encontrei vários programas diferentes parecidos com "${parsed.cleanTarget}" (${candidates.join(', ')}). Por segurança, não fechei nenhum — diga o nome exato do programa que pretende fechar, chefe.`
           ),
+        });
+        return;
+      }
+
+      // HOTFIX 01: apenas a janela visível da Calculadora foi alvo de WM_CLOSE.
+      // Nunca marcar sucesso sem confirmação observável de desaparecimento da janela.
+      if (out.includes('CALC_FRAME_CLOSED_OK')) {
+        onDone({
+          ok: true,
+          nativeExecuted: true,
+          closedCount: 1,
+          closedName: plan.displayName,
+          query: parsed.cleanTarget,
+          closeOutcomeState: 'window_closed_aux_processes',
+          requiresConfirmation: false,
+          command: 'SMART_CLOSE.CALCULATOR_WINDOW_CLOSED()',
+          spokenReply: sanitizeFn('Fechei normalmente a janela da Calculadora, mantendo os restantes processos protegidos.'),
+        });
+        return;
+      }
+      if (/CALC_FRAME_(?:AMBIGUOUS|NOT_FOUND|POST_FAILED|STILL_OPEN)/.test(out)) {
+        onDone({
+          ok: false,
+          nativeExecuted: false,
+          closedCount: 0,
+          query: parsed.cleanTarget,
+          closeOutcomeState: 'window_refused_close',
+          requiresConfirmation: false,
+          command: 'SMART_CLOSE.CALCULATOR_WINDOW_NOT_CLOSED()',
+          spokenReply: sanitizeFn('Não consegui confirmar o fecho normal da janela da Calculadora. Não forcei o encerramento.'),
         });
         return;
       }

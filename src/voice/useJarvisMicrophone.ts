@@ -8,6 +8,32 @@ import {
   checkIsEchoFromJarvisSpeakers,
 } from './wakeWordFilter';
 
+/**
+ * V6-B4 Etapa 1.3: Preserva comandos curtos em que a wake word "Jarvis" foi dita no final
+ * da frase (ex.: "Abre o Rob Run, Jarvis" -> "Jarvis, Abre o Rob Run"), sem alterar wakeWordFilter.ts
+ * e sem permitir que parágrafos longos de TV (> 10 palavras) sejam confundidos com comandos.
+ */
+export function normalizeVoiceCommandPreservingTrailingWakeWord(
+  rawText: string
+): string {
+  const trimmed = String(rawText || '').trim();
+  if (!trimmed) return '';
+  const normalized = normalizeWakeWordCommand(trimmed);
+  if (normalized === 'Jarvis') {
+    const withoutWake = stripLeadingWakeWord(trimmed);
+    const wordCount = withoutWake.split(/\s+/).filter(Boolean).length;
+    if (
+      withoutWake.length >= 2 &&
+      wordCount >= 1 &&
+      wordCount <= 10 &&
+      !hasWakeWordPhonetic(withoutWake)
+    ) {
+      return `Jarvis, ${withoutWake}`;
+    }
+  }
+  return normalized;
+}
+
 export interface SpeechRecognitionInstance {
   lang: string;
   continuous: boolean;
@@ -210,7 +236,8 @@ export function useJarvisMicrophone({
     setLiveTranscript('');
 
     if (spokenWhileHeld && !isJarvisSpeakingRef.current) {
-      const normalized = normalizeWakeWordCommand(spokenWhileHeld);
+      const normalized =
+        normalizeVoiceCommandPreservingTrailingWakeWord(spokenWhileHeld);
       processUserCommandRef.current?.(normalized, true);
     } else if (!isJarvisSpeakingRef.current && !isProcessingCommandRef.current) {
       setVoiceState('idle');
@@ -401,20 +428,24 @@ export function useJarvisMicrophone({
       if (!rawCombined || isJarvisSpeakingRef.current) return;
 
       if (pushToTalkModeRef.current) {
-        const normalizedSentence = normalizeWakeWordCommand(rawCombined);
+        const normalizedSentence =
+          normalizeVoiceCommandPreservingTrailingWakeWord(rawCombined);
         processUserCommandRef.current?.(normalizedSentence, true);
         return;
       }
 
       const slicedFromWakeWord = hasWakeWordPhonetic(rawCombined)
-        ? extractCommandFromLastWakeWord(rawCombined) || rawCombined
+        ? normalizeVoiceCommandPreservingTrailingWakeWord(rawCombined) ||
+          extractCommandFromLastWakeWord(rawCombined) ||
+          rawCombined
         : rawCombined;
 
       if (
         slicedFromWakeWord &&
         (!wakeWordOnlyRef.current || hasWakeWordPhonetic(slicedFromWakeWord))
       ) {
-        const normalizedSentence = normalizeWakeWordCommand(slicedFromWakeWord);
+        const normalizedSentence =
+          normalizeVoiceCommandPreservingTrailingWakeWord(slicedFromWakeWord);
         // Limita a no máximo 18 palavras para cortar eventual cauda da TV em ambiente ruidoso
         const cappedSentence = normalizedSentence
           .split(/\s+/)
@@ -513,7 +544,9 @@ export function useJarvisMicrophone({
 
         setFilteredPreviewText('');
         if (pttDraft) {
-          setLiveTranscript(normalizeWakeWordCommand(pttDraft));
+          setLiveTranscript(
+            normalizeVoiceCommandPreservingTrailingWakeWord(pttDraft)
+          );
           triggerSubtitleBrieflyRef.current(6000);
         }
 
@@ -1202,7 +1235,7 @@ export function useJarvisMicrophone({
     }
     pttReleaseFlushTimerRef.current = window.setTimeout(() => {
       finalizePttReleaseAndSend();
-    }, 280);
+    }, 520);
   }, [
     alwaysListeningRef,
     finalizePttReleaseAndSend,

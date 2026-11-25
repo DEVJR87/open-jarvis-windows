@@ -72,7 +72,10 @@ import {
   normalizeWakeWordCommand,
   sanitizeChefeTextWithMemories,
 } from './voice/wakeWordFilter';
-import { useJarvisMicrophone } from './voice/useJarvisMicrophone';
+import {
+  useJarvisMicrophone,
+  normalizeVoiceCommandPreservingTrailingWakeWord,
+} from './voice/useJarvisMicrophone';
 
 const STORAGE_KEY_CATALOG = 'stark_hud_catalog_real_v4';
 const STORAGE_KEY_MEMORIES = 'stark_hud_evolutionary_memory_v1';
@@ -862,8 +865,12 @@ export default function App() {
 
   const applyPersistedPreferencesToClient = useCallback(
     (prefs: PersistedUserPreferencesClient) => {
+      const prevSpeechLang = speechLangRef.current;
       speechLangRef.current = prefs.speechLang;
       setSpeechLang(prefs.speechLang);
+      if (prefs.speechLang !== prevSpeechLang && alwaysListeningRef.current) {
+        startVoiceEngineRef.current?.();
+      }
 
       wakeWordOnlyRef.current = prefs.wakeWordOnly;
       setWakeWordOnly(prefs.wakeWordOnly);
@@ -2972,7 +2979,9 @@ export default function App() {
       try {
         setRealTtsAudioActive(false);
         const utter = new SpeechSynthesisUtterance(cleanText);
-        utter.lang = 'pt-BR';
+        const activeSpeechLang = speechLangRef.current || 'pt-PT';
+        const activeSpeechLangLower = activeSpeechLang.toLowerCase();
+        utter.lang = activeSpeechLang;
         utter.rate = 1.08;
         utter.pitch = 0.95;
 
@@ -2981,13 +2990,23 @@ export default function App() {
           /maria|francisca|raquel|fernanda|luciana|heloisa|thalita|camila|vitoria|female|mulher/i.test(
             n
           );
+        const isMaleName = (n: string) =>
+          /antonio|duarte|daniel|julio|nicolau|humberto|valerio|male/i.test(
+            n.toLowerCase()
+          );
         const ptVoice =
           voices.find(
             (v) =>
-              v.lang.toLowerCase().includes('pt') &&
-              /antonio|duarte|daniel|julio|nicolau|humberto|valerio|male/i.test(
-                v.name.toLowerCase()
-              )
+              v.lang.toLowerCase().replace('_', '-') === activeSpeechLangLower &&
+              isMaleName(v.name)
+          ) ||
+          voices.find(
+            (v) =>
+              v.lang.toLowerCase().replace('_', '-') === activeSpeechLangLower &&
+              !isFemaleName(v.name)
+          ) ||
+          voices.find((v) =>
+            v.lang.toLowerCase().includes('pt') && isMaleName(v.name)
           ) ||
           voices.find(
             (v) =>
@@ -3148,12 +3167,12 @@ export default function App() {
         return true;
       }
 
-      // 3. Mostrar Telemetria F1 25 ("mostrar telemetria", "abrir telemetria", "telemetria f1")
+      // 3. Mostrar Telemetria F1 25 ("telemetria f1", "telemetria da pista", "telemetria do carro")
+      // Pedidos genéricos como "mostra a telemetria" / "apresenta a telemetria" seguem para o servidor (V6-B4 Etapa 1.2 Telemetria do Sistema)
       if (
-        /^(mostrar|mostra|abrir|abre|exibir|exibe|ativar|ativa)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria(\s+f1|\s+da\s+pista|\s+do\s+carro)?$/.test(
+        /^(mostrar|mostra|abrir|abre|exibir|exibe|ativar|ativa)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria\s+(f1|da\s+pista|do\s+carro)$/.test(
           norm
         ) ||
-        norm === 'mostrar telemetria' ||
         norm === 'telemetria f1'
       ) {
         setHudVisible(true);
@@ -3330,7 +3349,7 @@ export default function App() {
       // (só voltará a abrir por 9s se este comando foi por voz, continha a wake word e o Jarvis responder com uma pergunta "?")
       const hadExplicitWakeWord = hasWakeWordPhonetic(trimmedCmd);
       const cleanCmd = viaVoice
-        ? normalizeWakeWordCommand(trimmedCmd)
+        ? normalizeVoiceCommandPreservingTrailingWakeWord(trimmedCmd)
         : trimmedCmd;
       activeConversationUntilRef.current = 0;
       expectingQuestionReplyRef.current = false;
@@ -3496,11 +3515,31 @@ export default function App() {
             recentMessages: previousHistory,
             voiceId:
               elevenLabsConfigRef.current?.voiceId || 'edge_antonio_neural',
+            speechLang: speechLangRef.current || 'pt-PT',
           }),
         });
         window.clearTimeout(cmdTimeout);
 
         const data = await res.json();
+        if (data?.voiceDiagnostic && typeof data.voiceDiagnostic === 'object') {
+          const vd = data.voiceDiagnostic as {
+            failureKind?: string;
+            speechLang?: string;
+            recognizedText?: string;
+            normalizedText?: string;
+            identifiedIntent?: string;
+            identifiedTarget?: string;
+            rejectionOrAmbiguityReason?: string;
+          };
+          if (vd.failureKind && vd.failureKind !== 'NONE') {
+            appendLog(
+              'WARN',
+              `VOICE.DIAG("${vd.failureKind}")`,
+              `[${vd.speechLang || speechLangRef.current}] Intenção=${vd.identifiedIntent || 'none'} | Alvo=${vd.identifiedTarget || 'none'} | Motivo=${vd.rejectionOrAmbiguityReason || 'n/a'}`,
+              Math.round(performance.now() - t0)
+            );
+          }
+        }
         const isAuthoritativeConflictWithReply =
           res.status === 409 &&
           data?.conflict === true &&

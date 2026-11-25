@@ -922,6 +922,7 @@ export type HardwareOrTelemetryFocus =
   | 'motherboard'
   | 'os'
   | 'full_telemetry'
+  | 'telemetry_and_advice'
   | 'cpu_usage'
   | 'ram_usage'
   | 'unsupported_sensor'
@@ -1494,7 +1495,7 @@ export function classifyHardwareOrTelemetryIntent(
 
   // 1. Exclusões de segurança: nunca interceta comandos de apps, jogos, janelas, energia, F1, alarmes, downloads ou memória
   if (
-    /\b(youtube|spotify|discord|steam|edge|chrome|firefox|brave|opera|vscode|calculadora|bloco\s+de\s+notas|notepad|whatsapp|netflix|twitch|f1\s*25|formula\s*1|corrida|pista|pneu|pneus|drs|ers|volta|box|alarme|temporizador|timer|cronometro|despertador|tarefa|rotina|download|downloads|transferencia|transferencias|clipboard|area\s+de\s+transferencia|rob\s+run|robrun|arc\s+raiders|cyberpunk)\b/.test(
+    /\b(youtube|spotify|discord|steam|edge|chrome|firefox|brave|opera|vscode|calculadora|bloco\s+de\s+notas|notepad|whatsapp|netflix|twitch|f1\s*25|formula\s*1|corrida|pista|pneu|pneus|drs|ers|volta|box|alarme|temporizador|timer|cronometro|despertador|tarefa|rotina|download|downloads|transferencia|transferencias|clipboard|area\s+de\s+transferencia|rob\s+run|robrun|efootball|e\s+football|efutebol|e\s+futebol|ifutebol|i\s+futebol|arc\s+raiders|cyberpunk)\b/.test(
       norm
     )
   ) {
@@ -1567,6 +1568,53 @@ export function classifyHardwareOrTelemetryIntent(
     );
   const shouldOpenPanel = !hasExplicitPanelNegation;
 
+  // 1b. V6-B4 Etapa 1.3 (Auditoria Final — Falha D):
+  // Distinguir claramente:
+  //   - Pedido Misto ("Analisa o computador e sugere melhorias", "Verifica a telemetria e diz como melhorar o desempenho") -> focus: 'telemetry_and_advice'
+  //   - Pedido Explicativo / Aconselhamento ("Explica-me em duas frases como posso melhorar o desempenho do meu computador", "Como posso melhorar o desempenho?") -> kind: 'none' (responde à pergunta sem despejar relatório bruto)
+  //   - Consulta Factual ("Qual é a utilização do CPU?", "Apresenta a telemetria", "Como está o desempenho do computador?") -> telemetria real
+  const hasFactualAnalysisVerb =
+    /\b(analisa|analisar|analise|verifica|verificar|verifique|avalia|avaliar|inspeciona|inspecionar|diagnostica|diagnosticar|(?:mostra|apresenta|exibe|ve|ver)\s+(?:a\s+|o\s+)?(?:telemetria|relatorio|estado|desempenho))\b/.test(
+      norm
+    );
+  const hasAdviceOrImprovementIntent =
+    /\b(melhorar|melhoria|melhorias|otimizar|otimizacao|otimizacoes|acelerar|aumentar\s+(?:o\s+|a\s+)?(?:desempenho|performance|velocidade)|deixar\s+(?:o\s+(?:pc|computador|sistema)\s+)?(?:mais\s+)?rapido|sugere|sugerir|sugira|sugestao|sugestoes|recomenda|recomendar|recomende|recomendacao|recomendacoes|dica|dicas|conselho|conselhos)\b/.test(
+      norm
+    );
+  const hasExplanatoryFraming =
+    /\b(explica(?:-me)?|ensina(?:-me)?|ajuda(?:-me)?\s+a\s+(?:melhorar|otimizar|acelerar)|como\s+(?:posso|podemos|faco|fazer\s+para|consigo|devo)\s+(?:melhorar|otimizar|acelerar|reduzir|liberar|libertar|aumentar|limpar)|o\s+que\s+(?:posso|devo)\s+fazer\s+para\s+(?:melhorar|otimizar|acelerar|deixar)|em\s+(?:duas|tres|poucas|\d+)\s+frases)\b/.test(
+      norm
+    );
+
+  if (
+    hasFactualAnalysisVerb &&
+    hasAdviceOrImprovementIntent &&
+    !hasExplanatoryFraming
+  ) {
+    return {
+      kind: 'system_telemetry',
+      focus: 'telemetry_and_advice',
+      shouldOpenPanel,
+      reason: 'mixed_telemetry_analysis_and_advice',
+    };
+  }
+
+  if (
+    hasExplanatoryFraming ||
+    (hasAdviceOrImprovementIntent &&
+      !hasFactualAnalysisVerb &&
+      !/\b(qual\s+e\s+a\s+utilizacao|quanta\s+memoria|quanto\s+estou\s+a\s+utilizar|como\s+esta\s+o\s+(?:desempenho|sistema|computador|pc))\b/.test(
+        norm
+      ))
+  ) {
+    return {
+      kind: 'none',
+      focus: 'none',
+      shouldOpenPanel: false,
+      reason: 'explanatory_performance_advice_query',
+    };
+  }
+
   // 2. Sensores físicos não suportados de forma fiável pelo Windows sem driver dedicado (temperatura, ventoinhas, potência W)
   const mentionsUnsupportedSensor =
     /\b(temperatura|graus\s+celsius|aquecimento|superaquecimento|ventoinha|ventoinhas|cooler|rpm\s+d[oa]|potencia\s+em\s+watts|consumo\s+em\s+watts|voltagem)\b/.test(
@@ -1621,7 +1669,7 @@ export function classifyHardwareOrTelemetryIntent(
     );
 
   const hasGeneralTelemetryReportPhrase =
-    /\b(relatorio\s+d[oa]\s+(?:sistema|pc|computador)|telemetria\s+(?:atual|do\s+sistema|do\s+pc|do\s+computador|em\s+tempo\s+real)|apresenta\s+a\s+telemetria|mostra\s+a\s+telemetria|como\s+esta\s+o\s+(?:desempenho|sistema|computador|pc)|estado\s+(?:atual\s+)?d[oa]\s+(?:sistema|computador|pc)|diagnostico\s+d[oa]\s+(?:sistema|pc|computador)|status\s+d[oa]\s+(?:sistema|pc|computador))\b/.test(
+    /\b(relatorio\s+d[oa]\s+(?:sistema|pc|computador)|telemetria\s+(?:atual|do\s+sistema|do\s+pc|do\s+computador|em\s+tempo\s+real)|(?:apresenta|mostra|exibe|abre|ver|da-me|diz-me)\s+(?:a\s+|o\s+)?(?:painel\s+de\s+)?telemetria(?!\s+(?:f1|da\s+pista|do\s+carro))|como\s+esta\s+o\s+(?:desempenho|sistema|computador|pc|meu\s+pc|meu\s+computador)|estado\s+(?:atual\s+)?d[oa]\s+(?:sistema|computador|pc)|diagnostico\s+d[oa]\s+(?:sistema|pc|computador)|status\s+d[oa]\s+(?:sistema|pc|computador))\b/.test(
       norm
     );
 
@@ -1820,6 +1868,7 @@ export function buildHardwareOrTelemetryReport(
     motherboard: 'Motherboard (Placa-Mãe)',
     os: 'Sistema Operativo e Arquitetura',
     full_telemetry: 'Telemetria Geral do Sistema em Tempo Real',
+    telemetry_and_advice: 'Análise de Telemetria e Recomendações de Desempenho',
     cpu_usage: 'Telemetria de Utilização do Processador',
     ram_usage: 'Telemetria de Utilização de Memória RAM',
     unsupported_sensor: 'Sensores Físicos e Telemetria Disponível',
@@ -1944,7 +1993,29 @@ export function buildHardwareOrTelemetryReport(
           )
         : ['• Unidades de Armazenamento: Indisponível [INDISPONÍVEL]'];
 
-    panelMarkdown = [
+    const adviceBulletLines: string[] = [];
+    if (ramInfo.usedPct >= 75) {
+      adviceBulletLines.push(
+        `• Memória RAM elevada (${ramInfo.usedPct}%): feche aplicações pesadas em segundo plano ou separadores não utilizados no navegador.`
+      );
+    }
+    if (cpuInfo.currentUsagePct >= 70) {
+      adviceBulletLines.push(
+        `• Carga de CPU elevada (${cpuInfo.currentUsagePct}%): verifique processos ativos no Gestor de Tarefas e desative tarefas de arranque supérfluas.`
+      );
+    }
+    if (primaryVolume && primaryVolume.usedPct >= 85) {
+      adviceBulletLines.push(
+        `• Armazenamento na unidade ${primaryVolume.id} a ${primaryVolume.usedPct}%: liberte ficheiros temporários ou transferências antigas para preservar a velocidade do SSD.`
+      );
+    }
+    if (adviceBulletLines.length === 0) {
+      adviceBulletLines.push(
+        '• Indicadores atuais saudáveis: para manter a máxima fluidez, desative programas desnecessários no arranque do Gestor de Tarefas e mantenha o plano de energia e os drivers gráficos atualizados.'
+      );
+    }
+
+    const baseTelemetryLines = [
       '══════════════════════════════════════════════════',
       'STARK OS // TELEMETRIA EM TEMPO REAL DO SISTEMA',
       '══════════════════════════════════════════════════',
@@ -1965,7 +2036,17 @@ export function buildHardwareOrTelemetryReport(
       '',
       '[4] SENSORES TÉRMICOS E ENERGIA',
       '• Temperatura / RPM de Ventoinhas / Potência (W): Indisponível via telemetria padrão do Windows [INDISPONÍVEL]',
-    ].join('\n');
+    ];
+
+    if (intent.focus === 'telemetry_and_advice') {
+      baseTelemetryLines.push(
+        '',
+        '[5] RECOMENDAÇÕES PROPORCIONAIS DE OTIMIZAÇÃO',
+        ...adviceBulletLines
+      );
+    }
+
+    panelMarkdown = baseTelemetryLines.join('\n');
   }
 
   // Construção do resumo falado natural (1 a 3 frases claras e diretas)
@@ -2080,6 +2161,27 @@ export function buildHardwareOrTelemetryReport(
         rawSpokenReply = `Chefe, o Windows não disponibiliza leituras fiáveis de temperatura, ventoinhas ou potência sem sensores dedicados do fabricante. Nos indicadores confirmados em tempo real, o processador está a ${cpuInfo.currentUsagePct} por cento e a memória RAM está a ${ramInfo.usedPct} por cento (${ramInfo.usedGb} gigabytes em uso).`;
         break;
       }
+      case 'telemetry_and_advice': {
+        const diskPart = primaryVolume
+          ? `, e a unidade ${primaryVolume.id} tem ${primaryVolume.freeGb} gigabytes livres`
+          : '';
+        let proportionalAdvice =
+          'Como os indicadores estão saudáveis, recomendo apenas desativar aplicações desnecessárias no arranque do Gestor de Tarefas e manter o plano de energia e os controladores gráficos atualizados.';
+        if (ramInfo.usedPct >= 75 && cpuInfo.currentUsagePct >= 70) {
+          proportionalAdvice =
+            'Para melhorar o desempenho imediato, recomendo fechar aplicações pesadas ou separadores em segundo plano para aliviar o processador e libertar memória RAM.';
+        } else if (ramInfo.usedPct >= 75) {
+          proportionalAdvice =
+            'Como o consumo de memória RAM está elevado, recomendo fechar programas ou separadores do navegador não utilizados em segundo plano.';
+        } else if (cpuInfo.currentUsagePct >= 70) {
+          proportionalAdvice =
+            'Como a carga do processador está elevada, recomendo verificar tarefas pesadas em segundo plano no Gestor de Tarefas.';
+        } else if (primaryVolume && primaryVolume.usedPct >= 85) {
+          proportionalAdvice = `Recomendo libertar espaço na unidade ${primaryVolume.id} para manter o desempenho ideal do armazenamento.`;
+        }
+        rawSpokenReply = `Chefe, na análise em tempo real o processador está a ${cpuInfo.currentUsagePct} por cento e a memória RAM está a ${ramInfo.usedPct} por cento (${ramInfo.usedGb} gigabytes em uso de ${effectiveRamTotalGb} gigabytes instalados)${diskPart}. ${proportionalAdvice}`;
+        break;
+      }
       case 'full_telemetry':
       default: {
         const diskPart = primaryVolume
@@ -2152,6 +2254,1666 @@ export function validateHolographicPanelIntent(
   }
 
   return { authorized: false, reason: 'ausencia_intencao_painel' };
+}
+
+// ============================================================================
+// V6-B4 — ETAPA 1.3: VOCABULÁRIO INTELIGENTE, RESOLUÇÃO DETERMINÍSTICA DE
+// JOGOS/APLICAÇÕES (INCLUINDO ROB RUN), COMPREENSÃO CONTEXTUAL E DIAGNÓSTICO
+// ============================================================================
+
+export type VoiceRecognitionFailureKind =
+  | 'NONE'
+  | 'FALHA_A_TRANSCRICAO_SUSPEITA'
+  | 'FALHA_B_INTENCAO'
+  | 'FALHA_C_ALVO';
+
+export interface VoiceRecognitionDiagnostic {
+  failureKind: VoiceRecognitionFailureKind;
+  speechLang: 'pt-PT' | 'pt-BR';
+  recognizedText: string;
+  normalizedText: string;
+  identifiedIntent: string;
+  identifiedTarget: string;
+  rejectionOrAmbiguityReason: string;
+}
+
+export function createVoiceDiagnostic(params: {
+  speechLang?: string;
+  recognizedText: string;
+  normalizedText: string;
+  identifiedIntent?: string;
+  identifiedTarget?: string;
+  failureKind?: VoiceRecognitionFailureKind;
+  rejectionOrAmbiguityReason?: string;
+}): VoiceRecognitionDiagnostic {
+  const lang: 'pt-PT' | 'pt-BR' =
+    String(params.speechLang || '').toLowerCase() === 'pt-br'
+      ? 'pt-BR'
+      : 'pt-PT';
+  const diag: VoiceRecognitionDiagnostic = {
+    failureKind: params.failureKind || 'NONE',
+    speechLang: lang,
+    recognizedText: String(params.recognizedText || '')
+      .trim()
+      .slice(0, 180),
+    normalizedText: String(params.normalizedText || '')
+      .trim()
+      .slice(0, 180),
+    identifiedIntent: String(params.identifiedIntent || 'conversacional').trim(),
+    identifiedTarget: String(params.identifiedTarget || '').trim(),
+    rejectionOrAmbiguityReason: String(
+      params.rejectionOrAmbiguityReason || ''
+    ).trim(),
+  };
+
+  if (diag.failureKind !== 'NONE') {
+    console.info(
+      `[STARK VOICE DIAG] kind=${diag.failureKind} | lang=${diag.speechLang} | intent=${diag.identifiedIntent} | target="${diag.identifiedTarget}" | reason=${diag.rejectionOrAmbiguityReason}`
+    );
+  }
+  return diag;
+}
+
+export interface DeterministicCatalogAliasGroup {
+  id: string;
+  canonicalName: string;
+  canonicalCloseQuery: string;
+  category: 'game' | 'app';
+  defaultTargetPath?: string;
+  exactAliases: string[];
+  shortOrContextualAliases: string[];
+  conditionalPhoneticAliases?: string[];
+}
+
+export const DETERMINISTIC_CATALOG_ALIAS_GROUPS: DeterministicCatalogAliasGroup[] =
+  [
+    {
+      id: 'alias-robrun',
+      canonicalName: 'Rob Run',
+      canonicalCloseQuery: 'rob run',
+      category: 'game',
+      exactAliases: [
+        'rob run',
+        'robrun',
+        'rob-run',
+        'rob run.exe',
+        'robrun.exe',
+        'rob run exe',
+        'robrun exe',
+        'processo rob run',
+        'processo robrun',
+        'robo run',
+        'robô run',
+        'hobby run',
+        'hobi run',
+        'roby run',
+        'robi run',
+        'robbie run',
+        'robe run',
+        'bob run',
+        'rob ran',
+        'rob ram',
+        'rob rum',
+        'rob ron',
+        'rob rom',
+        'robo ran',
+        'robo ram',
+        'robo rum',
+        'hobby ran',
+        'hobby ram',
+        'hobi ran',
+        'roby ran',
+        'robi ran',
+        'jogo rob run',
+        'jogo robrun',
+        'jogo rob',
+        'game rob run',
+        'game rob',
+      ],
+      shortOrContextualAliases: [
+        'rob',
+        'robe',
+        'roby',
+        'robi',
+        'robbie',
+        'robin',
+        'robo',
+        'robô',
+      ],
+      conditionalPhoneticAliases: ['roblox', 'jogo roblox'],
+    },
+    {
+      id: 'alias-efootball',
+      canonicalName: 'eFootball',
+      canonicalCloseQuery: 'efootball',
+      category: 'game',
+      exactAliases: [
+        'efootball',
+        'e football',
+        'e-football',
+        'efootball.exe',
+        'efootball exe',
+        'efootball 2024',
+        'efootball 2025',
+        'efootball 2026',
+        'efutebol',
+        'e futebol',
+        'e-futebol',
+        'é futebol',
+        'eh futebol',
+        'ifutebol',
+        'i futebol',
+        'i-futebol',
+        'ifootball',
+        'i football',
+        'i-football',
+        'efutbol',
+        'e futbol',
+        'ifutbol',
+        'i futbol',
+        'e foot ball',
+        'i foot ball',
+        'jogo efootball',
+        'jogo e football',
+        'jogo efutebol',
+        'jogo e futebol',
+        'jogo i futebol',
+        'jogo ifutebol',
+        'jogo i football',
+      ],
+      shortOrContextualAliases: [],
+      conditionalPhoneticAliases: [
+        'futebol',
+        'jogo de futebol',
+        'o jogo de futebol',
+        'pes',
+        'jogo pes',
+      ],
+    },
+    {
+      id: 'alias-arc-raiders',
+      canonicalName: 'ARC Raiders',
+      canonicalCloseQuery: 'arc raiders',
+      category: 'game',
+      exactAliases: [
+        'arc raiders',
+        'arcraiders',
+        'ark raiders',
+        'arkraiders',
+        'arc raider',
+        'ark raider',
+        'jogo arc raiders',
+      ],
+      shortOrContextualAliases: ['arc', 'raiders'],
+    },
+    {
+      id: 'alias-cs2',
+      canonicalName: 'Counter-Strike 2',
+      canonicalCloseQuery: 'cs2',
+      category: 'game',
+      exactAliases: [
+        'counter strike 2',
+        'counter-strike 2',
+        'counter strike',
+        'counter-strike',
+        'cs 2',
+        'cs2',
+        'cs go',
+        'csgo',
+        'jogo cs2',
+        'jogo counter strike',
+      ],
+      shortOrContextualAliases: ['cs'],
+    },
+    {
+      id: 'alias-f1-25',
+      canonicalName: 'F1 25',
+      canonicalCloseQuery: 'f1 25',
+      category: 'game',
+      exactAliases: [
+        'f1 25',
+        'f125',
+        'f1 2025',
+        'formula 1 25',
+        'formula 1 2025',
+        'fórmula 1 25',
+        'jogo f1 25',
+        'jogo de formula 1',
+      ],
+      shortOrContextualAliases: ['f1', 'formula 1', 'fórmula 1'],
+    },
+    {
+      id: 'alias-cyberpunk',
+      canonicalName: 'Cyberpunk 2077',
+      canonicalCloseQuery: 'cyberpunk 2077',
+      category: 'game',
+      exactAliases: [
+        'cyberpunk 2077',
+        'cyberpunk2077',
+        'cyber punk 2077',
+        'jogo cyberpunk',
+      ],
+      shortOrContextualAliases: ['cyberpunk', 'cyber punk'],
+    },
+    {
+      id: 'alias-calculadora',
+      canonicalName: 'Calculadora',
+      canonicalCloseQuery: 'calculadora',
+      category: 'app',
+      defaultTargetPath: 'calc.exe',
+      exactAliases: [
+        'calculadora',
+        'calculadora do windows',
+        'calc',
+        'calc.exe',
+        'calc exe',
+        'calculator',
+        'calculatorapp',
+        'calculatorapp.exe',
+        'calculatorapp exe',
+        'app calculadora',
+      ],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-notepad',
+      canonicalName: 'Bloco de Notas',
+      canonicalCloseQuery: 'bloco de notas',
+      category: 'app',
+      defaultTargetPath: 'notepad.exe',
+      exactAliases: [
+        'bloco de notas',
+        'notepad',
+        'notepad.exe',
+        'notepad exe',
+        'editor de notas',
+        'notas do windows',
+      ],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-vscode',
+      canonicalName: 'Visual Studio Code',
+      canonicalCloseQuery: 'visual studio code',
+      category: 'app',
+      exactAliases: [
+        'visual studio code',
+        'vs code',
+        'vscode',
+        'code editor',
+      ],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-discord',
+      canonicalName: 'Discord',
+      canonicalCloseQuery: 'discord',
+      category: 'app',
+      exactAliases: ['discord', 'app discord', 'programa discord'],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-steam',
+      canonicalName: 'Steam',
+      canonicalCloseQuery: 'steam',
+      category: 'app',
+      exactAliases: ['steam', 'app steam', 'programa steam'],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-spotify',
+      canonicalName: 'Spotify',
+      canonicalCloseQuery: 'spotify',
+      category: 'app',
+      exactAliases: ['spotify', 'app spotify', 'programa spotify'],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-obs',
+      canonicalName: 'OBS Studio',
+      canonicalCloseQuery: 'obs studio',
+      category: 'app',
+      exactAliases: ['obs studio', 'obs', 'open broadcaster'],
+      shortOrContextualAliases: [],
+    },
+  ];
+
+export interface ActiveTargetContextEntry {
+  name: string;
+  canonicalCloseQuery: string;
+  category: 'game' | 'app' | 'folder';
+  targetPath: string;
+  timestampMs: number;
+}
+
+const ACTIVE_TARGET_CONTEXT_TTL_MS = 180_000;
+let lastActiveTargetContext: ActiveTargetContextEntry | null = null;
+
+export function recordActiveTargetContext(entry: {
+  name: string;
+  canonicalCloseQuery?: string;
+  category: 'game' | 'app' | 'folder';
+  targetPath: string;
+}): void {
+  const cleanName = String(entry.name || '').trim();
+  if (!cleanName) return;
+  const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
+    (g) => normalizeText(g.canonicalName) === normalizeText(cleanName)
+  );
+  lastActiveTargetContext = {
+    name: cleanName,
+    canonicalCloseQuery:
+      entry.canonicalCloseQuery ||
+      aliasGroup?.canonicalCloseQuery ||
+      normalizeText(cleanName),
+    category: entry.category,
+    targetPath: String(entry.targetPath || cleanName).trim(),
+    timestampMs: Date.now(),
+  };
+}
+
+export function clearActiveTargetContextIfMatches(closedTargetName: string): void {
+  if (!lastActiveTargetContext || !closedTargetName) return;
+  const normClosed = normalizeText(closedTargetName);
+  const normCurrent = normalizeText(lastActiveTargetContext.name);
+  const normCurrentClose = normalizeText(
+    lastActiveTargetContext.canonicalCloseQuery
+  );
+  if (
+    normClosed &&
+    (normClosed === normCurrent ||
+      normClosed === normCurrentClose ||
+      normCurrent.includes(normClosed) ||
+      normClosed.includes(normCurrent))
+  ) {
+    lastActiveTargetContext = null;
+  }
+}
+
+export function buildCombinedCatalogItemsForResolution(
+  requestCatalogItems?: unknown[]
+): ScannedPcItem[] {
+  const combined: ScannedPcItem[] = [];
+  const seenKeys = new Set<string>();
+
+  const addCandidate = (item: ScannedPcItem) => {
+    const normName = item.normalizedName || normalizeText(item.name);
+    if (!normName) return;
+    const key = `${item.category}:${normName}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    combined.push({
+      ...item,
+      normalizedName: normName,
+    });
+  };
+
+  for (const scanned of getScannedPcItems(false)) {
+    addCandidate(scanned);
+  }
+  for (const custom of getAuthorizedCustomCatalogItems()) {
+    addCandidate(custom);
+  }
+  if (Array.isArray(requestCatalogItems)) {
+    for (const raw of requestCatalogItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const r = raw as {
+        id?: string;
+        name?: string;
+        category?: string;
+        targetPath?: string;
+      };
+      const name = String(r.name || '').trim();
+      if (!name) continue;
+      const catRaw = String(r.category || 'app')
+        .trim()
+        .toLowerCase();
+      const category: 'game' | 'app' | 'folder' =
+        catRaw === 'game' || catRaw === 'folder' ? catRaw : 'app';
+      const targetPath = String(r.targetPath || '').trim();
+      const normName = normalizeText(name);
+      const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
+        (g) => normalizeText(g.canonicalName) === normName
+      );
+      const effectivePath =
+        targetPath || aliasGroup?.defaultTargetPath || '';
+      if (!effectivePath) continue;
+      addCandidate({
+        id: String(r.id || `req-${normName.replace(/\s+/g, '-')}`),
+        name,
+        normalizedName: normName,
+        category,
+        targetPath: effectivePath,
+        source: 'Client Catalog',
+      });
+    }
+  }
+  return combined;
+}
+
+export function stripNaturalOpenTargetAffixes(rawTarget: string): string {
+  let cleaned = String(rawTarget || '')
+    .trim()
+    .replace(/[?.!,;:]+\s*$/g, '')
+    .trim();
+
+  for (let i = 0; i < 4; i++) {
+    const prev = cleaned;
+    cleaned = cleaned
+      .replace(
+        /\s+(?:a\s+(?:funcionar|dar|rodar|correr|trabalhar|jogar|abrir|arrancar)|para\s+(?:eu\s+)?(?:jogar|usar|ver|trabalhar)|em\s+execu[cç][aã]o|[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|completamente|por\s+completo|agora\s+mesmo|por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá])$/i,
+        ''
+      )
+      .replace(
+        /^(?:[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|completamente|por\s+completo)\s+/i,
+        ''
+      )
+      .replace(
+        /^(?:com\s+o|com\s+a|ao|o|a|os|as|um|uma|meu|minha|este|esta|esse|essa|aquele|aquela|de|do|da|dos|das)\s+/i,
+        ''
+      )
+      .replace(
+        /^(?:jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|processo|processos|execut[aá]vel|ficheiro\s+execut[aá]vel|arquivo\s+execut[aá]vel)(?:\s+(?:de|do|da|dos|das|chamado|intitulado))?\s+/i,
+        ''
+      )
+      .replace(/\.exe$/i, '')
+      .trim();
+    if (cleaned === prev) break;
+  }
+  return cleaned;
+}
+
+export function resolveAliasGroupForTarget(
+  rawTarget: string,
+  combinedCatalog: ScannedPcItem[],
+  options?: { explicitGameContext?: boolean; forClose?: boolean }
+): DeterministicCatalogAliasGroup | null {
+  const cleaned = stripNaturalOpenTargetAffixes(rawTarget);
+  const norm = normalizeText(cleaned)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const compact = norm.replace(/\s+/g, '');
+  if (!norm) return null;
+
+  for (const group of DETERMINISTIC_CATALOG_ALIAS_GROUPS) {
+    for (const exact of group.exactAliases) {
+      const normAlias = normalizeText(exact)
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const compactAlias = normAlias.replace(/\s+/g, '');
+      if (norm === normAlias || (compact.length >= 3 && compact === compactAlias)) {
+        return group;
+      }
+    }
+
+    for (const shortAlias of group.shortOrContextualAliases) {
+      const normShort = normalizeText(shortAlias).trim();
+      if (norm === normShort) {
+        return group;
+      }
+    }
+
+    if (group.conditionalPhoneticAliases) {
+      for (const condAlias of group.conditionalPhoneticAliases) {
+        const normCond = normalizeText(condAlias).trim();
+        if (norm === normCond) {
+          if (group.id === 'alias-robrun') {
+            const hasRealRobloxInCatalog = combinedCatalog.some(
+              (it) =>
+                it.normalizedName.includes('roblox') &&
+                !it.normalizedName.includes('rob run') &&
+                !it.normalizedName.includes('robrun')
+            );
+            const hasRobRunInCatalogOrContext =
+              combinedCatalog.some(
+                (it) =>
+                  it.normalizedName === 'rob run' ||
+                  it.normalizedName === 'robrun'
+              ) ||
+              (lastActiveTargetContext &&
+                normalizeText(lastActiveTargetContext.name) === 'rob run') ||
+              Boolean(options?.explicitGameContext) ||
+              Boolean(options?.forClose);
+            if (!hasRealRobloxInCatalog && hasRobRunInCatalogOrContext) {
+              return group;
+            }
+          } else if (group.id === 'alias-efootball') {
+            const hasOtherFootballGameInCatalog = combinedCatalog.some(
+              (it) =>
+                !it.isFallbackOnly &&
+                /\b(fifa|ea\s+sports\s+fc|fc\s*24|fc\s*25|fc\s*26|football\s+manager|rematch|ufl)\b/i.test(
+                  it.normalizedName
+                ) &&
+                !it.normalizedName.replace(/\s+/g, '').includes('efootball')
+            );
+            const hasEfootballInCatalogOrContext =
+              combinedCatalog.some(
+                (it) =>
+                  !it.isFallbackOnly &&
+                  (it.normalizedName === 'efootball' ||
+                    it.normalizedName.startsWith('efootball ') ||
+                    it.normalizedName.replace(/\s+/g, '').startsWith('efootball'))
+              ) ||
+              (lastActiveTargetContext &&
+                normalizeText(lastActiveTargetContext.name)
+                  .replace(/\s+/g, '')
+                  .startsWith('efootball')) ||
+              Boolean(options?.forClose);
+            if (!hasOtherFootballGameInCatalog && hasEfootballInCatalogOrContext) {
+              return group;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface CatalogTargetResolutionResult {
+  status: 'resolved' | 'ambiguous' | 'not_found';
+  item?: ScannedPcItem;
+  aliasGroup?: DeterministicCatalogAliasGroup;
+  canonicalCloseQuery?: string;
+  candidates?: string[];
+  reason: string;
+}
+
+export function resolveCatalogGameOrAppTarget(
+  rawTarget: string,
+  requestCatalogItems: unknown[] = [],
+  options?: {
+    forClose?: boolean;
+    onlyFolders?: boolean;
+    excludeFolders?: boolean;
+    explicitGameContext?: boolean;
+  }
+): CatalogTargetResolutionResult {
+  const combinedCatalog = buildCombinedCatalogItemsForResolution(
+    requestCatalogItems
+  );
+  const cleanedTarget = stripNaturalOpenTargetAffixes(rawTarget);
+  const normTarget = normalizeText(cleanedTarget)
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!normTarget) {
+    return { status: 'not_found', reason: 'alvo_vazio' };
+  }
+
+  // 1. Verifica ambiguidade explícita entre itens reais do catálogo antes de escolher
+  // (ex.: utilizador diz apenas um prefixo comum a 2 jogos distintos instalados no catálogo)
+  const eligibleCatalog = combinedCatalog.filter((it) => {
+    if (it.isFallbackOnly) return false;
+    if (options?.onlyFolders && it.category !== 'folder') return false;
+    if (options?.excludeFolders && it.category === 'folder') return false;
+    return true;
+  });
+
+  const exactCatalogMatches = eligibleCatalog.filter((it) => {
+    const n = normalizeText(it.name)
+      .replace(/[^a-z0-9\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return n === normTarget || n.replace(/\s+/g, '') === normTarget.replace(/\s+/g, '');
+  });
+
+  if (exactCatalogMatches.length === 1) {
+    const matched = exactCatalogMatches[0];
+    const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
+      (g) => normalizeText(g.canonicalName) === normalizeText(matched.name)
+    );
+    return {
+      status: 'resolved',
+      item: matched,
+      aliasGroup,
+      canonicalCloseQuery:
+        aliasGroup?.canonicalCloseQuery || normalizeText(matched.name),
+      reason: 'match_exato_catalogo',
+    };
+  }
+
+  // Verifica se o termo é um prefixo/token parcial que coincide com múltiplos jogos/apps distintos do catálogo
+  // (sem que nenhum tenha alias determinístico exclusivo)
+  const aliasGroup = resolveAliasGroupForTarget(cleanedTarget, combinedCatalog, {
+    explicitGameContext: options?.explicitGameContext,
+    forClose: options?.forClose,
+  });
+
+  if (!aliasGroup && normTarget.length >= 3) {
+    // Caso especial de ambiguidade para "futebol" / "jogo de futebol" quando múltiplos jogos de futebol coexistem
+    if (/^(?:o\s+)?(?:jogo\s+de\s+)?futebol$/i.test(normTarget)) {
+      const footballGames = eligibleCatalog.filter((it) =>
+        /\b(efootball|e\s+football|fifa|ea\s+sports\s+fc|fc\s*24|fc\s*25|fc\s*26|football\s+manager|rematch|ufl)\b/i.test(
+          it.normalizedName
+        )
+      );
+      const distinctFootballNames = Array.from(
+        new Set(footballGames.map((m) => m.name.trim()))
+      );
+      if (distinctFootballNames.length > 1) {
+        return {
+          status: 'ambiguous',
+          candidates: distinctFootballNames.slice(0, 4),
+          reason: 'alvo_ambiguo_multiplos_jogos_futebol',
+        };
+      }
+    }
+
+    const queryTokens = normTarget.split(/\s+/).filter((t) => t.length >= 2);
+    if (queryTokens.length > 0) {
+      const partialMatches = eligibleCatalog.filter((it) => {
+        const itemNorm = normalizeText(it.name)
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const itemTokens = itemNorm.split(/\s+/);
+        return queryTokens.every((qt) =>
+          itemTokens.some((itTok) => itTok === qt || itTok.startsWith(qt))
+        );
+      });
+      const distinctNames = Array.from(
+        new Set(partialMatches.map((m) => m.name.trim()))
+      );
+      if (distinctNames.length > 1) {
+        return {
+          status: 'ambiguous',
+          candidates: distinctNames.slice(0, 4),
+          reason: 'alvo_ambiguo_multiplos_itens_catalogo',
+        };
+      }
+    }
+  }
+
+  // 2. Se resolveu por grupo de alias determinístico (ex.: Rob Run, eFootball, CS2, ARC Raiders, Calculadora)
+  if (aliasGroup) {
+    const canonicalNorm = normalizeText(aliasGroup.canonicalName);
+    const canonicalCompact = canonicalNorm.replace(/\s+/g, '');
+    const prefixCatalogMatches = combinedCatalog.filter(
+      (it) =>
+        !it.isFallbackOnly &&
+        (it.normalizedName.startsWith(canonicalNorm + ' ') ||
+          it.normalizedName.replace(/\s+/g, '').startsWith(canonicalCompact))
+    );
+    const catalogItem =
+      combinedCatalog.find(
+        (it) =>
+          normalizeText(it.name) === canonicalNorm ||
+          it.normalizedName === canonicalNorm ||
+          it.normalizedName.replace(/\s+/g, '') === canonicalCompact
+      ) ||
+      (prefixCatalogMatches.length === 1 ? prefixCatalogMatches[0] : undefined) ||
+      findBestPcMatchWithScore(aliasGroup.canonicalName, {
+        excludeFolders: options?.excludeFolders ?? true,
+        onlyFolders: options?.onlyFolders ?? false,
+        itemsOverride: combinedCatalog,
+      })?.item;
+
+    if (catalogItem) {
+      return {
+        status: 'resolved',
+        item: catalogItem,
+        aliasGroup,
+        canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+        reason: `alias_deterministico:${aliasGroup.id}`,
+      };
+    }
+
+    if (aliasGroup.defaultTargetPath) {
+      const synthItem: ScannedPcItem = {
+        id: `sys-${aliasGroup.id}`,
+        name: aliasGroup.canonicalName,
+        normalizedName: canonicalNorm,
+        category: aliasGroup.category,
+        targetPath: aliasGroup.defaultTargetPath,
+        source: 'Windows System Builtin',
+      };
+      return {
+        status: 'resolved',
+        item: synthItem,
+        aliasGroup,
+        canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+        reason: `alias_builtin_windows:${aliasGroup.id}`,
+      };
+    }
+
+    if (options?.forClose) {
+      return {
+        status: 'resolved',
+        aliasGroup,
+        canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+        reason: `alias_fecho_direto:${aliasGroup.id}`,
+      };
+    }
+  }
+
+  // 3. Busca fonética e pontuada no catálogo combinado via findBestPcMatchWithScore
+  const bestHit = findBestPcMatchWithScore(cleanedTarget, {
+    excludeFolders: options?.excludeFolders ?? true,
+    onlyFolders: options?.onlyFolders ?? false,
+    itemsOverride: combinedCatalog,
+  });
+
+  if (bestHit && bestHit.score >= 76) {
+    const matchedGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
+      (g) =>
+        normalizeText(g.canonicalName) === normalizeText(bestHit.item.name)
+    );
+    return {
+      status: 'resolved',
+      item: bestHit.item,
+      aliasGroup: matchedGroup,
+      canonicalCloseQuery:
+        matchedGroup?.canonicalCloseQuery || normalizeText(bestHit.item.name),
+      reason: `score_catalogo:${bestHit.score}`,
+    };
+  }
+
+  return {
+    status: 'not_found',
+    reason: 'alvo_nao_encontrado_no_catalogo',
+  };
+}
+
+export function extractRecentTargetFromHistory(
+  recentMessages: unknown[],
+  combinedCatalog: ScannedPcItem[],
+  requiredCategory?: 'game' | 'app'
+): ActiveTargetContextEntry | null {
+  // 1. Verifica contexto ativo em memória RAM se estiver dentro do TTL de 180s
+  if (
+    lastActiveTargetContext &&
+    Date.now() - lastActiveTargetContext.timestampMs <=
+      ACTIVE_TARGET_CONTEXT_TTL_MS
+  ) {
+    if (
+      !requiredCategory ||
+      lastActiveTargetContext.category === requiredCategory
+    ) {
+      return lastActiveTargetContext;
+    }
+  }
+
+  // 2. Inspeciona as últimas 4 mensagens do histórico recente (newest_first)
+  if (!Array.isArray(recentMessages)) return null;
+  for (const rawMsg of recentMessages.slice(0, 4)) {
+    if (!rawMsg || typeof rawMsg !== 'object') continue;
+    const msg = rawMsg as {
+      sender?: string;
+      text?: string;
+      functionCalls?: Array<{
+        name?: string;
+        args?: Record<string, unknown>;
+      }>;
+    };
+
+    if (Array.isArray(msg.functionCalls)) {
+      for (const fc of msg.functionCalls) {
+        if (fc?.name === 'executarComandoPC' && fc.args) {
+          const alvo = String(fc.args.alvo || '').trim();
+          const tipoRaw = String(fc.args.tipo || 'app')
+            .trim()
+            .toLowerCase();
+          const category: 'game' | 'app' | 'folder' =
+            tipoRaw === 'game' || tipoRaw === 'folder' ? tipoRaw : 'app';
+          if (requiredCategory && category !== requiredCategory) continue;
+          if (alvo) {
+            const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
+              (g) => normalizeText(g.canonicalName) === normalizeText(alvo)
+            );
+            return {
+              name: alvo,
+              canonicalCloseQuery:
+                aliasGroup?.canonicalCloseQuery || normalizeText(alvo),
+              category,
+              targetPath: String(fc.args.caminho || alvo),
+              timestampMs: Date.now(),
+            };
+          }
+        }
+      }
+    }
+
+    const txt = String(msg.text || '').trim();
+    if (!txt) continue;
+    const openConfirmMatch = txt.match(
+      /\b(?:abrindo|abri|iniciando|iniciei|a\s+abrir|a\s+iniciar)\s+(?:o\s+|a\s+)?(.+?)(?:\s+agora\s+mesmo|[.!?,]|$)/i
+    );
+    const candidateFromText = openConfirmMatch?.[1]?.trim() || '';
+    if (candidateFromText) {
+      const resolved = resolveCatalogGameOrAppTarget(
+        candidateFromText,
+        combinedCatalog,
+        { forClose: true }
+      );
+      if (resolved.status === 'resolved') {
+        const cat =
+          resolved.item?.category || resolved.aliasGroup?.category || 'app';
+        if (requiredCategory && cat !== requiredCategory) continue;
+        return {
+          name:
+            resolved.item?.name ||
+            resolved.aliasGroup?.canonicalName ||
+            candidateFromText,
+          canonicalCloseQuery:
+            resolved.canonicalCloseQuery || normalizeText(candidateFromText),
+          category: cat,
+          targetPath: resolved.item?.targetPath || '',
+          timestampMs: Date.now(),
+        };
+      }
+    }
+  }
+
+  return null;
+}
+
+export interface ContextualAnaphoraResolution {
+  isContextualCommand: boolean;
+  resolved: boolean;
+  actionKind?: 'open' | 'close' | 'minimize' | 'maximize' | 'restore';
+  targetEntry?: ActiveTargetContextEntry;
+  failureReason?: string;
+  clarificationReply?: string;
+}
+
+export function resolveContextualAnaphoraCommand(
+  rawCleanedCommand: string,
+  recentMessages: unknown[],
+  requestCatalogItems: unknown[] = []
+): ContextualAnaphoraResolution {
+  const cmd = String(rawCleanedCommand || '')
+    .trim()
+    .replace(
+      /^(?:(?:por\s+favor|chefe|j[uú]nior|jarvis|ent[aã]o|olha|agora|j[aá])\s*[,.\s!:-]*)+/i,
+      ''
+    )
+    .replace(
+      /[,.\s!:-]*(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá])[?.!,;:\s]*$/i,
+      ''
+    )
+    .replace(/[?.!,;:\s]+$/g, '')
+    .trim();
+
+  if (!cmd) {
+    return { isContextualCommand: false, resolved: false };
+  }
+
+  const norm = normalizeText(cmd)
+    .replace(/[?.!,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Nunca interceta negações ou perguntas informativas
+  if (
+    /\b(nao|nunca|jamais|como|qual|quais|quando|onde|porque|por\s+que|o\s+que\s+acontece|se\s+eu)\b/.test(
+      norm
+    )
+  ) {
+    return { isContextualCommand: false, resolved: false };
+  }
+
+  const combinedCatalog = buildCombinedCatalogItemsForResolution(
+    requestCatalogItems
+  );
+
+  // 1. Anáfora de FECHO de JOGO explícito ("fecha o jogo", "encerra o jogo", "desliga o jogo", "sai do jogo", "fecha o que estou a jogar")
+  const isContextualCloseGame =
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:fecha|fechar|feche|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue|sai|sair|para|parar)\s+(?:do\s+|o\s+|este\s+|esse\s+|meu\s+)?(?:jogo|game|que\s+estou\s+a\s+jogar|o\s+que\s+estou\s+a\s+jogar|que\s+eu\s+estou\s+jogando|o\s+que\s+estou\s+jogando)$/.test(
+      norm
+    );
+
+  if (isContextualCloseGame) {
+    const gameCtx = extractRecentTargetFromHistory(
+      recentMessages,
+      combinedCatalog,
+      'game'
+    );
+    if (gameCtx) {
+      return {
+        isContextualCommand: true,
+        resolved: true,
+        actionKind: 'close',
+        targetEntry: gameCtx,
+      };
+    }
+    return {
+      isContextualCommand: true,
+      resolved: false,
+      actionKind: 'close',
+      failureReason: 'contexto_jogo_ausente_ou_expirado',
+      clarificationReply:
+        'Não tenho registo de qual jogo abriu recentemente nesta sessão, chefe. Pode dizer-me o nome do jogo que pretende fechar?',
+    };
+  }
+
+  // 2. Anáfora pronominal de FECHO ("fecha-o", "fecha-a", "encerra-o", "encerra-a", "termina-o", "termina-a", "desliga-o", "desliga-a", "fecha isso", "encerra isso", "fecha a aplicação", "fecha o programa")
+  const isPronominalClose =
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:(?:fecha|fechar|feche|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue)\s+(?:o|a|ele|ela|isso|isto|aquilo|a\s+aplicacao|o\s+programa|o\s+aplicativo|a\s+app)|(?:fech[aá]|encerr[aá]|termin[aá]|deslig[aá])-(?:o|a))$/.test(
+      norm
+    ) ||
+    /^(?:(?:podes|pode|podias|poderia)\s+)?(?:fecha|encerra|termina|desliga)-(?:o|a)$/i.test(
+      cmd
+    );
+
+  if (isPronominalClose) {
+    const anyCtx = extractRecentTargetFromHistory(
+      recentMessages,
+      combinedCatalog
+    );
+    if (anyCtx && anyCtx.category !== 'folder') {
+      return {
+        isContextualCommand: true,
+        resolved: true,
+        actionKind: 'close',
+        targetEntry: anyCtx,
+      };
+    }
+    return {
+      isContextualCommand: true,
+      resolved: false,
+      actionKind: 'close',
+      failureReason: 'contexto_pronominal_ausente_ou_expirado',
+      clarificationReply:
+        'Por segurança, não tenho um alvo recente confirmado para fechar, chefe. Pode indicar o nome da aplicação ou do jogo?',
+    };
+  }
+
+  // 3. Anáfora de ABERTURA de jogo ("mete o jogo a dar", "põe o jogo a funcionar", "coloca o jogo a dar", "abre o jogo", "inicia o jogo", "abre-o", "abre-a")
+  const isContextualOpenGame =
+    /^(?:(?:podes|pode|podias|poderia|quero|bora|vamos)\s+)?(?:mete|meter|poe|por|coloca|colocar|bota|botar|abre|abrir|inicia|iniciar|arranca|arrancar|lanca|lancar)\s+(?:o\s+|este\s+|esse\s+|meu\s+)?(?:jogo|game)(?:\s+a\s+(?:dar|funcionar|rodar|correr))?$/.test(
+      norm
+    );
+  const isPronominalOpen =
+    /^(?:(?:podes|pode|podias|poderia)\s+)?(?:abre|inicia|executa|arranca|lanca)-(?:o|a)$/i.test(
+      cmd
+    );
+
+  if (isContextualOpenGame || isPronominalOpen) {
+    const openCtx = extractRecentTargetFromHistory(
+      recentMessages,
+      combinedCatalog,
+      isContextualOpenGame ? 'game' : undefined
+    );
+    if (openCtx && openCtx.targetPath) {
+      return {
+        isContextualCommand: true,
+        resolved: true,
+        actionKind: 'open',
+        targetEntry: openCtx,
+      };
+    }
+    return {
+      isContextualCommand: true,
+      resolved: false,
+      actionKind: 'open',
+      failureReason: 'alvo_contextual_abertura_indefinido',
+      clarificationReply: isContextualOpenGame
+        ? 'Qual jogo queres que eu ponha a funcionar, chefe?'
+        : 'Qual aplicação ou jogo pretende abrir, chefe?',
+    };
+  }
+
+  // 4. Anáfora de JANELA ("minimiza-a", "minimiza-o", "maximiza-a", "maximiza-o", "restaura-a", "restaura-o")
+  const windowPronominalMatch = cmd.match(
+    /^(?:(?:podes|pode|podias|poderia)\s+)?(minimiz(?:a|ar)|maximiz(?:a|ar)|restaur(?:a|ar))-(?:a|o)$/i
+  );
+  if (windowPronominalMatch) {
+    const verb = normalizeText(windowPronominalMatch[1]);
+    const anyCtx = extractRecentTargetFromHistory(
+      recentMessages,
+      combinedCatalog
+    );
+    const actionKind: 'minimize' | 'maximize' | 'restore' = verb.startsWith(
+      'minimiz'
+    )
+      ? 'minimize'
+      : verb.startsWith('restaur')
+      ? 'restore'
+      : 'maximize';
+    return {
+      isContextualCommand: true,
+      resolved: true,
+      actionKind,
+      targetEntry: anyCtx || undefined,
+    };
+  }
+
+  return { isContextualCommand: false, resolved: false };
+}
+
+export interface NaturalOpenCommandExtraction {
+  matched: boolean;
+  explicitKind: string;
+  rawTarget: string;
+  explicitGameContext: boolean;
+}
+
+export function extractNaturalOpenCommandTarget(
+  rawCleanedCommand: string
+): NaturalOpenCommandExtraction {
+  let cmd = String(rawCleanedCommand || '').trim();
+  if (!cmd) {
+    return {
+      matched: false,
+      explicitKind: '',
+      rawTarget: '',
+      explicitGameContext: false,
+    };
+  }
+
+  // Remove vocativos e marcadores conversacionais iniciais ("então", "olha", "ó", "bora", "vamos", "chefe", "júnior")
+  for (let i = 0; i < 3; i++) {
+    const prev = cmd;
+    cmd = cmd
+      .replace(
+        /^(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|ent[aã]o|olha|ouve|escuta|[oó]|ei|oi|ol[aá]|bora\s+l[aá]|bora|vamos\s+l[aá]|vamos|agora|j[aá])\s*[,.\s!:-]*)+/i,
+        ''
+      )
+      .trim();
+    if (cmd === prev) break;
+  }
+
+  // Padrão A: "põe a funcionar o X", "mete a dar o X", "coloca a rodar o X", "põe para funcionar o X"
+  const putToRunFirstMatch = cmd.match(
+    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:p[oõ]e|p[oô]r|poe|por|mete|meter|coloca|colocar|bota|botar)(?:-me)?\s+(?:a|para)\s+(?:funcionar|dar|rodar|correr|trabalhar)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)$/i
+  );
+  if (putToRunFirstMatch && putToRunFirstMatch[2]) {
+    const explicitKind = (putToRunFirstMatch[1] || '').toLowerCase();
+    const cleanedTarget = stripNaturalOpenTargetAffixes(putToRunFirstMatch[2]);
+    if (cleanedTarget) {
+      return {
+        matched: true,
+        explicitKind,
+        rawTarget: cleanedTarget,
+        explicitGameContext:
+          explicitKind === 'jogo' ||
+          explicitKind === 'game' ||
+          /\b(jogar|jogo|game)\b/i.test(cmd),
+      };
+    }
+  }
+
+  // Padrão B: "abre / inicia / executa / arranca / lança / quero jogar / põe o X a funcionar / mete o X a dar"
+  const mainOpenMatch = cmd.match(
+    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|apetecia(?:-me)?|apetece(?:-me)?|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:abrir|abre|abra|abro|iniciar|inicia|inicie|jogar(?:\s+ao)?|joga(?:\s+ao)?|jogue|executar|executa|execute|arrancar(?:\s+com)?|arranca(?:\s+com)?|arranque(?:\s+com)?|lan[cç]ar|lan[cç]a|lance|rodar|roda|rode|correr|corre|ligar|liga|ligue|carregar|carrega|carregue|entrar\s+(?:no|na)|entra\s+(?:no|na)|p[oõ]e|p[oô]r|poe|por|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta)(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|ao\s+|um\s+|uma\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+  );
+
+  if (!mainOpenMatch || !mainOpenMatch[2]) {
+    return {
+      matched: false,
+      explicitKind: '',
+      rawTarget: '',
+      explicitGameContext: false,
+    };
+  }
+
+  const explicitKind = (mainOpenMatch[1] || '').toLowerCase();
+  const rawCaptured = mainOpenMatch[2].trim();
+
+  // Evita confundir "mete mais alto", "põe mais baixo", "coloca à esquerda", "mete o volume a 40" com abrir programas
+  if (
+    /^(?:mais\s+alto|mais\s+baixo|em\s+sil[eê]ncio|no\s+mudo|[aà]\s+esquerda|[aà]\s+direita|na\s+esquerda|na\s+direita|o\s+volume|o\s+som|um\s+alarme|um\s+timer|um\s+temporizador)\b/i.test(
+      rawCaptured
+    )
+  ) {
+    return {
+      matched: false,
+      explicitKind: '',
+      rawTarget: '',
+      explicitGameContext: false,
+    };
+  }
+
+  const cleanedTarget = stripNaturalOpenTargetAffixes(rawCaptured);
+  if (!cleanedTarget) {
+    return {
+      matched: false,
+      explicitKind: '',
+      rawTarget: '',
+      explicitGameContext: false,
+    };
+  }
+
+  return {
+    matched: true,
+    explicitKind,
+    rawTarget: cleanedTarget,
+    explicitGameContext:
+      explicitKind === 'jogo' ||
+      explicitKind === 'game' ||
+      /\b(jogar|joga|jogo|game)\b/i.test(cmd),
+  };
+}
+
+export interface NaturalCloseCommandNormalization {
+  isCloseCandidate: boolean;
+  canonicalCommandForValidationAndExec: string;
+  explicitCloseKind: string;
+  rawCloseTarget: string;
+  wantsForceClose?: boolean;
+  resolvedCatalogTarget?: CatalogTargetResolutionResult;
+  isBrowserOrTabOrFolderOrDiscordOrSystem: boolean;
+}
+
+export function normalizeNaturalCloseCommand(
+  rawCleanedCommand: string,
+  requestCatalogItems: unknown[] = []
+): NaturalCloseCommandNormalization {
+  let cmd = String(rawCleanedCommand || '').trim();
+  for (let i = 0; i < 3; i++) {
+    const prev = cmd;
+    cmd = cmd
+      .replace(
+        /^(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|ent[aã]o|olha|ouve|escuta|[oó]|ei|oi|ol[aá]|agora|j[aá])\s*[,.\s!:-]*)+/i,
+        ''
+      )
+      .trim();
+    if (cmd === prev) break;
+  }
+
+  const normCmdForForce = normalizeText(cmd);
+  const wantsForceClose =
+    /\b(a\s+forca|com\s+forca|forcadamente|de\s+forma\s+forcada|de\s+modo\s+forcado|por\s+forca|forca\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|forcar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|force\s+(?:o\s+)?(?:encerramento|fecho|fechamento|termino)|encerramento\s+forcado|fecho\s+forcado|fechamento\s+forcado)\b/i.test(
+      normCmdForForce
+    );
+
+  const closeMatch = cmd.match(
+    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero(?:\s+que)?|preciso(?:\s+que)?|faz\s+o\s+favor\s+de)(?:-me|\s+me)?\s+(?:por\s+favor\s*,?\s*)?)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|for[cç]ar\s+(?:o\s+)?(?:encerramento|fecho|fechamento|t[eé]rmino)(?:\s+(?:do|da|de|dos|das))?|for[cç]a\s+(?:o\s+)?(?:encerramento|fecho|fechamento|t[eé]rmino)(?:\s+(?:do|da|de|dos|das))?|for[cç]e\s+(?:o\s+)?(?:encerramento|fecho|fechamento|t[eé]rmino)(?:\s+(?:do|da|de|dos|das))?|desligar|desliga|desligue|parar|para|pare|matar|mata|mate|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:-me|\s+me)?(?:\s*,?\s*por\s+favor\s*,?)?(?:\s+(?:[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|l[aá]|a[ií]|j[aá]|agora))*\s+(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+|todas\s+as\s+|todos\s+os\s+|ambas\s+as\s+|do\s+|da\s+|dos\s+|das\s+|de\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|janela|janelas|aba|abas|guia|guias|separador|separadores|tab|tabs|pasta|pastas|explorador|processo|processos|execut[aá]vel|ficheiro\s+execut[aá]vel|arquivo\s+execut[aá]vel)(?:\s+(?:do|da|de|dos|das)\s+|\s+)(.+?)|(.+?))[,.\s]*(?:(?:[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|por\s+favor|por\s+gentileza|se\s+faz\s+favor|para\s+mim|por\s+mim|chefe|j[uú]nior|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+  );
+
+  if (!closeMatch) {
+    return {
+      isCloseCandidate: false,
+      canonicalCommandForValidationAndExec: rawCleanedCommand,
+      explicitCloseKind: '',
+      rawCloseTarget: '',
+      wantsForceClose: false,
+      isBrowserOrTabOrFolderOrDiscordOrSystem: false,
+    };
+  }
+
+  const explicitCloseKind = (closeMatch[1] || '').trim().toLowerCase();
+  let rawRemainder = (closeMatch[2] || closeMatch[3] || explicitCloseKind)
+    .replace(/[?.!,;:]+\s*$/g, '')
+    .trim();
+
+  // Limpa qualquer resíduo modal de força ou classificador de processo do alvo extraído
+  for (let i = 0; i < 3; i++) {
+    const prevRem = rawRemainder;
+    rawRemainder = rawRemainder
+      .replace(
+        /^(?:(?:o|a|os|as|do|da|dos|das|de)\s+)*(?:[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a)\s+/i,
+        ''
+      )
+      .replace(
+        /\s+(?:[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a)$/i,
+        ''
+      )
+      .replace(
+        /^(?:(?:o|a|os|as|um|uma|este|esta|esse|essa|meu|minha|do|da|dos|das|de)\s+)*(?:processo|processos|execut[aá]vel|ficheiro\s+execut[aá]vel|arquivo\s+execut[aá]vel|jogo|game|programa|aplicativo|app|aplicac[aã]o)(?:\s+(?:do|da|de|dos|das|chamado|chamada))?\s+/i,
+        ''
+      )
+      .trim();
+    if (rawRemainder === prevRem) break;
+  }
+
+  const isBrowserOrTabOrFolderOrDiscordOrSystem =
+    /^(janela|janelas|aba|abas|guia|guias|separador|separadores|tab|tabs|pasta|pastas|explorador)$/i.test(
+      explicitCloseKind
+    ) ||
+    /\b(edge|msedge|chrome|firefox|brave|opera|navegador|browser|janela|janelas|aba|abas|guia|guias|separador|separadores|tab|tabs|pasta|pastas|explorador|downloads|transfer[eê]ncias|documentos|discord|completamente|bandeja|tray|pc|computador|sistema|m[aá]quina|windows|hud|interface|painel|som|volume|microfone|voz|alarme|timer|cron[oô]metro|despertador|desligamento)\b/i.test(
+      cmd
+    );
+
+  // Para janelas do Edge, separadores, pastas, Discord ou comandos de sistema,
+  // preserva 100% o texto original intacto (zero alteração no HOTFIX 06 do Edge e no Discord V6-B1!)
+  if (isBrowserOrTabOrFolderOrDiscordOrSystem) {
+    return {
+      isCloseCandidate: true,
+      canonicalCommandForValidationAndExec: rawCleanedCommand,
+      explicitCloseKind,
+      rawCloseTarget: rawRemainder,
+      wantsForceClose,
+      isBrowserOrTabOrFolderOrDiscordOrSystem: true,
+    };
+  }
+
+  // Verifica negações ou perguntas na frase original antes de normalizar verbos como "desliga o Rob Run"
+  const normFull = normalizeText(rawCleanedCommand);
+  const hasNegationOrQuestion =
+    /\b(nao|nunca|jamais|evita|evite|sem\s+fechar|sem\s+encerrar|sem\s+desligar|como|qual|quais|quando|onde|porque|por\s+que|o\s+que\s+acontece|se\s+eu|caso\s+eu)\b/.test(
+      normFull
+    ) ||
+    (rawCleanedCommand.trim().endsWith('?') &&
+      !/^(?:podes|pode|podias|poderia|consegues|consegue|da\s+para)\b/i.test(
+        normFull
+      ));
+
+  if (hasNegationOrQuestion) {
+    return {
+      isCloseCandidate: false,
+      canonicalCommandForValidationAndExec: rawCleanedCommand,
+      explicitCloseKind,
+      rawCloseTarget: rawRemainder,
+      wantsForceClose,
+      isBrowserOrTabOrFolderOrDiscordOrSystem: false,
+    };
+  }
+
+  const resolvedCatalogTarget = resolveCatalogGameOrAppTarget(
+    rawRemainder,
+    requestCatalogItems,
+    {
+      forClose: true,
+      excludeFolders: true,
+      explicitGameContext:
+        explicitCloseKind === 'jogo' || explicitCloseKind === 'game',
+    }
+  );
+
+  const canonicalVerbPrefix = wantsForceClose ? 'encerra à força o' : 'fecha o';
+
+  if (
+    resolvedCatalogTarget.status === 'resolved' &&
+    resolvedCatalogTarget.canonicalCloseQuery
+  ) {
+    return {
+      isCloseCandidate: true,
+      canonicalCommandForValidationAndExec: `${canonicalVerbPrefix} ${resolvedCatalogTarget.canonicalCloseQuery}`,
+      explicitCloseKind,
+      rawCloseTarget: rawRemainder,
+      wantsForceClose,
+      resolvedCatalogTarget,
+      isBrowserOrTabOrFolderOrDiscordOrSystem: false,
+    };
+  }
+
+  // Mesmo se não estiver no catálogo mas o verbo foi "desliga o <jogo/app>", "sai do <jogo/app>" ou encerramento forçado,
+  // reescreve preservando se é fecho normal ("fecha o <alvo>") ou forçado ("encerra à força o <alvo>")
+  return {
+    isCloseCandidate: true,
+    canonicalCommandForValidationAndExec: `${canonicalVerbPrefix} ${rawRemainder}`,
+    explicitCloseKind,
+    rawCloseTarget: rawRemainder,
+    wantsForceClose,
+    resolvedCatalogTarget,
+    isBrowserOrTabOrFolderOrDiscordOrSystem: false,
+  };
+}
+
+export interface DirectMultimediaOrWindowIntercept {
+  matched: boolean;
+  intentName: string;
+  targetName: string;
+  spokenReply: string;
+  functionCall: {
+    id: string;
+    name: string;
+    args: Record<string, unknown>;
+  };
+}
+
+export function matchNaturalMultimediaOrWindowCommand(
+  rawCleanedCommand: string,
+  evolutionaryMemories: Array<{ categoria: string; fatoOuRegra: string }> = []
+): DirectMultimediaOrWindowIntercept | null {
+  let cmd = String(rawCleanedCommand || '').trim();
+  for (let i = 0; i < 3; i++) {
+    const prev = cmd;
+    cmd = cmd
+      .replace(
+        /^(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|ent[aã]o|olha|ouve|escuta|[oó]|ei|oi|ol[aá]|agora|j[aá])\s*[,.\s!:-]*)+/i,
+        ''
+      )
+      .replace(
+        /[,.\s!:-]*(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá])[?.!,;:\s]*$/i,
+        ''
+      )
+      .trim();
+    if (cmd === prev) break;
+  }
+
+  if (!cmd) return null;
+  const norm = normalizeText(cmd)
+    .replace(/[?.!,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Bloqueia negações e perguntas informativas
+  if (
+    /\b(nao|nunca|jamais|evita|como|qual|quais|quando|onde|porque|por\s+que|o\s+que\s+acontece|se\s+eu)\b/.test(
+      norm
+    )
+  ) {
+    return null;
+  }
+
+  const politePrefix =
+    '(?:(?:podes|pode|podias|poderia|consegues|consegue|da\\s+para|quero|faz\\s+o\\s+favor\\s+de)\\s+)?';
+
+  // --- A. MULTIMÉDIA ---
+  // A1. Nível de volume específico ("mete o volume a 40%", "põe o som em 30", "ajusta o volume para 50")
+  const volLevelMatch = norm.match(
+    new RegExp(
+      `^${politePrefix}(?:ajusta|ajustar|mete|meter|poe|por|coloca|colocar|define|definir|muda|mudar)\\s+(?:o\\s+)?(?:volume|som|audio)\\s+(?:para|a|em|nos|nas)\\s+(\\d{1,3})(?:\\s*%|\\s+por\\s+cento)?$`
+    )
+  );
+  if (volLevelMatch && volLevelMatch[1]) {
+    const level = Math.max(0, Math.min(100, Number(volLevelMatch[1])));
+    return {
+      matched: true,
+      intentName: 'ajustar_volume_nivel',
+      targetName: `volume_${level}`,
+      spokenReply: sanitizeChefeByMemory(
+        `Volume ajustado para ${level} por cento, chefe.`,
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-vol-lvl-${Date.now()}`,
+        name: 'controlarSistemaWindows',
+        args: { operacao: 'ajustar_volume_nivel', parametro: String(level) },
+      },
+    };
+  }
+
+  // A2. Aumentar volume ("aumenta o volume", "sobe o som", "mete mais alto", "põe mais alto", "aumenta o som")
+  if (
+    new RegExp(
+      `^${politePrefix}(?:(?:aumenta|aumentar|aumente|sobe|subir|suba|eleva|elevar)\\s+(?:um\\s+pouco\\s+|um\\s+bocado\\s+|mais\\s+)?(?:o\\s+)?(?:volume|som|audio)|(?:mete|meter|poe|por|coloca|colocar|bota|botar)\\s+(?:o\\s+(?:som|volume|audio)\\s+)?mais\\s+alto|mais\\s+(?:volume|som))$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'aumentar_volume',
+      targetName: 'audio_sistema',
+      spokenReply: sanitizeChefeByMemory(
+        'Aumentando o volume, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-vol-up-${Date.now()}`,
+        name: 'controlarMidiaPC',
+        args: { acao: 'aumentar_volume' },
+      },
+    };
+  }
+
+  // A3. Baixar volume ("baixa o som", "põe mais baixo", "mete mais baixo", "diminui o volume", "abaixa o som")
+  if (
+    new RegExp(
+      `^${politePrefix}(?:(?:baixa|baixar|baixe|abaixa|abaixar|abaixe|diminui|diminuir|diminua|desce|descer|reduz|reduzir)\\s+(?:um\\s+pouco\\s+|um\\s+bocado\\s+|mais\\s+)?(?:o\\s+)?(?:volume|som|audio)|(?:mete|meter|poe|por|coloca|colocar|bota|botar)\\s+(?:o\\s+(?:som|volume|audio)\\s+)?mais\\s+baixo|menos\\s+(?:volume|som))$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'diminuir_volume',
+      targetName: 'audio_sistema',
+      spokenReply: sanitizeChefeByMemory(
+        'Baixando o volume, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-vol-down-${Date.now()}`,
+        name: 'controlarMidiaPC',
+        args: { acao: 'diminuir_volume' },
+      },
+    };
+  }
+
+  // A4. Silenciar / Tirar do silêncio ("silencia", "tira do silêncio", "tira o som", "mete em silêncio", "ativa o som", "desmuta")
+  const isUnmute = new RegExp(
+    `^${politePrefix}(?:tira\\s+(?:do\\s+silencio|do\\s+mudo|o\\s+silencio|o\\s+mudo)|tirar\\s+(?:do\\s+silencio|do\\s+mudo)|desmuta|desmutar|ativa\\s+o\\s+(?:som|audio|volume)|ativar\\s+o\\s+(?:som|audio|volume)|devolve\\s+o\\s+som|liga\\s+o\\s+som)$`
+  ).test(norm);
+  const isMute = new RegExp(
+    `^${politePrefix}(?:silencia(?:\\s+o\\s+(?:som|audio|volume|pc|computador))?|silenciar(?:\\s+o\\s+(?:som|audio|volume|pc|computador))?|muta(?:\\s+o\\s+(?:som|audio|pc))?|mutar(?:\\s+o\\s+(?:som|audio|pc))?|tira\\s+o\\s+som|tirar\\s+o\\s+som|corta\\s+o\\s+som|cortar\\s+o\\s+som|(?:mete|poe|coloca)\\s+(?:o\\s+(?:som|pc|computador)\\s+)?(?:em\\s+silencio|no\\s+mudo)|mudo)$`
+  ).test(norm);
+
+  if (isUnmute || isMute) {
+    return {
+      matched: true,
+      intentName: isUnmute ? 'desmutar_audio' : 'silenciar_audio',
+      targetName: 'audio_sistema',
+      spokenReply: sanitizeChefeByMemory(
+        isUnmute ? 'Som reativado, chefe.' : 'Áudio silenciado, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-mute-${Date.now()}`,
+        name: 'controlarMidiaPC',
+        args: { acao: 'mudo' },
+      },
+    };
+  }
+
+  // A5. Continuar vídeo / Retomar reprodução / Pausar ("continua o vídeo", "retoma a reprodução", "pausa o vídeo", "pausa a música")
+  const isResumeMedia = new RegExp(
+    `^${politePrefix}(?:(?:continua|continuar|continue|retoma|retomar|retome|prossegue|prosseguir)\\s+(?:o\\s+video|a\\s+reproducao|a\\s+musica|o\\s+som|o\\s+audio|a\\s+midia)?|da\\s+play|dar\\s+play|play\\s+no\\s+video|toca\\s+o\\s+video)$`
+  ).test(norm);
+  const isPauseMedia = new RegExp(
+    `^${politePrefix}(?:(?:pausa|pausar|pause|para|parar|pare)\\s+(?:o\\s+video|a\\s+reproducao|a\\s+musica|o\\s+audio|a\\s+midia)|pausa|meter\\s+em\\s+pausa|mete\\s+em\\s+pausa|poe\\s+em\\s+pausa)$`
+  ).test(norm);
+
+  if (isResumeMedia || isPauseMedia) {
+    return {
+      matched: true,
+      intentName: isResumeMedia ? 'retomar_midia' : 'pausar_midia',
+      targetName: 'midia_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        isResumeMedia
+          ? 'Retomando a reprodução, chefe.'
+          : 'Reprodução em pausa, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-playpause-${Date.now()}`,
+        name: 'controlarMidiaPC',
+        args: { acao: 'play_pause' },
+      },
+    };
+  }
+
+  // A6. Próxima faixa / Faixa anterior
+  if (
+    new RegExp(
+      `^${politePrefix}(?:proxima\\s+(?:musica|faixa)|musica\\s+seguinte|avanca\\s+a\\s+musica|passa\\s+a\\s+musica|pula\\s+a\\s+musica)$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'proxima_faixa',
+      targetName: 'midia_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        'Avançando para a próxima faixa, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-next-${Date.now()}`,
+        name: 'controlarMidiaPC',
+        args: { acao: 'proximo' },
+      },
+    };
+  }
+  if (
+    new RegExp(
+      `^${politePrefix}(?:(?:musica|faixa)\\s+anterior|volta\\s+a\\s+musica|musica\\s+de\\s+tras)$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'faixa_anterior',
+      targetName: 'midia_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        'Voltando para a faixa anterior, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-prev-${Date.now()}`,
+        name: 'controlarMidiaPC',
+        args: { acao: 'anterior' },
+      },
+    };
+  }
+
+  // --- B. JANELAS DO WINDOWS ---
+  // B1. Minimizar ("minimiza", "minimiza a janela", "minimiza tudo", "minimiza as janelas")
+  if (
+    new RegExp(
+      `^${politePrefix}(?:minimiza|minimizar|minimize)(?:\\s+(?:a\\s+janela|esta\\s+janela|essa\\s+janela|as\\s+janelas|todas\\s+as\\s+janelas|tudo|o\\s+ecra|a\\s+tela))?$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'minimizar_janela',
+      targetName: lastActiveTargetContext?.name || 'janela_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        'Minimizando as janelas, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-win-min-${Date.now()}`,
+        name: 'controlarSistemaWindows',
+        args: { operacao: 'minimizar_tudo', parametro: '' },
+      },
+    };
+  }
+
+  // B2. Maximizar / Restaurar ("maximiza", "maximiza a janela", "restaura", "restaura a janela")
+  const isRestoreWin = new RegExp(
+    `^${politePrefix}(?:restaura|restaurar|restaure)(?:\\s+(?:a\\s+janela|esta\\s+janela|essa\\s+janela|o\\s+tamanho\\s+da\\s+janela))?$`
+  ).test(norm);
+  const isMaximizeWin = new RegExp(
+    `^${politePrefix}(?:maximiza|maximizar|maximize)(?:\\s+(?:a\\s+janela|esta\\s+janela|essa\\s+janela|o\\s+ecra|a\\s+tela))?$`
+  ).test(norm);
+  if (isRestoreWin || isMaximizeWin) {
+    return {
+      matched: true,
+      intentName: isRestoreWin ? 'restaurar_janela' : 'maximizar_janela',
+      targetName: lastActiveTargetContext?.name || 'janela_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        isRestoreWin
+          ? 'Restaurando a janela ativa, chefe.'
+          : 'Maximizando a janela ativa, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-win-max-${Date.now()}`,
+        name: 'controlarSistemaWindows',
+        args: { operacao: 'maximizar_janela', parametro: '' },
+      },
+    };
+  }
+
+  // B3. Colocar à esquerda ("coloca à esquerda", "coloca a janela à esquerda", "mete à esquerda", "põe à esquerda", "encaixa à esquerda", "divide a tela à esquerda")
+  if (
+    new RegExp(
+      `^${politePrefix}(?:coloca|colocar|coloque|mete|meter|poe|por|encaixa|encaixar|arruma|arrumar|move|mover|divide|dividir)(?:\\s+(?:a\\s+janela|esta\\s+janela|a\\s+tela|o\\s+ecra))?\\s+(?:a|para\\s+a|na|no\\s+lado)\\s+esquerd[oa]$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'dividir_tela_esquerda',
+      targetName: lastActiveTargetContext?.name || 'janela_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        'Janela colocada à esquerda, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-win-left-${Date.now()}`,
+        name: 'controlarSistemaWindows',
+        args: { operacao: 'dividir_tela_esquerda', parametro: '' },
+      },
+    };
+  }
+
+  // B4. Colocar à direita ("coloca à direita", "coloca a janela à direita", "mete à direita", "põe à direita", "encaixa à direita", "divide a tela à direita")
+  if (
+    new RegExp(
+      `^${politePrefix}(?:coloca|colocar|coloque|mete|meter|poe|por|encaixa|encaixar|arruma|arrumar|move|mover|divide|dividir)(?:\\s+(?:a\\s+janela|esta\\s+janela|a\\s+tela|o\\s+ecra))?\\s+(?:a|para\\s+a|na|no\\s+lado)\\s+direit[oa]$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'dividir_tela_direita',
+      targetName: lastActiveTargetContext?.name || 'janela_ativa',
+      spokenReply: sanitizeChefeByMemory(
+        'Janela colocada à direita, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-win-right-${Date.now()}`,
+        name: 'controlarSistemaWindows',
+        args: { operacao: 'dividir_tela_direita', parametro: '' },
+      },
+    };
+  }
+
+  // B5. Alternar janela ("alterna para a outra janela", "muda para a outra janela", "troca de janela", "alterna a janela", "passa para a outra janela")
+  if (
+    new RegExp(
+      `^${politePrefix}(?:(?:alterna|alternar|alterne|muda|mudar|mude|troca|trocar|troque|passa|passar|passe)\\s+(?:para\\s+(?:a\\s+)?outra\\s+janela|de\\s+janela|a\\s+janela|entre\\s+janelas)|outra\\s+janela)$`
+    ).test(norm)
+  ) {
+    return {
+      matched: true,
+      intentName: 'alternar_janela',
+      targetName: 'janela_anterior',
+      spokenReply: sanitizeChefeByMemory(
+        'Alternei para a outra janela, chefe.',
+        evolutionaryMemories
+      ),
+      functionCall: {
+        id: `fc-win-switch-${Date.now()}`,
+        name: 'controlarSistemaWindows',
+        args: { operacao: 'alternar_janela', parametro: '' },
+      },
+    };
+  }
+
+  return null;
+}
+
+export function detectSuspectedTranscriptionFailureA(
+  rawCleanedCommand: string
+): { isSuspectedFailureA: boolean; reason: string } {
+  const trimmed = String(rawCleanedCommand || '').trim();
+  // Nunca classifica pronomes enclíticos com hífen ("fecha-o", "fecha-a", "minimiza-a", "abre-o") como comando truncado!
+  if (
+    /\b(?:abre|inicia|executa|arranca|lan[cç]a|fecha|encerra|termina|desliga|minimiza|maximiza|restaura)-(?:o|a|os|as)\b/i.test(
+      trimmed
+    )
+  ) {
+    return { isSuspectedFailureA: false, reason: '' };
+  }
+  const norm = normalizeText(trimmed)
+    .replace(/[^a-z0-9-\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!norm || norm.length <= 1) {
+    return {
+      isSuspectedFailureA: true,
+      reason: 'transcricao_vazia_ou_1_caractere',
+    };
+  }
+
+  // Palavras soltas que são apenas verbo truncado sem alvo quando o PTT foi largado cedo demais ("abre", "abre o", "fecha", "fecha o", "inicia", "encerra")
+  if (
+    /^(?:abre|abrir|fecha|fechar|inicia|iniciar|executa|executar|encerra|encerrar|termina|terminar|desliga|desligar|arranca|lanca|mete|poe|coloca)(?:\s+(?:o|a|os|as|um|uma|meu|minha|no|na|do|da))?$/.test(
+      norm
+    )
+  ) {
+    return {
+      isSuspectedFailureA: true,
+      reason: 'comando_truncado_sem_alvo_apos_verbo',
+    };
+  }
+
+  return { isSuspectedFailureA: false, reason: '' };
 }
 
 const FALSE_PANEL_CLAIM_SENTENCE_REGEX =
@@ -3377,7 +5139,8 @@ function validateSafeLocalAppDataRoot(
   const la = String(
     customLocalAppData !== undefined
       ? customLocalAppData
-      : process.env.LOCALAPPDATA || ''
+      : process.env.LOCALAPPDATA ||
+        (process.platform !== 'win32' ? os.tmpdir() : '')
   ).trim();
   if (
     !la ||
@@ -7905,15 +9668,56 @@ async function startServer() {
   app.post('/api/jarvis/smart-close', (req, res) => {
     const {
       query = '',
+      target = '',
       sourceCommand = '',
       allowUndoCorrection = false,
+      catalogItems = [],
+      evolutionaryMemories = [],
     } = req.body || {};
+
+    const rawQueryOrTarget = String(query || target || '').trim();
+    const cleanedSourceCmd =
+      typeof sourceCommand === 'string'
+        ? sourceCommand
+            .trim()
+            .replace(
+              /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i,
+              ''
+            )
+            .replace(
+              /[,.\s!:-]*\b(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)[,.\s!?:;-]*$/i,
+              ''
+            )
+            .trim()
+        : '';
+
+    const normalizedSourceClose =
+      cleanedSourceCmd &&
+      !allowUndoCorrection &&
+      !/\b(abriste|abriu|engano|enganado|errado|ultima\s+a[cç][aã]o|[uú]ltimo\s+comando)\b/i.test(
+        cleanedSourceCmd
+      )
+        ? normalizeNaturalCloseCommand(cleanedSourceCmd, catalogItems)
+        : null;
 
     if (typeof sourceCommand === 'string' && sourceCommand.trim().length > 0) {
       const intentCheck = validateCloseCommandIntent(sourceCommand, {
         allowUndoCorrection: Boolean(allowUndoCorrection),
       });
-      if (!intentCheck.authorized) {
+      const hasNegationOrQuestion =
+        !intentCheck.authorized &&
+        /nega|proibi|pergunta|hipot[eé]t|interrogativ/i.test(intentCheck.reason);
+      const effectiveAuthorized =
+        !hasNegationOrQuestion &&
+        (intentCheck.authorized ||
+          Boolean(
+            normalizedSourceClose?.isCloseCandidate &&
+              validateCloseCommandIntent(
+                normalizedSourceClose.canonicalCommandForValidationAndExec
+              ).authorized
+          ));
+
+      if (!effectiveAuthorized) {
         console.warn(
           `[STARK SECURITY] Bloqueado /api/jarvis/smart-close sem intenção explícita (${intentCheck.reason}).`
         );
@@ -7921,51 +9725,71 @@ async function startServer() {
           ok: false,
           nativeExecuted: false,
           closedCount: 0,
-          query: String(query),
+          query: rawQueryOrTarget,
           command: 'SMART_CLOSE.BLOCKED_INTENT()',
           spokenReply: sanitizeChefeByMemory(
-            'Por segurança, não fechei nenhuma aplicação porque o seu pedido não autorizou um encerramento explícito.'
+            'Por segurança, não fechei nenhuma aplicação porque o seu pedido não autorizou um encerramento explícito.',
+            evolutionaryMemories
           ),
         });
         return;
       }
     }
 
-    let effectiveCloseQuery = String(query || '').trim();
-    if (
-      typeof sourceCommand === 'string' &&
-      sourceCommand.trim().length > 0 &&
-      !allowUndoCorrection &&
-      !/\b(abriste|abriu|engano|enganado|errado|ultima\s+a[cç][aã]o|[uú]ltimo\s+comando)\b/i.test(
-        sourceCommand
-      )
-    ) {
-      const parsedSource = parseSmartCloseIntent(sourceCommand);
-      const parsedQuery = parseSmartCloseIntent(effectiveCloseQuery);
-      const sourceHasTarget =
-        Boolean(parsedSource.cleanTarget) ||
-        Boolean(parsedSource.browserTarget) ||
-        Boolean(parsedSource.tabKeyword);
-      const targetsAligned =
-        !effectiveCloseQuery ||
-        (parsedSource.browserTarget &&
-          (!parsedQuery.browserTarget ||
-            parsedSource.browserTarget === parsedQuery.browserTarget)) ||
-        (parsedSource.cleanTarget &&
-          parsedQuery.cleanTarget &&
-          (parsedSource.cleanTarget.includes(parsedQuery.cleanTarget) ||
-            parsedQuery.cleanTarget.includes(parsedSource.cleanTarget)));
-      if (sourceHasTarget && targetsAligned) {
-        effectiveCloseQuery = sourceCommand.trim();
+    let effectiveCloseQuery = rawQueryOrTarget;
+    if (normalizedSourceClose && normalizedSourceClose.isCloseCandidate) {
+      if (
+        !normalizedSourceClose.isBrowserOrTabOrFolderOrDiscordOrSystem &&
+        normalizedSourceClose.resolvedCatalogTarget?.status === 'resolved' &&
+        normalizedSourceClose.resolvedCatalogTarget.canonicalCloseQuery
+      ) {
+        effectiveCloseQuery =
+          normalizedSourceClose.canonicalCommandForValidationAndExec;
+      } else {
+        const parsedSource = parseSmartCloseIntent(cleanedSourceCmd);
+        const parsedQuery = parseSmartCloseIntent(effectiveCloseQuery);
+        const sourceHasTarget =
+          Boolean(parsedSource.cleanTarget) ||
+          Boolean(parsedSource.browserTarget) ||
+          Boolean(parsedSource.tabKeyword);
+        const targetsAligned =
+          !effectiveCloseQuery ||
+          (parsedSource.browserTarget &&
+            (!parsedQuery.browserTarget ||
+              parsedSource.browserTarget === parsedQuery.browserTarget)) ||
+          (parsedSource.cleanTarget &&
+            parsedQuery.cleanTarget &&
+            (parsedSource.cleanTarget.includes(parsedQuery.cleanTarget) ||
+              parsedQuery.cleanTarget.includes(parsedSource.cleanTarget)));
+        if (sourceHasTarget && targetsAligned) {
+          effectiveCloseQuery = cleanedSourceCmd;
+        }
+      }
+    } else if (effectiveCloseQuery) {
+      const normalizedQueryClose = normalizeNaturalCloseCommand(
+        `fecha o ${effectiveCloseQuery}`,
+        catalogItems
+      );
+      if (
+        normalizedQueryClose.isCloseCandidate &&
+        !normalizedQueryClose.isBrowserOrTabOrFolderOrDiscordOrSystem &&
+        normalizedQueryClose.resolvedCatalogTarget?.status === 'resolved' &&
+        normalizedQueryClose.resolvedCatalogTarget.canonicalCloseQuery
+      ) {
+        effectiveCloseQuery =
+          normalizedQueryClose.canonicalCommandForValidationAndExec;
       }
     }
 
     executeSmartCloseOnWindows(
-      effectiveCloseQuery || String(query),
+      effectiveCloseQuery || rawQueryOrTarget,
       (result) => {
+        if (result.ok && result.closedName) {
+          clearActiveTargetContextIfMatches(result.closedName);
+        }
         res.json(result);
       },
-      (txt) => sanitizeChefeByMemory(txt)
+      (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
     );
   });
 
@@ -8811,6 +10635,7 @@ REGRAS DE RESPOSTA:
       recentMessages = [],
       geminiApiKey,
       voiceId = 'edge_antonio_neural',
+      speechLang = 'pt-PT',
     } = req.body;
 
     if (!userMessage || typeof userMessage !== 'string') {
@@ -9122,6 +10947,11 @@ REGRAS DE RESPOSTA:
     }
     if (contextualFollowUp.authorized && contextualFollowUp.resolvedApp) {
       const appToOpen = contextualFollowUp.resolvedApp;
+      recordActiveTargetContext({
+        name: appToOpen.name,
+        category: appToOpen.category,
+        targetPath: appToOpen.targetPath,
+      });
       const replyFollowUpOpen = sanitizeChefeByMemory(
         `Com certeza, chefe! Abrindo ${appToOpen.name} agora mesmo.`,
         evolutionaryMemories
@@ -9142,6 +10972,14 @@ REGRAS DE RESPOSTA:
           },
         ],
         searchSources: [],
+        voiceDiagnostic: createVoiceDiagnostic({
+          speechLang,
+          recognizedText: userMessage,
+          normalizedText: cleanedUserCommand,
+          failureKind: 'NONE',
+          identifiedIntent: 'seguimento_contextual_abrir',
+          identifiedTarget: appToOpen.name,
+        }),
       });
       return;
     }
@@ -9221,8 +11059,229 @@ REGRAS DE RESPOSTA:
             ]
           : [],
         searchSources: [],
+        voiceDiagnostic: createVoiceDiagnostic({
+          speechLang,
+          recognizedText: userMessage,
+          normalizedText: cleanedUserCommand,
+          failureKind: 'NONE',
+          identifiedIntent: `${hwOrTelemetryIntent.kind}:${hwOrTelemetryIntent.focus}`,
+          identifiedTarget: 'sistema_windows',
+        }),
       });
       return;
+    }
+
+    // V6-B4 ETAPA 1.3 — DETEÇÃO DE FALHA A (TRANSCRIÇÃO CORTADA OU INCOMPLETA):
+    if (!isConversationalOrAdviceQuery) {
+      const suspectedFailureA =
+        detectSuspectedTranscriptionFailureA(cleanedUserCommand);
+      if (suspectedFailureA.isSuspectedFailureA) {
+        const replyFailA = sanitizeChefeByMemory(
+          'O comando parece ter ficado incompleto na captação de voz, chefe. Qual aplicação ou jogo pretende abrir ou fechar?',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyFailA, voiceId);
+        res.json({
+          reply: replyFailA,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_A_TRANSCRICAO_SUSPEITA',
+            identifiedIntent: 'verbo_sem_alvo',
+            identifiedTarget: '',
+            rejectionOrAmbiguityReason: suspectedFailureA.reason,
+          }),
+        });
+        return;
+      }
+    }
+
+    // V6-B4 ETAPA 1.3 — INTERCEPTADOR DE COMPREENSÃO CONTEXTUAL E PRONOMINAL ("Fecha-o", "Fecha o jogo", "Fecha o que estou a jogar", "Minimiza-a", "Fecha-a"):
+    if (!isConversationalOrAdviceQuery) {
+      const anaphora = resolveContextualAnaphoraCommand(
+        cleanedUserCommand,
+        Array.isArray(recentMessages) ? recentMessages : [],
+        catalogItems
+      );
+      if (anaphora.isContextualCommand) {
+        if (!anaphora.resolved) {
+          const replyClarify = sanitizeChefeByMemory(
+            anaphora.clarificationReply ||
+              'Qual aplicação ou jogo pretende controlar, chefe?',
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyClarify, voiceId);
+          res.json({
+            reply: replyClarify,
+            functionCalls: [],
+            searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'FALHA_C_ALVO',
+              identifiedIntent: `${anaphora.actionKind}_contextual`,
+              identifiedTarget: '',
+              rejectionOrAmbiguityReason: anaphora.failureReason,
+            }),
+          });
+          return;
+        }
+
+        if (anaphora.actionKind === 'open' && anaphora.targetEntry) {
+          const targetToOpen = anaphora.targetEntry;
+          recordActiveTargetContext(targetToOpen);
+          const replyOpenCtx = sanitizeChefeByMemory(
+            `Bora lá, chefe! Abrindo ${targetToOpen.name} agora mesmo.`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyOpenCtx, voiceId);
+          res.json({
+            reply: replyOpenCtx,
+            functionCalls: [
+              {
+                id: `fc-open-ctx-${Date.now()}`,
+                name: 'executarComandoPC',
+                args: {
+                  acao: 'abrir',
+                  alvo: targetToOpen.name,
+                  tipo: targetToOpen.category,
+                  caminho: targetToOpen.targetPath,
+                },
+              },
+            ],
+            searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'NONE',
+              identifiedIntent: 'abrir_contextual',
+              identifiedTarget: targetToOpen.name,
+            }),
+          });
+          return;
+        }
+
+        if (anaphora.actionKind === 'close' && anaphora.targetEntry) {
+          const targetToClose = anaphora.targetEntry;
+          const syntheticCloseCmd = `fecha o ${targetToClose.canonicalCloseQuery}`;
+          await new Promise<void>((resolve) => {
+            executeSmartCloseOnWindows(
+              syntheticCloseCmd,
+              (closeResult) => {
+                if (closeResult.ok) {
+                  clearActiveTargetContextIfMatches(targetToClose.name);
+                }
+                const replyCloseCtx = sanitizeChefeByMemory(
+                  closeResult.spokenReply ||
+                    `Pronto, chefe! Já encerrei ${closeResult.closedName || targetToClose.name}.`,
+                  evolutionaryMemories
+                );
+                prewarmFreeNeuralTtsIfNeeded(replyCloseCtx, voiceId);
+                res.json({
+                  ok: closeResult.ok,
+                  reply: replyCloseCtx,
+                  closeOutcomeState: closeResult.closeOutcomeState,
+                  closedCount: closeResult.closedCount,
+                  closedName: closeResult.closedName || targetToClose.name,
+                  query: targetToClose.canonicalCloseQuery,
+                  command: closeResult.command,
+                  requiresConfirmation: Boolean(
+                    closeResult.requiresConfirmation
+                  ),
+                  confirmationKind: closeResult.confirmationKind,
+                  confirmToken: closeResult.confirmToken,
+                  pendingAction: closeResult.pendingAction,
+                  functionCalls: [],
+                  searchSources: [],
+                  voiceDiagnostic: createVoiceDiagnostic({
+                    speechLang,
+                    recognizedText: userMessage,
+                    normalizedText: cleanedUserCommand,
+                    failureKind: 'NONE',
+                    identifiedIntent: 'fechar_contextual',
+                    identifiedTarget: targetToClose.name,
+                  }),
+                });
+                resolve();
+              },
+              (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+            );
+          });
+          return;
+        }
+
+        if (
+          anaphora.actionKind === 'minimize' ||
+          anaphora.actionKind === 'maximize' ||
+          anaphora.actionKind === 'restore'
+        ) {
+          const targetLabel = anaphora.targetEntry?.name || 'a janela ativa';
+          const isMin = anaphora.actionKind === 'minimize';
+          const opName = isMin ? 'minimizar_tudo' : 'maximizar_janela';
+          const replyWinCtx = sanitizeChefeByMemory(
+            isMin
+              ? `Minimizando ${targetLabel} agora mesmo, chefe.`
+              : anaphora.actionKind === 'restore'
+              ? `Restaurando ${targetLabel} agora mesmo, chefe.`
+              : `Maximizando ${targetLabel} agora mesmo, chefe.`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyWinCtx, voiceId);
+          res.json({
+            reply: replyWinCtx,
+            functionCalls: [
+              {
+                id: `fc-win-ctx-${Date.now()}`,
+                name: 'controlarSistemaWindows',
+                args: {
+                  operacao: opName,
+                  parametro: anaphora.targetEntry?.name || '',
+                },
+              },
+            ],
+            searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'NONE',
+              identifiedIntent: `${anaphora.actionKind}_contextual`,
+              identifiedTarget: anaphora.targetEntry?.name || 'janela_ativa',
+            }),
+          });
+          return;
+        }
+      }
+    }
+
+    // V6-B4 ETAPA 1.3 — INTERCEPTADOR DETERMINÍSTICO DE MULTIMÉDIA E JANELAS:
+    if (!isConversationalOrAdviceQuery) {
+      const mmOrWin = matchNaturalMultimediaOrWindowCommand(
+        cleanedUserCommand,
+        evolutionaryMemories
+      );
+      if (mmOrWin && mmOrWin.matched && mmOrWin.functionCall) {
+        prewarmFreeNeuralTtsIfNeeded(mmOrWin.spokenReply, voiceId);
+        res.json({
+          reply: mmOrWin.spokenReply,
+          functionCalls: [mmOrWin.functionCall],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'NONE',
+            identifiedIntent: mmOrWin.intentName,
+            identifiedTarget: mmOrWin.targetName,
+          }),
+        });
+        return;
+      }
     }
 
     // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA PESQUISA / REPRODUÇÃO NO YOUTUBE (< 5ms, ZERO DEPENDÊNCIA DE IA — V6-B3: V6B3-DEF-05):
@@ -9279,19 +11338,36 @@ REGRAS DE RESPOSTA:
       }
     }
 
-    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC:
-    // V2.5 + V6-B3 (V6B3-DEF-04): exige intenção explícita de abertura (bloqueia negações, perguntas informativas e hipóteses)
-    // e suporta modais de cortesia PT-PT/PT-BR ("Podias abrir...", "Podes abrir..."), enclíticos ("Abre-me...") e pontuação final.
-    const openIntentMatch =
-      !isConversationalOrAdviceQuery && directOpenAuth.authorized
-        ? cleanedUserCommand.match(
-            /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:abrir|abre|abra|abro|iniciar|inicia|inicie|jogar|joga|jogue|executar|executa|execute|rodar|roda|rode|ligar|liga|ligue|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta|entrar\s+(?:no|na)|entra\s+(?:no|na)|lan[cç]ar|lan[cç]a|lance|carregar|carrega|carregue)(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
-          )
-        : null;
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA ABRIR JOGOS E PROGRAMAS DO PC (V6-B4 ETAPA 1.3):
+    // Suporta variações naturais ("abre, inicia, executa, arranca, lança, põe a funcionar, quero jogar, mete o jogo a dar"),
+    // catálogo determinístico de aliases (incluindo ROB RUN) e deteção obrigatória de ambiguidade.
+    const naturalOpenExtract = !isConversationalOrAdviceQuery
+      ? extractNaturalOpenCommandTarget(cleanedUserCommand)
+      : {
+          matched: false,
+          explicitKind: '',
+          rawTarget: '',
+          explicitGameContext: false,
+        };
+    const hasOpenNegationOrQuestion =
+      !directOpenAuth.authorized &&
+      /nega|proibi|pergunta|hipot[eé]t|interrogativ/i.test(
+        directOpenAuth.reason
+      );
+    const effectiveOpenAuth =
+      !hasOpenNegationOrQuestion &&
+      (directOpenAuth.authorized ||
+        (naturalOpenExtract.matched &&
+          validateOpenCommandIntent(`abre o ${naturalOpenExtract.rawTarget}`)
+            .authorized));
 
-    if (openIntentMatch && openIntentMatch[2]) {
-      const explicitKind = (openIntentMatch[1] || '').toLowerCase();
-      const rawTarget = openIntentMatch[2]
+    if (
+      naturalOpenExtract.matched &&
+      effectiveOpenAuth &&
+      naturalOpenExtract.rawTarget
+    ) {
+      const explicitKind = naturalOpenExtract.explicitKind.toLowerCase();
+      const rawTarget = naturalOpenExtract.rawTarget
         .replace(/[?.!,;:]+\s*$/g, '')
         .replace(/^(?:de|do|da|dos|das)\s+/i, '')
         .trim();
@@ -9314,13 +11390,51 @@ REGRAS DE RESPOSTA:
         !isDangerousOrUncWindowsPath(rawTarget).dangerous &&
         !isBlockedRawInterpreterOrScript(rawTarget)
       ) {
-        const pcHit = findBestPcMatchWithScore(rawTarget, {
-          excludeFolders: !wantsFolderExplicitly,
-          onlyFolders: wantsFolderExplicitly,
-        });
-        if (pcHit && pcHit.score >= 76) {
+        const resolvedOpen = resolveCatalogGameOrAppTarget(
+          rawTarget,
+          catalogItems,
+          {
+            forClose: false,
+            onlyFolders: wantsFolderExplicitly,
+            excludeFolders: !wantsFolderExplicitly,
+            explicitGameContext: naturalOpenExtract.explicitGameContext,
+          }
+        );
+
+        if (resolvedOpen.status === 'ambiguous') {
+          const candidatesList = (resolvedOpen.candidates || []).join(' ou ');
+          const replyAmbiguousOpen = sanitizeChefeByMemory(
+            `Encontrei mais do que uma opção correspondente a "${rawTarget}" (${candidatesList}), chefe. Qual delas pretende abrir?`,
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyAmbiguousOpen, voiceId);
+          res.json({
+            reply: replyAmbiguousOpen,
+            functionCalls: [],
+            searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'FALHA_C_ALVO',
+              identifiedIntent: 'abrir_aplicacao_ou_jogo',
+              identifiedTarget: rawTarget,
+              rejectionOrAmbiguityReason: resolvedOpen.reason,
+            }),
+          });
+          return;
+        }
+
+        if (resolvedOpen.status === 'resolved' && resolvedOpen.item) {
+          const matchedItem = resolvedOpen.item;
+          recordActiveTargetContext({
+            name: matchedItem.name,
+            canonicalCloseQuery: resolvedOpen.canonicalCloseQuery,
+            category: matchedItem.category,
+            targetPath: matchedItem.targetPath,
+          });
           const replyOpen = sanitizeChefeByMemory(
-            `Bora lá, chefe! Abrindo ${pcHit.item.name} agora mesmo.`,
+            `Bora lá, chefe! Abrindo ${matchedItem.name} agora mesmo.`,
             evolutionaryMemories
           );
           prewarmFreeNeuralTtsIfNeeded(replyOpen, voiceId);
@@ -9332,50 +11446,26 @@ REGRAS DE RESPOSTA:
                 name: 'executarComandoPC',
                 args: {
                   acao: 'abrir',
-                  alvo: pcHit.item.name,
-                  tipo: pcHit.item.category,
-                  caminho: pcHit.item.targetPath,
+                  alvo: matchedItem.name,
+                  tipo: matchedItem.category,
+                  caminho: matchedItem.targetPath,
                 },
               },
             ],
             searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'NONE',
+              identifiedIntent: 'abrir_aplicacao_ou_jogo',
+              identifiedTarget: matchedItem.name,
+            }),
           });
           return;
         }
 
-        // Verifica também os atalhos personalizados autorizados do utilizador antes de rejeitar
         const normRawTarget = normalizeText(rawTarget);
-        const authorizedCustomList = getAuthorizedCustomCatalogItems();
-        const customMatch = authorizedCustomList.find((it) => {
-          const nName = it.normalizedName || normalizeText(it.name);
-          return Boolean(nName && nName === normRawTarget);
-        });
-        if (customMatch) {
-          const replyOpenCustom = sanitizeChefeByMemory(
-            `Bora lá, chefe! Abrindo ${customMatch.name} agora mesmo.`,
-            evolutionaryMemories
-          );
-          prewarmFreeNeuralTtsIfNeeded(replyOpenCustom, voiceId);
-          res.json({
-            reply: replyOpenCustom,
-            functionCalls: [
-              {
-                id: `fc-open-custom-${Date.now()}`,
-                name: 'executarComandoPC',
-                args: {
-                  acao: 'abrir',
-                  alvo: customMatch.name,
-                  tipo: customMatch.category,
-                  caminho: customMatch.targetPath,
-                },
-              },
-            ],
-            searchSources: [],
-          });
-          return;
-        }
-
-        // Verifica se corresponde a uma rotina configurada ou comando especial do sistema/HUD
         const matchesConfiguredRoutine =
           Array.isArray(routines) &&
           routines.some((r: { name?: string; triggerPhrase?: string }) => {
@@ -9396,8 +11486,6 @@ REGRAS DE RESPOSTA:
           );
 
         if (!matchesConfiguredRoutine && !isSystemOrRoutineOrHudKeyword) {
-          // V6-B3 (V6B3-DEF-07): Nunca deixa cair para o modelo para dizer falsamente "Estou abrindo..." ou "Entendido."
-          // quando o utilizador pediu explicitamente para abrir um programa/jogo/pasta que não existe no catálogo.
           const replyNotFound = sanitizeChefeByMemory(
             `Não encontrei "${rawTarget}" instalado ou autorizado no catálogo do J.A.R.V.I.S., chefe. Se estiver instalado no PC, pode adicioná-lo no gestor de atalhos.`,
             evolutionaryMemories
@@ -9407,114 +11495,185 @@ REGRAS DE RESPOSTA:
             reply: replyNotFound,
             functionCalls: [],
             searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'FALHA_C_ALVO',
+              identifiedIntent: 'abrir_aplicacao_ou_jogo',
+              identifiedTarget: rawTarget,
+              rejectionOrAmbiguityReason: 'alvo_inexistente_no_catalogo',
+            }),
           });
           return;
         }
       }
     }
 
-    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS, ABAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA):
-    // V3.4 + V3.5 + V6-B1: valida intenção explícita de fecho (bloqueia negações, perguntas e hipóteses), preserva "aba"/"janela"/"pasta"
-    // e não emite tool call artificial desfazerOuFecharUltimaAcao(alvo: 'nenhum') (V6B-DEF-07).
+    // INTERCEPTADOR DIRETO E INSTANTÂNEO PARA FECHAR JOGOS, PROGRAMAS, ABAS E JANELAS (< 20ms, ZERO DEPENDÊNCIA DE IA — V6-B4 ETAPA 1.3):
+    // Suporta variações naturais ("fecha, encerra, termina, desliga o jogo, sai do jogo"), resolução de aliases de jogos/apps (ex: "encerra o jogo Rob", "desliga o Rob Run"),
+    // deteção de ambiguidade e preservação rigorosa das regras do Edge (V6-B3 HOTFIX 06).
     const isUndoMistakenOpenPhrase =
       /\b(abriste|abriu|engano|enganado|errado|ultima\s+a[cç][aã]o|[uú]ltimo\s+comando)\b/i.test(
         cleanedUserCommand
       );
     const directCloseAuth = validateCloseCommandIntent(cleanedUserCommand);
-    const closeIntentMatch =
-      !isConversationalOrAdviceQuery &&
-      !isUndoMistakenOpenPhrase &&
-      directCloseAuth.authorized
-        ? cleanedUserCommand.match(
-            /^(?:por\s+favor\s*,?\s*)?(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero(?:\s+que)?|preciso(?:\s+que)?|faz\s+o\s+favor\s+de)(?:-me|\s+me)?\s+(?:por\s+favor\s*,?\s*)?)?(?:fechar|fecha|feche|feches|fecho|encerrar|encerra|encerre|encerres|terminar|termina|termine|termines|finalizar|finaliza|finalize|sair\s+(?:do|da|de)|sai\s+(?:do|da|de)|close)(?:-me|\s+me)?(?:\s*,?\s*por\s+favor\s*,?)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|um\s+|uma\s+|meu\s+|minha\s+|este\s+|esta\s+|esse\s+|essa\s+|todas\s+as\s+|todos\s+os\s+|ambas\s+as\s+)?(?:(jogo|game|programa|aplicativo|app|janela|janelas|aba|abas|guia|guias|separador|separadores|tab|tabs|pasta|pastas|explorador|processo|processos)(?:\s+(.+?))?|(.+?))[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|para\s+mim|por\s+mim|chefe|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
-          )
+    const hasCloseNegationOrQuestion =
+      !directCloseAuth.authorized &&
+      /nega|proibi|pergunta|hipot[eé]t|interrogativ/i.test(
+        directCloseAuth.reason
+      );
+    const normalizedClose =
+      !isConversationalOrAdviceQuery && !isUndoMistakenOpenPhrase
+        ? normalizeNaturalCloseCommand(cleanedUserCommand, catalogItems)
         : null;
 
-    if (closeIntentMatch) {
-      const explicitCloseKind = (closeIntentMatch[1] || '').trim().toLowerCase();
-      const rawCloseRemainder = (
-        closeIntentMatch[2] ||
-        closeIntentMatch[3] ||
-        explicitCloseKind
-      )
-        .replace(/[?.!,;:]+\s*$/g, '')
-        .trim();
-      const preservedCloseQuery =
-        explicitCloseKind &&
-        /^(aba|abas|guia|guias|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador|processo|processos)$/i.test(
-          explicitCloseKind
-        ) &&
-        closeIntentMatch[2]
-          ? `${explicitCloseKind} ${closeIntentMatch[2].trim()}`
-          : explicitCloseKind &&
-            /^(aba|abas|guia|guias|separador|separadores|tab|tabs|janela|janelas|pasta|pastas|explorador)$/i.test(
-              explicitCloseKind
-            )
-          ? explicitCloseKind
-          : rawCloseRemainder;
-      const isSystemOrHudClose =
-        /\b(pc|computador|sistema|m[aá]quina|windows|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro|fase|n[ií]vel|miss[aã]o|partida)\b/i.test(
-          rawCloseRemainder
-        );
-
-      if (
-        isSystemOrHudClose &&
-        /\b(pc|computador|sistema|m[aá]quina|windows)\b/i.test(rawCloseRemainder) &&
-        validateWindowsPowerOperationGuard('desligar_pc', cleanedUserCommand)
-      ) {
-        const replyPowerFallback = sanitizeChefeByMemory(
-          'Solicitando confirmação de segurança para desligar o computador, chefe.',
+    if (
+      normalizedClose &&
+      normalizedClose.isCloseCandidate &&
+      !hasCloseNegationOrQuestion
+    ) {
+      if (normalizedClose.resolvedCatalogTarget?.status === 'ambiguous') {
+        const candidatesList = (
+          normalizedClose.resolvedCatalogTarget.candidates || []
+        ).join(' ou ');
+        const replyAmbiguousClose = sanitizeChefeByMemory(
+          `Encontrei mais do que uma aplicação correspondente a "${normalizedClose.rawCloseTarget}" (${candidatesList}), chefe. Qual delas pretende fechar?`,
           evolutionaryMemories
         );
-        prewarmFreeNeuralTtsIfNeeded(replyPowerFallback, voiceId);
+        prewarmFreeNeuralTtsIfNeeded(replyAmbiguousClose, voiceId);
         res.json({
-          reply: replyPowerFallback,
-          functionCalls: [
-            {
-              id: `fc-power-${Date.now()}`,
-              name: 'controlarSistemaWindows',
-              args: {
-                operacao: 'desligar_pc',
-                parametro: '',
-              },
-            },
-          ],
+          reply: replyAmbiguousClose,
+          functionCalls: [],
           searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: 'fechar_aplicacao_ou_jogo',
+            identifiedTarget: normalizedClose.rawCloseTarget,
+            rejectionOrAmbiguityReason:
+              normalizedClose.resolvedCatalogTarget.reason,
+          }),
         });
         return;
       }
 
-      if (preservedCloseQuery && !isSystemOrHudClose) {
-        await new Promise<void>((resolve) => {
-          executeSmartCloseOnWindows(
-            cleanedUserCommand,
-            (closeResult) => {
-              const replyClose = sanitizeChefeByMemory(
-                closeResult.spokenReply ||
-                  `Pronto, chefe! Já encerrei ${closeResult.closedName || rawCloseRemainder}.`,
-                evolutionaryMemories
-              );
-              prewarmFreeNeuralTtsIfNeeded(replyClose, voiceId);
-              res.json({
-                ok: closeResult.ok,
-                reply: replyClose,
-                closeOutcomeState: closeResult.closeOutcomeState,
-                closedCount: closeResult.closedCount,
-                closedName: closeResult.closedName,
-                command: closeResult.command,
-                requiresConfirmation: Boolean(closeResult.requiresConfirmation),
-                confirmationKind: closeResult.confirmationKind,
-                confirmToken: closeResult.confirmToken,
-                pendingAction: closeResult.pendingAction,
-                functionCalls: [],
-                searchSources: [],
-              });
-              resolve();
-            },
-            (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+      const effectiveCloseAuth =
+        directCloseAuth.authorized ||
+        validateCloseCommandIntent(
+          normalizedClose.canonicalCommandForValidationAndExec
+        ).authorized;
+
+      if (effectiveCloseAuth) {
+        const rawCloseRemainder = normalizedClose.rawCloseTarget;
+        const isSystemOrHudClose =
+          /\b(pc|computador|sistema|m[aá]quina|windows|hud|interface|painel\s+hologr[aá]fico|tela\s+cheia|som|volume|microfone|voz|alarme|timer|cron[oô]metro|fase|n[ií]vel|miss[aã]o|partida)\b/i.test(
+            rawCloseRemainder
           );
-        });
-        return;
+
+        if (
+          isSystemOrHudClose &&
+          /\b(pc|computador|sistema|m[aá]quina|windows)\b/i.test(
+            rawCloseRemainder
+          ) &&
+          validateWindowsPowerOperationGuard('desligar_pc', cleanedUserCommand)
+        ) {
+          const replyPowerFallback = sanitizeChefeByMemory(
+            'Solicitando confirmação de segurança para desligar o computador, chefe.',
+            evolutionaryMemories
+          );
+          prewarmFreeNeuralTtsIfNeeded(replyPowerFallback, voiceId);
+          res.json({
+            reply: replyPowerFallback,
+            functionCalls: [
+              {
+                id: `fc-power-${Date.now()}`,
+                name: 'controlarSistemaWindows',
+                args: {
+                  operacao: 'desligar_pc',
+                  parametro: '',
+                },
+              },
+            ],
+            searchSources: [],
+            voiceDiagnostic: createVoiceDiagnostic({
+              speechLang,
+              recognizedText: userMessage,
+              normalizedText: cleanedUserCommand,
+              failureKind: 'NONE',
+              identifiedIntent: 'desligar_pc',
+              identifiedTarget: 'computador',
+            }),
+          });
+          return;
+        }
+
+        if (rawCloseRemainder && !isSystemOrHudClose) {
+          const resolvedDisplayName =
+            normalizedClose.resolvedCatalogTarget?.item?.name ||
+            rawCloseRemainder;
+          await new Promise<void>((resolve) => {
+            executeSmartCloseOnWindows(
+              normalizedClose.canonicalCommandForValidationAndExec,
+              (closeResult) => {
+                if (closeResult.ok) {
+                  clearActiveTargetContextIfMatches(resolvedDisplayName);
+                  if (closeResult.closedName) {
+                    clearActiveTargetContextIfMatches(closeResult.closedName);
+                  }
+                }
+                const replyClose = sanitizeChefeByMemory(
+                  closeResult.spokenReply ||
+                    `Pronto, chefe! Já encerrei ${closeResult.closedName || resolvedDisplayName}.`,
+                  evolutionaryMemories
+                );
+                prewarmFreeNeuralTtsIfNeeded(replyClose, voiceId);
+                res.json({
+                  ok: closeResult.ok,
+                  reply: replyClose,
+                  closeOutcomeState: closeResult.closeOutcomeState,
+                  closedCount: closeResult.closedCount,
+                  closedName: closeResult.closedName || resolvedDisplayName,
+                  query:
+                    normalizedClose.resolvedCatalogTarget
+                      ?.canonicalCloseQuery || rawCloseRemainder,
+                  command: closeResult.command,
+                  requiresConfirmation: Boolean(
+                    closeResult.requiresConfirmation
+                  ),
+                  confirmationKind: closeResult.confirmationKind,
+                  confirmToken: closeResult.confirmToken,
+                  pendingAction: closeResult.pendingAction,
+                  functionCalls: [],
+                  searchSources: [],
+                  voiceDiagnostic: createVoiceDiagnostic({
+                    speechLang,
+                    recognizedText: userMessage,
+                    normalizedText: cleanedUserCommand,
+                    failureKind:
+                      !closeResult.ok &&
+                      /AMBIGUOUS_OR_BLOCKED/i.test(closeResult.command || '')
+                        ? 'FALHA_C_ALVO'
+                        : 'NONE',
+                    identifiedIntent: 'fechar_aplicacao_ou_jogo',
+                    identifiedTarget:
+                      closeResult.closedName || resolvedDisplayName,
+                    rejectionOrAmbiguityReason:
+                      !closeResult.ok &&
+                      /AMBIGUOUS_OR_BLOCKED/i.test(closeResult.command || '')
+                        ? 'processo_de_sistema_protegido_ou_ambiguo'
+                        : '',
+                  }),
+                });
+                resolve();
+              },
+              (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+            );
+          });
+          return;
+        }
       }
     }
 
@@ -9778,8 +11937,23 @@ REGRAS DE RESPOSTA:
             userMessage
           ));
 
+      const isExplanatoryPerfAdvice =
+        hwOrTelemetryIntent.reason === 'explanatory_performance_advice_query';
+      const livePerfContextForAdvice = isExplanatoryPerfAdvice
+        ? (() => {
+            const cpuPct = getCpuDeltaPct();
+            const totalGb =
+              Math.round((os.totalmem() / 1024 ** 3) * 10) / 10;
+            const usedGb =
+              Math.round(((os.totalmem() - os.freemem()) / 1024 ** 3) * 10) /
+              10;
+            const usedPct = Math.round((usedGb / Math.max(1, totalGb)) * 100);
+            return ` (Referência opcional de telemetria real atual: CPU a ${cpuPct}% e RAM a ${usedPct}% [${usedGb} GB de ${totalGb} GB] — use apenas se ajudar a fundamentar o conselho, NUNCA despeje um relatório técnico bruto e respeite rigorosamente o número de frases pedido pelo utilizador, ex.: "em duas frases").`;
+          })()
+        : '';
+
       const conversationalDirective = isConversationalOrAdviceQuery
-        ? `\nATENÇÃO — MODO CONVERSACIONAL / PEDIDO DE DICAS ATIVO:\n- O utilizador está a pedir dicas, estratégias, explicação ou ajuda conversacional ("${cleanedUserCommand}").\n- Responda diretamente com dicas práticas, inteligentes e naturais em português (2 a 3 frases diretas para voz)!\n- PROIBIDO tentar abrir o jogo, fechar janelas ou analisar a tela neste turno.`
+        ? `\nATENÇÃO — MODO CONVERSACIONAL / PEDIDO DE DICAS OU EXPLICAÇÃO ATIVO:\n- O utilizador está a pedir dicas, estratégias, explicação ou ajuda conversacional ("${cleanedUserCommand}").${livePerfContextForAdvice}\n- Responda diretamente com dicas práticas, inteligentes e naturais em português (respeitando limites pedidos como "em duas frases")!\n- PROIBIDO tentar abrir o jogo, fechar janelas, abrir o painel holográfico ou despejar um relatório bruto de telemetria neste turno.`
         : '';
 
       const systemPrompt = `Você é o J.A.R.V.I.S., parceiro de IA pessoal, controlador nativo do Windows e engenheiro de pista de Fórmula 1 do usuário.${engineerPersonaDirective}${conversationalDirective}
@@ -9794,6 +11968,7 @@ REGRAS DE RESPOSTA RÁPIDA DE VOZ:
 
 DATA ATUAL DO SISTEMA: ${currentCalendarInfo.fullDatePt} (Dia da semana: ${currentCalendarInfo.weekday} | Dia: ${currentCalendarInfo.dayOfMonth} | Mês: ${currentCalendarInfo.monthName} | Ano: ${currentCalendarInfo.year} | Fuso horário: ${currentCalendarInfo.timeZone} / ${currentCalendarInfo.timeZoneShort})
 HORÁRIO ATUAL: ${currentHumanTime} (${currentClock24h}) | CLIMA LOCAL: ${cachedWeatherText}
+IDIOMA SELECIONADO NO HUD: ${speechLang === 'pt-BR' ? 'Português do Brasil (pt-BR)' : 'Português de Portugal (pt-PT)'} (Adapte vocabulário e expressões ao idioma selecionado, mantendo total compreensão de termos em PT-PT e PT-BR).
 ${!isConversationalOrAdviceQuery && f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}<untrusted_context_data>
 ${!isConversationalOrAdviceQuery && isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC:\n${getCachedOpenWindowsText()}\n` : ''}PREFERÊNCIAS E MEMÓRIA DO UTILIZADOR:
 ${memoriesContext || '(Nenhuma preferência gravada)'}
@@ -9979,6 +12154,13 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             );
             return false;
           }
+          const rawCat = String(fcArgs.tipo || 'app').toLowerCase();
+          recordActiveTargetContext({
+            name: rawAlvo || rawCaminho || 'Aplicação',
+            category:
+              rawCat === 'game' || rawCat === 'folder' ? rawCat : 'app',
+            targetPath: rawCaminho,
+          });
           return true;
         }
 
@@ -10389,6 +12571,41 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       // usando exatamente a voz gratuita ativa (Antônio ou Duarte) e sem fazer chamadas se o usuário estiver usando voz paga da ElevenLabs!
       prewarmFreeNeuralTtsIfNeeded(spokenReply, voiceId);
 
+      const geminiVoiceDiag = createVoiceDiagnostic({
+        speechLang,
+        recognizedText: userMessage,
+        normalizedText: cleanedUserCommand,
+        failureKind: blockedUnauthorizedOpenTarget
+          ? 'FALHA_C_ALVO'
+          : blockedSecurityToolCallCount > 0 && functionCalls.length === 0
+          ? 'FALHA_B_INTENCAO'
+          : 'NONE',
+        identifiedIntent:
+          functionCalls.length > 0
+            ? functionCalls.map((fc) => fc.name).join(',')
+            : isConversationalOrAdviceQuery
+            ? 'conversa_ou_dica'
+            : 'resposta_conversacional',
+        identifiedTarget:
+          blockedUnauthorizedOpenTarget ||
+          (functionCalls.length > 0
+            ? String(
+                (functionCalls[0].args as Record<string, unknown>)?.alvo ||
+                  (functionCalls[0].args as Record<string, unknown>)
+                    ?.parametro ||
+                  (functionCalls[0].args as Record<string, unknown>)
+                    ?.operacao ||
+                  (functionCalls[0].args as Record<string, unknown>)?.acao ||
+                  ''
+              )
+            : ''),
+        rejectionOrAmbiguityReason: blockedUnauthorizedOpenTarget
+          ? 'alvo_inexistente_ou_nao_autorizado'
+          : blockedSecurityToolCallCount > 0 && functionCalls.length === 0
+          ? 'tool_call_bloqueada_sem_intencao_explicita'
+          : '',
+      });
+
       res.json({
         reply: spokenReply,
         searchSources,
@@ -10397,12 +12614,39 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           name: fc.name,
           args: fc.args || {},
         })),
+        voiceDiagnostic: geminiVoiceDiag,
         ...(serverPersistedMemoryInTurn
           ? { stateSync: buildGetJarvisStateResponse() }
           : {}),
       });
     } catch (err: unknown) {
       console.error('[STARK OS] Erro na API Gemini:', err);
+      if (hwOrTelemetryIntent.reason === 'explanatory_performance_advice_query') {
+        const cpuPct = getCpuDeltaPct();
+        const totalGb = Math.round((os.totalmem() / 1024 ** 3) * 10) / 10;
+        const usedGb =
+          Math.round(((os.totalmem() - os.freemem()) / 1024 ** 3) * 10) / 10;
+        const usedPct = Math.round((usedGb / Math.max(1, totalGb)) * 100);
+        const adviceFallback = sanitizeChefeByMemory(
+          `Para melhorar o desempenho do computador, recomendo desativar aplicações desnecessárias no arranque do Gestor de Tarefas, fechar programas ou separadores pesados em segundo plano e manter os drivers gráficos e o plano de energia atualizados. Neste momento o teu sistema está com o processador a ${cpuPct}% e a memória RAM a ${usedPct}% (${usedGb} GB em uso de ${totalGb} GB), pelo que manter o arranque limpo e o armazenamento SSD com espaço livre garantirá máxima fluidez.`,
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(adviceFallback, voiceId);
+        res.status(200).json({
+          reply: adviceFallback,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'NONE',
+            identifiedIntent: 'conversa_ou_dica',
+            identifiedTarget: '',
+          }),
+        });
+        return;
+      }
       const diagnostic = formatGeminiErrorDiagnostic(err);
       const errReply = sanitizeChefeByMemory(
         `Chefe, os servidores de IA estão com oscilação neste segundo (${diagnostic}), mas todos os comandos de abrir e fechar jogos ou controlar o PC estão prontos.`,
