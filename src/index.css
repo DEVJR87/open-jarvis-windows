@@ -2,16 +2,100 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
-  :root {
+  :root,
+  [data-hud-theme="cyan"] {
     --font-display: 'Orbitron', sans-serif;
     --font-sans: 'Rajdhani', sans-serif;
     --font-mono: 'JetBrains Mono', monospace;
+
+    /* Tokens Semânticos STARK OS Visual V1 — Tema Padrão: Stark Cyan */
+    --stark-bg-deep: #010409;
+    --stark-primary: #00f3ff;
+    --stark-primary-rgb: 0, 243, 255;
+    --stark-secondary: #0077ff;
+    --stark-secondary-rgb: 0, 119, 255;
+    --stark-accent-speak: #ff9900;
+    --stark-accent-speak-rgb: 255, 153, 0;
+    --stark-core: #e0faff;
+    --stark-text: #e0faff;
+    --stark-text-muted: rgba(165, 243, 252, 0.72);
+    --stark-surface-top: rgba(6, 17, 34, 0.92);
+    --stark-surface-bottom: rgba(2, 8, 18, 0.96);
+    --stark-surface-solid: #030b17;
+    --stark-border: rgba(0, 243, 255, 0.24);
+    --stark-border-strong: rgba(0, 243, 255, 0.52);
+    --stark-glow: rgba(0, 243, 255, 0.055);
+    --stark-inset-highlight: rgba(0, 243, 255, 0.18);
+    --stark-critical: #ff3b3b;
+  }
+
+  [data-hud-theme="gold"] {
+    --stark-bg-deep: #070502;
+    --stark-primary: #fbbf24;
+    --stark-primary-rgb: 251, 191, 36;
+    --stark-secondary: #d97706;
+    --stark-secondary-rgb: 217, 119, 6;
+    --stark-accent-speak: #00e5ff;
+    --stark-accent-speak-rgb: 0, 229, 255;
+    --stark-core: #fffbeb;
+    --stark-text: #fef3c7;
+    --stark-text-muted: rgba(253, 230, 138, 0.74);
+    --stark-surface-top: rgba(28, 18, 6, 0.92);
+    --stark-surface-bottom: rgba(12, 8, 3, 0.96);
+    --stark-surface-solid: #110b04;
+    --stark-border: rgba(251, 191, 36, 0.3);
+    --stark-border-strong: rgba(251, 191, 36, 0.58);
+    --stark-glow: rgba(245, 158, 11, 0.07);
+    --stark-inset-highlight: rgba(251, 191, 36, 0.22);
+    --stark-critical: #ff3b3b;
+  }
+
+  [data-hud-theme="crimson"] {
+    --stark-bg-deep: #080203;
+    --stark-primary: #f87171;
+    --stark-primary-rgb: 248, 113, 113;
+    --stark-secondary: #dc2626;
+    --stark-secondary-rgb: 220, 38, 38;
+    --stark-accent-speak: #fbbf24;
+    --stark-accent-speak-rgb: 251, 191, 36;
+    --stark-core: #fef2f2;
+    --stark-text: #fee2e2;
+    --stark-text-muted: rgba(254, 202, 202, 0.74);
+    --stark-surface-top: rgba(28, 7, 10, 0.92);
+    --stark-surface-bottom: rgba(12, 3, 5, 0.96);
+    --stark-surface-solid: #130407;
+    --stark-border: rgba(248, 113, 113, 0.3);
+    --stark-border-strong: rgba(248, 113, 113, 0.58);
+    --stark-glow: rgba(239, 68, 68, 0.07);
+    --stark-inset-highlight: rgba(248, 113, 113, 0.22);
+    --stark-critical: #fbbf24;
+  }
+
+  [data-hud-theme="emerald"] {
+    --stark-bg-deep: #020806;
+    --stark-primary: #34d399;
+    --stark-primary-rgb: 52, 211, 153;
+    --stark-secondary: #059669;
+    --stark-secondary-rgb: 5, 150, 105;
+    --stark-accent-speak: #38bdf8;
+    --stark-accent-speak-rgb: 56, 189, 248;
+    --stark-core: #ecfdf5;
+    --stark-text: #d1fae5;
+    --stark-text-muted: rgba(167, 243, 208, 0.74);
+    --stark-surface-top: rgba(5, 24, 18, 0.92);
+    --stark-surface-bottom: rgba(2, 11, 8, 0.96);
+    --stark-surface-solid: #03120d;
+    --stark-border: rgba(52, 211, 153, 0.28);
+    --stark-border-strong: rgba(52, 211, 153, 0.56);
+    --stark-glow: rgba(16, 185, 129, 0.065);
+    --stark-inset-highlight: rgba(52, 211, 153, 0.2);
+    --stark-critical: #ff3b3b;
   }
 
   body {
     font-family: var(--font-sans);
-    background-color: #010409;
-    color: #e0faff;
+    background-color: var(--stark-bg-deep, #010409);
+    color: var(--stark-text, #e0faff);
     overflow: hidden;
     width: 100vw;
     height: 100vh;
@@ -33,29 +117,39 @@
 
 /* Fundo Espacial Stark OS Modo Furtivo (Tema Padrão: Stark Cyan) */
 .stark-stealth-bg {
-  background-color: #010409;
+  background-color: var(--stark-bg-deep);
   background-image:
-    radial-gradient(circle at 50% 48%, rgba(0, 243, 255, 0.085) 0%, rgba(0, 110, 255, 0.025) 38%, rgba(1, 4, 9, 1) 75%);
+    radial-gradient(
+      circle at 50% 48%,
+      rgba(var(--stark-primary-rgb), 0.085) 0%,
+      rgba(var(--stark-secondary-rgb), 0.025) 38%,
+      var(--stark-bg-deep) 75%
+    );
 }
 
 /* Grade tática holográfica cinematográfica (leve para Eco GPU) */
 .stark-grid-bg {
-  background-color: #010409;
+  background-color: var(--stark-bg-deep);
   background-image:
-    radial-gradient(circle at 50% 46%, rgba(0, 243, 255, 0.08) 0%, rgba(0, 72, 160, 0.03) 34%, rgba(1, 4, 9, 0.99) 70%),
-    linear-gradient(rgba(0, 243, 255, 0.028) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(0, 243, 255, 0.028) 1px, transparent 1px);
+    radial-gradient(
+      circle at 50% 46%,
+      rgba(var(--stark-primary-rgb), 0.08) 0%,
+      rgba(var(--stark-secondary-rgb), 0.03) 34%,
+      var(--stark-bg-deep) 70%
+    ),
+    linear-gradient(rgba(var(--stark-primary-rgb), 0.028) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(var(--stark-primary-rgb), 0.028) 1px, transparent 1px);
   background-size: 100% 100%, 48px 48px, 48px 48px;
 }
 
-/* Painel Holográfico Stark Refinado (bordas precisas e alto contraste, 0% blur pesado) */
+/* Painel Holográfico Stark Refinado (Classic Evolution + Acabamento Holográfico) */
 .hud-panel {
-  background: linear-gradient(168deg, rgba(6, 17, 34, 0.92) 0%, rgba(2, 8, 18, 0.96) 100%);
-  border: 1px solid rgba(0, 243, 255, 0.24);
+  background: linear-gradient(168deg, var(--stark-surface-top) 0%, var(--stark-surface-bottom) 100%);
+  border: 1px solid var(--stark-border);
   box-shadow:
     0 10px 30px rgba(0, 0, 0, 0.45),
-    0 0 22px rgba(0, 243, 255, 0.055),
-    inset 0 1px 0 rgba(0, 243, 255, 0.18);
+    0 0 22px var(--stark-glow),
+    inset 0 1px 0 var(--stark-inset-highlight);
 }
 
 /* === TEMA 2: MARK 85 GOLD (DOURADO / ÂMBAR IRON MAN) === */
@@ -133,6 +227,28 @@
   background: rgba(52, 211, 153, 0.35);
 }
 
+/* === MODO TACTICAL GAMING / ECO GPU (.eco-flat & .stark-eco-gpu) ===
+   Desativa blur de composição DWM, sombras multi-camada e transformações 3D
+   para garantir 0% de overhead na GPU durante jogos pesados (eFootball, F1 25, ROB RUN) */
+.eco-flat .hud-panel,
+.stark-eco-gpu .hud-panel {
+  background: var(--stark-surface-solid) !important;
+  box-shadow: inset 0 1px 0 var(--stark-inset-highlight) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.eco-flat [class*="backdrop-blur"],
+.stark-eco-gpu [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.eco-flat [class*="drop-shadow"],
+.stark-eco-gpu [class*="drop-shadow"] {
+  filter: none !important;
+}
+
 /* Inclinação sutil de visor nas asas laterais (desativada automaticamente no Modo Eco) */
 @media (min-width: 1024px) {
   .hud-wing-left {
@@ -146,8 +262,11 @@
     will-change: transform;
   }
   .eco-flat .hud-wing-left,
-  .eco-flat .hud-wing-right {
+  .eco-flat .hud-wing-right,
+  .stark-eco-gpu .hud-wing-left,
+  .stark-eco-gpu .hud-wing-right {
     transform: none;
+    will-change: auto;
   }
 }
 
@@ -159,9 +278,9 @@
   background: rgba(2, 6, 13, 0.6);
 }
 .hud-scroll::-webkit-scrollbar-thumb {
-  background: rgba(0, 243, 255, 0.3);
+  background: rgba(var(--stark-primary-rgb), 0.32);
   border-radius: 2px;
 }
 .hud-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 243, 255, 0.65);
+  background: rgba(var(--stark-primary-rgb), 0.68);
 }

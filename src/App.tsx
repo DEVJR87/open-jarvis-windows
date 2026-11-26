@@ -3397,44 +3397,18 @@ export default function App() {
         return;
       }
 
-      // Interceta respostas diretas de confirmação/cancelamento quando há uma operação sensível pendente
-      const activePending = pendingConfirmationRef.current;
-      if (activePending && activePending.expiresAt > Date.now()) {
-        const strippedConfirm = stripLeadingWakeWord(cleanCmd)
-          .toLowerCase()
-          .normalize('NFD')
-          .replace(/[\u0300-\u036f]/g, '')
-          .replace(/[^a-z0-9\s]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-
-        const isApprove =
-          /^(sim|confirmar|confirma|confirmo|ok|claro|pode avancar|avanca|avancar|executa|executar|prosseguir|prossegue|sim confirmar|sim pode|confirma isso|pode confirmar)$/.test(
-            strippedConfirm
-          );
-        const isCancel =
-          /^(nao|cancelar|cancela|cancelo|abortar|aborta|para|parar|esquece|deixa estar|nao cancelar|cancela isso)$/.test(
-            strippedConfirm
-          );
-
-        if (isApprove || isCancel) {
-          setMessages((prev) => [
-            {
-              id: `u-sec-${Date.now()}`,
-              sender: 'user',
-              text: cleanCmd,
-              timestamp: now,
-              viaVoice,
-            },
-            ...prev,
-          ]);
-          await resolvePendingConfirmation(isApprove);
-          return;
-        }
-      }
-
       // Única exceção local permitida: "mostrar hud", "ocultar hud", "limpar tela"
       if (tryLocalHudVisibilityOnly(cleanCmd)) {
+        if (pendingConfirmationRef.current) {
+          const staleToken = pendingConfirmationRef.current.confirmToken;
+          setPendingConfirmation(null);
+          pendingConfirmationRef.current = null;
+          void jarvisFetch('/api/jarvis/execute-native', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ cancelToken: staleToken }),
+          }).catch(() => {});
+        }
         setMessages((prev) => [
           {
             id: `u-${Date.now()}`,
@@ -3557,7 +3531,29 @@ export default function App() {
           : [];
         let overrideSpokenReply = '';
 
-        // Compatibilidade Smart Close Etapa B (quando o roteador direto de fecho em /api/jarvis/chat pede confirmação de fecho forçado)
+        // M01: Sincroniza o estado do modal de confirmação em 2 passos quando resolvido ou invalidado no servidor
+        if (
+          (data?.confirmationResolved || data?.confirmationInvalidated) &&
+          !data?.requiresConfirmation
+        ) {
+          setPendingConfirmation(null);
+          pendingConfirmationRef.current = null;
+          if (data?.confirmationResolved) {
+            appendLog(
+              'BRIDGE',
+              String(
+                data.command ||
+                  (data.confirmed
+                    ? 'SECURITY.CONFIRM_VOICE()'
+                    : 'SECURITY.CANCEL_VOICE()')
+              ),
+              String(data.reply || 'Confirmação processada pelo servidor.'),
+              Math.round(performance.now() - t0)
+            );
+          }
+        }
+
+        // Compatibilidade Smart Close Etapa B + M01 (quando o servidor solicita ou mantém confirmação em 2 passos)
         if (data?.requiresConfirmation && data?.confirmToken) {
           const pa = data.pendingAction as
             | { operation?: string; label?: string; expiresAt?: number }
@@ -3582,8 +3578,12 @@ export default function App() {
           }
           appendLog(
             'BRIDGE',
-            `SECURITY.PENDING_CONFIRM("${pa?.operation || 'forcar_fechar_programa'}")`,
-            'Aguardando confirmação explícita do utilizador (2 passos).',
+            data?.confirmationRejectedIsolatedSim
+              ? 'SECURITY.ISOLATED_SIM_REJECTED()'
+              : `SECURITY.PENDING_CONFIRM("${pa?.operation || 'forcar_fechar_programa'}")`,
+            data?.confirmationRejectedIsolatedSim
+              ? '«Sim» isolado recusado por segurança; aguardando confirmação explícita.'
+              : 'Aguardando confirmação explícita do utilizador (2 passos).',
             Math.round(performance.now() - t0)
           );
         }

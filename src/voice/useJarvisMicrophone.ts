@@ -6,12 +6,14 @@ import {
   normalizeWakeWordCommand,
   extractCommandFromLastWakeWord,
   checkIsEchoFromJarvisSpeakers,
+  LEADING_WAKE_ORIGINAL_REGEX,
+  TRAILING_WAKE_ORIGINAL_REGEX,
 } from './wakeWordFilter';
 
 /**
- * V6-B4 Etapa 1.3: Preserva comandos curtos em que a wake word "Jarvis" foi dita no final
- * da frase (ex.: "Abre o Rob Run, Jarvis" -> "Jarvis, Abre o Rob Run"), sem alterar wakeWordFilter.ts
- * e sem permitir que parágrafos longos de TV (> 10 palavras) sejam confundidos com comandos.
+ * V6-B4 Etapa 1.4-A: Preserva comandos curtos em que a wake word "Jarvis" foi dita no final
+ * da frase (ex.: "Fecha-a, Jarvis" -> "Jarvis, Fecha-a", "Abre a Calculadora, Jarvis" -> "Jarvis, Abre a Calculadora"),
+ * sem alterar wakeWordFilter.ts e sem permitir que parágrafos longos de TV (> 10 palavras) sejam confundidos com comandos.
  */
 export function normalizeVoiceCommandPreservingTrailingWakeWord(
   rawText: string
@@ -20,7 +22,11 @@ export function normalizeVoiceCommandPreservingTrailingWakeWord(
   if (!trimmed) return '';
   const normalized = normalizeWakeWordCommand(trimmed);
   if (normalized === 'Jarvis') {
-    const withoutWake = stripLeadingWakeWord(trimmed);
+    const withoutWake = trimmed
+      .replace(LEADING_WAKE_ORIGINAL_REGEX, '')
+      .replace(TRAILING_WAKE_ORIGINAL_REGEX, '')
+      .replace(/^[,.\s!?:;-]+|[,.\s!?:;-]+$/g, '')
+      .trim();
     const wordCount = withoutWake.split(/\s+/).filter(Boolean).length;
     if (
       withoutWake.length >= 2 &&
@@ -28,7 +34,11 @@ export function normalizeVoiceCommandPreservingTrailingWakeWord(
       wordCount <= 10 &&
       !hasWakeWordPhonetic(withoutWake)
     ) {
-      return `Jarvis, ${withoutWake}`;
+      const canonicalEnclitic = withoutWake.replace(
+        /^((?:(?:podes|pode|podias|poderia|quero)\s+)?(?:fecha|fechar|feche|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue|abre|abrir|abra|inicia|iniciar|inicie|executa|executar|execute|arranca|arrancar|lan[cç]a|lan[cç]ar|minimiza|minimizar|maximiza|maximizar|restaura|restaurar))\s+(o|a)$/i,
+        '$1-$2'
+      );
+      return `Jarvis, ${canonicalEnclitic}`;
     }
   }
   return normalized;
@@ -146,6 +156,10 @@ export function useJarvisMicrophone({
   const lastRecognitionEventMsRef = useRef<number>(0);
   const lastRecognitionEndMsRef = useRef<number>(0);
   const lastAccumulatedChunkMsRef = useRef<number>(0);
+  const lastUnwakedShortChunkRef = useRef<{
+    text: string;
+    timestampMs: number;
+  } | null>(null);
   const lastAudibleMicMsRef = useRef<number>(0);
   const lastMicAmpUiUpdateMsRef = useRef<number>(0);
 
@@ -232,6 +246,7 @@ export function useJarvisMicrophone({
     accumulatedFinalRef.current = '';
     pendingInterimRef.current = '';
     lastDraftTextRef.current = '';
+    lastUnwakedShortChunkRef.current = null;
     activeConversationUntilRef.current = 0;
     setLiveTranscript('');
 
@@ -421,6 +436,7 @@ export function useJarvisMicrophone({
       accumulatedFinalRef.current = '';
       pendingInterimRef.current = '';
       lastDraftTextRef.current = '';
+      lastUnwakedShortChunkRef.current = null;
       // Fecha imediatamente a janela pós-wake-word ao despachar o comando para a TV nunca sequestrar a escuta seguinte!
       activeConversationUntilRef.current = 0;
       setLiveTranscript('');
@@ -572,9 +588,20 @@ export function useJarvisMicrophone({
         }
 
         if (hasWakeWordPhonetic(finalChunk)) {
-          // Corta 100% do que a TV falou ANTES da última ocorrência de "Jarvis" (ou homófono PT-PT)!
+          // V6-B4 Etapa 1.4-A: Se o navegador partiu "Fecha-a, Jarvis" em 2 chunks finais ("Fecha-a" e "Jarvis") em <= 2,2s,
+          // recompõe a frase curta antes de normalizar a wake word no final.
+          const candidateFinal =
+            !hasWakeWordPhonetic(accumulatedFinalRef.current) &&
+            lastUnwakedShortChunkRef.current &&
+            nowChunkMs - lastUnwakedShortChunkRef.current.timestampMs <= 2200 &&
+            normalizeWakeWordCommand(finalChunk) === 'Jarvis'
+              ? `${lastUnwakedShortChunkRef.current.text}, ${finalChunk.trim()}`
+              : finalChunk;
+          lastUnwakedShortChunkRef.current = null;
           const slicedFinal =
-            extractCommandFromLastWakeWord(finalChunk) || finalChunk.trim();
+            normalizeVoiceCommandPreservingTrailingWakeWord(candidateFinal) ||
+            extractCommandFromLastWakeWord(candidateFinal) ||
+            finalChunk.trim();
           accumulatedFinalRef.current = slicedFinal;
           lastAccumulatedChunkMsRef.current = nowChunkMs;
           activeConversationUntilRef.current = Math.max(
@@ -587,6 +614,7 @@ export function useJarvisMicrophone({
           nowChunkMs < activeConversationUntilRef.current
         ) {
           // O utilizador disse "Jarvis" há menos de 4,5s e agora completou a frase no bloco seguinte
+          lastUnwakedShortChunkRef.current = null;
           const basePrefix =
             accumulatedFinalRef.current ||
             (wakeWordOnlyRef.current ? 'Jarvis' : '');
@@ -601,17 +629,37 @@ export function useJarvisMicrophone({
           accumulatedFinalRef.current = combinedWords;
           lastAccumulatedChunkMsRef.current = nowChunkMs;
         } else {
-          // Fala de fundo / TV sem wake word: descarta imediatamente do acumulador!
+          // Fala de fundo / TV sem wake word: descarta imediatamente do acumulador principal,
+          // mas guarda apenas frases curtas (<= 8 palavras) por 2,2s caso o utilizador diga "... Jarvis" no fim.
           accumulatedFinalRef.current = '';
+          const trimmedShort = finalChunk.trim();
+          const shortWords = trimmedShort.split(/\s+/).filter(Boolean);
+          if (shortWords.length >= 1 && shortWords.length <= 8) {
+            lastUnwakedShortChunkRef.current = {
+              text: trimmedShort,
+              timestampMs: nowChunkMs,
+            };
+          } else {
+            lastUnwakedShortChunkRef.current = null;
+          }
         }
       }
 
       // Tratamento cirúrgico do bloco interim: se "Jarvis" apareceu no meio da fala da TV,
-      // corta tudo o que veio antes de "Jarvis" imediatamente!
+      // corta tudo o que veio antes de "Jarvis" imediatamente (preservando wake word no final de frases curtas)!
       if (interim.trim()) {
         if (hasWakeWordPhonetic(interim)) {
+          const candidateInterim =
+            !hasWakeWordPhonetic(accumulatedFinalRef.current) &&
+            lastUnwakedShortChunkRef.current &&
+            nowChunkMs - lastUnwakedShortChunkRef.current.timestampMs <= 2200 &&
+            normalizeWakeWordCommand(interim) === 'Jarvis'
+              ? `${lastUnwakedShortChunkRef.current.text}, ${interim.trim()}`
+              : interim;
           const slicedInterim =
-            extractCommandFromLastWakeWord(interim) || interim.trim();
+            normalizeVoiceCommandPreservingTrailingWakeWord(candidateInterim) ||
+            extractCommandFromLastWakeWord(candidateInterim) ||
+            interim.trim();
           if (!hasWakeWordPhonetic(accumulatedFinalRef.current)) {
             accumulatedFinalRef.current = '';
           }
@@ -701,13 +749,16 @@ export function useJarvisMicrophone({
       }
       setFilteredPreviewText('');
 
-      // Isola sempre a partir da última wake word ("Jarvis" ou homófono PT-PT)
+      // Isola sempre a partir da última wake word ("Jarvis" ou homófono PT-PT), preservando frases curtas com wake word no final
       const fullDraft = hasWakeWordPhonetic(rawCombinedDraft)
-        ? extractCommandFromLastWakeWord(rawCombinedDraft) || rawCombinedDraft
+        ? normalizeVoiceCommandPreservingTrailingWakeWord(rawCombinedDraft) ||
+          extractCommandFromLastWakeWord(rawCombinedDraft) ||
+          rawCombinedDraft
         : rawCombinedDraft;
 
       // Exibe na legenda o comando válido em tempo real (normalizando homófonos PT-PT para "Jarvis")
-      const displayDraft = normalizeWakeWordCommand(fullDraft);
+      const displayDraft =
+        normalizeVoiceCommandPreservingTrailingWakeWord(fullDraft);
       setLiveTranscript(displayDraft);
       triggerSubtitleBrieflyRef.current(5500);
 
@@ -738,7 +789,17 @@ export function useJarvisMicrophone({
         ''
       );
 
+      // V6-B4 Etapa 1.4-A: Pronomes enclíticos ("Fecha-a", "Fecha-o", "Abre-o"), wake word no final ("Fecha a, Jarvis")
+      // e alvos contextuais completos ("fecha o jogo", "fecha a aplicacao") são comandos completos e não caudas truncadas.
+      const hasEncliticPronounOrTrailingWake =
+        /-(?:o|a|os|as)\b/i.test(fullDraft) ||
+        TRAILING_WAKE_ORIGINAL_REGEX.test(rawCombinedDraft) ||
+        /\b(?:fecha|fechar|encerra|encerrar|termina|terminar|desliga|desligar|abre|abrir|inicia|iniciar|minimiza|maximiza|restaura)\s+(?:o\s+jogo|a\s+aplicacao|o\s+programa|a\s+app)$/i.test(
+          cleanAscii
+        );
+
       const isIncompleteCommandTail =
+        !hasEncliticPronounOrTrailingWake &&
         /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|fechar|fecha)(?:\s+(?:o|a|os|as|um|uma|meu|minha))?(?:\s+(?:jogo|game|programa|aplicativo|app|pasta))?$/i.test(
           cleanAscii
         );
@@ -910,18 +971,21 @@ export function useJarvisMicrophone({
           .trim();
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
+        lastUnwakedShortChunkRef.current = null;
         activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         if (leftover && !isEchoFromJarvisSpeakers(leftover)) {
           const slicedLeftover = hasWakeWordPhonetic(leftover)
-            ? extractCommandFromLastWakeWord(leftover) || leftover
+            ? normalizeVoiceCommandPreservingTrailingWakeWord(leftover) ||
+              extractCommandFromLastWakeWord(leftover) ||
+              leftover
             : leftover;
           if (
             slicedLeftover &&
             (!wakeWordOnlyRef.current || hasWakeWordPhonetic(slicedLeftover))
           ) {
             processUserCommandRef.current?.(
-              normalizeWakeWordCommand(slicedLeftover)
+              normalizeVoiceCommandPreservingTrailingWakeWord(slicedLeftover)
                 .split(/\s+/)
                 .slice(0, 18)
                 .join(' '),

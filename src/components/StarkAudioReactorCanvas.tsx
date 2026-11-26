@@ -246,14 +246,29 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
           );
         }
         rawEnergy = 0.46 + Math.sin(tick * 0.21) * 0.24;
-      } else if (state === 'processing' || state === 'critical') {
+      } else if (state === 'processing') {
+        // Assinatura Sináptica Centrípeta: onda dupla em hélice contínua (pensamento neural Gemini)
         for (let i = 0; i < 64; i++) {
-          freqBuffer[i] = Math.floor(90 + Math.sin(tick * 0.28 + i * 0.4) * 75);
+          const helixA = Math.sin(tick * 0.34 - i * 0.29) * 0.5 + 0.5;
+          const helixB = Math.cos(tick * 0.26 + i * 0.19) * 0.5 + 0.5;
+          freqBuffer[i] = Math.floor(55 + (helixA * 95 + helixB * 45));
           timeBuffer[i] = Math.floor(
-            128 + Math.cos(tick * 0.25 + i * 0.3) * 30
+            128 + Math.sin(tick * 0.32 - i * 0.4) * 24
           );
         }
-        rawEnergy = 0.36;
+        rawEnergy = 0.28 + Math.sin(tick * 0.18) * 0.06;
+      } else if (state === 'critical') {
+        // Assinatura de Alerta Tático / Confirmação M01: batimento duplo de alta prioridade
+        const alertBeat =
+          Math.pow(Math.max(0, Math.sin(tick * 0.19)), 2) * 0.65 + 0.35;
+        for (let i = 0; i < 64; i++) {
+          const sectorGate = i % 8 < 5 ? 1 : 0.45;
+          freqBuffer[i] = Math.floor((85 + alertBeat * 135) * sectorGate);
+          timeBuffer[i] = Math.floor(
+            128 + Math.cos(tick * 0.36 + (i % 8) * 0.7) * 38 * alertBeat
+          );
+        }
+        rawEnergy = 0.34 + alertBeat * 0.22;
       } else {
         for (let i = 0; i < 64; i++) {
           freqBuffer[i] = Math.floor(20 + Math.sin(tick * 0.05 + i * 0.2) * 14);
@@ -273,21 +288,31 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
         }
       }
 
-      // Paleta Cinematográfica Stark OS adaptada ao Tema Visual escolhido pelo utilizador
+      // Paleta Cinematográfica Stark OS V1-A com 5 estados distintos por tema
       const activeTheme = hudThemeRef.current;
-      const isActiveSpeak =
-        state === 'speaking' || state === 'critical' || state === 'processing';
 
       const themePalettes = {
         cyan: {
           idle: {
             primary: '#00d9ff',
-            listen: '#00f3ff',
             secondary: '#0077ff',
-            listenSec: '#55ffcc',
             core: '#e0faff',
+            glow: 'rgba(0, 217, 255, ',
+            secGlow: 'rgba(0, 119, 255, ',
+          },
+          listening: {
+            primary: '#00f3ff',
+            secondary: '#55ffcc',
+            core: '#f0ffff',
             glow: 'rgba(0, 243, 255, ',
-            secGlow: 'rgba(0, 140, 255, ',
+            secGlow: 'rgba(85, 255, 204, ',
+          },
+          processing: {
+            primary: '#38bdf8',
+            secondary: '#818cf8',
+            core: '#eef2ff',
+            glow: 'rgba(99, 102, 241, ',
+            secGlow: 'rgba(56, 189, 248, ',
           },
           speak: {
             primary: '#ff9900',
@@ -296,16 +321,35 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
             glow: 'rgba(255, 153, 0, ',
             secGlow: 'rgba(255, 224, 102, ',
           },
+          critical: {
+            primary: '#ff3b3b',
+            secondary: '#ff9900',
+            core: '#ffe4e6',
+            glow: 'rgba(255, 59, 59, ',
+            secGlow: 'rgba(255, 153, 0, ',
+          },
         },
         gold: {
           idle: {
             primary: '#f59e0b',
-            listen: '#fbbf24',
             secondary: '#d97706',
-            listenSec: '#fde68a',
             core: '#fffbeb',
             glow: 'rgba(245, 158, 11, ',
             secGlow: 'rgba(217, 119, 6, ',
+          },
+          listening: {
+            primary: '#fbbf24',
+            secondary: '#fde68a',
+            core: '#ffffff',
+            glow: 'rgba(251, 191, 36, ',
+            secGlow: 'rgba(253, 230, 138, ',
+          },
+          processing: {
+            primary: '#38bdf8',
+            secondary: '#fbbf24',
+            core: '#f0f9ff',
+            glow: 'rgba(56, 189, 248, ',
+            secGlow: 'rgba(251, 191, 36, ',
           },
           speak: {
             primary: '#00e5ff',
@@ -314,16 +358,35 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
             glow: 'rgba(0, 229, 255, ',
             secGlow: 'rgba(125, 211, 252, ',
           },
+          critical: {
+            primary: '#ff3b3b',
+            secondary: '#fbbf24',
+            core: '#ffe4e6',
+            glow: 'rgba(255, 59, 59, ',
+            secGlow: 'rgba(251, 191, 36, ',
+          },
         },
         crimson: {
           idle: {
             primary: '#ef4444',
-            listen: '#ff3b3b',
             secondary: '#b91c1c',
-            listenSec: '#fca5a5',
             core: '#fef2f2',
             glow: 'rgba(239, 68, 68, ',
             secGlow: 'rgba(185, 28, 28, ',
+          },
+          listening: {
+            primary: '#ff4d4d',
+            secondary: '#fca5a5',
+            core: '#fff5f5',
+            glow: 'rgba(255, 77, 77, ',
+            secGlow: 'rgba(252, 165, 165, ',
+          },
+          processing: {
+            primary: '#fb923c',
+            secondary: '#f43f5e',
+            core: '#fff7ed',
+            glow: 'rgba(251, 146, 60, ',
+            secGlow: 'rgba(244, 63, 94, ',
           },
           speak: {
             primary: '#fbbf24',
@@ -332,16 +395,35 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
             glow: 'rgba(251, 191, 36, ',
             secGlow: 'rgba(253, 230, 138, ',
           },
+          critical: {
+            primary: '#ff2a2a',
+            secondary: '#fbbf24',
+            core: '#ffffff',
+            glow: 'rgba(255, 42, 42, ',
+            secGlow: 'rgba(251, 191, 36, ',
+          },
         },
         emerald: {
           idle: {
             primary: '#10b981',
-            listen: '#34d399',
             secondary: '#059669',
-            listenSec: '#a7f3d0',
             core: '#ecfdf5',
             glow: 'rgba(16, 185, 129, ',
             secGlow: 'rgba(5, 150, 105, ',
+          },
+          listening: {
+            primary: '#34d399',
+            secondary: '#a7f3d0',
+            core: '#f0fdf4',
+            glow: 'rgba(52, 211, 153, ',
+            secGlow: 'rgba(167, 243, 208, ',
+          },
+          processing: {
+            primary: '#2dd4bf',
+            secondary: '#38bdf8',
+            core: '#f0fdfa',
+            glow: 'rgba(45, 212, 191, ',
+            secGlow: 'rgba(56, 189, 248, ',
           },
           speak: {
             primary: '#38bdf8',
@@ -350,31 +432,39 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
             glow: 'rgba(56, 189, 248, ',
             secGlow: 'rgba(125, 211, 252, ',
           },
+          critical: {
+            primary: '#ff3b3b',
+            secondary: '#ff9900',
+            core: '#ffe4e6',
+            glow: 'rgba(255, 59, 59, ',
+            secGlow: 'rgba(255, 153, 0, ',
+          },
         },
       } as const;
 
       const pal = themePalettes[activeTheme] || themePalettes.cyan;
-      const primaryHex = isActiveSpeak
-        ? pal.speak.primary
-        : state === 'listening'
-        ? pal.idle.listen
-        : pal.idle.primary;
-      const secondaryHex = isActiveSpeak
-        ? pal.speak.secondary
-        : state === 'listening'
-        ? pal.idle.listenSec
-        : pal.idle.secondary;
-      const coreHex = isActiveSpeak ? pal.speak.core : pal.idle.core;
-      const glowRgba = isActiveSpeak ? pal.speak.glow : pal.idle.glow;
-      const secondaryRgba = isActiveSpeak
-        ? pal.speak.secGlow
-        : pal.idle.secGlow;
+      const statePalette =
+        state === 'speaking'
+          ? pal.speak
+          : state === 'critical'
+          ? pal.critical
+          : state === 'processing'
+          ? pal.processing
+          : state === 'listening'
+          ? pal.listening
+          : pal.idle;
+
+      const primaryHex = statePalette.primary;
+      const secondaryHex = statePalette.secondary;
+      const coreHex = statePalette.core;
+      const glowRgba = statePalette.glow;
+      const secondaryRgba = statePalette.secGlow;
 
       const pulseRadiusOffset = avgEnergy * 48 * baseScale;
 
-      // Dispara ondas de choque sutis quando a voz do J.A.R.V.I.S. atinge picos
+      // Dispara ondas de choque sutis quando a voz do J.A.R.V.I.S. atinge picos ou em alerta crítico
       if (
-        (state === 'speaking' || avgEnergy > 0.28) &&
+        (state === 'speaking' || state === 'critical' || avgEnergy > 0.28) &&
         tick % 14 === 0 &&
         shockwaves.length < 4
       ) {
@@ -421,9 +511,15 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
 
       // 3. Anel Azimutal Externo de Precisão (360° + Marcadores Cardinais)
       const outerR = 210 * baseScale + pulseRadiusOffset * 0.22;
+      const azimuthSpeed =
+        state === 'processing'
+          ? -0.008
+          : state === 'listening'
+          ? 0.0045
+          : 0.003;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(tick * 0.003);
+      ctx.rotate(tick * azimuthSpeed);
       ctx.strokeStyle = `${glowRgba}0.24)`;
       ctx.lineWidth = 1;
       ctx.beginPath();
@@ -449,8 +545,75 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       }
       ctx.restore();
 
+      // 3.5. Camadas Táticas Holográficas Específicas por Estado (V1-A)
+      if (state === 'listening') {
+        // Mira de Escuta Ativa: 4 colchetes cardinais de bloqueio vocal
+        const lockR = (196 - Math.sin(tick * 0.08) * 3) * baseScale + pulseRadiusOffset * 0.25;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.strokeStyle = secondaryHex;
+        ctx.lineWidth = 2.2 * baseScale;
+        for (let q = 0; q < 4; q++) {
+          const baseA = (q * Math.PI) / 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, lockR, baseA - 0.16, baseA + 0.16);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (state === 'processing') {
+        // Scanner Sináptico Gemini: arcos duplos de convergência neural em alta velocidade
+        const scanR = 132 * baseScale;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(tick * 0.055);
+        ctx.strokeStyle = primaryHex;
+        ctx.lineWidth = 2.4 * baseScale;
+        for (let s = 0; s < 3; s++) {
+          const a0 = (s * (Math.PI * 2)) / 3;
+          ctx.beginPath();
+          ctx.arc(0, 0, scanR, a0, a0 + 0.62);
+          ctx.stroke();
+        }
+        ctx.rotate(-tick * 0.095);
+        ctx.strokeStyle = secondaryHex;
+        ctx.lineWidth = 1.6 * baseScale;
+        for (let s = 0; s < 2; s++) {
+          const a0 = s * Math.PI;
+          ctx.beginPath();
+          ctx.arc(0, 0, scanR - 10 * baseScale, a0, a0 + 0.85);
+          ctx.stroke();
+        }
+        ctx.restore();
+      } else if (state === 'critical') {
+        // Retícula de Bloqueio de Segurança (2 Passos M01 / Alerta Crítico)
+        const hazardPulse = 0.55 + Math.sin(tick * 0.22) * 0.4;
+        const hazardR = 198 * baseScale;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(Math.PI / 4);
+        ctx.strokeStyle = `${glowRgba}${hazardPulse})`;
+        ctx.lineWidth = 3 * baseScale;
+        for (let h = 0; h < 4; h++) {
+          const a0 = (h * Math.PI) / 2;
+          ctx.beginPath();
+          ctx.arc(0, 0, hazardR, a0 - 0.24, a0 + 0.24);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
       // 4. Anéis Giroscópicos 3D Inclinados (Efeito Homem de Ferro / Stark Hologram)
-      const gyroSpeed = 1 + avgEnergy * 2.2;
+      const stateGyroMultiplier =
+        state === 'processing'
+          ? 1.75
+          : state === 'speaking'
+          ? 1.25
+          : state === 'critical'
+          ? 1.4
+          : state === 'listening'
+          ? 1.05
+          : 0.85;
+      const gyroSpeed = (1 + avgEnergy * 2.2) * stateGyroMultiplier;
       drawTilted3DRing(
         cx,
         cy,
@@ -502,7 +665,10 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
       const numBars = 64;
       ctx.save();
       ctx.translate(cx, cy);
-      ctx.rotate(-Math.PI / 2 + tick * 0.002);
+      ctx.rotate(
+        -Math.PI / 2 +
+          tick * (state === 'processing' ? -0.006 : 0.002)
+      );
       for (let i = 0; i < numBars; i++) {
         const angle = (i / numBars) * Math.PI * 2;
         const val = freqBuffer[i] / 255;
@@ -535,7 +701,11 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
 
       // 6. ESFERA NEURAL 3D CENTRAL (96 Nós Sinápticos + Malha Volumétrica 3D)
       const sphereBaseR = 82 * baseScale + pulseRadiusOffset * 0.55;
-      const rotY = tick * (0.014 + avgEnergy * 0.025);
+      const rotY =
+        tick *
+        (state === 'processing'
+          ? 0.028
+          : 0.014 + avgEnergy * 0.025);
       const rotX = Math.sin(tick * 0.009) * 0.45;
       const cosRY = Math.cos(rotY);
       const sinRY = Math.sin(rotY);
@@ -659,7 +829,7 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
 
       // 8. Partículas Quânticas Orbitais
       particles.forEach((p) => {
-        p.angle += p.speed * (1 + avgEnergy * 2.8);
+        p.angle += p.speed * (1 + avgEnergy * 2.8) * stateGyroMultiplier;
         const pr = p.radius * baseScale + pulseRadiusOffset * 0.28;
         const px = cx + Math.cos(p.angle) * pr;
         const py = cy + Math.sin(p.angle) * pr * Math.cos(p.tilt);
@@ -671,8 +841,10 @@ export const StarkAudioReactorCanvas: React.FC<StarkAudioReactorCanvasProps> = (
 
       // 9. Nome Exclusivo Centralizado: Apenas "J.A.R.V.I.S." perfeitamente dentro do círculo
       ctx.save();
-      ctx.shadowColor = primaryHex;
-      ctx.shadowBlur = 14 * baseScale;
+      if (!isEco) {
+        ctx.shadowColor = primaryHex;
+        ctx.shadowBlur = 14 * baseScale;
+      }
       ctx.fillStyle = coreHex;
       ctx.font = `800 ${Math.round(13.5 * baseScale)}px Orbitron, sans-serif`;
       ctx.textAlign = 'center';

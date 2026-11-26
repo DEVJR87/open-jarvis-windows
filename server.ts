@@ -57,6 +57,10 @@ import {
   validateWindowsPowerOperationGuard,
   resolveContextualFollowUpOpenIntent,
   buildWindowsNativeSpec,
+  extractSessionIdFromRequestHeaders,
+  classifyPendingConfirmationVoiceCommand,
+  consumePendingConfirmationToken,
+  invalidatePendingConfirmationsForSession,
 } from './src/server/windowsAutomation';
 import { getEffectiveUserTreatmentMemory, isUserTreatmentMemoryRule } from './src/voice/wakeWordFilter';
 import { globalWindowsPttManager } from './src/server/globalPttEngine';
@@ -2350,12 +2354,19 @@ export const DETERMINISTIC_CATALOG_ALIAS_GROUPS: DeterministicCatalogAliasGroup[
         'robi run',
         'robbie run',
         'robe run',
+        'robe ran',
         'bob run',
         'rob ran',
+        'rob-ran',
         'rob ram',
         'rob rum',
         'rob ron',
         'rob rom',
+        'rob ren',
+        'robe ren',
+        'roby ren',
+        'robi ren',
+        'robo ren',
         'robo ran',
         'robo ram',
         'robo rum',
@@ -2364,9 +2375,17 @@ export const DETERMINISTIC_CATALOG_ALIAS_GROUPS: DeterministicCatalogAliasGroup[
         'hobi ran',
         'roby ran',
         'robi ran',
+        'roberun',
+        'roberan',
+        'robiran',
+        'robirane',
+        'rôbe run',
+        'rôb run',
         'jogo rob run',
         'jogo robrun',
         'jogo rob',
+        'jogo do rob',
+        'jogo do rob run',
         'game rob run',
         'game rob',
       ],
@@ -2397,16 +2416,51 @@ export const DETERMINISTIC_CATALOG_ALIAS_GROUPS: DeterministicCatalogAliasGroup[
         'efootball 2025',
         'efootball 2026',
         'efutebol',
+        'efutebol 2024',
+        'efutebol 2025',
+        'efutebol 2026',
         'e futebol',
+        'e futebol 2024',
+        'e futebol 2025',
+        'e futebol 2026',
         'e-futebol',
+        'e-futebol 2024',
+        'e-futebol 2025',
+        'e-futebol 2026',
         'é futebol',
         'eh futebol',
         'ifutebol',
         'i futebol',
+        'i futebol 2024',
+        'i futebol 2025',
+        'i futebol 2026',
         'i-futebol',
         'ifootball',
         'i football',
         'i-football',
+        'in football',
+        'em futebol',
+        'en football',
+        'and football',
+        'df football',
+        'df-football',
+        'df football 2024',
+        'df football 2025',
+        'df football 2026',
+        'df futebol',
+        'df-futebol',
+        'df futebol 2024',
+        'df futebol 2025',
+        'df futebol 2026',
+        'de football',
+        'de-football',
+        'de futebol',
+        'de-futebol',
+        'd football',
+        'd-football',
+        'd futebol',
+        'd-futebol',
+        'the football',
         'efutbol',
         'e futbol',
         'ifutbol',
@@ -2414,18 +2468,28 @@ export const DETERMINISTIC_CATALOG_ALIAS_GROUPS: DeterministicCatalogAliasGroup[
         'e foot ball',
         'i foot ball',
         'jogo efootball',
+        'jogo do efootball',
         'jogo e football',
         'jogo efutebol',
         'jogo e futebol',
+        'jogo do e futebol',
+        'jogo e-futebol',
+        'jogo do e-futebol',
+        'jogo df football',
+        'jogo do df football',
         'jogo i futebol',
+        'jogo do i futebol',
         'jogo ifutebol',
         'jogo i football',
       ],
       shortOrContextualAliases: [],
       conditionalPhoneticAliases: [
         'futebol',
+        'o futebol',
         'jogo de futebol',
         'o jogo de futebol',
+        'jogo do futebol',
+        'o jogo do futebol',
         'pes',
         'jogo pes',
       ],
@@ -2613,6 +2677,10 @@ export function recordActiveTargetContext(entry: {
 }
 
 export function clearActiveTargetContextIfMatches(closedTargetName: string): void {
+  if (closedTargetName === '*') {
+    lastActiveTargetContext = null;
+    return;
+  }
   if (!lastActiveTargetContext || !closedTargetName) return;
   const normClosed = normalizeText(closedTargetName);
   const normCurrent = normalizeText(lastActiveTargetContext.name);
@@ -2634,18 +2702,28 @@ export function buildCombinedCatalogItemsForResolution(
   requestCatalogItems?: unknown[]
 ): ScannedPcItem[] {
   const combined: ScannedPcItem[] = [];
-  const seenKeys = new Set<string>();
 
   const addCandidate = (item: ScannedPcItem) => {
     const normName = item.normalizedName || normalizeText(item.name);
     if (!normName) return;
-    const key = `${item.category}:${normName}`;
-    if (seenKeys.has(key)) return;
-    seenKeys.add(key);
-    combined.push({
+    const normalizedItem: ScannedPcItem = {
       ...item,
       normalizedName: normName,
-    });
+    };
+    const existingIdx = combined.findIndex((existing) =>
+      areCatalogItemsSameApplication(existing, normalizedItem)
+    );
+    if (existingIdx >= 0) {
+      const preferred = selectPreferredSameAppCatalogEntry([
+        combined[existingIdx],
+        normalizedItem,
+      ]);
+      if (preferred) {
+        combined[existingIdx] = preferred;
+      }
+      return;
+    }
+    combined.push(normalizedItem);
   };
 
   for (const scanned of getScannedPcItems(false)) {
@@ -2709,11 +2787,11 @@ export function stripNaturalOpenTargetAffixes(rawTarget: string): string {
         ''
       )
       .replace(
-        /^(?:com\s+o|com\s+a|ao|o|a|os|as|um|uma|meu|minha|este|esta|esse|essa|aquele|aquela|de|do|da|dos|das)\s+/i,
+        /^(?:com\s+o|com\s+a|ao|o|a|os|as|um|uma|meu|minha|este|esta|esse|essa|aquele|aquela|de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|do|da|dos|das)\s+/i,
         ''
       )
       .replace(
-        /^(?:jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|processo|processos|execut[aá]vel|ficheiro\s+execut[aá]vel|arquivo\s+execut[aá]vel)(?:\s+(?:de|do|da|dos|das|chamado|intitulado))?\s+/i,
+        /^(?:jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|processo|processos|execut[aá]vel|ficheiro\s+execut[aá]vel|arquivo\s+execut[aá]vel)(?:\s+(?:de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|do|da|dos|das|chamado|intitulado))?\s+/i,
         ''
       )
       .replace(/\.exe$/i, '')
@@ -2721,6 +2799,107 @@ export function stripNaturalOpenTargetAffixes(rawTarget: string): string {
     if (cleaned === prev) break;
   }
   return cleaned;
+}
+
+function areCatalogItemsSameApplication(
+  a: ScannedPcItem,
+  b: ScannedPcItem,
+  aliasGroup?: DeterministicCatalogAliasGroup
+): boolean {
+  if (!a || !b) return false;
+  if (a.category !== b.category) return false;
+
+  const pathA = String(a.targetPath || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .toLowerCase();
+  const pathB = String(b.targetPath || '')
+    .trim()
+    .replace(/^["']|["']$/g, '')
+    .toLowerCase();
+
+  if (pathA && pathB && pathA === pathB) {
+    return true;
+  }
+
+  const steamMatchA = pathA.match(/^steam:\/\/rungameid\/(\d+)$/i);
+  const steamMatchB = pathB.match(/^steam:\/\/rungameid\/(\d+)$/i);
+  if (steamMatchA && steamMatchB) {
+    return steamMatchA[1] === steamMatchB[1];
+  }
+
+  const exeMatchA = pathA.endsWith('.exe')
+    ? path.win32.basename(pathA, '.exe').toLowerCase()
+    : '';
+  const exeMatchB = pathB.endsWith('.exe')
+    ? path.win32.basename(pathB, '.exe').toLowerCase()
+    : '';
+  if (exeMatchA && exeMatchB && exeMatchA !== exeMatchB) {
+    return false;
+  }
+
+  const normA = (a.normalizedName || normalizeText(a.name))
+    .replace(/\s+202[456]$/i, '')
+    .replace(/\s+/g, '')
+    .trim();
+  const normB = (b.normalizedName || normalizeText(b.name))
+    .replace(/\s+202[456]$/i, '')
+    .replace(/\s+/g, '')
+    .trim();
+
+  if (!normA || !normB) return false;
+  if (normA === normB) return true;
+
+  if (aliasGroup) {
+    const canonicalCompact = normalizeText(aliasGroup.canonicalName).replace(
+      /\s+/g,
+      ''
+    );
+    if (normA === canonicalCompact && normB === canonicalCompact) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function selectPreferredSameAppCatalogEntry(
+  candidates: ScannedPcItem[],
+  aliasGroup?: DeterministicCatalogAliasGroup
+): ScannedPcItem | undefined {
+  if (candidates.length === 0) return undefined;
+  if (candidates.length === 1) return candidates[0];
+
+  const first = candidates[0];
+  const allSameApp = candidates.every((c) =>
+    areCatalogItemsSameApplication(first, c, aliasGroup)
+  );
+  if (!allSameApp) {
+    return undefined;
+  }
+
+  const scoreLaunchPriority = (item: ScannedPcItem): number => {
+    const tp = String(item.targetPath || '').trim().toLowerCase();
+    let p = 0;
+    if (/^(steam:\/\/rungameid\/|com\.epicgames\.launcher:\/\/)/i.test(tp)) {
+      p += 30;
+    } else if (tp.endsWith('.exe')) {
+      p += 20;
+    } else if (tp.endsWith('.lnk') || tp.endsWith('.url')) {
+      p += 10;
+    }
+    if (
+      aliasGroup &&
+      normalizeText(item.name) === normalizeText(aliasGroup.canonicalName)
+    ) {
+      p += 5;
+    }
+    return p;
+  };
+
+  return [...candidates].sort(
+    (a, b) => scoreLaunchPriority(b) - scoreLaunchPriority(a)
+  )[0];
 }
 
 export function resolveAliasGroupForTarget(
@@ -2751,7 +2930,62 @@ export function resolveAliasGroupForTarget(
     for (const shortAlias of group.shortOrContextualAliases) {
       const normShort = normalizeText(shortAlias).trim();
       if (norm === normShort) {
-        return group;
+        if (group.id === 'alias-robrun') {
+          const hasOtherRobItemInCatalog = combinedCatalog.some((it) => {
+            if (it.isFallbackOnly || it.category === 'folder') return false;
+            const n = it.normalizedName || normalizeText(it.name);
+            const compactN = n.replace(/\s+/g, '');
+            const isRobRunItem =
+              n === 'rob run' ||
+              n.startsWith('rob run ') ||
+              compactN === 'robrun' ||
+              compactN.startsWith('robrun20');
+            if (isRobRunItem) return false;
+            return (
+              n.startsWith('rob') ||
+              n.split(/\s+/).some((tok) => tok.startsWith('rob'))
+            );
+          });
+          const hasRobRunInCatalogOrContext =
+            combinedCatalog.some((it) => {
+              const n = it.normalizedName || normalizeText(it.name);
+              const compactN = n.replace(/\s+/g, '');
+              return (
+                n === 'rob run' ||
+                n.startsWith('rob run ') ||
+                compactN === 'robrun'
+              );
+            }) ||
+            (lastActiveTargetContext &&
+              normalizeText(lastActiveTargetContext.name) === 'rob run') ||
+            Boolean(options?.forClose);
+
+          if (!hasOtherRobItemInCatalog && hasRobRunInCatalogOrContext) {
+            return group;
+          }
+          continue;
+        }
+
+        const canonicalNorm = normalizeText(group.canonicalName);
+        const canonicalCompact = canonicalNorm.replace(/\s+/g, '');
+        const hasOtherCollidingItem = combinedCatalog.some((it) => {
+          if (it.isFallbackOnly || it.category === 'folder') return false;
+          const n = it.normalizedName || normalizeText(it.name);
+          const compactN = n.replace(/\s+/g, '');
+          if (
+            n === canonicalNorm ||
+            n.startsWith(canonicalNorm + ' ') ||
+            compactN === canonicalCompact
+          ) {
+            return false;
+          }
+          return n
+            .split(/\s+/)
+            .some((tok) => tok === normShort || tok.startsWith(normShort));
+        });
+        if (!hasOtherCollidingItem) {
+          return group;
+        }
       }
     }
 
@@ -2862,18 +3096,27 @@ export function resolveCatalogGameOrAppTarget(
     return n === normTarget || n.replace(/\s+/g, '') === normTarget.replace(/\s+/g, '');
   });
 
-  if (exactCatalogMatches.length === 1) {
-    const matched = exactCatalogMatches[0];
+  const singleExactMatch = selectPreferredSameAppCatalogEntry(exactCatalogMatches);
+  if (singleExactMatch) {
     const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
-      (g) => normalizeText(g.canonicalName) === normalizeText(matched.name)
+      (g) => normalizeText(g.canonicalName) === normalizeText(singleExactMatch.name)
     );
     return {
       status: 'resolved',
-      item: matched,
+      item: singleExactMatch,
       aliasGroup,
       canonicalCloseQuery:
-        aliasGroup?.canonicalCloseQuery || normalizeText(matched.name),
+        aliasGroup?.canonicalCloseQuery || normalizeText(singleExactMatch.name),
       reason: 'match_exato_catalogo',
+    };
+  }
+  if (exactCatalogMatches.length > 1) {
+    return {
+      status: 'ambiguous',
+      candidates: exactCatalogMatches
+        .map((m) => `${m.name.trim()} (${path.win32.basename(m.targetPath) || m.targetPath})`)
+        .slice(0, 4),
+      reason: 'alvo_ambiguo_multiplos_executaveis_distintos',
     };
   }
 
@@ -2885,26 +3128,35 @@ export function resolveCatalogGameOrAppTarget(
   });
 
   if (!aliasGroup && normTarget.length >= 3) {
-    // Caso especial de ambiguidade para "futebol" / "jogo de futebol" quando múltiplos jogos de futebol coexistem
-    if (/^(?:o\s+)?(?:jogo\s+de\s+)?futebol$/i.test(normTarget)) {
+    // Caso especial de ambiguidade para "futebol" / "jogo de futebol" / "jogo do futebol" quando múltiplos jogos de futebol coexistem
+    if (/^(?:o\s+)?(?:jogo\s+(?:de|do)\s+)?futebol$/i.test(normTarget)) {
       const footballGames = eligibleCatalog.filter((it) =>
         /\b(efootball|e\s+football|fifa|ea\s+sports\s+fc|fc\s*24|fc\s*25|fc\s*26|football\s+manager|rematch|ufl)\b/i.test(
           it.normalizedName
         )
       );
-      const distinctFootballNames = Array.from(
-        new Set(footballGames.map((m) => m.name.trim()))
-      );
-      if (distinctFootballNames.length > 1) {
+      const distinctFootballApps: ScannedPcItem[] = [];
+      for (const fg of footballGames) {
+        if (!distinctFootballApps.some((existing) => areCatalogItemsSameApplication(existing, fg))) {
+          distinctFootballApps.push(fg);
+        }
+      }
+      if (distinctFootballApps.length > 1) {
         return {
           status: 'ambiguous',
-          candidates: distinctFootballNames.slice(0, 4),
+          candidates: distinctFootballApps.map((m) => m.name.trim()).slice(0, 4),
           reason: 'alvo_ambiguo_multiplos_jogos_futebol',
         };
       }
     }
 
-    const queryTokens = normTarget.split(/\s+/).filter((t) => t.length >= 2);
+    const normalizedShortRobQuery =
+      /^(?:rob|robe|roby|robi|robbie|robin|robo)$/.test(normTarget)
+        ? 'rob'
+        : normTarget;
+    const queryTokens = normalizedShortRobQuery
+      .split(/\s+/)
+      .filter((t) => t.length >= 2);
     if (queryTokens.length > 0) {
       const partialMatches = eligibleCatalog.filter((it) => {
         const itemNorm = normalizeText(it.name)
@@ -2916,13 +3168,16 @@ export function resolveCatalogGameOrAppTarget(
           itemTokens.some((itTok) => itTok === qt || itTok.startsWith(qt))
         );
       });
-      const distinctNames = Array.from(
-        new Set(partialMatches.map((m) => m.name.trim()))
-      );
-      if (distinctNames.length > 1) {
+      const distinctApps: ScannedPcItem[] = [];
+      for (const pm of partialMatches) {
+        if (!distinctApps.some((existing) => areCatalogItemsSameApplication(existing, pm))) {
+          distinctApps.push(pm);
+        }
+      }
+      if (distinctApps.length > 1) {
         return {
           status: 'ambiguous',
-          candidates: distinctNames.slice(0, 4),
+          candidates: distinctApps.map((m) => m.name.trim()).slice(0, 4),
           reason: 'alvo_ambiguo_multiplos_itens_catalogo',
         };
       }
@@ -2933,20 +3188,48 @@ export function resolveCatalogGameOrAppTarget(
   if (aliasGroup) {
     const canonicalNorm = normalizeText(aliasGroup.canonicalName);
     const canonicalCompact = canonicalNorm.replace(/\s+/g, '');
+    const exactGroupCatalogMatches = combinedCatalog.filter(
+      (it) =>
+        !it.isFallbackOnly &&
+        (normalizeText(it.name) === canonicalNorm ||
+          it.normalizedName === canonicalNorm ||
+          it.normalizedName.replace(/\s+/g, '') === canonicalCompact)
+    );
+    const preferredExactGroupItem = selectPreferredSameAppCatalogEntry(
+      exactGroupCatalogMatches,
+      aliasGroup
+    );
+    if (exactGroupCatalogMatches.length > 1 && !preferredExactGroupItem) {
+      return {
+        status: 'ambiguous',
+        candidates: exactGroupCatalogMatches
+          .map((m) => `${m.name.trim()} (${path.win32.basename(m.targetPath) || m.targetPath})`)
+          .slice(0, 4),
+        reason: 'alvo_ambiguo_multiplos_executaveis_distintos',
+      };
+    }
     const prefixCatalogMatches = combinedCatalog.filter(
       (it) =>
         !it.isFallbackOnly &&
         (it.normalizedName.startsWith(canonicalNorm + ' ') ||
           it.normalizedName.replace(/\s+/g, '').startsWith(canonicalCompact))
     );
+    const preferredPrefixGroupItem = selectPreferredSameAppCatalogEntry(
+      prefixCatalogMatches,
+      aliasGroup
+    );
+    if (prefixCatalogMatches.length > 1 && !preferredPrefixGroupItem) {
+      return {
+        status: 'ambiguous',
+        candidates: prefixCatalogMatches
+          .map((m) => `${m.name.trim()} (${path.win32.basename(m.targetPath) || m.targetPath})`)
+          .slice(0, 4),
+        reason: 'alvo_ambiguo_multiplos_executaveis_distintos',
+      };
+    }
     const catalogItem =
-      combinedCatalog.find(
-        (it) =>
-          normalizeText(it.name) === canonicalNorm ||
-          it.normalizedName === canonicalNorm ||
-          it.normalizedName.replace(/\s+/g, '') === canonicalCompact
-      ) ||
-      (prefixCatalogMatches.length === 1 ? prefixCatalogMatches[0] : undefined) ||
+      preferredExactGroupItem ||
+      preferredPrefixGroupItem ||
       findBestPcMatchWithScore(aliasGroup.canonicalName, {
         excludeFolders: options?.excludeFolders ?? true,
         onlyFolders: options?.onlyFolders ?? false,
@@ -3121,6 +3404,75 @@ export interface ContextualAnaphoraResolution {
   clarificationReply?: string;
 }
 
+function isPronounGenderCompatibleWithTarget(
+  pronoun: 'o' | 'a' | undefined,
+  target: ActiveTargetContextEntry
+): boolean {
+  if (!pronoun) return true;
+  if (target.category === 'game') {
+    // Jogos em PT são masculinos ("o jogo", "o ROB RUN", "o eFootball")
+    return pronoun === 'o';
+  }
+  if (target.category === 'folder') {
+    // Pastas em PT são femininas ("a pasta")
+    return pronoun === 'a';
+  }
+  const normName = normalizeText(target.name);
+  const isFeminineApp =
+    /\b(calculadora|calc|calculator|calculatorapp|steam|epic\s+games|ea\s+app|battle\.?\s*net|origin|cortana|loja|microsoft\s+store|camera|camara)\b/i.test(
+      normName
+    );
+  const isMasculineApp =
+    /\b(bloco\s+de\s+notas|notepad|discord|spotify|visual\s+studio|vs\s*code|vscode|obs|edge|chrome|firefox|brave|opera|navegador|browser|gerenciador|gestor|explorador|explorer|word|excel|powerpoint|teams|telegram|whatsapp|youtube|vlc|photoshop|terminal|cmd|powershell)\b/i.test(
+      normName
+    );
+  if (isFeminineApp && !isMasculineApp) {
+    return pronoun === 'a';
+  }
+  if (isMasculineApp && !isFeminineApp) {
+    return pronoun === 'o';
+  }
+  return true;
+}
+
+function detectAmbiguousRecentContext(
+  recentMessages: unknown[]
+): boolean {
+  if (!Array.isArray(recentMessages) || recentMessages.length === 0) {
+    return false;
+  }
+  const latestRaw = recentMessages[0];
+  if (!latestRaw || typeof latestRaw !== 'object') return false;
+  const latest = latestRaw as {
+    sender?: string;
+    text?: string;
+    functionCalls?: Array<{
+      name?: string;
+      args?: Record<string, unknown>;
+    }>;
+  };
+  const latestTextNorm = normalizeText(String(latest.text || ''));
+  if (
+    /\b(encontrei\s+mais\s+do\s+que\s+uma|qual\s+delas\s+pretende|multiplos\s+alvos|varios\s+programas\s+diferentes|existem\s+\d+\s+janelas)\b/i.test(
+      latestTextNorm
+    )
+  ) {
+    return true;
+  }
+  if (Array.isArray(latest.functionCalls)) {
+    const distinctTargets = new Set<string>();
+    for (const fc of latest.functionCalls) {
+      if (fc?.name === 'executarComandoPC' && fc.args?.alvo) {
+        distinctTargets.add(normalizeText(String(fc.args.alvo)));
+      }
+    }
+    if (distinctTargets.size > 1) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveContextualAnaphoraCommand(
   rawCleanedCommand: string,
   recentMessages: unknown[],
@@ -3160,6 +3512,7 @@ export function resolveContextualAnaphoraCommand(
   const combinedCatalog = buildCombinedCatalogItemsForResolution(
     requestCatalogItems
   );
+  const isRecentContextAmbiguous = detectAmbiguousRecentContext(recentMessages);
 
   // 1. Anáfora de FECHO de JOGO explícito ("fecha o jogo", "encerra o jogo", "desliga o jogo", "sai do jogo", "fecha o que estou a jogar")
   const isContextualCloseGame =
@@ -3168,6 +3521,16 @@ export function resolveContextualAnaphoraCommand(
     );
 
   if (isContextualCloseGame) {
+    if (isRecentContextAmbiguous) {
+      return {
+        isContextualCommand: true,
+        resolved: false,
+        actionKind: 'close',
+        failureReason: 'contexto_pronominal_ambiguo_multiplos_alvos',
+        clarificationReply:
+          'Existem múltiplos jogos ou aplicações em contexto recente, chefe. Pode dizer-me o nome exato do jogo que pretende fechar?',
+      };
+    }
     const gameCtx = extractRecentTargetFromHistory(
       recentMessages,
       combinedCatalog,
@@ -3191,21 +3554,59 @@ export function resolveContextualAnaphoraCommand(
     };
   }
 
-  // 2. Anáfora pronominal de FECHO ("fecha-o", "fecha-a", "encerra-o", "encerra-a", "termina-o", "termina-a", "desliga-o", "desliga-a", "fecha isso", "encerra isso", "fecha a aplicação", "fecha o programa")
-  const isPronominalClose =
-    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:(?:fecha|fechar|feche|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue)\s+(?:o|a|ele|ela|isso|isto|aquilo|a\s+aplicacao|o\s+programa|o\s+aplicativo|a\s+app)|(?:fech[aá]|encerr[aá]|termin[aá]|deslig[aá])-(?:o|a))$/.test(
-      norm
-    ) ||
-    /^(?:(?:podes|pode|podias|poderia)\s+)?(?:fecha|encerra|termina|desliga)-(?:o|a)$/i.test(
-      cmd
-    );
+  // 2. Anáfora pronominal de FECHO ("fecha-o", "fecha-a", "fecha o", "fecha a", "encerra-o", "encerra-a", "termina-o", "termina-a", "desliga-o", "desliga-a", "fecha isso", "encerra isso", "fecha a aplicação", "fecha o programa")
+  const hyphenCloseMatch = cmd.match(
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:fech[aá]|encerr[aá]|termin[aá]|deslig[aá])-(o|a)$/i
+  );
+  const normCloseMatch = norm.match(
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:fecha|fechar|feche|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue)\s+(o|a|ele|ela|isso|isto|aquilo|a\s+aplicacao|o\s+programa|o\s+aplicativo|a\s+app)$/
+  );
 
-  if (isPronominalClose) {
+  if (hyphenCloseMatch || normCloseMatch) {
+    const rawTail = (hyphenCloseMatch?.[1] || normCloseMatch?.[1] || '').toLowerCase();
+    const pronounChar: 'o' | 'a' | undefined =
+      rawTail === 'o' || rawTail === 'ele'
+        ? 'o'
+        : rawTail === 'a' || rawTail === 'ela'
+        ? 'a'
+        : undefined;
+    const isBareUnhyphenatedArticleOrPronoun =
+      !hyphenCloseMatch && (rawTail === 'o' || rawTail === 'a');
+
+    if (isRecentContextAmbiguous) {
+      return {
+        isContextualCommand: true,
+        resolved: false,
+        actionKind: 'close',
+        failureReason: 'contexto_pronominal_ambiguo_multiplos_alvos',
+        clarificationReply:
+          'Existem múltiplos alvos possíveis no contexto recente, chefe. Pode indicar o nome exato da aplicação ou do jogo que pretende fechar?',
+      };
+    }
+
     const anyCtx = extractRecentTargetFromHistory(
       recentMessages,
       combinedCatalog
     );
     if (anyCtx && anyCtx.category !== 'folder') {
+      const genderOk = isPronounGenderCompatibleWithTarget(
+        pronounChar,
+        anyCtx
+      );
+      if (!genderOk) {
+        // V6-B4 Etapa 1.4-A (Condição 5): "Fecha a" sem contexto feminino inequívoco (ex.: jogo masculino ativo)
+        // não pode fechar o alvo masculino arbitrariamente!
+        if (isBareUnhyphenatedArticleOrPronoun) {
+          return { isContextualCommand: false, resolved: false };
+        }
+        return {
+          isContextualCommand: true,
+          resolved: false,
+          actionKind: 'close',
+          failureReason: 'contexto_pronominal_genero_incompativel',
+          clarificationReply: `O último alvo em contexto é ${anyCtx.name}, chefe. Por segurança, pode confirmar o nome da aplicação ou do jogo que pretende fechar?`,
+        };
+      }
       return {
         isContextualCommand: true,
         resolved: true,
@@ -3213,6 +3614,13 @@ export function resolveContextualAnaphoraCommand(
         targetEntry: anyCtx,
       };
     }
+
+    // Sem contexto ativo: se foi apenas verbo + artigo solto sem hífen ("Fecha a", "Jarvis, fecha a"),
+    // devolve isContextualCommand: false para que detectSuspectedTranscriptionFailureA classifique como FALHA_A_TRANSCRICAO_SUSPEITA.
+    if (isBareUnhyphenatedArticleOrPronoun) {
+      return { isContextualCommand: false, resolved: false };
+    }
+
     return {
       isContextualCommand: true,
       resolved: false,
@@ -3223,23 +3631,62 @@ export function resolveContextualAnaphoraCommand(
     };
   }
 
-  // 3. Anáfora de ABERTURA de jogo ("mete o jogo a dar", "põe o jogo a funcionar", "coloca o jogo a dar", "abre o jogo", "inicia o jogo", "abre-o", "abre-a")
+  // 3. Anáfora de ABERTURA de jogo ou pronominal ("mete o jogo a dar", "põe o jogo a funcionar", "abre o jogo", "abre-o", "abre-a", "abre o", "abre a")
   const isContextualOpenGame =
     /^(?:(?:podes|pode|podias|poderia|quero|bora|vamos)\s+)?(?:mete|meter|poe|por|coloca|colocar|bota|botar|abre|abrir|inicia|iniciar|arranca|arrancar|lanca|lancar)\s+(?:o\s+|este\s+|esse\s+|meu\s+)?(?:jogo|game)(?:\s+a\s+(?:dar|funcionar|rodar|correr))?$/.test(
       norm
     );
-  const isPronominalOpen =
-    /^(?:(?:podes|pode|podias|poderia)\s+)?(?:abre|inicia|executa|arranca|lanca)-(?:o|a)$/i.test(
-      cmd
-    );
+  const hyphenOpenMatch = cmd.match(
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:abr[eia]|inici[ae]|execut[ae]|arranc[ae]|lan[cç][ae])-(o|a)$/i
+  );
+  const normOpenMatch = norm.match(
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(?:abre|abrir|abra|inicia|iniciar|inicie|executa|executar|execute|arranca|arrancar|lanca|lancar)\s+(o|a|ele|ela|isso|isto|a\s+aplicacao|o\s+programa|a\s+app)$/
+  );
 
-  if (isContextualOpenGame || isPronominalOpen) {
+  if (isContextualOpenGame || hyphenOpenMatch || normOpenMatch) {
+    const rawOpenTail = (hyphenOpenMatch?.[1] || normOpenMatch?.[1] || '').toLowerCase();
+    const isBareUnhyphenatedOpen =
+      !isContextualOpenGame &&
+      !hyphenOpenMatch &&
+      (rawOpenTail === 'o' || rawOpenTail === 'a');
+
+    if (isRecentContextAmbiguous) {
+      return {
+        isContextualCommand: true,
+        resolved: false,
+        actionKind: 'open',
+        failureReason: 'contexto_pronominal_ambiguo_multiplos_alvos',
+        clarificationReply:
+          'Existem múltiplos alvos possíveis no contexto recente, chefe. Qual aplicação ou jogo pretende abrir?',
+      };
+    }
+
     const openCtx = extractRecentTargetFromHistory(
       recentMessages,
       combinedCatalog,
       isContextualOpenGame ? 'game' : undefined
     );
     if (openCtx && openCtx.targetPath) {
+      const genderOk = isContextualOpenGame
+        ? true
+        : isPronounGenderCompatibleWithTarget(
+            rawOpenTail === 'o' || rawOpenTail === 'a'
+              ? (rawOpenTail as 'o' | 'a')
+              : undefined,
+            openCtx
+          );
+      if (!genderOk) {
+        if (isBareUnhyphenatedOpen) {
+          return { isContextualCommand: false, resolved: false };
+        }
+        return {
+          isContextualCommand: true,
+          resolved: false,
+          actionKind: 'open',
+          failureReason: 'contexto_pronominal_genero_incompativel',
+          clarificationReply: `O último alvo em contexto é ${openCtx.name}, chefe. Qual aplicação ou jogo pretende abrir?`,
+        };
+      }
       return {
         isContextualCommand: true,
         resolved: true,
@@ -3247,6 +3694,11 @@ export function resolveContextualAnaphoraCommand(
         targetEntry: openCtx,
       };
     }
+
+    if (isBareUnhyphenatedOpen) {
+      return { isContextualCommand: false, resolved: false };
+    }
+
     return {
       isContextualCommand: true,
       resolved: false,
@@ -3258,16 +3710,23 @@ export function resolveContextualAnaphoraCommand(
     };
   }
 
-  // 4. Anáfora de JANELA ("minimiza-a", "minimiza-o", "maximiza-a", "maximiza-o", "restaura-a", "restaura-o")
-  const windowPronominalMatch = cmd.match(
-    /^(?:(?:podes|pode|podias|poderia)\s+)?(minimiz(?:a|ar)|maximiz(?:a|ar)|restaur(?:a|ar))-(?:a|o)$/i
+  // 4. Anáfora de JANELA ("minimiza-a", "minimiza-o", "minimiza a", "minimiza o", "maximiza-a", "maximiza-o", "restaura-a", "restaura-o")
+  const hyphenWindowMatch = cmd.match(
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(minimiz(?:a|ar)|maximiz(?:a|ar)|restaur(?:a|ar))-(a|o)$/i
   );
-  if (windowPronominalMatch) {
-    const verb = normalizeText(windowPronominalMatch[1]);
-    const anyCtx = extractRecentTargetFromHistory(
-      recentMessages,
-      combinedCatalog
+  const normWindowMatch = norm.match(
+    /^(?:(?:podes|pode|podias|poderia|quero)\s+)?(minimiz(?:a|ar)|maximiz(?:a|ar)|restaur(?:a|ar))\s+(a|o)$/
+  );
+  if (hyphenWindowMatch || normWindowMatch) {
+    const verb = normalizeText(
+      (hyphenWindowMatch?.[1] || normWindowMatch?.[1] || '')
     );
+    const rawWinPronoun = (
+      hyphenWindowMatch?.[2] ||
+      normWindowMatch?.[2] ||
+      ''
+    ).toLowerCase() as 'a' | 'o';
+    const isBareUnhyphenatedWin = !hyphenWindowMatch;
     const actionKind: 'minimize' | 'maximize' | 'restore' = verb.startsWith(
       'minimiz'
     )
@@ -3275,11 +3734,54 @@ export function resolveContextualAnaphoraCommand(
       : verb.startsWith('restaur')
       ? 'restore'
       : 'maximize';
+
+    if (isRecentContextAmbiguous) {
+      return {
+        isContextualCommand: true,
+        resolved: false,
+        actionKind,
+        failureReason: 'contexto_pronominal_ambiguo_multiplos_alvos',
+        clarificationReply:
+          'Existem múltiplos alvos recentes em contexto, chefe. Qual janela pretende controlar?',
+      };
+    }
+
+    const anyCtx = extractRecentTargetFromHistory(
+      recentMessages,
+      combinedCatalog
+    );
+    if (!anyCtx) {
+      if (isBareUnhyphenatedWin) {
+        return { isContextualCommand: false, resolved: false };
+      }
+      return {
+        isContextualCommand: true,
+        resolved: false,
+        actionKind,
+        failureReason: 'contexto_pronominal_ausente_ou_expirado',
+        clarificationReply:
+          'Não tenho uma janela recente confirmada em contexto, chefe. Qual aplicação pretende minimizar, maximizar ou restaurar?',
+      };
+    }
+
+    if (!isPronounGenderCompatibleWithTarget(rawWinPronoun, anyCtx)) {
+      if (isBareUnhyphenatedWin) {
+        return { isContextualCommand: false, resolved: false };
+      }
+      return {
+        isContextualCommand: true,
+        resolved: false,
+        actionKind,
+        failureReason: 'contexto_pronominal_genero_incompativel',
+        clarificationReply: `O último alvo em contexto é ${anyCtx.name}, chefe. Qual janela pretende controlar?`,
+      };
+    }
+
     return {
       isContextualCommand: true,
       resolved: true,
       actionKind,
-      targetEntry: anyCtx || undefined,
+      targetEntry: anyCtx,
     };
   }
 
@@ -9666,6 +10168,7 @@ async function startServer() {
   // ROTA INTELIGENTE PARA FECHAR QUALQUER JOGO OU PROGRAMA (/api/jarvis/smart-close)
   // ==========================================================================
   app.post('/api/jarvis/smart-close', (req, res) => {
+    const reqSessionId = extractSessionIdFromRequestHeaders(req.headers);
     const {
       query = '',
       target = '',
@@ -9674,6 +10177,25 @@ async function startServer() {
       catalogItems = [],
       evolutionaryMemories = [],
     } = req.body || {};
+
+    if (
+      consumePendingConfirmationToken(
+        {
+          confirmToken: req.body?.confirmToken,
+          cancelToken: req.body?.cancelToken,
+          sessionId: reqSessionId,
+        },
+        (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
+        (statusCode, payload) => {
+          if (payload.ok && typeof payload.closedName === 'string') {
+            clearActiveTargetContextIfMatches(payload.closedName);
+          }
+          res.status(statusCode).json(payload);
+        }
+      )
+    ) {
+      return;
+    }
 
     const rawQueryOrTarget = String(query || target || '').trim();
     const cleanedSourceCmd =
@@ -9789,7 +10311,8 @@ async function startServer() {
         }
         res.json(result);
       },
-      (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+      (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
+      { sessionId: reqSessionId }
     );
   });
 
@@ -9848,13 +10371,15 @@ async function startServer() {
       }
     }
 
+    const reqSessionId = extractSessionIdFromRequestHeaders(req.headers);
     executeOnWindows(
       req.body || {},
       (txt) => sanitizeChefeByMemory(txt),
       (statusCode, payload) => {
         res.status(statusCode).json(payload);
       },
-      getAuthorizedCustomCatalogItems()
+      getAuthorizedCustomCatalogItems(),
+      { sessionId: reqSessionId }
     );
   });
 
@@ -10643,6 +11168,170 @@ REGRAS DE RESPOSTA:
       return;
     }
 
+    const reqSessionId = extractSessionIdFromRequestHeaders(req.headers);
+
+    // =========================================================================
+    // M01 (M01-1 / M01-2 / M01-3): INTERCEÇÃO DETERMINÍSTICA DE CONFIRMAÇÃO EM 2 PASSOS
+    // - Interceta confirmações e cancelamentos verbais explícitos vinculados à sessão.
+    // - Recusa "sim" isolado em modo mãos-livres (exige confirmação explícita ou botão do HUD).
+    // - Recusa e cancela confirmações ambíguas ou quando existam múltiplas operações pendentes.
+    // - Invalida automaticamente qualquer confirmação anterior quando o operador emite um novo comando independente.
+    // =========================================================================
+    const pendingVoiceDecision = classifyPendingConfirmationVoiceCommand(
+      userMessage,
+      reqSessionId
+    );
+
+    if (pendingVoiceDecision.decision === 'cancel') {
+      invalidatePendingConfirmationsForSession(reqSessionId);
+      const replyCancel = sanitizeChefeByMemory(
+        'Operação cancelada com segurança, chefe.',
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyCancel, voiceId);
+      res.json({
+        ok: true,
+        cancelled: true,
+        confirmationResolved: true,
+        nativeExecuted: false,
+        command: 'POLICY.CANCELLED()',
+        reply: replyCancel,
+        spokenReply: replyCancel,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    if (pendingVoiceDecision.decision === 'reject_isolated_affirmative') {
+      const p = pendingVoiceDecision.pending;
+      const replyIsolated = sanitizeChefeByMemory(
+        `Por segurança, um «sim» isolado não autoriza ${p.label}. Diga «Sim, confirmar» ou clique no botão Confirmar no ecrã, chefe.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyIsolated, voiceId);
+      res.json({
+        ok: false,
+        nativeExecuted: false,
+        confirmationRejectedIsolatedSim: true,
+        requiresConfirmation: true,
+        confirmToken: p.token,
+        pendingAction: {
+          operation: p.operation,
+          param: p.param,
+          label: p.label,
+          expiresAt: p.expiresAt,
+        },
+        command: 'POLICY.ISOLATED_AFFIRMATIVE_REJECTED()',
+        reply: replyIsolated,
+        spokenReply: replyIsolated,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    if (pendingVoiceDecision.decision === 'ambiguous_multiple') {
+      invalidatePendingConfirmationsForSession(reqSessionId);
+      const replyAmb = sanitizeChefeByMemory(
+        'Por segurança, cancelei a confirmação porque existiam múltiplas operações pendentes em simultâneo. Peça novamente apenas o comando que pretende executar, chefe.',
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyAmb, voiceId);
+      res.json({
+        ok: false,
+        cancelled: true,
+        confirmationResolved: true,
+        nativeExecuted: false,
+        command: 'POLICY.AMBIGUOUS_MULTIPLE_PENDING()',
+        reply: replyAmb,
+        spokenReply: replyAmb,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    if (pendingVoiceDecision.decision === 'target_mismatch') {
+      const p = pendingVoiceDecision.pending;
+      invalidatePendingConfirmationsForSession(reqSessionId);
+      const replyMismatch = sanitizeChefeByMemory(
+        `Por segurança, cancelei a confirmação porque a operação mencionada não coincide com ${p.label}. Peça novamente o comando que pretende executar, chefe.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyMismatch, voiceId);
+      res.json({
+        ok: false,
+        cancelled: true,
+        confirmationResolved: true,
+        nativeExecuted: false,
+        command: 'POLICY.TARGET_MISMATCH_ABORTED()',
+        reply: replyMismatch,
+        spokenReply: replyMismatch,
+        functionCalls: [],
+        searchSources: [],
+      });
+      return;
+    }
+
+    if (pendingVoiceDecision.decision === 'confirm') {
+      const p = pendingVoiceDecision.pending;
+      await new Promise<void>((resolve) => {
+        consumePendingConfirmationToken(
+          {
+            confirmToken: p.token,
+            sessionId: reqSessionId,
+          },
+          (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
+          (statusCode, payload) => {
+            if (
+              p.kind === 'force_close_process' &&
+              payload.ok &&
+              (p.displayName || p.param)
+            ) {
+              clearActiveTargetContextIfMatches(p.displayName || p.param);
+            }
+            const spoken = String(
+              payload.spokenReply ||
+                sanitizeChefeByMemory(
+                  `Operação ${p.label} confirmada e executada, chefe.`,
+                  evolutionaryMemories
+                )
+            );
+            prewarmFreeNeuralTtsIfNeeded(spoken, voiceId);
+            res.status(statusCode).json({
+              ...payload,
+              reply: spoken,
+              spokenReply: spoken,
+              confirmationResolved: true,
+              confirmed: Boolean(payload.ok),
+              resolvedConfirmToken: p.token,
+              functionCalls: [],
+              searchSources: [],
+            });
+            resolve();
+          }
+        );
+      });
+      return;
+    }
+
+    if (pendingVoiceDecision.decision === 'independent_command') {
+      invalidatePendingConfirmationsForSession(reqSessionId);
+      const originalJson = res.json.bind(res);
+      res.json = ((body?: unknown) => {
+        if (
+          body &&
+          typeof body === 'object' &&
+          !Array.isArray(body) &&
+          !(body as Record<string, unknown>).requiresConfirmation
+        ) {
+          (body as Record<string, unknown>).confirmationInvalidated = true;
+        }
+        return originalJson(body);
+      }) as typeof res.json;
+    }
+
     // INTERCEPTADORES DIRETOS DE RÁDIO F1 25 (< 10ms, ZERO LATÊNCIA DE NUVEM):
     const f1RadioIntercept = matchF1RadioLocalQuery(userMessage, (txt) =>
       sanitizeChefeByMemory(txt, evolutionaryMemories)
@@ -10653,8 +11342,14 @@ REGRAS DE RESPOSTA:
       return;
     }
 
-    // Remove prefixos fonéticos de "Jarvis" em PT-PT e PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "já vens", "já vais", "já diz", "já fez", "já fiz", "charles", "chaves")
-    const cleanedUserCommand = userMessage
+    // Remove prefixos e sufixos fonéticos de "Jarvis" em PT-PT e PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "já vens", "já vais", "já diz", "já fez", "já fiz", "charles", "chaves")
+    // V6-B4 Etapa 1.4-A: Se a wake word veio no FINAL da frase após verbo + pronome sem hífen ("Fecha a, Jarvis", "Fecha o, Jarvis", "Abre o, Jarvis"),
+    // preserva o caráter enclítico explícito ("Fecha-a", "Fecha-o", "Abre-o").
+    const hadTrailingWakeWordInRawMessage =
+      /[,.\s!:-]+\b(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i.test(
+        userMessage.trim()
+      );
+    const rawStrippedCommand = userMessage
       .trim()
       .replace(
         /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i,
@@ -10665,6 +11360,12 @@ REGRAS DE RESPOSTA:
         ''
       )
       .trim();
+    const cleanedUserCommand = hadTrailingWakeWordInRawMessage
+      ? rawStrippedCommand.replace(
+          /^((?:(?:podes|pode|podias|poderia|quero)\s+)?(?:fecha|fechar|feche|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue|abre|abrir|abra|inicia|iniciar|inicie|executa|executar|execute|arranca|arrancar|lan[cç]a|lan[cç]ar|minimiza|minimizar|maximiza|maximizar|restaura|restaurar))\s+(o|a)[?.!,;:\s]*$/i,
+          '$1-$2'
+        )
+      : rawStrippedCommand;
 
     // V6-B4 Etapa 1.2: Classifica consultas de Inventário de Hardware vs. Telemetria em Tempo Real antes do filtro conversacional
     const hwOrTelemetryIntent =
@@ -11071,35 +11772,10 @@ REGRAS DE RESPOSTA:
       return;
     }
 
-    // V6-B4 ETAPA 1.3 — DETEÇÃO DE FALHA A (TRANSCRIÇÃO CORTADA OU INCOMPLETA):
-    if (!isConversationalOrAdviceQuery) {
-      const suspectedFailureA =
-        detectSuspectedTranscriptionFailureA(cleanedUserCommand);
-      if (suspectedFailureA.isSuspectedFailureA) {
-        const replyFailA = sanitizeChefeByMemory(
-          'O comando parece ter ficado incompleto na captação de voz, chefe. Qual aplicação ou jogo pretende abrir ou fechar?',
-          evolutionaryMemories
-        );
-        prewarmFreeNeuralTtsIfNeeded(replyFailA, voiceId);
-        res.json({
-          reply: replyFailA,
-          functionCalls: [],
-          searchSources: [],
-          voiceDiagnostic: createVoiceDiagnostic({
-            speechLang,
-            recognizedText: userMessage,
-            normalizedText: cleanedUserCommand,
-            failureKind: 'FALHA_A_TRANSCRICAO_SUSPEITA',
-            identifiedIntent: 'verbo_sem_alvo',
-            identifiedTarget: '',
-            rejectionOrAmbiguityReason: suspectedFailureA.reason,
-          }),
-        });
-        return;
-      }
-    }
-
-    // V6-B4 ETAPA 1.3 — INTERCEPTADOR DE COMPREENSÃO CONTEXTUAL E PRONOMINAL ("Fecha-o", "Fecha o jogo", "Fecha o que estou a jogar", "Minimiza-a", "Fecha-a"):
+    // V6-B4 ETAPA 1.3 + ETAPA 1.4-A — INTERCEPTADOR DE COMPREENSÃO CONTEXTUAL E PRONOMINAL
+    // ("Fecha-o", "Fecha-a", "Fecha a, Jarvis", "Fecha o, Jarvis", "Abre-o, Jarvis", "Abre o, Jarvis", "Fecha o jogo", "Minimiza-a"):
+    // Executado ANTES de detectSuspectedTranscriptionFailureA para permitir pronomes enclíticos transcritos com ou sem hífen
+    // quando existe contexto inequívoco compatível, mantendo bloqueio total de comandos realmente incompletos sem contexto.
     if (!isConversationalOrAdviceQuery) {
       const anaphora = resolveContextualAnaphoraCommand(
         cleanedUserCommand,
@@ -11209,7 +11885,8 @@ REGRAS DE RESPOSTA:
                 });
                 resolve();
               },
-              (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+              (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
+              { sessionId: reqSessionId }
             );
           });
           return;
@@ -11256,6 +11933,34 @@ REGRAS DE RESPOSTA:
           });
           return;
         }
+      }
+    }
+
+    // V6-B4 ETAPA 1.3 + ETAPA 1.4-A — DETEÇÃO DE FALHA A (TRANSCRIÇÃO CORTADA OU INCOMPLETA):
+    if (!isConversationalOrAdviceQuery) {
+      const suspectedFailureA =
+        detectSuspectedTranscriptionFailureA(cleanedUserCommand);
+      if (suspectedFailureA.isSuspectedFailureA) {
+        const replyFailA = sanitizeChefeByMemory(
+          'O comando parece ter ficado incompleto na captação de voz, chefe. Qual aplicação ou jogo pretende abrir ou fechar?',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyFailA, voiceId);
+        res.json({
+          reply: replyFailA,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_A_TRANSCRICAO_SUSPEITA',
+            identifiedIntent: 'verbo_sem_alvo',
+            identifiedTarget: '',
+            rejectionOrAmbiguityReason: suspectedFailureA.reason,
+          }),
+        });
+        return;
       }
     }
 
@@ -11369,7 +12074,10 @@ REGRAS DE RESPOSTA:
       const explicitKind = naturalOpenExtract.explicitKind.toLowerCase();
       const rawTarget = naturalOpenExtract.rawTarget
         .replace(/[?.!,;:]+\s*$/g, '')
-        .replace(/^(?:de|do|da|dos|das)\s+/i, '')
+        .replace(
+          /^(?:de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|do|da|dos|das)\s+/i,
+          ''
+        )
         .trim();
       const wantsFolderExplicitly =
         explicitKind === 'pasta' ||
@@ -11402,6 +12110,7 @@ REGRAS DE RESPOSTA:
         );
 
         if (resolvedOpen.status === 'ambiguous') {
+          clearActiveTargetContextIfMatches('*');
           const candidatesList = (resolvedOpen.candidates || []).join(' ou ');
           const replyAmbiguousOpen = sanitizeChefeByMemory(
             `Encontrei mais do que uma opção correspondente a "${rawTarget}" (${candidatesList}), chefe. Qual delas pretende abrir?`,
@@ -11534,6 +12243,7 @@ REGRAS DE RESPOSTA:
       !hasCloseNegationOrQuestion
     ) {
       if (normalizedClose.resolvedCatalogTarget?.status === 'ambiguous') {
+        clearActiveTargetContextIfMatches('*');
         const candidatesList = (
           normalizedClose.resolvedCatalogTarget.candidates || []
         ).join(' ou ');
@@ -11669,7 +12379,8 @@ REGRAS DE RESPOSTA:
                 });
                 resolve();
               },
-              (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+              (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
+              { sessionId: reqSessionId }
             );
           });
           return;

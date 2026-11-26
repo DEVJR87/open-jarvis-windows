@@ -74,15 +74,16 @@ export function normalizeText(str: string): string {
 
 export function normalizePhoneticPt(str: string): string {
   return normalizeText(str)
-    .replace(/\b(robo|rob|roby|robi)\b/g, 'rob')
-    .replace(/\b(ran|ram|rum|rumm|runn|ron)\b/g, 'run')
-    .replace(/\brob\s*run\b/g, 'robrun')
+    .replace(/\b(robo|rob|roby|robi|robe|robbie|robin)\b/g, 'rob')
+    .replace(/\b(ran|ram|rum|rumm|runn|ron|rom|ren|rane)\b/g, 'run')
+    .replace(/\b(roberun|roberan|robiran|robirane)\b/g, 'robrun')
+    .replace(/\b(?:rob|hobby|hobi|bob)\s*run\b/g, 'robrun')
     .replace(
-      /\b(?:e|i|y|eh|ee)\s*(?:football|foot\s*ball|futebol|fute\s*bol|futbol|fut\s*bol|fotball)\b/g,
+      /\b(?:e|i|y|eh|ee|in|en|em|and|df|de|d|the)\s*(?:football|foot\s*ball|futebol|fute\s*bol|futbol|fut\s*bol|fotball)(?:\s*202[456])?(?!\s*manager\b)\b/g,
       'efootball'
     )
     .replace(
-      /\b(?:efootball|efutebol|ifutebol|ifootball|efutbol|ifutbol)\b/g,
+      /\b(?:efootball|efutebol|ifutebol|ifootball|efutbol|ifutbol|dffootball|dffutebol)(?:\s*202[456])?(?!\s*manager\b)\b/g,
       'efootball'
     )
     .replace(/\b(ark|arque|arqui)\b/g, 'arc')
@@ -906,7 +907,7 @@ export function findBestPcMatchWithScore(
 
   const normQuery = normalizeText(rawTrimmedQuery)
     .replace(
-      /\b(abrir|abre|abra|abro|iniciar|inicia|executar|executa|jogar|joga|explorar|explora|pasta|diretorio|aplicativo|programa|jogo|game|app|folder|no|na|do|da|de|dos|das|o|a|os|as|meu|minha|por|favor|gentileza|se|faz|chefe|jarvis|agora|ja|la|ai)\b/g,
+      /\b(abrir|abre|abra|abro|iniciar|inicia|executar|executa|jogar|joga|explorar|explora|pasta|diretorio|aplicativo|programa|jogo|game|app|folder|no|na|do|da|de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|dos|das|o|a|os|as|meu|minha|por|favor|gentileza|se|faz|chefe|jarvis|agora|ja|la|ai)\b/g,
       ' '
     )
     .replace(/\s+/g, ' ')
@@ -969,6 +970,8 @@ export function findBestPcMatchWithScore(
     const itemPhoneticCompact = itemPhonetic.replace(/\s+/g, '');
     const queryPhoneticCompact = phoneticQuery.replace(/\s+/g, '');
     const isCompactExactMatch =
+      itemNorm === normQuery ||
+      itemPhonetic === phoneticQuery ||
       (queryCompact.length >= 4 && itemCompact === queryCompact) ||
       (queryPhoneticCompact.length >= 4 &&
         itemPhoneticCompact === queryPhoneticCompact);
@@ -1024,12 +1027,21 @@ export function findBestPcMatchWithScore(
     let unmatchedQueryTokenCount = 0;
 
     if (isCompactExactMatch) {
-      matchedItemTokens.add(itemCompact);
+      matchedItemTokens.add(itemPhoneticCompact || itemCompact);
       score += 24;
     } else {
-      for (let idx = 0; idx < queryTokens.length; idx++) {
-        const qt = queryTokens[idx];
-        const pqt = phoneticQueryTokens[idx] || normalizePhoneticPt(qt);
+      const useCoalescedPhoneticTokens =
+        phoneticQueryTokens.length > 0 &&
+        phoneticQueryTokens.length < queryTokens.length;
+      const effectiveLoopTokens = useCoalescedPhoneticTokens
+        ? phoneticQueryTokens
+        : queryTokens;
+
+      for (let idx = 0; idx < effectiveLoopTokens.length; idx++) {
+        const qt = effectiveLoopTokens[idx];
+        const pqt = useCoalescedPhoneticTokens
+          ? qt
+          : phoneticQueryTokens[idx] || normalizePhoneticPt(qt);
         let tokenMatched = false;
 
         if (itemTokens.includes(qt)) {
@@ -1344,10 +1356,12 @@ export interface ForceCloseProcessTarget {
   windowTitle?: string;
 }
 
-type PendingConfirmationKind = 'system_operation' | 'force_close_process';
+export type PendingConfirmationKind = 'system_operation' | 'force_close_process';
 
-interface PendingDestructiveAction {
+export interface PendingDestructiveAction {
   token: string;
+  sessionId: string;
+  createdAt: number;
   kind: PendingConfirmationKind;
   operation: string;
   param: string;
@@ -1363,6 +1377,38 @@ const pendingDestructiveConfirmations = new Map<
   PendingDestructiveAction
 >();
 
+export function normalizeConfirmationSessionId(sessionId?: string | null): string {
+  const clean = String(sessionId || '')
+    .trim()
+    .toLowerCase();
+  return clean || 'local_default';
+}
+
+export function extractSessionIdFromRequestHeaders(
+  headers?: Record<string, string | string[] | undefined> | null
+): string {
+  if (!headers) return 'local_default';
+  const rawHeader = headers['x-jarvis-token'] ?? headers['X-Jarvis-Token'];
+  const headerStr = Array.isArray(rawHeader)
+    ? String(rawHeader[0] || '')
+    : String(rawHeader || '');
+  const headerMatch = headerStr.trim().match(/^([a-f0-9]{32})\.[a-f0-9]{64}$/i);
+  if (headerMatch) {
+    return headerMatch[1].toLowerCase();
+  }
+  const rawCookie = headers.cookie ?? headers.Cookie;
+  const cookieStr = Array.isArray(rawCookie)
+    ? String(rawCookie[0] || '')
+    : String(rawCookie || '');
+  const cookieMatch = cookieStr.match(
+    /(?:^|;\s*)jarvis_sid=([a-f0-9]{32})\.[a-f0-9]{64}/i
+  );
+  if (cookieMatch) {
+    return cookieMatch[1].toLowerCase();
+  }
+  return 'local_default';
+}
+
 function pruneExpiredConfirmations(): void {
   const now = Date.now();
   for (const [k, v] of pendingDestructiveConfirmations.entries()) {
@@ -1372,41 +1418,80 @@ function pruneExpiredConfirmations(): void {
   }
 }
 
+export function clearAllPendingConfirmationsForTest(): void {
+  pendingDestructiveConfirmations.clear();
+}
+
+export function getPendingConfirmationsForSession(
+  sessionId?: string | null
+): PendingDestructiveAction[] {
+  pruneExpiredConfirmations();
+  const normSid = normalizeConfirmationSessionId(sessionId);
+  const list: PendingDestructiveAction[] = [];
+  for (const item of pendingDestructiveConfirmations.values()) {
+    if (item.sessionId === normSid) {
+      list.push(item);
+    }
+  }
+  return list;
+}
+
+export function invalidatePendingConfirmationsForSession(
+  sessionId?: string | null
+): number {
+  pruneExpiredConfirmations();
+  const normSid = normalizeConfirmationSessionId(sessionId);
+  let removed = 0;
+  for (const [token, item] of pendingDestructiveConfirmations.entries()) {
+    if (item.sessionId === normSid) {
+      pendingDestructiveConfirmations.delete(token);
+      removed += 1;
+    }
+  }
+  return removed;
+}
+
 export function createForceCloseConfirmation(
   displayName: string,
   targets: ForceCloseProcessTarget[],
-  options?: { ttlMs?: number }
-): { token: string; expiresAt: number; label: string } {
+  options?: { ttlMs?: number; sessionId?: string | null }
+): { token: string; expiresAt: number; label: string; sessionId: string } {
   pruneExpiredConfirmations();
   const token = crypto.randomBytes(16).toString('hex');
+  const sessionId = normalizeConfirmationSessionId(options?.sessionId);
   const safeName = String(displayName || 'a aplicação').trim() || 'a aplicação';
   const label = `forçar o encerramento de ${safeName} (atenção: trabalho não guardado pode ser perdido)`;
   const ttlMs =
     typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs)
       ? Math.trunc(options.ttlMs)
       : 45_000;
-  const expiresAt = Date.now() + ttlMs;
-  pendingDestructiveConfirmations.set(token, {
-    token,
-    kind: 'force_close_process',
-    operation: 'forcar_fechar_programa',
-    param: safeName,
-    fileContent: '',
-    label,
-    expiresAt,
-    forceCloseTargets: targets.map((t) => ({
-      pid: Math.trunc(Number(t.pid)),
-      processName: String(t.processName || '').trim(),
-      creationDate: String(t.creationDate || '').trim(),
-      windowTitle: t.windowTitle ? String(t.windowTitle).trim() : undefined,
-    })),
-    displayName: safeName,
-  });
-  if (pendingDestructiveConfirmations.size > 10) {
-    const oldestKey = pendingDestructiveConfirmations.keys().next().value;
-    if (oldestKey) pendingDestructiveConfirmations.delete(oldestKey);
+  const now = Date.now();
+  const expiresAt = now + ttlMs;
+  if (ttlMs > 0) {
+    pendingDestructiveConfirmations.set(token, {
+      token,
+      sessionId,
+      createdAt: now,
+      kind: 'force_close_process',
+      operation: 'forcar_fechar_programa',
+      param: safeName,
+      fileContent: '',
+      label,
+      expiresAt,
+      forceCloseTargets: targets.map((t) => ({
+        pid: Math.trunc(Number(t.pid)),
+        processName: String(t.processName || '').trim(),
+        creationDate: String(t.creationDate || '').trim(),
+        windowTitle: t.windowTitle ? String(t.windowTitle).trim() : undefined,
+      })),
+      displayName: safeName,
+    });
+    if (pendingDestructiveConfirmations.size > 10) {
+      const oldestKey = pendingDestructiveConfirmations.keys().next().value;
+      if (oldestKey) pendingDestructiveConfirmations.delete(oldestKey);
+    }
   }
-  return { token, expiresAt, label };
+  return { token, expiresAt, label, sessionId };
 }
 
 export function encodePowerShellArgs(script: string): string[] {
@@ -3052,13 +3137,70 @@ const SMART_CLOSE_PROCESS_ALIASES: Record<string, string[]> = {
   'rob run.exe': ['rob run', 'robrun'],
   'robrun.exe': ['rob run', 'robrun'],
   rob: ['rob run', 'robrun'],
+  robe: ['rob run', 'robrun'],
+  roby: ['rob run', 'robrun'],
+  robi: ['rob run', 'robrun'],
+  robbie: ['rob run', 'robrun'],
+  robin: ['rob run', 'robrun'],
+  robo: ['rob run', 'robrun'],
+  'rob ran': ['rob run', 'robrun'],
+  'robe run': ['rob run', 'robrun'],
+  'robe ran': ['rob run', 'robrun'],
+  'rob ren': ['rob run', 'robrun'],
+  'robe ren': ['rob run', 'robrun'],
+  'roby run': ['rob run', 'robrun'],
+  'robi run': ['rob run', 'robrun'],
+  'robo run': ['rob run', 'robrun'],
+  'hobby run': ['rob run', 'robrun'],
+  'hobi run': ['rob run', 'robrun'],
+  'bob run': ['rob run', 'robrun'],
+  'rob ram': ['rob run', 'robrun'],
+  'rob rum': ['rob run', 'robrun'],
+  'rob ron': ['rob run', 'robrun'],
+  'rob rom': ['rob run', 'robrun'],
+  roberun: ['rob run', 'robrun'],
+  roberan: ['rob run', 'robrun'],
+  robiran: ['rob run', 'robrun'],
+  robirane: ['rob run', 'robrun'],
   efootball: ['efootball'],
   'e football': ['efootball'],
+  'e-football': ['efootball'],
   'efootball.exe': ['efootball'],
   efutebol: ['efootball'],
   'e futebol': ['efootball'],
+  'e-futebol': ['efootball'],
+  'eh futebol': ['efootball'],
   ifutebol: ['efootball'],
   'i futebol': ['efootball'],
+  'i-futebol': ['efootball'],
+  ifootball: ['efootball'],
+  'i football': ['efootball'],
+  'i-football': ['efootball'],
+  'in football': ['efootball'],
+  'em futebol': ['efootball'],
+  'en football': ['efootball'],
+  'and football': ['efootball'],
+  'df football': ['efootball'],
+  'df-football': ['efootball'],
+  'df futebol': ['efootball'],
+  'df-futebol': ['efootball'],
+  'de football': ['efootball'],
+  'de-football': ['efootball'],
+  'de futebol': ['efootball'],
+  'd football': ['efootball'],
+  'd-football': ['efootball'],
+  'd futebol': ['efootball'],
+  'the football': ['efootball'],
+  efutbol: ['efootball'],
+  'e futbol': ['efootball'],
+  ifutbol: ['efootball'],
+  'i futbol': ['efootball'],
+  'efootball 2024': ['efootball'],
+  'efootball 2025': ['efootball'],
+  'efootball 2026': ['efootball'],
+  'efutebol 2024': ['efootball'],
+  'efutebol 2025': ['efootball'],
+  'efutebol 2026': ['efootball'],
   roblox: ['robloxplayerbeta', 'robloxplayerlauncher'],
   cs2: ['cs2'],
   'counter strike': ['cs2'],
@@ -3684,7 +3826,7 @@ export function parseSmartCloseIntent(rawQuery: string): ParsedSmartCloseIntent 
       ' '
     )
     .replace(
-      /\b(o|a|os|as|um|uma|do|da|dos|das|de|no|na|nos|nas|meu|minha|este|esta|esse|essa|todas|todos|tudo|inteiro|todo|ambas|varias|multiplas|externa|externas|normal|normais|aberta|abertas|ativa|ativas|atual|jogo|game|aplicativo|aplicacao|app|programa|processo|processos|executavel|janela|janelas)\b/g,
+      /\b(o|a|os|as|um|uma|do|da|dos|das|de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|no|na|nos|nas|meu|minha|este|esta|esse|essa|todas|todos|tudo|inteiro|todo|ambas|varias|multiplas|externa|externas|normal|normais|aberta|abertas|ativa|ativas|atual|jogo|game|aplicativo|aplicacao|app|programa|processo|processos|executavel|janela|janelas)\b/g,
       ' '
     )
     .replace(/\s+/g, ' ')
@@ -3755,13 +3897,70 @@ const SMART_CLOSE_CANONICAL_DISPLAY_NAMES: Record<string, string> = {
   'rob run.exe': 'Rob Run',
   'robrun.exe': 'Rob Run',
   rob: 'Rob Run',
+  robe: 'Rob Run',
+  roby: 'Rob Run',
+  robi: 'Rob Run',
+  robbie: 'Rob Run',
+  robin: 'Rob Run',
+  robo: 'Rob Run',
+  'rob ran': 'Rob Run',
+  'robe run': 'Rob Run',
+  'robe ran': 'Rob Run',
+  'rob ren': 'Rob Run',
+  'robe ren': 'Rob Run',
+  'roby run': 'Rob Run',
+  'robi run': 'Rob Run',
+  'robo run': 'Rob Run',
+  'hobby run': 'Rob Run',
+  'hobi run': 'Rob Run',
+  'bob run': 'Rob Run',
+  'rob ram': 'Rob Run',
+  'rob rum': 'Rob Run',
+  'rob ron': 'Rob Run',
+  'rob rom': 'Rob Run',
+  roberun: 'Rob Run',
+  roberan: 'Rob Run',
+  robiran: 'Rob Run',
+  robirane: 'Rob Run',
   efootball: 'eFootball',
   'e football': 'eFootball',
+  'e-football': 'eFootball',
   'efootball.exe': 'eFootball',
   efutebol: 'eFootball',
   'e futebol': 'eFootball',
+  'e-futebol': 'eFootball',
+  'eh futebol': 'eFootball',
   ifutebol: 'eFootball',
   'i futebol': 'eFootball',
+  'i-futebol': 'eFootball',
+  ifootball: 'eFootball',
+  'i football': 'eFootball',
+  'i-football': 'eFootball',
+  'in football': 'eFootball',
+  'em futebol': 'eFootball',
+  'en football': 'eFootball',
+  'and football': 'eFootball',
+  'df football': 'eFootball',
+  'df-football': 'eFootball',
+  'df futebol': 'eFootball',
+  'df-futebol': 'eFootball',
+  'de football': 'eFootball',
+  'de-football': 'eFootball',
+  'de futebol': 'eFootball',
+  'd football': 'eFootball',
+  'd-football': 'eFootball',
+  'd futebol': 'eFootball',
+  'the football': 'eFootball',
+  efutbol: 'eFootball',
+  'e futbol': 'eFootball',
+  ifutbol: 'eFootball',
+  'i futbol': 'eFootball',
+  'efootball 2024': 'eFootball',
+  'efootball 2025': 'eFootball',
+  'efootball 2026': 'eFootball',
+  'efutebol 2024': 'eFootball',
+  'efutebol 2025': 'eFootball',
+  'efutebol 2026': 'eFootball',
   'bloco de notas': 'Bloco de Notas',
   notepad: 'Bloco de Notas',
   discord: 'Discord',
@@ -3809,6 +4008,7 @@ export function resolveSmartCloseTarget(
   const effectiveBrowserTarget = parsed.browserTarget || browserAlias;
   const cleanTarget = browserAlias || parsed.cleanTarget;
   const targetBase = cleanTarget.replace(/\.exe$/i, '').trim();
+  const phoneticTargetBase = normalizePhoneticPt(targetBase);
   const exactProcessNames = new Set<string>();
   const compactProcessNames = new Set<string>();
   const conditionalProcessRules: Array<{
@@ -3823,6 +4023,7 @@ export function resolveSmartCloseTarget(
   let displayName =
     SMART_CLOSE_CANONICAL_DISPLAY_NAMES[cleanTarget] ||
     SMART_CLOSE_CANONICAL_DISPLAY_NAMES[targetBase] ||
+    SMART_CLOSE_CANONICAL_DISPLAY_NAMES[phoneticTargetBase] ||
     cleanTarget ||
     'o aplicativo';
 
@@ -3928,7 +4129,8 @@ export function resolveSmartCloseTarget(
   // Tier 1: Alias exato validado (sem correspondência parcial perigosa!)
   const directAlias =
     SMART_CLOSE_PROCESS_ALIASES[cleanTarget] ||
-    SMART_CLOSE_PROCESS_ALIASES[targetBase];
+    SMART_CLOSE_PROCESS_ALIASES[targetBase] ||
+    SMART_CLOSE_PROCESS_ALIASES[phoneticTargetBase];
   if (directAlias) {
     for (const proc of directAlias) {
       const lowerProc = proc.toLowerCase().trim();
@@ -3943,9 +4145,12 @@ export function resolveSmartCloseTarget(
       }
     }
     const isRobRunTarget =
+      displayName === 'Rob Run' ||
       targetBase === 'rob run' ||
       targetBase === 'robrun' ||
-      targetBase === 'rob';
+      targetBase === 'rob' ||
+      phoneticTargetBase === 'robrun' ||
+      phoneticTargetBase === 'rob';
     return {
       scope: parsed.scope,
       displayName,
@@ -5794,7 +5999,8 @@ if ($forced.Count -gt 0) {
 export function executeSmartCloseOnWindows(
   rawQuery: string,
   onDone: (result: SmartCloseResult) => void,
-  sanitizeFn: (text: string) => string = (t) => t
+  sanitizeFn: (text: string) => string = (t) => t,
+  options?: { sessionId?: string | null }
 ) {
   if (isRejectedDirectCloseQuery(rawQuery)) {
     onDone({
@@ -7198,8 +7404,8 @@ if ($wantsCompleteTermination) {
     }
     if (-not $anyAlive) { break }
     if (-not $anyWindowOpen) {
-      # A janela visível já fechou; aguarda até 900ms (6 x 150ms) para processos em teardown terminarem completamente
-      for ($step = 0; $step -lt 6; $step++) {
+      # A janela visível já fechou; aguarda até 2100ms (14 x 150ms) para processos em teardown terminarem completamente
+      for ($step = 0; $step -lt 14; $step++) {
         Start-Sleep -Milliseconds 150
         $stillAnyAlive = $false
         foreach ($tp2 in $matchedProcs) {
@@ -7375,7 +7581,8 @@ Write-Output ("SMART_CLOSE_OUTCOME_B64:" + $b64Out)
           if (forceTargets.length > 0) {
             const conf = createForceCloseConfirmation(
               plan.displayName,
-              forceTargets
+              forceTargets,
+              { sessionId: options?.sessionId }
             );
             onDone({
               ok: false,
@@ -7498,30 +7705,39 @@ function describeDestructiveOperation(op: string, param: string): string {
   return op.replace(/_/g, ' ');
 }
 
-export function executeWindowsSystemOperation(
+export function createSystemOperationConfirmation(
   operationRaw: string,
   paramRaw: string,
-  fileContentRaw: string,
-  sanitizeFn: (text: string) => string,
-  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void,
-  confirmedByUser = false
-) {
+  fileContentRaw = '',
+  options?: { ttlMs?: number; sessionId?: string | null }
+): {
+  token: string;
+  expiresAt: number;
+  label: string;
+  operation: string;
+  param: string;
+  sessionId: string;
+} {
+  pruneExpiredConfirmations();
   const op = String(operationRaw || '')
     .trim()
     .toLowerCase();
   const param = String(paramRaw || '').trim();
   const fileContent = String(fileContentRaw || '').trim();
-  const isWin = isEffectiveWin32Platform();
-
-  // PORTÃO DE SEGURANÇA INDEPENDENTE DO MODELO:
-  // Operações destrutivas ou de energia exigem confirmação explícita em 2 passos!
-  if (DESTRUCTIVE_WINDOWS_OPERATIONS.has(op) && !confirmedByUser) {
-    pruneExpiredConfirmations();
-    const token = crypto.randomBytes(16).toString('hex');
-    const label = describeDestructiveOperation(op, param);
-    const expiresAt = Date.now() + 45_000;
+  const sessionId = normalizeConfirmationSessionId(options?.sessionId);
+  const token = crypto.randomBytes(16).toString('hex');
+  const label = describeDestructiveOperation(op, param);
+  const ttlMs =
+    typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs)
+      ? Math.trunc(options.ttlMs)
+      : 45_000;
+  const now = Date.now();
+  const expiresAt = now + ttlMs;
+  if (ttlMs > 0) {
     pendingDestructiveConfirmations.set(token, {
       token,
+      sessionId,
+      createdAt: now,
       kind: 'system_operation',
       operation: op,
       param,
@@ -7533,20 +7749,305 @@ export function executeWindowsSystemOperation(
       const oldestKey = pendingDestructiveConfirmations.keys().next().value;
       if (oldestKey) pendingDestructiveConfirmations.delete(oldestKey);
     }
+  }
+  return { token, expiresAt, label, operation: op, param, sessionId };
+}
+
+export type PendingVoiceConfirmationDecision =
+  | { decision: 'no_pending' }
+  | {
+      decision: 'cancel';
+      reason: string;
+      pendingList: PendingDestructiveAction[];
+    }
+  | {
+      decision: 'reject_isolated_affirmative';
+      reason: string;
+      pending: PendingDestructiveAction;
+    }
+  | {
+      decision: 'ambiguous_multiple';
+      reason: string;
+      pendingList: PendingDestructiveAction[];
+    }
+  | {
+      decision: 'target_mismatch';
+      reason: string;
+      pending: PendingDestructiveAction;
+    }
+  | {
+      decision: 'confirm';
+      reason: string;
+      pending: PendingDestructiveAction;
+    }
+  | {
+      decision: 'independent_command';
+      reason: string;
+      pendingList: PendingDestructiveAction[];
+    };
+
+export function classifyPendingConfirmationVoiceCommand(
+  rawUserCommand: string,
+  sessionId?: string | null
+): PendingVoiceConfirmationDecision {
+  const pendingList = getPendingConfirmationsForSession(sessionId);
+  if (pendingList.length === 0) {
+    return { decision: 'no_pending' };
+  }
+
+  const rawTrimmed = String(rawUserCommand || '').trim();
+  const hasQuestionMark = /\?/.test(rawTrimmed);
+  const strippedWake = rawTrimmed
+    .replace(
+      /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)\b[,.\s!:-]*/i,
+      ''
+    )
+    .replace(
+      /[,.\s!:-]*\b(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves)[,.\s!?:;-]*$/i,
+      ''
+    )
+    .trim();
+
+  const norm = normalizeCloseText(strippedWake)
+    .replace(/[,.;:!]+/g, ' ')
+    .replace(/\b(?:por\s+favor|se\s+faz\s+favor|chefe|agora)\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!norm) {
+    return {
+      decision: 'independent_command',
+      reason: 'empty_after_wake_word',
+      pendingList,
+    };
+  }
+
+  // 1. Cancelamento explícito ou recusa verbal (fail-safe: cancela sempre com segurança)
+  const isExplicitCancel =
+    !hasQuestionMark &&
+    /^(?:nao|cancelar|cancela|cancelo|cancelado|abortar|aborta|aborto|para|parar|esquece|deixa\s+estar|deixa\s+aberto|deixa\s+ficar|nao\s+cancelar|cancela\s+isso|cancelar\s+isso|cancelar\s+operacao|cancela\s+a\s+operacao|cancela\s+o\s+encerramento|cancelar\s+encerramento|cancela\s+o\s+fecho|cancela\s+o\s+desligamento|cancelar\s+desligamento|nao\s+confirmar|nao\s+confirmo|nao\s+quero|nao\s+feches|nao\s+fechar|nao\s+forces|nao\s+forcar|nao\s+desligues|nao\s+desligar|nao\s+reinicies|nao\s+reiniciar|nao\s+suspendas|nao\s+hibernes)$/.test(
+      norm
+    );
+
+  if (isExplicitCancel) {
+    return {
+      decision: 'cancel',
+      reason: 'explicit_verbal_cancellation',
+      pendingList,
+    };
+  }
+
+  // 2. M01 Condição 8: Recusar "sim" isolado ou afirmativo curto ambíguo em modo mãos-livres!
+  // Exige confirmação verbal explícita ("sim, confirmar", "confirmar", "confirmo", "força o encerramento", etc.) ou botão do HUD.
+  const isIsolatedAffirmative =
+    !hasQuestionMark &&
+    /^(?:sim|ok|okay|claro|certo|esta\s+bem|ta\s+bem|pode\s+ser|isso|exato|afirmativo|positivo|bora|vai|avanca|avancar|pode\s+avancar|prossegue|prosseguir|executa|executar|faz\s+isso|pode\s+fazer|podes\s+fazer)$/.test(
+      norm
+    );
+
+  if (isIsolatedAffirmative) {
+    if (pendingList.length > 1) {
+      return {
+        decision: 'ambiguous_multiple',
+        reason: 'multiple_pending_confirmations',
+        pendingList,
+      };
+    }
+    return {
+      decision: 'reject_isolated_affirmative',
+      reason: 'isolated_affirmative_rejected_in_hands_free',
+      pending: pendingList[0],
+    };
+  }
+
+  // 3. Verifica se a frase é uma confirmação verbal explícita
+  const hasNegation = /\b(?:nao|nunca|jamais|sem|cancela|cancelar|aborta|abortar)\b/.test(
+    norm
+  );
+  const hasExplicitConfirmWord =
+    /\b(?:confirmar|confirma|confirmo|confirmado)\b/.test(norm);
+  const hasExplicitForceOrPowerApproval =
+    /^(?:sim\s+)?(?:eu\s+)?(?:autorizo|podes|pode|quero)\s+(?:forcar|fechar\s+a\s+forca|encerrar\s+a\s+forca|terminar\s+a\s+forca|desligar\s+o\s+(?:pc|computador)|reiniciar\s+o\s+(?:pc|computador)|suspender\s+o\s+(?:pc|computador)|hibernar\s+o\s+(?:pc|computador)|organizar\s+(?:os\s+|a\s+pasta\s+de\s+)?(?:downloads|transferencias))\b/.test(
+      norm
+    ) ||
+    /^(?:sim\s+)?(?:forca|force)\s+o\s+(?:encerramento|fecho)\b/.test(norm);
+
+  const isExplicitConfirmationCandidate =
+    !hasQuestionMark &&
+    !hasNegation &&
+    norm.split(' ').length <= 12 &&
+    (hasExplicitConfirmWord || hasExplicitForceOrPowerApproval);
+
+  if (isExplicitConfirmationCandidate) {
+    // M01 Condição 7: Nunca executar quando houver múltiplas operações pendentes
+    if (pendingList.length > 1) {
+      return {
+        decision: 'ambiguous_multiple',
+        reason: 'multiple_pending_confirmations',
+        pendingList,
+      };
+    }
+
+    const pending = pendingList[0];
+
+    // Verifica se o operador mencionou uma operação ou alvo específico e valida se coincide com a operação pendente
+    const mentionsShutdown = /\b(?:desligamento|desligar)\b/.test(norm);
+    const mentionsRestart = /\b(?:reinicio|reiniciar|reinicializacao)\b/.test(
+      norm
+    );
+    const mentionsSuspend = /\b(?:suspensao|suspender)\b/.test(norm);
+    const mentionsHibernate = /\b(?:hibernacao|hibernar)\b/.test(norm);
+    const mentionsOrganize =
+      /\b(?:organizacao|organizar|downloads|transferencias)\b/.test(norm);
+    const mentionsForceCloseOnly =
+      /\b(?:fecho|fechar|forcar|forca|programa|aplicacao|jogo)\b/.test(norm);
+
+    if (mentionsShutdown && pending.operation !== 'desligar_pc') {
+      return {
+        decision: 'target_mismatch',
+        reason: 'spoken_shutdown_mismatch',
+        pending,
+      };
+    }
+    if (mentionsRestart && pending.operation !== 'reiniciar_pc') {
+      return {
+        decision: 'target_mismatch',
+        reason: 'spoken_restart_mismatch',
+        pending,
+      };
+    }
+    if (mentionsSuspend && pending.operation !== 'suspender_pc') {
+      return {
+        decision: 'target_mismatch',
+        reason: 'spoken_suspend_mismatch',
+        pending,
+      };
+    }
+    if (mentionsHibernate && pending.operation !== 'hibernar_pc') {
+      return {
+        decision: 'target_mismatch',
+        reason: 'spoken_hibernate_mismatch',
+        pending,
+      };
+    }
+    if (mentionsOrganize && pending.operation !== 'organizar_downloads') {
+      return {
+        decision: 'target_mismatch',
+        reason: 'spoken_organize_mismatch',
+        pending,
+      };
+    }
+    if (mentionsForceCloseOnly && pending.kind !== 'force_close_process') {
+      return {
+        decision: 'target_mismatch',
+        reason: 'spoken_force_close_mismatch',
+        pending,
+      };
+    }
+
+    // Se mencionou "do/da/de <alvo>" explícito no fecho forçado, valida se corresponde ao alvo pendente
+    const explicitTargetMatch = norm.match(
+      /\b(?:encerramento|fecho|fechar|forcar|confirmar|confirma|confirmo)\s+(?:forcado\s+)?(?:do|da|de)\s+([a-z0-9\s._-]{2,40})$/
+    );
+    if (explicitTargetMatch && explicitTargetMatch[1]) {
+      const spokenTarget = explicitTargetMatch[1].trim();
+      const isGenericNoun =
+        /^(?:programa|aplicacao|app|jogo|processo|janela|operacao|comando|computador|pc|sistema)$/.test(
+          spokenTarget
+        );
+      if (!isGenericNoun) {
+        const expectedTarget = normalizeCloseText(
+          pending.displayName || pending.param || ''
+        );
+        if (
+          !expectedTarget ||
+          (!expectedTarget.includes(spokenTarget) &&
+            !spokenTarget.includes(expectedTarget))
+        ) {
+          return {
+            decision: 'target_mismatch',
+            reason: `spoken_target_mismatch:${spokenTarget}`,
+            pending,
+          };
+        }
+      }
+    }
+
+    return {
+      decision: 'confirm',
+      reason: 'explicit_verbal_confirmation_verified',
+      pending,
+    };
+  }
+
+  // 4. Qualquer outro comando é um novo comando independente (Condição 9)
+  return {
+    decision: 'independent_command',
+    reason: 'new_independent_command',
+    pendingList,
+  };
+}
+
+/**
+ * M01 Condição 5: Assinatura pública SEM booleano `confirmedByUser`.
+ * Qualquer operação em DESTRUCTIVE_WINDOWS_OPERATIONS chamada por aqui exige SEMPRE
+ * emissão de token de confirmação em 2 passos vinculado à sessão autenticada.
+ */
+export function executeWindowsSystemOperation(
+  operationRaw: string,
+  paramRaw: string,
+  fileContentRaw: string,
+  sanitizeFn: (text: string) => string,
+  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void,
+  options?: { sessionId?: string | null }
+) {
+  executeWindowsSystemOperationInternal(
+    operationRaw,
+    paramRaw,
+    fileContentRaw,
+    sanitizeFn,
+    sendResponse,
+    false,
+    options
+  );
+}
+
+function executeWindowsSystemOperationInternal(
+  operationRaw: string,
+  paramRaw: string,
+  fileContentRaw: string,
+  sanitizeFn: (text: string) => string,
+  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void,
+  allowValidatedTokenExecution: boolean,
+  options?: { sessionId?: string | null }
+) {
+  const op = String(operationRaw || '')
+    .trim()
+    .toLowerCase();
+  const param = String(paramRaw || '').trim();
+  const fileContent = String(fileContentRaw || '').trim();
+  const isWin = isEffectiveWin32Platform();
+
+  // PORTÃO DE SEGURANÇA INDEPENDENTE DO MODELO:
+  // Operações destrutivas ou de energia exigem confirmação explícita em 2 passos via token emitido pelo servidor!
+  if (DESTRUCTIVE_WINDOWS_OPERATIONS.has(op) && !allowValidatedTokenExecution) {
+    const conf = createSystemOperationConfirmation(op, param, fileContent, {
+      sessionId: options?.sessionId,
+    });
     sendResponse(200, {
       ok: true,
       nativeExecuted: false,
       requiresConfirmation: true,
-      confirmToken: token,
+      confirmToken: conf.token,
       pendingAction: {
         operation: op,
         param,
-        label,
-        expiresAt,
+        label: conf.label,
+        expiresAt: conf.expiresAt,
       },
       command: `POLICY.AWAIT_CONFIRMATION("${op}")`,
       spokenReply: sanitizeFn(
-        `Confirma que quer mesmo ${label}, chefe? Diga "sim, confirmar" ou clique em Confirmar no ecrã.`
+        `Confirma que quer mesmo ${conf.label}, chefe? Diga "sim, confirmar" ou clique em Confirmar no ecrã.`
       ),
     });
     return;
@@ -7600,7 +8101,8 @@ export function executeWindowsSystemOperation(
       (result) => {
         sendResponse(200, result as unknown as Record<string, unknown>);
       },
-      sanitizeFn
+      sanitizeFn,
+      { sessionId: options?.sessionId }
     );
     return;
   }
@@ -8161,6 +8663,136 @@ ${buildVkComboScript(0x11, 0x56)}
   });
 }
 
+export function consumePendingConfirmationToken(
+  params: {
+    confirmToken?: string;
+    cancelToken?: string;
+    sessionId?: string | null;
+  },
+  sanitizeFn: (text: string) => string,
+  sendResponse: (statusCode: number, payload: Record<string, unknown>) => void
+): boolean {
+  const normSid = normalizeConfirmationSessionId(params.sessionId);
+  const cancelToken = String(params.cancelToken || '').trim();
+  if (cancelToken) {
+    pruneExpiredConfirmations();
+    const pending = pendingDestructiveConfirmations.get(cancelToken);
+    if (pending && pending.sessionId !== normSid) {
+      sendResponse(403, {
+        ok: false,
+        nativeExecuted: false,
+        command: 'POLICY.SESSION_MISMATCH()',
+        error: 'Este token de confirmação pertence a outra sessão autenticada.',
+        spokenReply: sanitizeFn(
+          'Por segurança, não foi possível alterar uma confirmação pertencente a outra sessão.'
+        ),
+      });
+      return true;
+    }
+    pendingDestructiveConfirmations.delete(cancelToken);
+    sendResponse(200, {
+      ok: true,
+      cancelled: true,
+      confirmationResolved: true,
+      resolvedConfirmToken: cancelToken,
+      nativeExecuted: false,
+      command: 'POLICY.CANCELLED()',
+      spokenReply: sanitizeFn('Operação cancelada, chefe.'),
+    });
+    return true;
+  }
+
+  const confirmToken = String(params.confirmToken || '').trim();
+  if (confirmToken) {
+    pruneExpiredConfirmations();
+    const pending = pendingDestructiveConfirmations.get(confirmToken);
+    if (!pending) {
+      sendResponse(400, {
+        ok: false,
+        nativeExecuted: false,
+        command: 'POLICY.INVALID_OR_EXPIRED_TOKEN()',
+        error: 'Confirmação expirada ou inválida. Peça novamente o comando.',
+        spokenReply: sanitizeFn(
+          'A confirmação expirou, chefe. Peça o comando novamente se ainda quiser executá-lo.'
+        ),
+      });
+      return true;
+    }
+
+    if (pending.sessionId !== normSid) {
+      sendResponse(403, {
+        ok: false,
+        nativeExecuted: false,
+        command: 'POLICY.SESSION_MISMATCH()',
+        error: 'Este token de confirmação pertence a outra sessão autenticada.',
+        spokenReply: sanitizeFn(
+          'Por segurança, recusei a confirmação porque o token pertence a outra sessão autenticada.'
+        ),
+      });
+      return true;
+    }
+
+    // M01 Condição 7: Nunca executar quando houver múltiplas confirmações pendentes na mesma sessão
+    const sessionPendingList = getPendingConfirmationsForSession(normSid);
+    if (sessionPendingList.length > 1) {
+      invalidatePendingConfirmationsForSession(normSid);
+      sendResponse(409, {
+        ok: false,
+        cancelled: true,
+        confirmationResolved: true,
+        nativeExecuted: false,
+        command: 'POLICY.AMBIGUOUS_MULTIPLE_PENDING()',
+        error:
+          'Existem múltiplas confirmações pendentes em simultâneo. Por segurança, todas foram canceladas.',
+        spokenReply: sanitizeFn(
+          'Por segurança, cancelei a operação porque existiam múltiplas confirmações pendentes em simultâneo. Peça novamente apenas a operação que pretende executar, chefe.'
+        ),
+      });
+      return true;
+    }
+
+    // Consumo de uso estritamente único
+    pendingDestructiveConfirmations.delete(confirmToken);
+
+    if (pending.kind === 'force_close_process') {
+      executeConfirmedForceCloseOnWindows(
+        pending.forceCloseTargets || [],
+        pending.displayName || pending.param || 'a aplicação',
+        sanitizeFn,
+        (statusCode, payload) => {
+          sendResponse(statusCode, {
+            ...payload,
+            confirmationResolved: true,
+            confirmed: Boolean(payload.ok),
+            resolvedConfirmToken: confirmToken,
+          });
+        }
+      );
+      return true;
+    }
+
+    executeWindowsSystemOperationInternal(
+      pending.operation,
+      pending.param,
+      pending.fileContent,
+      sanitizeFn,
+      (statusCode, payload) => {
+        sendResponse(statusCode, {
+          ...payload,
+          confirmationResolved: true,
+          confirmed: Boolean(payload.ok),
+          resolvedConfirmToken: confirmToken,
+        });
+      },
+      true,
+      { sessionId: normSid }
+    );
+    return true;
+  }
+
+  return false;
+}
+
 export function executeOnWindows(
   body: {
     confirmToken?: string;
@@ -8184,61 +8816,28 @@ export function executeOnWindows(
   },
   sanitizeFn: (text: string) => string,
   sendResponse: (statusCode: number, payload: Record<string, unknown>) => void,
-  authorizedCustomItems: ScannedPcItem[] = []
+  authorizedCustomItems: ScannedPcItem[] = [],
+  options?: { sessionId?: string | null }
 ) {
-  // 0a. Cancelamento explícito de operação pendente
-  const cancelToken = String(body?.cancelToken || '').trim();
-  if (cancelToken) {
-    pendingDestructiveConfirmations.delete(cancelToken);
-    sendResponse(200, {
-      ok: true,
-      cancelled: true,
-      nativeExecuted: false,
-      command: 'POLICY.CANCELLED()',
-      spokenReply: sanitizeFn('Operação cancelada, chefe.'),
-    });
-    return;
-  }
+  const sessionId = normalizeConfirmationSessionId(options?.sessionId);
 
-  // 0b. Execução de operação destrutiva previamente confirmada via token único
-  const confirmToken = String(body?.confirmToken || '').trim();
-  if (confirmToken) {
-    pruneExpiredConfirmations();
-    const pending = pendingDestructiveConfirmations.get(confirmToken);
-    if (!pending) {
-      sendResponse(400, {
-        ok: false,
-        nativeExecuted: false,
-        error: 'Confirmação expirada ou inválida. Peça novamente o comando.',
-        spokenReply: sanitizeFn(
-          'A confirmação expirou, chefe. Peça o comando novamente se ainda quiser executá-lo.'
-        ),
-      });
-      return;
-    }
-    pendingDestructiveConfirmations.delete(confirmToken);
-    if (pending.kind === 'force_close_process') {
-      executeConfirmedForceCloseOnWindows(
-        pending.forceCloseTargets || [],
-        pending.displayName || pending.param || 'a aplicação',
-        sanitizeFn,
-        sendResponse
-      );
-      return;
-    }
-    executeWindowsSystemOperation(
-      pending.operation,
-      pending.param,
-      pending.fileContent,
+  // 0a / 0b. Cancelamento ou confirmação explícita via token único vinculado à sessão
+  if (
+    consumePendingConfirmationToken(
+      {
+        confirmToken: body?.confirmToken,
+        cancelToken: body?.cancelToken,
+        sessionId,
+      },
       sanitizeFn,
-      sendResponse,
-      true
-    );
+      sendResponse
+    )
+  ) {
     return;
   }
 
   // 0c. Se for uma operação de sistema / energia / multimédia / janelas / NVIDIA,
-  // encaminha diretamente para o executor dedicado
+  // encaminha diretamente para o executor dedicado (sempre exigindo token para operações destrutivas)
   const systemOp = String(body?.operation || body?.operacao || '').trim();
   if (systemOp) {
     executeWindowsSystemOperation(
@@ -8247,7 +8846,7 @@ export function executeOnWindows(
       String(body?.fileContent || body?.conteudoArquivo || ''),
       sanitizeFn,
       sendResponse,
-      false
+      { sessionId }
     );
     return;
   }
@@ -8268,7 +8867,8 @@ export function executeOnWindows(
       (result) => {
         sendResponse(200, result as unknown as Record<string, unknown>);
       },
-      sanitizeFn
+      sanitizeFn,
+      { sessionId }
     );
     return;
   }
