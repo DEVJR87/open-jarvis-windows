@@ -5,6 +5,7 @@ import dgram from 'dgram';
 // Monitora posição na corrida, volta atual e Safety Car com 0ms de latência!
 // ============================================================================
 export type F1AlertPriority = 1 | 2 | 3; // 3 = CRÍTICA (SC, VSC, Punição, Box), 2 = ALTA (Ultrapassagem/Perda), 1 = NORMAL (Volta/DRS)
+export type F1EngineerUrgencyLevel = 'calm' | 'push' | 'defend' | 'critical';
 
 export interface F1VoiceAlertItem {
   text: string;
@@ -27,6 +28,7 @@ export interface F1LiveTelemetryState {
   candidatePosition: number;
   candidatePositionSinceMs: number;
   currentLap: number;
+  totalLaps: number;
   pitStatus: number;
   speedKmh: number;
   gear: number;
@@ -34,9 +36,18 @@ export interface F1LiveTelemetryState {
   drsActive: boolean;
   drsAllowed: boolean;
   gapToCarAheadSec: number;
+  gapToCarBehindSec: number;
+  lastLapGapAheadSec: number;
+  lastLapGapBehindSec: number;
+  paceDeltaAheadSec: number;
+  paceDeltaBehindSec: number;
   penaltiesSec: number;
   cornerWarnings: number;
   safetyCarStatus: number;
+  weatherStatus: number; // 0=Clear, 1=LightCloud, 2=Overcast, 3=LightRain, 4=HeavyRain, 5=Storm
+  trackTempC: number;
+  airTempC: number;
+  urgencyLevel: F1EngineerUrgencyLevel;
   // Packet 7 (Car Status)
   fuelInTankKg: number;
   fuelRemainingLaps: number;
@@ -63,6 +74,7 @@ export interface F1LiveTelemetryState {
   raceEngineerMode: boolean;
   lastAlertAtMs: number;
   lastDrsAlertAtMs: number;
+  lastDrsDefenseAlertAtMs: number;
   lastErsAlertAtMs: number;
   warnedTyreWear50: boolean;
   warnedTyreWear70: boolean;
@@ -73,6 +85,7 @@ export interface F1LiveTelemetryState {
   lastWarnedRearWingDamage: number;
   lastOvertakeVariant: number;
   lastLossVariant: number;
+  lastRadioVariantByCategory: Record<string, number>;
   hasLoggedConnection: boolean;
   hasLoggedLapPacket: boolean;
   lockedHeaderSize: number;
@@ -91,6 +104,7 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   candidatePosition: 0,
   candidatePositionSinceMs: 0,
   currentLap: 0,
+  totalLaps: 0,
   pitStatus: 0,
   speedKmh: 0,
   gear: 0,
@@ -98,9 +112,18 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   drsActive: false,
   drsAllowed: false,
   gapToCarAheadSec: 0,
+  gapToCarBehindSec: 0,
+  lastLapGapAheadSec: 0,
+  lastLapGapBehindSec: 0,
+  paceDeltaAheadSec: 0,
+  paceDeltaBehindSec: 0,
   penaltiesSec: 0,
   cornerWarnings: 0,
   safetyCarStatus: 0,
+  weatherStatus: 0,
+  trackTempC: 32,
+  airTempC: 24,
+  urgencyLevel: 'calm',
   fuelInTankKg: 0,
   fuelRemainingLaps: 1.5,
   fuelMix: 1,
@@ -123,6 +146,7 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   raceEngineerMode: true,
   lastAlertAtMs: 0,
   lastDrsAlertAtMs: 0,
+  lastDrsDefenseAlertAtMs: 0,
   lastErsAlertAtMs: 0,
   warnedTyreWear50: false,
   warnedTyreWear70: false,
@@ -133,6 +157,7 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   lastWarnedRearWingDamage: 0,
   lastOvertakeVariant: -1,
   lastLossVariant: -1,
+  lastRadioVariantByCategory: {},
   hasLoggedConnection: false,
   hasLoggedLapPacket: false,
   lockedHeaderSize: -1,
@@ -144,6 +169,52 @@ export const f1TelemetryState: F1LiveTelemetryState = {
 };
 
 let sanitizeF1TextFn: (text: string) => string = (text: string) => text;
+
+export function pickRadioVariant(
+  category: string,
+  variants: readonly string[]
+): string {
+  if (!variants.length) return '';
+  if (variants.length === 1) return variants[0];
+  const prevIdx =
+    typeof f1TelemetryState.lastRadioVariantByCategory[category] === 'number'
+      ? f1TelemetryState.lastRadioVariantByCategory[category]
+      : -1;
+  const nextIdx = (prevIdx + 1) % variants.length;
+  f1TelemetryState.lastRadioVariantByCategory[category] = nextIdx;
+  return variants[nextIdx];
+}
+
+export function evaluateF1EngineerUrgency(
+  state: F1LiveTelemetryState = f1TelemetryState
+): F1EngineerUrgencyLevel {
+  const maxAeroDamage = Math.max(
+    state.frontLeftWingDamage,
+    state.frontRightWingDamage,
+    state.rearWingDamage,
+    state.floorDamage
+  );
+  if (
+    maxAeroDamage >= 25 ||
+    state.fuelRemainingLaps < 0.4 ||
+    state.maxTyreWear >= 68 ||
+    state.engineTempC >= 125 ||
+    state.safetyCarStatus >= 1
+  ) {
+    return 'critical';
+  }
+  if (state.gapToCarBehindSec > 0.05 && state.gapToCarBehindSec <= 1.0) {
+    return 'defend';
+  }
+  if (
+    state.position > 1 &&
+    state.gapToCarAheadSec > 0.05 &&
+    state.gapToCarAheadSec <= 1.5
+  ) {
+    return 'push';
+  }
+  return 'calm';
+}
 
 // Fila Inteligente de Prioridade de Rádio F1 25:
 // 3 = CRÍTICA (Safety Car, VSC, Punição, Box), 2 = ALTA (Ultrapassagem, Perda de Posição), 1 = NORMAL (Volta, DRS)
@@ -450,10 +521,19 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.candidatePosition = 0;
   f1TelemetryState.candidatePositionSinceMs = 0;
   f1TelemetryState.currentLap = 0;
+  f1TelemetryState.totalLaps = 0;
   f1TelemetryState.pitStatus = 0;
+  f1TelemetryState.gapToCarAheadSec = 0;
+  f1TelemetryState.gapToCarBehindSec = 0;
+  f1TelemetryState.lastLapGapAheadSec = 0;
+  f1TelemetryState.lastLapGapBehindSec = 0;
+  f1TelemetryState.paceDeltaAheadSec = 0;
+  f1TelemetryState.paceDeltaBehindSec = 0;
   f1TelemetryState.penaltiesSec = 0;
   f1TelemetryState.cornerWarnings = 0;
   f1TelemetryState.safetyCarStatus = 0;
+  f1TelemetryState.urgencyLevel = 'calm';
+  f1TelemetryState.lastDrsDefenseAlertAtMs = 0;
   f1TelemetryState.warnedTyreWear50 = false;
   f1TelemetryState.warnedTyreWear70 = false;
   f1TelemetryState.warnedLowFuel = false;
@@ -517,8 +597,29 @@ export function startF1UdpTelemetryListener(
         );
       }
 
-      // Packet ID 1 = Session Packet (Safety Car status)
+      // Packet ID 1 = Session Packet (Weather, Track/Air Temp, Total Laps, Safety Car status)
       if (packetId === 1 && msg.length >= 49) {
+        const sHeader =
+          f1TelemetryState.lockedHeaderSize >= 24 &&
+          f1TelemetryState.lockedHeaderSize <= 32
+            ? f1TelemetryState.lockedHeaderSize
+            : 29;
+        if (sHeader + 4 <= msg.length) {
+          const weather = msg.readUInt8(sHeader);
+          const trackTemp = msg.readInt8(sHeader + 1);
+          const airTemp = msg.readInt8(sHeader + 2);
+          const totLaps = msg.readUInt8(sHeader + 3);
+          if (weather <= 5) f1TelemetryState.weatherStatus = weather;
+          if (trackTemp >= -10 && trackTemp <= 85) {
+            f1TelemetryState.trackTempC = trackTemp;
+          }
+          if (airTemp >= -10 && airTemp <= 65) {
+            f1TelemetryState.airTempC = airTemp;
+          }
+          if (totLaps >= 1 && totLaps <= 200) {
+            f1TelemetryState.totalLaps = totLaps;
+          }
+        }
         const scStatus = msg.readUInt8(48);
         if (
           scStatus !== f1TelemetryState.safetyCarStatus &&
@@ -527,22 +628,24 @@ export function startF1UdpTelemetryListener(
         ) {
           if (scStatus === 1) {
             enqueueF1VoiceAlert(
-              'Chefe, atenção! Safety Car na pista! Reduza o ritmo e avalie janela de box.',
+              'Safety Car na pista! Reduz o ritmo e confirma se aproveitamos a janela de box.',
               3
             );
           } else if (scStatus === 2) {
             enqueueF1VoiceAlert(
-              'Chefe, Safety Car Virtual ativado! Mantenha o delta positivo.',
+              'Safety Car Virtual ativado! Mantém o delta positivo e poupa pneus.',
               3
             );
           } else if (scStatus === 3) {
             enqueueF1VoiceAlert(
-              'Bandeira vermelha! Sessão interrompida, recolha o carro para o pit lane com cuidado.',
+              'Bandeira vermelha! Sessão interrompida, recolhe para o pit lane com cuidado.',
               3
             );
           }
         }
         f1TelemetryState.safetyCarStatus = scStatus;
+        f1TelemetryState.urgencyLevel =
+          evaluateF1EngineerUrgency(f1TelemetryState);
         return;
       }
 
@@ -651,6 +754,8 @@ export function startF1UdpTelemetryListener(
             f1TelemetryState.engineTempC = engTemp;
           }
         }
+        f1TelemetryState.urgencyLevel =
+          evaluateF1EngineerUrgency(f1TelemetryState);
         return;
       }
 
@@ -688,7 +793,10 @@ export function startF1UdpTelemetryListener(
               f1TelemetryState.lastAlertAtMs = nowMs;
               const fuelStr = fuelLaps.toFixed(1).replace('.', ',');
               enqueueF1VoiceAlert(
-                `Margem de combustível crítica, ${fuelStr} voltas! Economize ou faça Lift and Coast nas freadas.`,
+                pickRadioVariant('proactive_fuel_low', [
+                  `Combustível no limite, margem de ${fuelStr} voltas! Faz Lift and Coast nas travagens agora.`,
+                  `Alerta de combustível, ${fuelStr} voltas de margem! Tira o pé antes da freada para poupar.`,
+                ]),
                 3
               );
             }
@@ -753,31 +861,53 @@ export function startF1UdpTelemetryListener(
               nowMs - f1TelemetryState.lastErsAlertAtMs > 45000 &&
               nowMs - f1TelemetryState.lastAlertAtMs > 6000
             ) {
-              if (pct > 0 && pct <= 14 && !f1TelemetryState.warnedLowErs) {
+              // Alerta Proativo ERS 1: Bateria crítica (< 18% em modo alto Hotlap/Ultrapassagem ou <= 14% geral)
+              if (
+                pct > 0 &&
+                ((pct < 18 && deployMode >= 2) || pct <= 14) &&
+                !f1TelemetryState.warnedLowErs
+              ) {
                 f1TelemetryState.warnedLowErs = true;
                 f1TelemetryState.lastErsAlertAtMs = nowMs;
                 f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  `Bateria ERS baixa, em ${pct}%. Desative o modo Ultrapassagem para recuperar carga nas freadas.`,
-                  1
-                );
+                const lowErsCall = pickRadioVariant('proactive_ers_low', [
+                  `Bateria em ${pct}%, volta para modo Médio para não ficares sem defesa na reta!`,
+                  `Atenção à energia, ERS crítico em ${pct}%. Desliga o modo alto e recupera nas travagens.`,
+                  `Carga baixa, apenas ${pct}% de bateria. Baixa para Médio agora para recuperar carga!`,
+                ]);
+                enqueueF1VoiceAlert(lowErsCall, deployMode >= 2 ? 2 : 1);
               } else if (
-                pct >= 98 &&
+                // Alerta Proativo ERS 2: Bateria cheia (> 92% em perseguição a < 1.8s ou >= 98% em velocidade de reta)
+                !f1TelemetryState.warnedFullErs &&
                 deployMode <= 1 &&
-                f1TelemetryState.speedKmh > 170 &&
-                !f1TelemetryState.warnedFullErs
+                ((pct > 92 &&
+                  f1TelemetryState.position > 1 &&
+                  f1TelemetryState.gapToCarAheadSec > 0.15 &&
+                  f1TelemetryState.gapToCarAheadSec < 1.8) ||
+                  (pct >= 98 && f1TelemetryState.speedKmh > 170))
               ) {
                 f1TelemetryState.warnedFullErs = true;
                 f1TelemetryState.lastErsAlertAtMs = nowMs;
                 f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  `Bateria ERS cheia em ${pct}%! Pode usar o botão de Ultrapassagem nas retas para ganhar tempo de volta.`,
-                  1
-                );
+                const chasingAhead =
+                  f1TelemetryState.position > 1 &&
+                  f1TelemetryState.gapToCarAheadSec > 0.15 &&
+                  f1TelemetryState.gapToCarAheadSec < 1.8;
+                const gapTxt = chasingAhead
+                  ? ` Carro da frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos.`
+                  : '';
+                const fullErsCall = pickRadioVariant('proactive_ers_full', [
+                  `Bateria cheia em ${pct}%!${gapTxt} Queima energia em Ultrapassagem para fechar o gap!`,
+                  `ERS em ${pct}% de carga!${gapTxt} Usa o botão de Ultrapassagem na reta para atacar!`,
+                  `Temos ${pct}% de bateria disponível!${gapTxt} Abre o modo Ultrapassagem na saída de curva!`,
+                ]);
+                enqueueF1VoiceAlert(fullErsCall, 1);
               }
             }
           }
         }
+        f1TelemetryState.urgencyLevel =
+          evaluateF1EngineerUrgency(f1TelemetryState);
         return;
       }
 
@@ -837,7 +967,7 @@ export function startF1UdpTelemetryListener(
                 f1TelemetryState.warnedTyreWear50 = true;
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 enqueueF1VoiceAlert(
-                  `Pneus no limite! ${maxWear}% de desgaste no pneu ${maxLabel}, considere box nesta volta!`,
+                  `Pneus no limite! ${maxWear}% no ${maxLabel}, janela de box urgente nesta volta!`,
                   3
                 );
               } else if (
@@ -848,7 +978,7 @@ export function startF1UdpTelemetryListener(
                 f1TelemetryState.warnedTyreWear50 = true;
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 enqueueF1VoiceAlert(
-                  `Atenção nos pneus, chegamos a ${maxWear}% de desgaste no ${maxLabel}. Cuide da tração nas saídas de curva.`,
+                  `Chegamos a ${maxWear}% no ${maxLabel}. Suaviza a tração na saída de curva.`,
                   2
                 );
               }
@@ -895,12 +1025,12 @@ export function startF1UdpTelemetryListener(
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 const sideTxt =
                   flWing > frWing
-                    ? 'no lado esquerdo da asa dianteira'
+                    ? 'na asa dianteira esquerda'
                     : frWing > flWing
-                    ? 'no lado direito da asa dianteira'
+                    ? 'na asa dianteira direita'
                     : 'na asa dianteira';
                 enqueueF1VoiceAlert(
-                  `Detectamos dano ${sideTxt} em ${maxFrontWing}%! Cuidado com a perda de downforce nas curvas e avalie box.`,
+                  `Dano ${sideTxt} em ${maxFrontWing}%! Perda de frente nas curvas, confirma se entramos na box.`,
                   3
                 );
               } else if (
@@ -910,13 +1040,15 @@ export function startF1UdpTelemetryListener(
                 f1TelemetryState.lastWarnedRearWingDamage = rWing;
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 enqueueF1VoiceAlert(
-                  `Atenção! Dano severo na asa traseira em ${rWing}%, cuidado com a traseira solta nas freadas!`,
+                  `Dano severo na asa traseira em ${rWing}%! Cuidado com a traseira solta na travagem!`,
                   3
                 );
               }
             }
           }
         }
+        f1TelemetryState.urgencyLevel =
+          evaluateF1EngineerUrgency(f1TelemetryState);
         return;
       }
 
@@ -959,7 +1091,7 @@ export function startF1UdpTelemetryListener(
           const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
           const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
 
-          // Lê Delta para o carro da frente (em segundos) e Punições/Advertências de limite de pista se caberem no stride
+          // 1. Lê Delta para o carro da frente (em segundos)
           if (posOffset >= 18 && carBaseOffset + posOffset - 16 <= msg.length) {
             const deltaMs = msg.readUInt16LE(carBaseOffset + posOffset - 18);
             const deltaMin = msg.readUInt8(carBaseOffset + posOffset - 16);
@@ -970,6 +1102,49 @@ export function startF1UdpTelemetryListener(
             } else if (carPos === 1) {
               f1TelemetryState.gapToCarAheadSec = 0;
             }
+          }
+
+          // 2. Lê Delta para o carro imediatamente atrás (carPos + 1) varrendo a grelha LapData em memória (< 0.05ms)
+          if (posOffset >= 18 && carPos >= 1 && carPos < 24 && carStride >= 40) {
+            const maxCarsInPacket = Math.min(
+              24,
+              Math.floor((msg.length - headerSize) / carStride)
+            );
+            let foundBehindGap = 0;
+            for (let c = 0; c < maxCarsInPacket; c++) {
+              const cBase = headerSize + c * carStride;
+              if (cBase + posOffset >= msg.length) break;
+              const cPos = msg.readUInt8(cBase + posOffset);
+              if (cPos === carPos + 1) {
+                const behindDeltaMs = msg.readUInt16LE(cBase + posOffset - 18);
+                const behindDeltaMin = msg.readUInt8(cBase + posOffset - 16);
+                if (
+                  behindDeltaMin === 0 &&
+                  behindDeltaMs > 40 &&
+                  behindDeltaMs < 45000
+                ) {
+                  foundBehindGap = Number((behindDeltaMs / 1000).toFixed(1));
+                }
+                break;
+              }
+            }
+            f1TelemetryState.gapToCarBehindSec = foundBehindGap;
+          }
+
+          // Inicializa baseline de ritmo se ainda estiver zerada na volta atual
+          if (
+            f1TelemetryState.lastLapGapAheadSec === 0 &&
+            f1TelemetryState.gapToCarAheadSec > 0
+          ) {
+            f1TelemetryState.lastLapGapAheadSec =
+              f1TelemetryState.gapToCarAheadSec;
+          }
+          if (
+            f1TelemetryState.lastLapGapBehindSec === 0 &&
+            f1TelemetryState.gapToCarBehindSec > 0
+          ) {
+            f1TelemetryState.lastLapGapBehindSec =
+              f1TelemetryState.gapToCarBehindSec;
           }
 
           if (carBaseOffset + posOffset + 8 < msg.length) {
@@ -985,7 +1160,7 @@ export function startF1UdpTelemetryListener(
             ) {
               f1TelemetryState.lastAlertAtMs = nowPenMs;
               enqueueF1VoiceAlert(
-                `Atenção! Punição de ${penSec} segundos aplicada pela direção de prova. Foco no ritmo para compensar na pista!`,
+                `Punição de ${penSec} segundos aplicada! Cabeça fria, puxa o ritmo para abrir essa vantagem na pista!`,
                 3
               );
             } else if (
@@ -997,7 +1172,7 @@ export function startF1UdpTelemetryListener(
             ) {
               f1TelemetryState.lastAlertAtMs = nowPenMs;
               enqueueF1VoiceAlert(
-                `Cuidado com os limites de pista! Recebemos advertência de corte de curva, mantém o carro dentro das linhas brancas!`,
+                `Aviso de limites de pista! Mantém o carro dentro das linhas brancas para evitar punição.`,
                 2
               );
             }
@@ -1015,8 +1190,45 @@ export function startF1UdpTelemetryListener(
               resetF1SessionTelemetryState();
             }
 
+            // Atualiza tendência de ritmo (paceDeltaAheadSec / paceDeltaBehindSec) a cada virada de volta
+            if (prevLap >= 1 && lapNum === prevLap + 1) {
+              if (
+                f1TelemetryState.lastLapGapAheadSec > 0 &&
+                f1TelemetryState.gapToCarAheadSec > 0
+              ) {
+                f1TelemetryState.paceDeltaAheadSec = Number(
+                  (
+                    f1TelemetryState.lastLapGapAheadSec -
+                    f1TelemetryState.gapToCarAheadSec
+                  ).toFixed(2)
+                );
+              } else {
+                f1TelemetryState.paceDeltaAheadSec = 0;
+              }
+              f1TelemetryState.lastLapGapAheadSec =
+                f1TelemetryState.gapToCarAheadSec;
+
+              if (
+                f1TelemetryState.lastLapGapBehindSec > 0 &&
+                f1TelemetryState.gapToCarBehindSec > 0
+              ) {
+                f1TelemetryState.paceDeltaBehindSec = Number(
+                  (
+                    f1TelemetryState.gapToCarBehindSec -
+                    f1TelemetryState.lastLapGapBehindSec
+                  ).toFixed(2)
+                );
+              } else {
+                f1TelemetryState.paceDeltaBehindSec = 0;
+              }
+              f1TelemetryState.lastLapGapBehindSec =
+                f1TelemetryState.gapToCarBehindSec;
+            }
+
             f1TelemetryState.currentLap = lapNum;
             f1TelemetryState.pitStatus = pitStat;
+            f1TelemetryState.urgencyLevel =
+              evaluateF1EngineerUrgency(f1TelemetryState);
 
             // Define a posição inicial imediatamente ao entrar na pista e avisa no rádio
             if (f1TelemetryState.position === 0) {
@@ -1031,7 +1243,7 @@ export function startF1UdpTelemetryListener(
                 const lapInitTxt =
                   lapNum >= 1 ? ` na volta ${lapNum}` : ' no grid de largada';
                 enqueueF1VoiceAlert(
-                  `Rádio de pista conectado! Estamos em P${carPos}${lapInitTxt}. Boa corrida, foco na largada!`,
+                  `Rádio conectado! Estamos em P${carPos}${lapInitTxt}. Tudo pronto, foco na largada!`,
                   3
                 );
               }
@@ -1047,27 +1259,27 @@ export function startF1UdpTelemetryListener(
               if (pitStat === 1 && prevPit === 0) {
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 enqueueF1VoiceAlert(
-                  'Box, box! Atenção ao limite de velocidade na entrada do pit lane!',
+                  'Box, box! Atenção ao limitador na linha do pit lane!',
                   3
                 );
               } else if (pitStat === 0 && (prevPit === 1 || prevPit === 2)) {
                 f1TelemetryState.lastAlertAtMs = nowMs;
                 enqueueF1VoiceAlert(
-                  `Saída do box limpa, voltamos à pista em P${carPos}. Aquece bem os pneus nas primeiras curvas!`,
+                  `Saída do box limpa, P${carPos} na pista. Aquece os pneus nas primeiras travagens!`,
                   3
                 );
               }
             }
 
-            // Aviso de ataque na janela de DRS (< 0.9s do carro da frente) — Prioridade NORMAL (1)
+            // Aviso Proativo 1: Ataque na janela de DRS (< 1.0s do carro da frente, Cooldown de 45s) — Prioridade NORMAL (1)
             if (
               f1TelemetryState.alertsEnabled &&
               carPos > 1 &&
               lapNum >= 2 &&
               pitStat === 0 &&
-              f1TelemetryState.gapToCarAheadSec >= 0.2 &&
-              f1TelemetryState.gapToCarAheadSec <= 0.9 &&
-              nowMs - f1TelemetryState.lastDrsAlertAtMs > 38000 &&
+              f1TelemetryState.gapToCarAheadSec >= 0.15 &&
+              f1TelemetryState.gapToCarAheadSec < 1.0 &&
+              nowMs - f1TelemetryState.lastDrsAlertAtMs > 45000 &&
               nowMs - f1TelemetryState.lastAlertAtMs > 6000
             ) {
               f1TelemetryState.lastDrsAlertAtMs = nowMs;
@@ -1075,10 +1287,35 @@ export function startF1UdpTelemetryListener(
               const gapStr = f1TelemetryState.gapToCarAheadSec
                 .toFixed(1)
                 .replace('.', ',');
-              enqueueF1VoiceAlert(
-                `Estamos a ${gapStr} segundos do P${carPos - 1}! Dentro da janela de DRS, prepara o ataque na reta!`,
-                1
-              );
+              const attackCall = pickRadioVariant('proactive_drs_attack', [
+                `Entraste no DRS do P${carPos - 1}, a ${gapStr} segundos! Prepara o bote na reta!`,
+                `Menos de um segundo para o P${carPos - 1}, ${gapStr} de gap! DRS disponível, vai buscar!`,
+                `Colado no P${carPos - 1} a ${gapStr} segundos! Sai colado da curva e usa o DRS!`,
+              ]);
+              enqueueF1VoiceAlert(attackCall, 1);
+            }
+
+            // Aviso Proativo 2: Defesa contra perseguidor na janela de DRS (< 1.0s do carro de trás, Cooldown de 45s) — Prioridade ALTA (2)
+            if (
+              f1TelemetryState.alertsEnabled &&
+              lapNum >= 2 &&
+              pitStat === 0 &&
+              f1TelemetryState.gapToCarBehindSec >= 0.15 &&
+              f1TelemetryState.gapToCarBehindSec < 1.0 &&
+              nowMs - f1TelemetryState.lastDrsDefenseAlertAtMs > 45000 &&
+              nowMs - f1TelemetryState.lastAlertAtMs > 6000
+            ) {
+              f1TelemetryState.lastDrsDefenseAlertAtMs = nowMs;
+              f1TelemetryState.lastAlertAtMs = nowMs;
+              const behindStr = f1TelemetryState.gapToCarBehindSec
+                .toFixed(1)
+                .replace('.', ',');
+              const defendCall = pickRadioVariant('proactive_drs_defend', [
+                `Atenção aos espelhos! O P${carPos + 1} entrou no teu DRS a ${behindStr} segundos. Defende por dentro!`,
+                `Pressão atrás a ${behindStr} segundos com DRS! Guarda bateria para defender na reta!`,
+                `Perseguidor a ${behindStr} segundos na zona de DRS! Fecha a porta na travagem!`,
+              ]);
+              enqueueF1VoiceAlert(defendCall, 2);
             }
 
             // Aviso de abertura de nova volta (se não houve alerta de posição nos últimos 7s) — Prioridade NORMAL (1)
@@ -1093,10 +1330,16 @@ export function startF1UdpTelemetryListener(
                 carPos > 1 &&
                 f1TelemetryState.gapToCarAheadSec > 0.1 &&
                 f1TelemetryState.gapToCarAheadSec < 20
-                  ? ` Carro da frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos.`
+                  ? ` Frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')}s.`
                   : '';
+              const trendTxt =
+                carPos > 1 && Math.abs(f1TelemetryState.paceDeltaAheadSec) >= 0.15
+                  ? f1TelemetryState.paceDeltaAheadSec > 0
+                    ? ` Tiraste ${f1TelemetryState.paceDeltaAheadSec.toFixed(1).replace('.', ',')}s na última volta!`
+                    : ` Perdemos ${Math.abs(f1TelemetryState.paceDeltaAheadSec).toFixed(1).replace('.', ',')}s na última volta.`
+                  : ' Ritmo sólido!';
               enqueueF1VoiceAlert(
-                `Abrindo a volta ${lapNum} em P${carPos}.${gapLapTxt} Ritmo consistente!`,
+                `Volta ${lapNum}, P${carPos}.${gapLapTxt}${trendTxt}`,
                 1
               );
             }
@@ -1137,7 +1380,7 @@ export function startF1UdpTelemetryListener(
                       lapNum,
                       f1TelemetryState.gapToCarAheadSec
                     ),
-                  2
+                    2
                   );
                 }
               }
@@ -1177,30 +1420,332 @@ export interface F1RadioLocalInterceptResult {
   searchSources: never[];
 }
 
+function formatSecPt(sec: number): string {
+  return (Math.round(sec * 10) / 10).toFixed(1).replace('.', ',');
+}
+
+function buildPaceTrendPhraseAhead(paceDeltaSec: number, gapAheadSec: number): string {
+  if (gapAheadSec <= 0.05 || Math.abs(paceDeltaSec) < 0.12) {
+    return 'Ritmo equivalente ao dele.';
+  }
+  if (paceDeltaSec > 0) {
+    const lapsToCatch =
+      gapAheadSec > 0.4 && paceDeltaSec >= 0.2
+        ? `, apanha-lo em cerca de ${Math.max(1, Math.min(12, Math.ceil(gapAheadSec / paceDeltaSec)))} voltas`
+        : '';
+    return `Estás a tirar ${formatSecPt(paceDeltaSec)} segundos por volta${lapsToCatch}.`;
+  }
+  return `Ele abriu ${formatSecPt(Math.abs(paceDeltaSec))} segundos na última volta.`;
+}
+
 export function matchF1RadioLocalQuery(
   userMessage: string,
   sanitizeFn: (text: string) => string
 ): F1RadioLocalInterceptResult | null {
-  const f1Recent = Date.now() - f1TelemetryState.lastPacketAtMs < 30000;
+  const f1Recent =
+    f1TelemetryState.lastPacketAtMs > 0 &&
+    Date.now() - f1TelemetryState.lastPacketAtMs < 30000;
+
+  // Se o F1 25 estiver fechado (sem pacotes recentes) ou o modo engenheiro desativado, nunca intercepta comandos do utilizador!
+  if (!f1Recent || !f1TelemetryState.raceEngineerMode) {
+    return null;
+  }
+
+  const urgency = evaluateF1EngineerUrgency(f1TelemetryState);
+  f1TelemetryState.urgencyLevel = urgency;
+
+  const normMsg = String(userMessage || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const isAskingGapAhead =
+    /\b(diferenca\s+para\s+o\s+(?:carro\s+)?da\s+frente|gap\s+(?:para\s+o\s+)?(?:da\s+)?frente|distancia\s+para\s+o\s+(?:carro\s+)?da\s+frente|quanto\s+falta\s+para\s+o\s+da\s+frente|carro\s+da\s+frente|quem\s+(?:esta|vai)\s+a\s+frente|estou\s+a\s+(?:ganhar|tirar|fechar)\s+tempo|fechar\s+o\s+gap)\b/.test(
+      normMsg
+    );
+  const isAskingGapBehind =
+    /\b(diferenca\s+para\s+o\s+(?:carro\s+)?de\s+tras|gap\s+(?:para\s+o\s+)?(?:de\s+)?tras|distancia\s+para\s+o\s+(?:carro\s+)?de\s+tras|quem\s+vem\s+atras|carro\s+de\s+tras|como\s+esta\s+o\s+de\s+tras|ataca\s+atras|perseguidor)\b/.test(
+      normMsg
+    );
+  const isAskingBothGaps =
+    /\b(quais\s+sao\s+os\s+gaps|diferenca\s+frente\s+e\s+tras|gaps\s+da\s+corrida|intervalos\s+na\s+pista|distancias\s+na\s+pista)\b/.test(
+      normMsg
+    );
+  const isAskingPitStrategy =
+    /\b(devo\s+parar(?:\s+na\s+box|\s+no\s+box)?|janela\s+de\s+box|quando\s+paramos|hora\s+de\s+box|entro\s+n[ao]\s+box|estrategia\s+de\s+box|parar\s+n[ao]\s+box|paragem\s+n[ao]\s+box|box\s+agora|trocar\s+pneus)\b/.test(
+      normMsg
+    );
+  const isAskingTrackOrWeather =
+    /\b(como\s+esta\s+a\s+pista|como\s+esta\s+o\s+tempo|vai\s+chover|temperatura\s+da\s+pista|condicoes\s+da\s+pista|meteorologia|clima\s+na\s+pista|estado\s+da\s+pista)\b/.test(
+      normMsg
+    );
+  const isAskingErsRecommendation =
+    /\b(que\s+modo\s+de\s+(?:bateria|ers|energia)|qual\s+modo\s+de\s+(?:bateria|ers|energia)|posso\s+usar\s+(?:ultrapassagem|overtake)|uso\s+(?:ultrapassagem|overtake)|como\s+gerir\s+a\s+bateria|modo\s+de\s+ers|recomendacao\s+de\s+ers)\b/.test(
+      normMsg
+    );
   const isAskingTyres =
-    /\b(estado\s+dos\s+pneus|como\s+est[aã]o\s+os\s+pneus|desgaste\s+dos\s+pneus|temperatura\s+dos\s+pneus|vida\s+dos\s+pneus|meus\s+pneus|relat[oó]rio\s+de\s+pneus)\b/i.test(
-      userMessage
+    /\b(estado\s+dos\s+pneus|como\s+estao\s+os\s+pneus|desgaste\s+dos\s+pneus|temperatura\s+dos\s+pneus|vida\s+dos\s+pneus|meus\s+pneus|relatorio\s+de\s+pneus)\b/.test(
+      normMsg
     );
   const isAskingFuelOrErs =
-    /\b(quanto\s+combust[ií]vel|como\s+est[aá]\s+o\s+combust[ií]vel|combust[ií]vel\s+e\s+bateria|como\s+est[aá]\s+a\s+bateria|carga\s+da\s+bateria|bateria\s+ers|quanto\s+temos\s+de\s+(?:combust[ií]vel|bateria|ers)|voltas?\s+de\s+combust[ií]vel)\b/i.test(
-      userMessage
+    /\b(quanto\s+combustivel|como\s+esta\s+o\s+combustivel|combustivel\s+e\s+bateria|como\s+esta\s+a\s+bateria|carga\s+da\s+bateria|bateria\s+ers|quanto\s+temos\s+de\s+(?:combustivel|bateria|ers)|voltas?\s+de\s+combustivel)\b/.test(
+      normMsg
     );
   const isAskingCarDamageReport =
-    /\b(relat[oó]rio\s+do\s+carro|estado\s+do\s+carro|algum\s+dano|temos\s+dano|dano\s+no\s+carro|dano\s+na\s+asa|como\s+est[aá]\s+o\s+carro|integridade\s+do\s+carro)\b/i.test(
-      userMessage
+    /\b(relatorio\s+do\s+carro|estado\s+do\s+carro|algum\s+dano|temos\s+dano|dano\s+no\s+carro|dano\s+na\s+asa|como\s+esta\s+o\s+carro|integridade\s+do\s+carro)\b/.test(
+      normMsg
     );
   const isAskingRaceSituation =
-    /\b(situa[cç][aã]o\s+da\s+corrida|resumo\s+da\s+corrida|minha\s+posi[cç][aã]o|em\s+que\s+posi[cç][aã]o|que\s+posi[cç][aã]o\s+(?:eu\s+)?(?:estou|t[oô]|vou)|qual\s+(?:[eé]\s+)?(?:a\s+)?minha\s+posi[cç][aã]o|em\s+que\s+lugar\s+(?:eu\s+)?(?:estou|t[oô]|vou)|qual\s+(?:[eé]\s+)?(?:o\s+)?meu\s+lugar|posi[cç][aã]o\s+na\s+corrida)\b/i.test(
-      userMessage
+    /\b(situacao\s+da\s+corrida|resumo\s+da\s+corrida|minha\s+posicao|em\s+que\s+posicao|que\s+posicao\s+(?:eu\s+)?(?:estou|to|vou)|qual\s+(?:e\s+)?(?:a\s+)?minha\s+posicao|em\s+que\s+lugar\s+(?:eu\s+)?(?:estou|to|vou)|qual\s+(?:e\s+)?(?:o\s+)?meu\s+lugar|posicao\s+na\s+corrida)\b/.test(
+      normMsg
     );
 
-  if (isAskingTyres && f1Recent) {
-    const { fl, fr, rl, rr } = f1TelemetryState.tyresWear;
+  // 1. GAPS (Frente / Trás / Ambos)
+  if (isAskingGapAhead || isAskingGapBehind || isAskingBothGaps) {
+    const pos = f1TelemetryState.position;
+    const gapAhead = f1TelemetryState.gapToCarAheadSec;
+    const gapBehind = f1TelemetryState.gapToCarBehindSec;
+    const trendPhrase = buildPaceTrendPhraseAhead(
+      f1TelemetryState.paceDeltaAheadSec,
+      gapAhead
+    );
+
+    if (isAskingGapBehind && !isAskingGapAhead) {
+      if (gapBehind <= 0.05) {
+        const cleanBehind = pickRadioVariant('gap_behind_clear', [
+          'Sem pressão atrás, pista limpa nos espelhos. Foca na frente.',
+          'Margem tranquila atrás, ninguém na nossa janela. Olha só para a frente.',
+        ]);
+        return { reply: sanitizeFn(cleanBehind), functionCalls: [], searchSources: [] };
+      }
+      const bStr = formatSecPt(gapBehind);
+      if (gapBehind <= 1.0) {
+        const defendLines = [
+          `Atenção! O P${pos + 1} está a ${bStr} segundos, dentro do teu DRS. Protege por dentro e guarda bateria!`,
+          `Perseguidor colado a ${bStr} segundos com DRS ativo! Usa Ultrapassagem na saída de curva para defender.`,
+          `Cuidado nos espelhos, ${bStr} segundos para o carro de trás. Fecha a trajetória interna na travagem!`,
+        ];
+        return {
+          reply: sanitizeFn(pickRadioVariant('gap_behind_defend', defendLines)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      const calmBehindLines = [
+        `O P${pos + 1} vem a ${bStr} segundos atrás, fora da zona de DRS. Sem ameaça imediata.`,
+        `Gap para trás em ${bStr} segundos. Margem segura, mantém a tua linha.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('gap_behind_calm', calmBehindLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (isAskingGapAhead && !isAskingGapBehind) {
+      if (pos === 1 || gapAhead <= 0.05) {
+        const p1Lines = [
+          `Estás em P1, pista limpa pela frente!${gapBehind > 0.1 ? ` O P2 vem a ${formatSecPt(gapBehind)} segundos.` : ''}`,
+          `Liderança da corrida, ar limpo!${gapBehind > 0.1 ? ` Tens ${formatSecPt(gapBehind)} segundos de margem para o P2.` : ''}`,
+        ];
+        return {
+          reply: sanitizeFn(pickRadioVariant('gap_ahead_p1', p1Lines)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      const aStr = formatSecPt(gapAhead);
+      if (gapAhead <= 1.2) {
+        const pushAheadLines = [
+          `P${pos - 1} a apenas ${aStr} segundos! Estás no DRS dele, prepara a saída e ataca!`,
+          `Gap em ${aStr} segundos para o P${pos - 1}. Zona de ataque, queima bateria na reta!`,
+          `Colado no P${pos - 1}, ${aStr} segundos. ${trendPhrase} Vai buscar!`,
+        ];
+        return {
+          reply: sanitizeFn(pickRadioVariant('gap_ahead_push', pushAheadLines)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      const normalAheadLines = [
+        `O P${pos - 1} está a ${aStr} segundos à frente. ${trendPhrase}`,
+        `Gap para a frente em ${aStr} segundos. ${trendPhrase} Mantém a consistência.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('gap_ahead_normal', normalAheadLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    // Ambos os gaps
+    const aheadPart =
+      pos > 1 && gapAhead > 0.05
+        ? `Frente a ${formatSecPt(gapAhead)}s. ${trendPhrase}`
+        : 'Pista limpa na frente.';
+    const behindPart =
+      gapBehind > 0.05
+        ? gapBehind <= 1.0
+          ? ` Cuidado atrás: ${formatSecPt(gapBehind)}s no DRS!`
+          : ` Trás a ${formatSecPt(gapBehind)}s.`
+        : ' Sem pressão atrás.';
+    return {
+      reply: sanitizeFn(`${aheadPart}${behindPart}`),
+      functionCalls: [],
+      searchSources: [],
+    };
+  }
+
+  // 2. RECOMENDAÇÃO DE PARAGEM NA BOX / ESTRATÉGIA
+  if (isAskingPitStrategy) {
+    const maxWingDmg = Math.max(
+      f1TelemetryState.frontLeftWingDamage,
+      f1TelemetryState.frontRightWingDamage,
+      f1TelemetryState.rearWingDamage
+    );
+    const wear = f1TelemetryState.maxTyreWear;
+    const sc = f1TelemetryState.safetyCarStatus;
+
+    if (maxWingDmg >= 25 || wear >= 65) {
+      const reason =
+        maxWingDmg >= 25
+          ? `dano de ${maxWingDmg}% na asa`
+          : `${wear}% de desgaste no ${f1TelemetryState.mostWornTyreLabelPt}`;
+      const boxNowLines = [
+        `Box nesta volta, box, box! Temos ${reason}, vamos pôr borracha nova agora.`,
+        `Janela aberta, entra na box nesta volta! Com ${reason}, já estamos a perder tempo na pista.`,
+        `Afirmativo, box nesta volta! Equipa pronta no pit lane para resolver esse ${reason}.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('pit_box_now', boxNowLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (sc >= 1 && wear >= 35) {
+      const scBoxLines = [
+        `Safety Car ativo e pneus em ${wear}%! Excelente oportunidade, box nesta volta para paragem barata!`,
+        `Aproveita o Safety Car! Box, box nesta volta para trocar o ${f1TelemetryState.visualTyreLabelPt} com perda mínima.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('pit_box_sc', scBoxLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (wear >= 45) {
+      const soonLines = [
+        `Aguenta mais duas ou três voltas. Pneus em ${wear}%, janela de box abre em breve.`,
+        `Fica na pista por agora, desgaste em ${wear}%. Prepara o in-lap quando chegarmos aos 65%.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('pit_box_soon', soonLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const stayOutLines = [
+      `Fica na pista! Pneu ${f1TelemetryState.visualTyreLabelPt} só com ${wear}% de desgaste, ritmo forte.`,
+      `Negativo para box, janela fechada. Borracha em ${wear}% e aerodinâmica limpa, continua a puxar!`,
+    ];
+    return {
+      reply: sanitizeFn(pickRadioVariant('pit_stay_out', stayOutLines)),
+      functionCalls: [],
+      searchSources: [],
+    };
+  }
+
+  // 3. ESTADO DA PISTA / TEMPO / METEOROLOGIA
+  if (isAskingTrackOrWeather) {
+    const weatherLabels = [
+      'céu limpo e pista seca',
+      'poucas nuvens e pista seca',
+      'céu nublado, pista seca',
+      'chuva leve na pista',
+      'chuva forte na pista',
+      'tempestade severa',
+    ];
+    const wLabel =
+      weatherLabels[f1TelemetryState.weatherStatus] || 'pista seca';
+    const tTrack = f1TelemetryState.trackTempC;
+    const tAir = f1TelemetryState.airTempC;
+    const isWetWeather = f1TelemetryState.weatherStatus >= 3;
+    const compoundAdvice = isWetWeather
+      ? f1TelemetryState.visualTyreCompound === 'INTER' ||
+        f1TelemetryState.visualTyreCompound === 'WET'
+        ? 'Estás no composto de chuva correto.'
+        : 'Atenção à aderência, considera box para Intermediários!'
+      : 'Aderência ideal para pneu slick.';
+
+    const weatherLines = [
+      `Temos ${wLabel}. Asfalto a ${tTrack} graus, ar a ${tAir}. ${compoundAdvice}`,
+      `Condição atual: ${wLabel}, pista em ${tTrack} graus. ${compoundAdvice}`,
+    ];
+    return {
+      reply: sanitizeFn(pickRadioVariant('weather_report', weatherLines)),
+      functionCalls: [],
+      searchSources: [],
+    };
+  }
+
+  // 4. MODO DE ERS RECOMENDADO
+  if (isAskingErsRecommendation) {
+    const pct = f1TelemetryState.ersBatteryPct;
+    const gapA = f1TelemetryState.gapToCarAheadSec;
+    const gapB = f1TelemetryState.gapToCarBehindSec;
+
+    if (pct < 20) {
+      const lowLines = [
+        `Bateria crítica em ${pct}%! Baixa para modo Médio e recupera carga nas travagens.`,
+        `Apenas ${pct}% de carga. Não uses Ultrapassagem agora, mantém em Médio para regenerar.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('ers_advice_low', lowLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (gapB > 0.05 && gapB <= 1.0) {
+      const defLines = [
+        `Tens ${pct}% de bateria e carro atrás no DRS a ${formatSecPt(gapB)}s. Usa Ultrapassagem só na saída para as retas!`,
+        `Modo defesa: guarda esses ${pct}% de ERS para cortar o ataque dele na reta principal.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('ers_advice_defend', defLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (
+      (f1TelemetryState.position > 1 && gapA > 0.05 && gapA <= 1.6 && pct >= 40) ||
+      pct >= 85
+    ) {
+      const attackLines = [
+        `Bateria forte em ${pct}%! Abre modo Ultrapassagem nas retas para atacar a frente!`,
+        `Tens ${pct}% de carga sobrando. Podes usar Hotlap ou Ultrapassagem para baixar o tempo de volta!`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('ers_advice_attack', attackLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    const balancedLines = [
+      `Bateria equilibrada em ${pct}%. Mantém no modo Médio e guarda um pico para o DRS.`,
+      `Carga estável em ${pct}%. Modo Médio é o ideal neste momento da corrida.`,
+    ];
+    return {
+      reply: sanitizeFn(pickRadioVariant('ers_advice_balanced', balancedLines)),
+      functionCalls: [],
+      searchSources: [],
+    };
+  }
+
+  // 5. ESTADO DOS PNEUS (Curto, natural e adaptado à urgência)
+  if (isAskingTyres) {
     const avgInnerTemp = Math.round(
       (f1TelemetryState.tyresInnerTempC.fl +
         f1TelemetryState.tyresInnerTempC.fr +
@@ -1208,88 +1753,198 @@ export function matchF1RadioLocalQuery(
         f1TelemetryState.tyresInnerTempC.rr) /
         4
     );
-    const ageTxt =
-      f1TelemetryState.tyresAgeLaps > 0
-        ? ` com ${f1TelemetryState.tyresAgeLaps} ${f1TelemetryState.tyresAgeLaps === 1 ? 'volta' : 'voltas'} de uso`
-        : '';
-    const wearAdvice =
-      f1TelemetryState.maxTyreWear >= 65
-        ? ' Desgaste elevado, janela de box aberta!'
-        : f1TelemetryState.maxTyreWear >= 40
-        ? ' Pneus na metade da vida útil, cuida da tração.'
-        : ' Borracha em ótimo estado, pode atacar!';
-    const replyTyres = sanitizeFn(
-      `Estamos de pneu ${f1TelemetryState.visualTyreLabelPt}${ageTxt}. Desgaste atual: dianteiros em ${fl}% e ${fr}%, traseiros em ${rl}% e ${rr}%, temperatura interna média de ${avgInnerTemp} graus.${wearAdvice}`
-    );
+    const comp = f1TelemetryState.visualTyreLabelPt;
+    const age = f1TelemetryState.tyresAgeLaps;
+    const maxW = f1TelemetryState.maxTyreWear;
+    const wornWheel = f1TelemetryState.mostWornTyreLabelPt;
+
+    if (maxW >= 65 || urgency === 'critical') {
+      const critTyreLines = [
+        `Alerta nos pneus: ${maxW}% no ${wornWheel} a ${avgInnerTemp} graus. Janela de box aberta, evita os corretores!`,
+        `${comp} no limite com ${maxW}% no ${wornWheel}. Cuida da tração e prepara entrada no box!`,
+        `Desgaste crítico de ${maxW}% no ${wornWheel}, temperatura em ${avgInnerTemp} graus. Hora de parar!`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('tyres_critical', critTyreLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (urgency === 'push' || urgency === 'defend') {
+      const actionHint =
+        urgency === 'defend'
+          ? 'Tens aderência para defender na travagem!'
+          : 'Borracha pronta para atacar!';
+      const battleTyreLines = [
+        `${comp} a ${avgInnerTemp} graus, máximo de ${maxW}% no ${wornWheel}. ${actionHint}`,
+        `Pneus na janela ideal a ${avgInnerTemp} graus, apenas ${maxW}% no ${wornWheel}. ${actionHint}`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('tyres_battle', battleTyreLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const ageTxt = age > 0 ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}` : '';
+    const calmTyreLines = [
+      `Copiado. ${comp}${ageTxt} a ${avgInnerTemp} graus, tudo no verde. O mais exigido é o ${wornWheel} em ${maxW}%.`,
+      `${comp}${ageTxt} estável a ${avgInnerTemp} graus. Desgaste controlado em ${maxW}% no ${wornWheel}, ritmo sólido.`,
+      `Temperaturas ótimas em ${avgInnerTemp} graus. Máximo de ${maxW}% no ${wornWheel}, podes manter este ritmo.`,
+    ];
     return {
-      reply: replyTyres,
+      reply: sanitizeFn(pickRadioVariant('tyres_calm', calmTyreLines)),
       functionCalls: [],
       searchSources: [],
     };
   }
 
-  if (isAskingFuelOrErs && f1Recent) {
+  // 6. COMBUSTÍVEL E BATERIA ERS (Curto, direto e modulado por urgência)
+  if (isAskingFuelOrErs) {
     const lapsVal = f1TelemetryState.fuelRemainingLaps;
     const signPrefix = lapsVal >= 0 ? 'mais ' : 'menos ';
     const lapsStr = Math.abs(lapsVal).toFixed(1).replace('.', ',');
     const deployNames = ['Desativado', 'Médio', 'Hotlap', 'Ultrapassagem'];
     const deployLabel =
       deployNames[f1TelemetryState.ersDeployMode] || 'Médio';
-    const fuelAdvice =
-      lapsVal < 0.4
-        ? ' Atenção: faça Lift and Coast para economizar combustível!'
-        : ' Margem de combustível saudável para atacar.';
-    const replyFuel = sanitizeFn(
-      `Temos ${f1TelemetryState.fuelInTankKg.toFixed(1).replace('.', ',')} quilos no tanque, margem para ${signPrefix}${lapsStr} voltas. Bateria ERS em ${f1TelemetryState.ersBatteryPct}% no modo ${deployLabel}.${fuelAdvice}`
-    );
+    const pct = f1TelemetryState.ersBatteryPct;
+
+    if (lapsVal < 0.4 || pct < 18) {
+      const critAction =
+        lapsVal < 0.4
+          ? 'Faz Lift and Coast nas travagens agora!'
+          : 'Baixa o ERS para Médio para recuperar carga!';
+      const critFuelLines = [
+        `Atenção: combustível em ${signPrefix}${lapsStr} voltas e ERS em ${pct}%. ${critAction}`,
+        `Margem apertada! Tanque em ${signPrefix}${lapsStr} voltas, bateria a ${pct}% no modo ${deployLabel}. ${critAction}`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('fuel_ers_crit', critFuelLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const battleHint =
+      urgency === 'push'
+        ? 'Podes queimar bateria para atacar!'
+        : urgency === 'defend'
+        ? 'Usa a bateria para defender nas retas!'
+        : 'Tudo saudável para puxar.';
+
+    const normalFuelLines = [
+      `Margem positiva de ${signPrefix}${lapsStr} voltas no tanque. ERS em ${pct}% no modo ${deployLabel}. ${battleHint}`,
+      `Combustível tranquilo, ${signPrefix}${lapsStr} voltas. Bateria a ${pct}% em ${deployLabel}. ${battleHint}`,
+    ];
     return {
-      reply: replyFuel,
+      reply: sanitizeFn(pickRadioVariant('fuel_ers_normal', normalFuelLines)),
       functionCalls: [],
       searchSources: [],
     };
   }
 
-  if (isAskingCarDamageReport && f1Recent) {
+  // 7. RELATÓRIO DE DANOS E ESTADO DO CARRO
+  if (isAskingCarDamageReport) {
     const flW = f1TelemetryState.frontLeftWingDamage;
     const frW = f1TelemetryState.frontRightWingDamage;
     const rW = f1TelemetryState.rearWingDamage;
     const flr = f1TelemetryState.floorDamage;
     const maxDmg = Math.max(flW, frW, rW, flr);
-    const dmgReport =
-      maxDmg === 0
-        ? 'Aerodinâmica 100% intacta, sem nenhum dano nas asas ou no assoalho.'
-        : `Atenção aos danos: asa dianteira esquerda ${flW}%, direita ${frW}%, asa traseira ${rW}% e assoalho ${flr}%.`;
-    const replyDmg = sanitizeFn(
-      `${dmgReport} Pneu mais exigido é o ${f1TelemetryState.mostWornTyreLabelPt} com ${f1TelemetryState.maxTyreWear}% de desgaste, bateria em ${f1TelemetryState.ersBatteryPct}% e motor a ${f1TelemetryState.engineTempC} graus.`
-    );
+
+    if (maxDmg === 0) {
+      const cleanCarLines = [
+        `Carro 100% limpo, zero danos nas asas. Pneus em ${f1TelemetryState.maxTyreWear}%, motor a ${f1TelemetryState.engineTempC} graus.`,
+        `Aerodinâmica intacta e motor saudável a ${f1TelemetryState.engineTempC} graus. Desgaste máximo em ${f1TelemetryState.maxTyreWear}%, podes atacar.`,
+      ];
+      return {
+        reply: sanitizeFn(pickRadioVariant('damage_clean', cleanCarLines)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const parts: string[] = [];
+    if (flW > 0) parts.push(`asa esquerda ${flW}%`);
+    if (frW > 0) parts.push(`asa direita ${frW}%`);
+    if (rW > 0) parts.push(`asa traseira ${rW}%`);
+    if (flr > 0) parts.push(`assoalho ${flr}%`);
+    const dmgSummary = parts.join(', ');
+    const actionAdvice =
+      maxDmg >= 25
+        ? 'Perda forte de downforce, recomendo box nesta volta!'
+        : 'Dano leve, dá para manter na pista.';
+
+    const damagedLines = [
+      `Temos dano: ${dmgSummary}. ${actionAdvice}`,
+      `Alerta aerodinâmico: ${dmgSummary}. Pneus em ${f1TelemetryState.maxTyreWear}%. ${actionAdvice}`,
+    ];
     return {
-      reply: replyDmg,
+      reply: sanitizeFn(pickRadioVariant('damage_report', damagedLines)),
       functionCalls: [],
       searchSources: [],
     };
   }
 
+  // 8. SITUAÇÃO DA CORRIDA / POSIÇÃO (Modulada por urgência com gaps frente e trás)
   if (isAskingRaceSituation) {
-    if (f1Recent && f1TelemetryState.position > 0) {
+    if (f1TelemetryState.position > 0) {
       const pos = f1TelemetryState.position;
       const lap = f1TelemetryState.currentLap;
-      const lapTxt = lap >= 1 ? `, na volta ${lap}` : '';
-      const spdTxt =
-        f1TelemetryState.speedKmh > 0
-          ? `, a ${f1TelemetryState.speedKmh} por hora`
-          : '';
-      const gapTxt =
-        pos > 1 &&
-        f1TelemetryState.gapToCarAheadSec > 0.1 &&
-        f1TelemetryState.gapToCarAheadSec < 30
-          ? ` O P${pos - 1} está a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos à nossa frente.`
-          : '';
-      const tyreAndFuelTxt = ` Pneus ${f1TelemetryState.visualTyreLabelPt} com máximo de ${f1TelemetryState.maxTyreWear}% de desgaste e bateria ERS em ${f1TelemetryState.ersBatteryPct}%.`;
-      const replySit = sanitizeFn(
-        `Estás em P${pos}${lapTxt}${spdTxt}.${gapTxt}${tyreAndFuelTxt}`
-      );
+      const lapTxt = lap >= 1 ? ` na volta ${lap}` : '';
+      const gapA = f1TelemetryState.gapToCarAheadSec;
+      const gapB = f1TelemetryState.gapToCarBehindSec;
+      const wear = f1TelemetryState.maxTyreWear;
+      const ers = f1TelemetryState.ersBatteryPct;
+
+      if (urgency === 'critical') {
+        const critSitLines = [
+          `P${pos}${lapTxt}, atenção máxima! Pneus em ${wear}%, combustível para ${formatSecPt(f1TelemetryState.fuelRemainingLaps)} voltas. Avalia box agora!`,
+          `Estamos em P${pos}${lapTxt} sob alerta crítico! Desgaste em ${wear}% e ERS a ${ers}%. Foco na sobrevivência do carro!`,
+        ];
+        return {
+          reply: sanitizeFn(pickRadioVariant('sit_critical', critSitLines)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+
+      if (urgency === 'defend') {
+        const defSitLines = [
+          `P${pos}${lapTxt}! Pressão atrás a ${formatSecPt(gapB)} segundos no DRS. Tens ${ers}% de bateria, defende a linha interna!`,
+          `Estás em P${pos}${lapTxt} sob ataque! Carro de trás a ${formatSecPt(gapB)}s. Pneus em ${wear}%, usa o ERS na saída de curva!`,
+        ];
+        return {
+          reply: sanitizeFn(pickRadioVariant('sit_defend', defSitLines)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+
+      if (urgency === 'push') {
+        const pushSitLines = [
+          `P${pos}${lapTxt}, colado no P${pos - 1} a ${formatSecPt(gapA)} segundos! Pneus em ${wear}% e ${ers}% de bateria, vai para cima!`,
+          `Modo ataque em P${pos}${lapTxt}! Só ${formatSecPt(gapA)}s para o carro da frente. Queima ERS na reta para passar!`,
+        ];
+        return {
+          reply: sanitizeFn(pickRadioVariant('sit_push', pushSitLines)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+
+      const aheadTxt =
+        pos > 1 && gapA > 0.1 && gapA < 30
+          ? ` Frente a ${formatSecPt(gapA)}s.`
+          : ' Pista limpa na frente.';
+      const behindTxt =
+        gapB > 0.1 && gapB < 30 ? ` Trás a ${formatSecPt(gapB)}s.` : '';
+      const calmSitLines = [
+        `Copiado, P${pos}${lapTxt}.${aheadTxt}${behindTxt} ${f1TelemetryState.visualTyreLabelPt} em ${wear}% e bateria a ${ers}%.`,
+        `Estás em P${pos}${lapTxt}, corrida controlada.${aheadTxt}${behindTxt} Pneus com ${wear}% e ERS em ${ers}%.`,
+      ];
       return {
-        reply: replySit,
+        reply: sanitizeFn(pickRadioVariant('sit_calm', calmSitLines)),
         functionCalls: [],
         searchSources: [],
       };

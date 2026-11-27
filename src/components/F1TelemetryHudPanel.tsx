@@ -35,213 +35,274 @@ interface F1TelemetryHudPanelProps {
   f1HudPinned: boolean;
 }
 
-const DEFAULT_FALLBACK_F1_TELEMETRY: F1ClientTelemetryData = {
-  active: false,
-  position: 1,
-  currentLap: 1,
-  speedKmh: 0,
-  gear: 1,
-  engineRpm: 0,
-  drsActive: false,
-  drsAllowed: false,
-  gapToCarAheadSec: 0,
-  visualTyreCompound: 'SOFT',
-  visualTyreLabelPt: 'Macio',
-  tyresAgeLaps: 0,
-  tyresWear: { rl: 0, rr: 0, fl: 0, fr: 0 },
-  maxTyreWear: 0,
-  mostWornTyreLabelPt: 'dianteiro esquerdo',
-  tyresSurfaceTempC: { rl: 85, rr: 85, fl: 88, fr: 88 },
-  tyresInnerTempC: { rl: 92, rr: 92, fl: 95, fr: 95 },
-  fuelInTankKg: 15.0,
-  fuelRemainingLaps: 1.5,
-  fuelMix: 1,
-  ersBatteryPct: 100,
-  ersDeployMode: 1,
-  frontLeftWingDamage: 0,
-  frontRightWingDamage: 0,
-  rearWingDamage: 0,
-  floorDamage: 0,
-  alertsEnabled: true,
-};
-
 export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
   f1Telemetry,
   f1HudPinned,
 }) => {
-  if (!f1Telemetry?.active && !f1HudPinned) {
+  const isLive = Boolean(f1Telemetry?.active);
+
+  if (!isLive && !f1HudPinned) {
     return null;
   }
 
-  const f1 = f1Telemetry || DEFAULT_FALLBACK_F1_TELEMETRY;
+  const compoundBadgeStyle = !isLive
+    ? 'border-[var(--stark-border-subtle)] stark-text-dim bg-[var(--stark-card-bg)]'
+    : f1Telemetry?.visualTyreCompound === 'SOFT'
+    ? 'border-red-500/70 text-red-300 bg-red-500/15'
+    : f1Telemetry?.visualTyreCompound === 'MEDIUM'
+    ? 'border-amber-400/70 text-amber-300 bg-amber-400/15'
+    : f1Telemetry?.visualTyreCompound === 'HARD'
+    ? 'border-slate-200/70 text-white bg-white/10'
+    : f1Telemetry?.visualTyreCompound === 'INTER'
+    ? 'border-emerald-400/70 text-emerald-300 bg-emerald-500/15'
+    : 'border-sky-400/70 text-sky-300 bg-sky-500/15';
 
-  const compoundBadgeStyle =
-    f1.visualTyreCompound === 'SOFT'
-      ? 'border-red-500 text-red-400 bg-red-500/15'
-      : f1.visualTyreCompound === 'MEDIUM'
-      ? 'border-yellow-400 text-yellow-300 bg-yellow-400/15'
-      : f1.visualTyreCompound === 'HARD'
-      ? 'border-slate-200 text-white bg-white/15'
-      : f1.visualTyreCompound === 'INTER'
-      ? 'border-emerald-400 text-emerald-300 bg-emerald-500/15'
-      : 'border-sky-400 text-sky-300 bg-sky-500/15';
+  const wearCardStyle = (w: number | null) => {
+    if (w === null) {
+      return 'stark-card stark-text-dim';
+    }
+    if (w >= 70) {
+      return 'text-red-300 border-red-500/60 bg-red-500/15';
+    }
+    if (w >= 50) {
+      return 'stark-text-accent border-[rgba(var(--stark-accent-speak-rgb),0.55)] bg-[rgba(var(--stark-accent-speak-rgb),0.12)]';
+    }
+    return 'stark-card stark-text-strong';
+  };
 
-  const wearColor = (w: number) =>
-    w >= 70
-      ? 'text-red-400 border-red-500/50 bg-red-500/15'
-      : w >= 50
-      ? 'text-[#ff9900] border-[#ff9900]/50 bg-[#ff9900]/15'
-      : 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10';
+  const wearMeterClass = (w: number | null) => {
+    if (w === null) return 'stark-meter-fill';
+    if (w >= 70) return 'stark-meter-fill-crit';
+    if (w >= 50) return 'stark-meter-fill-warn';
+    return 'stark-meter-fill';
+  };
 
   const ersModeLabels = ['OFF', 'MÉDIO', 'HOTLAP', 'OVERTAKE'];
-  const ersModeText = ersModeLabels[f1.ersDeployMode] || 'MÉDIO';
-  const maxWingDmg = Math.max(
-    f1.frontLeftWingDamage,
-    f1.frontRightWingDamage,
-    f1.rearWingDamage,
-    f1.floorDamage
-  );
+  const ersModeText =
+    isLive && f1Telemetry
+      ? ersModeLabels[f1Telemetry.ersDeployMode] || 'MÉDIO'
+      : '--';
+
+  const maxWingDmg =
+    isLive && f1Telemetry
+      ? Math.max(
+          f1Telemetry.frontLeftWingDamage,
+          f1Telemetry.frontRightWingDamage,
+          f1Telemetry.rearWingDamage,
+          f1Telemetry.floorDamage
+        )
+      : 0;
+
+  const gearDisplay =
+    !isLive || !f1Telemetry
+      ? '-'
+      : f1Telemetry.gear === 0
+      ? 'N'
+      : f1Telemetry.gear === -1
+      ? 'R'
+      : String(f1Telemetry.gear);
+
+  const tyresList = [
+    {
+      code: 'FL',
+      wear: isLive && f1Telemetry ? f1Telemetry.tyresWear.fl : null,
+      temp: isLive && f1Telemetry ? f1Telemetry.tyresInnerTempC.fl : null,
+    },
+    {
+      code: 'FR',
+      wear: isLive && f1Telemetry ? f1Telemetry.tyresWear.fr : null,
+      temp: isLive && f1Telemetry ? f1Telemetry.tyresInnerTempC.fr : null,
+    },
+    {
+      code: 'RL',
+      wear: isLive && f1Telemetry ? f1Telemetry.tyresWear.rl : null,
+      temp: isLive && f1Telemetry ? f1Telemetry.tyresInnerTempC.rl : null,
+    },
+    {
+      code: 'RR',
+      wear: isLive && f1Telemetry ? f1Telemetry.tyresWear.rr : null,
+      temp: isLive && f1Telemetry ? f1Telemetry.tyresInnerTempC.rr : null,
+    },
+  ];
 
   return (
-    <div className="w-full max-w-xl mb-2 px-3.5 py-2.5 rounded-lg hud-panel border border-[#00f3ff]/35 space-y-2 animate-in fade-in duration-200">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#00f3ff]/20 pb-1.5 font-mono text-[10px]">
-        <div className="flex items-center gap-2">
+    <div
+      className="w-full max-w-xl mb-2 px-3.5 py-2.5 rounded-xl hud-panel space-y-2"
+      role="region"
+      aria-label="Telemetria F1 25"
+    >
+      {/* Cabeçalho de Telemetria F1 25 */}
+      <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-[var(--stark-border-subtle)] font-mono text-[10px]">
+        <div className="flex flex-wrap items-center gap-2">
           <span
-            className={`w-2 h-2 rounded-full ${
-              f1.active ? 'bg-emerald-400 animate-pulse' : 'bg-[#ff9900]'
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              isLive ? 'bg-emerald-400' : 'bg-[var(--stark-accent-speak)]'
             }`}
+            aria-hidden="true"
           />
-          <span className="font-bold tracking-wider text-[#00f3ff]">
-            ENGENHEIRO DE PISTA F1 25 // UDP 20777
+          <span className="font-bold tracking-wider stark-panel-title">
+            TELEMETRIA F1 25 · UDP 20777
           </span>
-          <span className="px-1.5 py-0.5 rounded bg-[#00f3ff]/15 text-cyan-100 font-bold">
-            P{f1.position || '-'} · VOLTA {f1.currentLap || 0}
+          <span className="px-1.5 py-0.5 rounded stark-card stark-text-strong font-bold tabular-nums">
+            {isLive && f1Telemetry
+              ? `P${f1Telemetry.position || '-'} · VOLTA ${f1Telemetry.currentLap || 0}`
+              : 'P-- · VOLTA --'}
           </span>
-          {f1.gapToCarAheadSec > 0 && (
-            <span className="text-cyan-300">
-              GAP +{f1.gapToCarAheadSec.toFixed(1)}s
+          {isLive && f1Telemetry && f1Telemetry.gapToCarAheadSec > 0 && (
+            <span className="stark-text-primary font-bold tabular-nums">
+              GAP +{f1Telemetry.gapToCarAheadSec.toFixed(1)}s
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="px-1.5 py-0.5 rounded stark-card stark-text-muted font-bold tabular-nums">
+            {isLive && f1Telemetry
+              ? `${f1Telemetry.speedKmh} KM/H · M${gearDisplay} · ${f1Telemetry.engineRpm} RPM`
+              : '-- KM/H · M- · ---- RPM'}
+          </span>
+
           <span
             className={`px-1.5 py-0.5 rounded border font-bold ${
-              f1.drsActive
-                ? 'border-emerald-400 bg-emerald-500/25 text-emerald-300'
-                : f1.drsAllowed
-                ? 'border-[#ff9900] bg-[#ff9900]/20 text-[#ff9900]'
-                : 'border-cyan-800 text-cyan-500'
+              !isLive || !f1Telemetry
+                ? 'border-[var(--stark-border-subtle)] stark-text-dim bg-[var(--stark-card-bg)]'
+                : f1Telemetry.drsActive
+                ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-300'
+                : f1Telemetry.drsAllowed
+                ? 'border-[rgba(var(--stark-accent-speak-rgb),0.7)] bg-[rgba(var(--stark-accent-speak-rgb),0.18)] stark-text-accent'
+                : 'border-[var(--stark-border-subtle)] stark-text-dim bg-[var(--stark-card-bg)]'
             }`}
           >
-            {f1.drsActive
-              ? 'DRS ON'
-              : f1.drsAllowed
+            {!isLive || !f1Telemetry
+              ? 'DRS --'
+              : f1Telemetry.drsActive
+              ? 'DRS ATIVO'
+              : f1Telemetry.drsAllowed
               ? 'DRS PRONTO'
               : 'DRS OFF'}
           </span>
+
           <span
-            className={`px-2 py-0.5 rounded border font-bold ${compoundBadgeStyle}`}
+            className={`px-2 py-0.5 rounded border font-bold tabular-nums ${compoundBadgeStyle}`}
           >
-            {f1.visualTyreCompound} ({f1.visualTyreLabelPt.toUpperCase()} ·{' '}
-            {f1.tyresAgeLaps}V)
+            {isLive && f1Telemetry
+              ? `${f1Telemetry.visualTyreCompound} (${f1Telemetry.visualTyreLabelPt.toUpperCase()} · ${f1Telemetry.tyresAgeLaps}V)`
+              : 'COMPOSTO INDISPONÍVEL'}
           </span>
         </div>
       </div>
 
-      {/* Grid de 4 Pneus + Combustível + Bateria ERS + Danos */}
+      {/* Grelha de 4 Pneus + Combustível + Bateria ERS & Aerodinâmica */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 font-mono text-[10px]">
-        {/* Desgaste dos 4 Pneus */}
+        {/* Desgaste e Temperatura dos 4 Pneus */}
         <div className="col-span-2 grid grid-cols-4 gap-1.5">
-          {[
-            {
-              code: 'FL',
-              wear: f1.tyresWear.fl,
-              temp: f1.tyresInnerTempC.fl,
-            },
-            {
-              code: 'FR',
-              wear: f1.tyresWear.fr,
-              temp: f1.tyresInnerTempC.fr,
-            },
-            {
-              code: 'RL',
-              wear: f1.tyresWear.rl,
-              temp: f1.tyresInnerTempC.rl,
-            },
-            {
-              code: 'RR',
-              wear: f1.tyresWear.rr,
-              temp: f1.tyresInnerTempC.rr,
-            },
-          ].map((tyre) => (
+          {tyresList.map((tyre) => (
             <div
               key={tyre.code}
-              className={`px-2 py-1 rounded border text-center ${wearColor(
+              className={`px-2 py-1.5 rounded-lg border text-center flex flex-col justify-between gap-0.5 ${wearCardStyle(
                 tyre.wear
               )}`}
             >
-              <div className="text-[9px] opacity-80 font-bold">
-                PNEU {tyre.code}
+              <div className="flex items-center justify-between text-[9px] font-bold opacity-85">
+                <span>{tyre.code}</span>
+                <span className="tabular-nums">
+                  {tyre.temp !== null ? `${tyre.temp}°C` : '--°C'}
+                </span>
               </div>
               <div className="text-xs font-extrabold tabular-nums">
-                {tyre.wear}%
+                {tyre.wear !== null ? `${tyre.wear}%` : '--%'}
               </div>
-              <div className="text-[9px] opacity-75 tabular-nums">
-                {tyre.temp}°C
+              <div className="stark-meter-track">
+                <div
+                  className={wearMeterClass(tyre.wear)}
+                  style={{
+                    width:
+                      tyre.wear !== null
+                        ? `${Math.min(100, Math.max(0, tyre.wear))}%`
+                        : '0%',
+                  }}
+                />
               </div>
             </div>
           ))}
         </div>
 
-        {/* Combustível Restante em Voltas */}
+        {/* Combustível Restante */}
         <div
-          className={`px-2.5 py-1 rounded border flex flex-col justify-between ${
-            f1.fuelRemainingLaps < 0.4
+          className={`px-2.5 py-1.5 rounded-lg border flex flex-col justify-between ${
+            isLive && f1Telemetry && f1Telemetry.fuelRemainingLaps < 0.4
               ? 'border-red-500/60 bg-red-500/15 text-red-300'
-              : 'border-[#00f3ff]/25 bg-[#020813]/80 text-cyan-100'
+              : 'stark-card stark-text-strong'
           }`}
         >
-          <div className="flex items-center justify-between text-[9px] text-cyan-400/80">
+          <div className="flex items-center justify-between text-[9px] stark-text-muted">
             <span>COMBUSTÍVEL</span>
-            <span>{f1.fuelInTankKg.toFixed(1)}kg</span>
+            <span className="tabular-nums font-bold">
+              {isLive && f1Telemetry
+                ? `${f1Telemetry.fuelInTankKg.toFixed(1)}kg`
+                : '-- kg'}
+            </span>
           </div>
           <div className="text-xs font-extrabold tabular-nums">
-            {f1.fuelRemainingLaps >= 0 ? '+' : ''}
-            {f1.fuelRemainingLaps.toFixed(2)} VOLTAS
+            {isLive && f1Telemetry
+              ? `${f1Telemetry.fuelRemainingLaps >= 0 ? '+' : ''}${f1Telemetry.fuelRemainingLaps.toFixed(2)} VOLTAS`
+              : '-- VOLTAS'}
           </div>
-          <div className="text-[9px] opacity-75">
-            {f1.fuelRemainingLaps < 0.4 ? 'LIFT & COAST!' : 'MARGEM OK'}
+          <div
+            className={`text-[9px] font-bold ${
+              !isLive
+                ? 'stark-text-dim'
+                : f1Telemetry && f1Telemetry.fuelRemainingLaps < 0.4
+                ? 'text-red-300'
+                : 'stark-text-primary'
+            }`}
+          >
+            {!isLive || !f1Telemetry
+              ? 'SEM TELEMETRIA'
+              : f1Telemetry.fuelRemainingLaps < 0.4
+              ? 'LIFT & COAST!'
+              : 'MARGEM OK'}
           </div>
         </div>
 
-        {/* Bateria ERS + Danos de Asa */}
-        <div className="px-2.5 py-1 rounded border border-[#00f3ff]/25 bg-[#020813]/80 flex flex-col justify-between">
+        {/* Bateria ERS + Integridade Aerodinâmica */}
+        <div className="px-2.5 py-1.5 rounded-lg stark-card flex flex-col justify-between">
           <div className="flex items-center justify-between text-[9px]">
-            <span className="text-cyan-400/80">ERS ({ersModeText})</span>
-            <span className="font-bold text-[#ff9900] tabular-nums">
-              {f1.ersBatteryPct}%
+            <span className="stark-text-muted">ERS ({ersModeText})</span>
+            <span className="font-bold stark-text-accent tabular-nums">
+              {isLive && f1Telemetry ? `${f1Telemetry.ersBatteryPct}%` : '--%'}
             </span>
           </div>
-          <div className="w-full h-1.5 rounded-full bg-cyan-950 overflow-hidden my-0.5">
+          <div className="stark-meter-track my-0.5">
             <div
-              className={`h-full transition-all duration-200 ${
-                f1.ersBatteryPct <= 15 ? 'bg-red-500' : 'bg-[#ff9900]'
-              }`}
-              style={{ width: `${f1.ersBatteryPct}%` }}
+              className={
+                isLive && f1Telemetry && f1Telemetry.ersBatteryPct <= 15
+                  ? 'stark-meter-fill-crit'
+                  : 'stark-meter-fill-accent'
+              }
+              style={{
+                width:
+                  isLive && f1Telemetry
+                    ? `${Math.min(100, Math.max(0, f1Telemetry.ersBatteryPct))}%`
+                    : '0%',
+              }}
             />
           </div>
           <div
             className={`text-[9px] font-bold truncate ${
-              maxWingDmg >= 25
+              !isLive
+                ? 'stark-text-dim'
+                : maxWingDmg >= 25
                 ? 'text-red-400'
                 : maxWingDmg > 0
-                ? 'text-[#ff9900]'
+                ? 'stark-text-accent'
                 : 'text-emerald-400'
             }`}
           >
-            {maxWingDmg > 0
-              ? `DANO ASA E:${f1.frontLeftWingDamage}% D:${f1.frontRightWingDamage}% T:${f1.rearWingDamage}%`
+            {!isLive || !f1Telemetry
+              ? 'AGUARDANDO SINAL UDP'
+              : maxWingDmg > 0
+              ? `DANO ASA E:${f1Telemetry.frontLeftWingDamage}% D:${f1Telemetry.frontRightWingDamage}% T:${f1Telemetry.rearWingDamage}%`
               : 'AERODINÂMICA 100% OK'}
           </div>
         </div>
@@ -249,3 +310,4 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
     </div>
   );
 };
+

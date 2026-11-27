@@ -110,10 +110,10 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
     <aside className="hud-wing-left flex flex-col justify-between h-full gap-3 pointer-events-auto">
       {/* Módulo 1: Catálogo do PC & Memória Evolutiva */}
       <div className="flex-1 min-h-0 flex flex-col rounded-xl hud-panel overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-[#00f3ff]/20 flex items-center justify-between gap-2 bg-[#00f3ff]/[0.05]">
+        <div className="px-3.5 py-2.5 stark-panel-header flex items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <span className="w-1.5 h-1.5 rounded-full bg-[#00f3ff] shrink-0" />
-            <span className="font-display text-[11px] font-bold tracking-wider text-[#00f3ff] truncate">
+            <span className="w-1.5 h-1.5 rounded-full stark-dot-primary shrink-0" />
+            <span className="font-display text-[11px] font-bold tracking-wider stark-panel-title truncate">
               CATÁLOGO &amp; MEMÓRIA
             </span>
           </div>
@@ -123,7 +123,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                 type="button"
                 onClick={onRescanPc}
                 disabled={isScanningPc}
-                className="px-2 py-0.5 rounded-md bg-[#00f3ff]/12 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/30 font-mono text-[10px] font-bold flex items-center gap-1 transition-colors disabled:opacity-50"
+                className="px-2 py-0.5 rounded-md stark-btn-action font-mono text-[10px] font-bold flex items-center gap-1"
                 title="Atualizar jogos, aplicações e pastas instalados no seu PC Windows"
               >
                 <RotateCcw
@@ -132,7 +132,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                 <span>{isScanningPc ? 'A LER...' : 'LER PC'}</span>
               </button>
             )}
-            <span className="font-mono text-[10px] text-cyan-300/65 tabular-nums">
+            <span className="font-mono text-[10px] stark-text-muted tabular-nums">
               {memories.length} MEM
             </span>
             {onCloseFloating && (
@@ -150,7 +150,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
         </div>
 
         {/* Seletores Táticos (4 abas reais: JOGOS, APPS, PASTAS, MEMÓRIA) */}
-        <div className="grid grid-cols-4 gap-1 p-1.5 bg-[#020712] border-b border-[#00f3ff]/15 font-mono text-[10px]">
+        <div className="grid grid-cols-4 gap-1 p-1.5 stark-subbar font-mono text-[10px]">
           {(
             [
               { id: 'game', label: 'JOGOS' },
@@ -163,10 +163,8 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
               key={tab.id}
               type="button"
               onClick={() => setFilter(tab.id)}
-              className={`py-1.5 rounded-md text-center transition-colors whitespace-nowrap ${
-                filter === tab.id
-                  ? 'bg-[#00f3ff] text-[#02060d] font-bold'
-                  : 'text-cyan-300/70 hover:text-white hover:bg-[#00f3ff]/10'
+              className={`py-1.5 rounded-md text-center whitespace-nowrap stark-tab ${
+                filter === tab.id ? 'stark-tab-active' : ''
               }`}
             >
               {tab.label}
@@ -184,11 +182,11 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                   value={newMemoryText}
                   onChange={(e) => setNewMemoryText(e.target.value)}
                   placeholder="Ensinar preferência ou regra ao Jarvis..."
-                  className="flex-1 rounded-lg bg-[#020712] border border-[#00f3ff]/25 px-2.5 py-1.5 text-xs text-cyan-50 placeholder:text-cyan-500/45 focus:border-[#00f3ff] focus:outline-none"
+                  className="flex-1 rounded-lg stark-input px-2.5 py-1.5 text-xs"
                 />
                 <button
                   type="submit"
-                  className="px-2.5 py-1.5 rounded-lg bg-[#ff9900] hover:bg-amber-400 text-[#02060d] font-bold text-xs flex items-center transition-colors"
+                  className="px-2.5 py-1.5 rounded-lg stark-btn-accent-solid font-bold text-xs flex items-center"
                   title="Guardar na Memória Evolutiva"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -196,7 +194,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
               </form>
 
               {memories.length === 0 ? (
-                <div className="p-3.5 rounded-lg bg-[#020712] border border-[#00f3ff]/15 text-[11px] text-cyan-300/60 text-center">
+                <div className="p-3.5 rounded-lg stark-card text-[11px] stark-text-muted text-center">
                   Nenhuma preferência gravada. Diga por voz: &ldquo;Jarvis,
                   lembra-te que...&rdquo;
                 </div>
@@ -204,25 +202,25 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                 memories.map((m) => (
                   <div
                     key={m.id}
-                    className="p-2.5 rounded-lg bg-[#020712] border border-[#ff9900]/25 border-l-2 border-l-[#ff9900] space-y-1"
+                    className="p-2.5 rounded-lg stark-card-memory space-y-1"
                   >
-                    <div className="flex items-center justify-between text-[10px] font-mono text-[#ff9900]">
+                    <div className="flex items-center justify-between text-[10px] font-mono stark-text-accent">
                       <span className="flex items-center gap-1 font-bold">
                         <Brain className="w-3 h-3" /> [{m.categoria.toUpperCase()}]
                       </span>
                       <div className="flex items-center gap-1.5">
-                        <span className="text-cyan-400/60">{m.learnedAt}</span>
+                        <span className="stark-text-dim">{m.learnedAt}</span>
                         <button
                           type="button"
                           onClick={() => onDeleteMemory(m.id)}
-                          className="text-cyan-400/50 hover:text-rose-400 p-0.5 transition-colors"
+                          className="stark-text-dim hover:text-rose-400 p-0.5 transition-colors"
                           title="Apagar esta memória"
                         >
                           <Trash2 className="w-3 h-3" />
                         </button>
                       </div>
                     </div>
-                    <p className="text-xs text-cyan-50/95 leading-snug">
+                    <p className="text-xs stark-text-strong leading-snug">
                       {m.fatoOuRegra}
                     </p>
                   </div>
@@ -230,15 +228,15 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
               )}
             </div>
           ) : filteredItems.length === 0 ? (
-            <div className="p-4 rounded-lg bg-[#020712] border border-[#00f3ff]/15 text-center space-y-1.5">
-              <p className="text-xs text-cyan-100 font-medium">
+            <div className="p-4 rounded-lg stark-card text-center space-y-1.5">
+              <p className="text-xs stark-text-strong font-medium">
                 {filter === 'game'
                   ? 'Nenhum jogo detetado nesta lista.'
                   : filter === 'app'
                   ? 'Nenhuma aplicação listada.'
                   : 'Nenhuma pasta listada.'}
               </p>
-              <p className="text-[11px] text-cyan-400/65 leading-relaxed">
+              <p className="text-[11px] stark-text-muted leading-relaxed">
                 Clique em <strong>LER PC</strong> acima ou adicione manualmente em{' '}
                 <strong>ATALHOS</strong> no topo direito.
               </p>
@@ -247,22 +245,22 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
             filteredItems.map((item) => (
               <div
                 key={item.id}
-                className="px-2.5 py-2 rounded-lg bg-[#020712] border border-[#00f3ff]/15 hover:border-[#00f3ff]/45 transition-colors flex items-center justify-between gap-2"
+                className="px-2.5 py-2 rounded-lg stark-card stark-card-interactive flex items-center justify-between gap-2"
               >
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5">
                     {item.category === 'game' ? (
-                      <Gamepad2 className="w-3.5 h-3.5 text-[#00f3ff] shrink-0" />
+                      <Gamepad2 className="w-3.5 h-3.5 stark-text-primary shrink-0" />
                     ) : item.category === 'app' ? (
                       <AppWindow className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     ) : (
-                      <FolderOpen className="w-3.5 h-3.5 text-[#ff9900] shrink-0" />
+                      <FolderOpen className="w-3.5 h-3.5 stark-text-accent shrink-0" />
                     )}
-                    <span className="text-xs font-bold text-cyan-50 truncate">
+                    <span className="text-xs font-bold stark-text-strong truncate">
                       {item.name}
                     </span>
                   </div>
-                  <div className="font-mono text-[10px] text-cyan-400/55 truncate mt-0.5">
+                  <div className="font-mono text-[10px] stark-text-dim truncate mt-0.5">
                     {item.targetPath}
                   </div>
                 </div>
@@ -270,7 +268,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                   <button
                     type="button"
                     onClick={() => onExecuteItem(item)}
-                    className="px-2.5 py-1 rounded-md bg-[#00f3ff]/12 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/35 font-mono text-[10px] font-bold flex items-center gap-1 transition-colors"
+                    className="px-2.5 py-1 rounded-md stark-btn-action font-mono text-[10px] font-bold flex items-center gap-1"
                   >
                     <Play className="w-2.5 h-2.5" />
                     <span>ABRIR</span>
@@ -279,7 +277,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                     <button
                       type="button"
                       onClick={() => onDeleteItem(item.id)}
-                      className="p-1.5 rounded-md text-cyan-500/45 hover:text-rose-400 hover:bg-rose-500/15 transition-colors"
+                      className="p-1.5 rounded-md stark-text-dim hover:text-rose-400 hover:bg-rose-500/15 transition-colors"
                       title="Remover este item da lista"
                     >
                       <Trash2 className="w-3 h-3" />
@@ -294,10 +292,10 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
 
       {/* Módulo 2: Cronômetros Táticos & Tarefas do Dia */}
       <div className="h-[43%] min-h-0 flex flex-col rounded-xl hud-panel overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-[#00f3ff]/20 flex items-center justify-between bg-[#00f3ff]/[0.05]">
+        <div className="px-3.5 py-2.5 stark-panel-header flex items-center justify-between">
           <div className="flex items-center gap-1.5">
-            <Clock className="w-3.5 h-3.5 text-[#00f3ff]" />
-            <span className="font-display text-[11px] font-bold tracking-wider text-[#00f3ff]">
+            <Clock className="w-3.5 h-3.5 stark-text-primary" />
+            <span className="font-display text-[11px] font-bold tracking-wider stark-panel-title">
               ALARMES &amp; TAREFAS
             </span>
           </div>
@@ -305,14 +303,14 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
             <button
               type="button"
               onClick={() => onAddTimer('TIMER TÁTICO 1M', 60)}
-              className="px-2 py-0.5 rounded-md bg-[#00f3ff]/12 hover:bg-[#00f3ff]/25 text-[#00f3ff] font-mono text-[10px] font-bold border border-[#00f3ff]/30 transition-colors"
+              className="px-2 py-0.5 rounded-md stark-btn-action font-mono text-[10px] font-bold"
             >
               +1M
             </button>
             <button
               type="button"
               onClick={() => onAddTimer('TIMER LIVE 5M', 300)}
-              className="px-2 py-0.5 rounded-md bg-[#00f3ff]/12 hover:bg-[#00f3ff]/25 text-[#00f3ff] font-mono text-[10px] font-bold border border-[#00f3ff]/30 transition-colors"
+              className="px-2 py-0.5 rounded-md stark-btn-action font-mono text-[10px] font-bold"
             >
               +5M
             </button>
@@ -323,14 +321,12 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
           {timers.map((tm) => (
             <div
               key={tm.id}
-              className={`px-3 py-2 rounded-lg border flex items-center justify-between gap-2 ${
-                tm.completed
-                  ? 'bg-[#ff9900]/15 border-[#ff9900] text-[#ff9900]'
-                  : 'bg-[#020712] border-[#00f3ff]/20'
+              className={`px-3 py-2 rounded-lg flex items-center justify-between gap-2 ${
+                tm.completed ? 'stark-card-alarm-active' : 'stark-card'
               }`}
             >
               <div className="min-w-0">
-                <div className="font-mono text-[10px] text-cyan-300/75 truncate">
+                <div className="font-mono text-[10px] stark-text-muted truncate">
                   {tm.label}
                 </div>
                 <div className="font-mono text-sm font-bold text-white tabular-nums">
@@ -342,7 +338,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                 <button
                   type="button"
                   onClick={() => onToggleTimer(tm.id)}
-                  className="p-1.5 rounded-md bg-[#00f3ff]/12 text-[#00f3ff] hover:bg-[#00f3ff]/25 transition-colors"
+                  className="p-1.5 rounded-md stark-btn-icon"
                   title="Pausar / Retomar"
                 >
                   <RotateCcw className="w-3 h-3" />
@@ -365,11 +361,11 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
               value={newTaskTitle}
               onChange={(e) => setNewTaskTitle(e.target.value)}
               placeholder="Nova tarefa ou lembrete..."
-              className="flex-1 rounded-lg bg-[#020712] border border-[#00f3ff]/25 px-2.5 py-1.5 text-xs text-cyan-50 placeholder:text-cyan-500/45 focus:border-[#00f3ff] focus:outline-none"
+              className="flex-1 rounded-lg stark-input px-2.5 py-1.5 text-xs"
             />
             <button
               type="submit"
-              className="px-2.5 py-1.5 rounded-lg bg-[#00f3ff] hover:bg-cyan-300 text-[#02060d] font-bold text-xs flex items-center transition-colors"
+              className="px-2.5 py-1.5 rounded-lg stark-btn-solid font-bold text-xs flex items-center"
               title="Adicionar tarefa"
             >
               <Plus className="w-3.5 h-3.5" />
@@ -378,7 +374,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
 
           <div className="space-y-1.5">
             {timers.length === 0 && tasks.length === 0 ? (
-              <div className="p-3 rounded-lg bg-[#020712] border border-[#00f3ff]/12 text-[11px] text-cyan-400/60 text-center leading-relaxed">
+              <div className="p-3 rounded-lg stark-card text-[11px] stark-text-muted text-center leading-relaxed">
                 Sem alarmes ou lembretes ativos. Peça por voz: &ldquo;Jarvis,
                 avisa-me às 23h&rdquo;.
               </div>
@@ -386,7 +382,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
               tasks.map((task) => (
                 <div
                   key={task.id}
-                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-[#020712] border border-[#00f3ff]/15 hover:border-[#00f3ff]/35 transition-colors text-xs"
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg stark-card stark-card-interactive text-xs"
                 >
                   <button
                     type="button"
@@ -396,13 +392,13 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                     {task.done ? (
                       <CheckSquare className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     ) : (
-                      <Square className="w-3.5 h-3.5 text-[#00f3ff] shrink-0" />
+                      <Square className="w-3.5 h-3.5 stark-text-primary shrink-0" />
                     )}
                     <span
                       className={`truncate ${
                         task.done
-                          ? 'line-through text-cyan-500/50'
-                          : 'text-cyan-100'
+                          ? 'line-through stark-text-dim'
+                          : 'stark-text-strong'
                       }`}
                     >
                       {task.title}
@@ -411,7 +407,7 @@ export const LeftHudWing: React.FC<LeftHudWingProps> = ({
                   <button
                     type="button"
                     onClick={() => onDeleteTask(task.id)}
-                    className="text-cyan-500/45 hover:text-rose-400 transition-colors shrink-0"
+                    className="stark-text-dim hover:text-rose-400 transition-colors shrink-0"
                     title="Apagar este lembrete"
                   >
                     <Trash2 className="w-3 h-3" />

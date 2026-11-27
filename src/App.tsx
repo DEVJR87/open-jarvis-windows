@@ -266,11 +266,22 @@ export default function App() {
 
   const [clockStr, setClockStr] = useState<string>('14:00:00');
   const [dateStr, setDateStr] = useState<string>('SEX // 13 NOV 2026');
-  const [telemetry, setTelemetry] = useState({
-    cpu: 12,
-    ram: 38,
-    micAmp: 4,
+  const [telemetry, setTelemetry] = useState<{
+    cpu: number | null;
+    ram: number | null;
+    totalRamGb: number | null;
+    micAmp: number;
+    isNativeWindows: boolean;
+    hasLiveTelemetry: boolean;
+    authStatus: 'checking' | 'authorized' | 'unauthorized' | 'offline';
+  }>({
+    cpu: null,
+    ram: null,
+    totalRamGb: null,
+    micAmp: 0,
     isNativeWindows: false,
+    hasLiveTelemetry: false,
+    authStatus: 'checking',
   });
 
   const [ecoMode, setEcoMode] = useState<boolean>(() => {
@@ -2406,9 +2417,13 @@ export default function App() {
           const data = await res.json();
           setTelemetry((prev) => ({
             ...prev,
-            cpu: data.cpuPct ?? prev.cpu,
-            ram: data.ramPct ?? prev.ram,
+            cpu: typeof data.cpuPct === 'number' ? data.cpuPct : null,
+            ram: typeof data.ramPct === 'number' ? data.ramPct : null,
+            totalRamGb:
+              typeof data.totalRamGb === 'number' ? data.totalRamGb : prev.totalRamGb,
             isNativeWindows: Boolean(data.isNativeWindows),
+            hasLiveTelemetry: true,
+            authStatus: 'authorized',
           }));
           setF1Telemetry((prevF1) => {
             if (!data.f1Telemetry) {
@@ -2456,9 +2471,34 @@ export default function App() {
               speakWithJarvisRef.current?.(deferredAlert);
             }
           }
+        } else if (res.status === 401 || res.status === 403) {
+          setTelemetry((prev) => ({
+            ...prev,
+            cpu: null,
+            ram: null,
+            hasLiveTelemetry: false,
+            authStatus: 'unauthorized',
+          }));
+          setF1Telemetry(null);
+        } else {
+          setTelemetry((prev) => ({
+            ...prev,
+            cpu: null,
+            ram: null,
+            hasLiveTelemetry: false,
+            authStatus: 'offline',
+          }));
+          setF1Telemetry(null);
         }
       } catch {
-        // ignore
+        setTelemetry((prev) => ({
+          ...prev,
+          cpu: null,
+          ram: null,
+          hasLiveTelemetry: false,
+          authStatus: 'offline',
+        }));
+        setF1Telemetry(null);
       }
     };
     fetchTelemetry();
@@ -5170,38 +5210,156 @@ export default function App() {
       {hudVisible && (
         <>
           <div className="relative z-20 flex flex-wrap items-center justify-between gap-2.5 animate-in fade-in duration-300">
-            {/* Bloco Esquerdo: Relógio + Telemetria Real */}
+            {/* Bloco Esquerdo: Relógio + Telemetria Visual Real (V1-C) */}
             <div className="flex items-center gap-3.5 px-3.5 py-2 rounded-xl hud-panel">
               <div>
-                <div className="font-display text-base sm:text-lg font-extrabold tracking-widest text-[#00f3ff] tabular-nums leading-none">
+                <div className="font-display text-base sm:text-lg font-extrabold tracking-widest stark-text-accent tabular-nums leading-none">
                   {clockStr}
                 </div>
-                <div className="font-mono text-[9px] text-cyan-300/70 tracking-wider mt-1">
+                <div className="font-mono text-[9px] stark-text-muted tracking-wider mt-1">
                   {dateStr}
                 </div>
               </div>
 
-              <div className="h-7 w-px bg-[#00f3ff]/20 hidden sm:block" />
+              <div className="h-8 w-px bg-[rgba(var(--stark-border-rgb),0.24)] hidden sm:block" />
 
-              <div className="grid grid-cols-3 gap-3 font-mono text-[11px] tabular-nums">
-                <div>
-                  <div className="text-[8px] tracking-wider text-cyan-400/65">
-                    CPU
+              <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums">
+                {/* CPU Real */}
+                <div
+                  className="stark-metric-cell"
+                  title={
+                    telemetry.hasLiveTelemetry && telemetry.cpu !== null
+                      ? `Carga real de CPU: ${telemetry.cpu}%`
+                      : 'Telemetria de CPU indisponível'
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[8px] tracking-wider stark-text-muted font-bold">
+                      CPU
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        telemetry.cpu === null
+                          ? 'stark-text-muted'
+                          : telemetry.cpu >= 88
+                            ? 'text-red-400'
+                            : telemetry.cpu >= 72
+                              ? 'text-[#ff9900]'
+                              : 'text-white'
+                      }`}
+                    >
+                      {telemetry.cpu !== null ? `${telemetry.cpu}%` : '--%'}
+                    </span>
                   </div>
-                  <div className="font-bold text-cyan-50">{telemetry.cpu}%</div>
+                  <div className="stark-meter-track">
+                    <div
+                      className={`stark-meter-fill ${
+                        telemetry.cpu !== null && telemetry.cpu >= 88
+                          ? 'stark-meter-fill-crit'
+                          : telemetry.cpu !== null && telemetry.cpu >= 72
+                            ? 'stark-meter-fill-warn'
+                            : 'stark-meter-fill-accent'
+                      }`}
+                      style={{
+                        width: `${
+                          telemetry.cpu !== null
+                            ? Math.min(100, Math.max(4, telemetry.cpu))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
                 </div>
-                <div>
-                  <div className="text-[8px] tracking-wider text-cyan-400/65">
-                    RAM
+
+                {/* RAM Real */}
+                <div
+                  className="stark-metric-cell"
+                  title={
+                    telemetry.hasLiveTelemetry && telemetry.ram !== null
+                      ? `Memória RAM em uso: ${telemetry.ram}%${
+                          telemetry.totalRamGb ? ` (${telemetry.totalRamGb} GB total)` : ''
+                        }`
+                      : 'Telemetria de RAM indisponível'
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[8px] tracking-wider stark-text-muted font-bold">
+                      RAM
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        telemetry.ram === null
+                          ? 'stark-text-muted'
+                          : telemetry.ram >= 90
+                            ? 'text-red-400'
+                            : telemetry.ram >= 78
+                              ? 'text-[#ff9900]'
+                              : 'text-white'
+                      }`}
+                    >
+                      {telemetry.ram !== null ? `${telemetry.ram}%` : '--%'}
+                    </span>
                   </div>
-                  <div className="font-bold text-cyan-50">{telemetry.ram}%</div>
+                  <div className="stark-meter-track">
+                    <div
+                      className={`stark-meter-fill ${
+                        telemetry.ram !== null && telemetry.ram >= 90
+                          ? 'stark-meter-fill-crit'
+                          : telemetry.ram !== null && telemetry.ram >= 78
+                            ? 'stark-meter-fill-warn'
+                            : 'stark-meter-fill-accent'
+                      }`}
+                      style={{
+                        width: `${
+                          telemetry.ram !== null
+                            ? Math.min(100, Math.max(4, telemetry.ram))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
                 </div>
-                <div>
-                  <div className="text-[8px] tracking-wider text-cyan-400/65">
-                    ÁUDIO
+
+                {/* Áudio / Microfone Real */}
+                <div
+                  className="stark-metric-cell"
+                  title={
+                    micStreamActive
+                      ? `Amplitude de entrada de áudio em tempo real: ${telemetry.micAmp} dB`
+                      : 'Captação de áudio em repouso (INATIVO)'
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[8px] tracking-wider stark-text-muted font-bold">
+                      ÁUDIO
+                    </span>
+                    <span
+                      className={`font-bold ${
+                        micStreamActive
+                          ? telemetry.micAmp > 65
+                            ? 'text-[#ff9900]'
+                            : 'stark-text-accent'
+                          : 'stark-text-muted'
+                      }`}
+                    >
+                      {micStreamActive ? `${telemetry.micAmp} dB` : 'INATIVO'}
+                    </span>
                   </div>
-                  <div className="font-bold text-[#ff9900]">
-                    {telemetry.micAmp}dB
+                  <div className="stark-meter-track">
+                    <div
+                      className={`stark-meter-fill ${
+                        micStreamActive && telemetry.micAmp > 65
+                          ? 'stark-meter-fill-warn'
+                          : 'stark-meter-fill-accent'
+                      }`}
+                      style={{
+                        width: `${
+                          micStreamActive
+                            ? Math.min(100, Math.max(6, telemetry.micAmp))
+                            : 0
+                        }%`,
+                      }}
+                    />
                   </div>
                 </div>
               </div>
@@ -5296,34 +5454,169 @@ export default function App() {
               </button>
             </div>
 
-            {/* Bloco Direito: Estado Windows Nativo + Atalhos */}
+            {/* Bloco Direito: Cartão de Segurança e Estado Real do Sistema (V1-C) */}
             <div className="flex items-center gap-2.5 px-3 py-2 rounded-xl hud-panel">
-              <div className="flex items-center gap-2 pr-2.5 border-r border-[#00f3ff]/20">
-                <ShieldCheck
-                  className={`w-4 h-4 shrink-0 ${
-                    isWindowsReady ? 'text-emerald-400' : 'text-[#ff9900]'
-                  }`}
-                />
-                <div className="font-mono text-left leading-tight">
-                  <div className="text-[8px] tracking-wider text-cyan-400/65">
-                    SISTEMA
-                  </div>
+              <div className="flex flex-col gap-1.5 pr-2.5 border-r border-[rgba(var(--stark-border-rgb),0.22)]">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {/* 1. Estado Real do Sistema */}
                   <div
-                    className={`text-[11px] font-bold ${
-                      isWindowsReady ? 'text-emerald-400' : 'text-[#ff9900]'
-                    }`}
+                    className="stark-sec-indicator"
+                    title={
+                      !telemetry.hasLiveTelemetry
+                        ? 'Servidor local indisponível ou sem resposta de telemetria'
+                        : telemetry.isNativeWindows
+                          ? 'Automação Windows 11 nativa disponível no servidor local'
+                          : 'Execução em ambiente Web/Contentor sem acesso direto ao Windows 11'
+                    }
                   >
-                    {telemetry.isNativeWindows
-                      ? 'WINDOWS NATIVO'
-                      : 'PREVIEW WEB'}
+                    <ShieldCheck
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        !telemetry.hasLiveTelemetry
+                          ? 'text-red-400'
+                          : isWindowsReady
+                            ? 'text-emerald-400'
+                            : 'text-[#ff9900]'
+                      }`}
+                    />
+                    <div className="font-mono text-left leading-none">
+                      <div className="text-[7px] tracking-wider stark-text-muted uppercase">
+                        SISTEMA
+                      </div>
+                      <div
+                        className={`text-[10px] font-bold mt-0.5 ${
+                          !telemetry.hasLiveTelemetry
+                            ? 'text-red-400'
+                            : isWindowsReady
+                              ? 'text-emerald-400'
+                              : 'text-[#ff9900]'
+                        }`}
+                      >
+                        {!telemetry.hasLiveTelemetry
+                          ? 'INDISPONÍVEL'
+                          : telemetry.isNativeWindows
+                            ? 'WINDOWS NATIVO'
+                            : 'PREVIEW WEB'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 2. Estado Real de Autorização da Sessão */}
+                  <div
+                    className="stark-sec-indicator"
+                    title={
+                      telemetry.authStatus === 'authorized'
+                        ? 'Sessão autenticada validada pelo middleware de segurança local'
+                        : telemetry.authStatus === 'unauthorized'
+                          ? 'Sessão rejeitada pelo servidor (401/403)'
+                          : telemetry.authStatus === 'checking'
+                            ? 'A verificar credenciais de sessão...'
+                            : 'Sem confirmação de sessão ativa'
+                    }
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        telemetry.authStatus === 'authorized'
+                          ? 'bg-emerald-400'
+                          : telemetry.authStatus === 'unauthorized'
+                            ? 'bg-red-400 animate-pulse'
+                            : 'bg-[#ff9900]'
+                      }`}
+                    />
+                    <div className="font-mono text-left leading-none">
+                      <div className="text-[7px] tracking-wider stark-text-muted uppercase">
+                        SESSÃO
+                      </div>
+                      <div
+                        className={`text-[10px] font-bold mt-0.5 ${
+                          telemetry.authStatus === 'authorized'
+                            ? 'stark-text-accent'
+                            : telemetry.authStatus === 'unauthorized'
+                              ? 'text-red-400'
+                              : 'text-[#ff9900]'
+                        }`}
+                      >
+                        {telemetry.authStatus === 'authorized'
+                          ? 'AUTORIZADA'
+                          : telemetry.authStatus === 'unauthorized'
+                            ? 'NÃO AUTORIZADA'
+                            : telemetry.authStatus === 'checking'
+                              ? 'A VALIDAR'
+                              : 'SEM SESSÃO'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* 3. Estado Real da Ligação Local + Confirmações M01 */}
+                  <div
+                    className="stark-sec-indicator hidden sm:flex"
+                    title={
+                      pendingConfirmation
+                        ? `Confirmação crítica M01 pendente: ${pendingConfirmation.label}`
+                        : telemetry.hasLiveTelemetry
+                          ? 'Ligação HTTP local ativa e sem operações destrutivas pendentes'
+                          : 'Ligação com o servidor local interrompida'
+                    }
+                  >
+                    {pendingConfirmation ? (
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 text-[#ff9900] animate-pulse" />
+                    ) : (
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          telemetry.hasLiveTelemetry ? 'bg-emerald-400' : 'bg-red-400'
+                        }`}
+                      />
+                    )}
+                    <div className="font-mono text-left leading-none">
+                      <div className="text-[7px] tracking-wider stark-text-muted uppercase">
+                        {pendingConfirmation ? 'SEGURANÇA M01' : 'LIGAÇÃO LOCAL'}
+                      </div>
+                      <div
+                        className={`text-[10px] font-bold mt-0.5 ${
+                          pendingConfirmation
+                            ? 'text-[#ff9900]'
+                            : telemetry.hasLiveTelemetry
+                              ? 'text-emerald-300'
+                              : 'text-red-400'
+                        }`}
+                      >
+                        {pendingConfirmation
+                          ? '1 CONFIRMAÇÃO'
+                          : telemetry.hasLiveTelemetry
+                            ? 'LINK ATIVO'
+                            : 'OFFLINE'}
+                      </div>
+                    </div>
                   </div>
                 </div>
+
+                {/* Alerta de Segurança Relevante (apenas quando existe estado real de alerta ou confirmação M01) */}
+                {(pendingConfirmation ||
+                  telemetry.authStatus === 'unauthorized' ||
+                  telemetry.authStatus === 'offline') && (
+                  <div
+                    className={`stark-sec-alert-banner ${
+                      telemetry.authStatus === 'unauthorized' ||
+                      telemetry.authStatus === 'offline'
+                        ? 'stark-sec-alert-crit'
+                        : 'stark-sec-alert-warn'
+                    }`}
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span className="truncate max-w-[230px]">
+                      {pendingConfirmation
+                        ? `M01 PENDENTE: ${pendingConfirmation.label}`
+                        : telemetry.authStatus === 'unauthorized'
+                          ? 'ALERTA: SESSÃO NÃO AUTORIZADA'
+                          : 'ALERTA: SERVIDOR LOCAL INDISPONÍVEL'}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <button
                 type="button"
                 onClick={() => setIsBridgeModalOpen(true)}
-                className="px-3 py-1.5 rounded-lg bg-[#00f3ff]/15 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/35 font-mono text-[11px] font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                className="px-3 py-1.5 rounded-lg stark-btn-accent font-mono text-[11px] font-bold flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                 title="Gerir atalhos personalizados de jogos, programas e pastas"
               >
                 <Settings className="w-3.5 h-3.5" />
@@ -5494,7 +5787,7 @@ export default function App() {
             </div>
           </div>
 
-          {/* CONSOLE INFERIOR DE VOZ & TEXTO */}
+          {/* CONSOLE INFERIOR DE VOZ & TEXTO (V1-C) */}
           <div className="relative z-20 flex flex-col gap-2 max-w-4xl w-full mx-auto animate-in fade-in duration-300">
             <div className="flex items-center justify-center gap-1.5 overflow-x-auto hud-scroll py-0.5">
               {HOLOGRAPHIC_VOICE_PROMPTS.map((prompt) => (
@@ -5503,14 +5796,14 @@ export default function App() {
                   type="button"
                   onClick={() => processUserCommand(prompt, false)}
                   disabled={voiceState === 'processing'}
-                  className="px-2.5 py-1 rounded-md bg-[#030a16]/85 hover:bg-[#00f3ff]/15 border border-[#00f3ff]/20 hover:border-[#00f3ff]/50 text-[11px] font-mono text-cyan-200/80 hover:text-white transition-colors whitespace-nowrap shrink-0"
+                  className="px-2.5 py-1 rounded-md stark-prompt-chip text-[11px] font-mono whitespace-nowrap shrink-0"
                 >
                   &ldquo;{prompt}&rdquo;
                 </button>
               ))}
             </div>
 
-            <div className="p-2 rounded-xl hud-panel flex flex-wrap sm:flex-nowrap items-center gap-2">
+            <div className="p-2 rounded-xl hud-panel stark-cmd-bar flex flex-wrap sm:flex-nowrap items-center gap-2">
               {pushToTalkMode ? (
                 <button
                   type="button"
@@ -5526,10 +5819,10 @@ export default function App() {
                   onPointerCancel={() => {
                     if (isPttKeyPressedRef.current) stopPttHoldAndCommit();
                   }}
-                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
+                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 shrink-0 ${
                     isPttKeyPressed
-                      ? 'bg-[#ff9900] text-[#02060d] animate-pulse'
-                      : 'bg-[#00f3ff] text-[#02060d] hover:bg-cyan-300'
+                      ? 'stark-cmd-btn-recording animate-pulse'
+                      : 'stark-cmd-btn-primary'
                   }`}
                   title={`Segure [${pttKeyLabel}] (ou segure este botão) para falar; mal solta, o microfone para e envia`}
                 >
@@ -5545,10 +5838,10 @@ export default function App() {
                   type="button"
                   data-jarvis-mic-trigger="true"
                   onClick={handleToggleCoreListening}
-                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 transition-colors shrink-0 ${
+                  className={`px-3.5 py-2 rounded-lg font-display text-xs font-bold flex items-center gap-2 shrink-0 ${
                     voiceState === 'listening'
-                      ? 'bg-[#ff9900] text-[#02060d]'
-                      : 'bg-[#00f3ff] text-[#02060d] hover:bg-cyan-300'
+                      ? 'stark-cmd-btn-recording'
+                      : 'stark-cmd-btn-primary'
                   }`}
                 >
                   {voiceState === 'listening' ? (
@@ -5568,10 +5861,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => handleTogglePushToTalkMode(!pushToTalkMode)}
-                className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold flex items-center gap-1.5 shrink-0 ${
                   pushToTalkMode
-                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
-                    : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                    ? 'stark-cmd-toggle stark-cmd-toggle-active'
+                    : 'stark-cmd-toggle'
                 }`}
                 title="Alternar entre Premir para Falar (Push-to-Talk) e Escuta Contínua Mãos-Livres"
               >
@@ -5585,10 +5878,10 @@ export default function App() {
                 <button
                   type="button"
                   onClick={handleToggleAlwaysListening}
-                  className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                  className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold flex items-center gap-1.5 shrink-0 ${
                     alwaysListening
-                      ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/50'
-                      : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                      ? 'stark-cmd-toggle stark-cmd-toggle-active'
+                      : 'stark-cmd-toggle'
                   }`}
                   title="Mantém o microfone sempre ouvindo continuamente"
                 >
@@ -5618,7 +5911,7 @@ export default function App() {
                     startAudioAndVoiceEngine();
                   }
                 }}
-                className="px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border bg-[#00f3ff]/15 text-cyan-200 border-[#00f3ff]/40 hover:bg-[#00f3ff]/25 hover:text-white flex items-center gap-1.5 transition-colors shrink-0"
+                className="px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold stark-cmd-toggle stark-cmd-toggle-accent flex items-center gap-1.5 shrink-0"
                 title="Alternar motor de reconhecimento de voz entre Português de Portugal (PT-PT) e Português do Brasil (PT-BR)"
               >
                 <span>IDIOMA: {speechLang.toUpperCase()}</span>
@@ -5644,10 +5937,10 @@ export default function App() {
                       // ignore
                     }
                   }}
-                  className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold border flex items-center gap-1.5 transition-colors shrink-0 ${
+                  className={`px-2.5 py-2 rounded-lg font-mono text-[11px] font-bold flex items-center gap-1.5 shrink-0 ${
                     wakeWordOnly
-                      ? 'bg-[#ff9900]/20 text-[#ff9900] border-[#ff9900]/50'
-                      : 'bg-[#02060d] text-cyan-300/75 border-[#00f3ff]/25 hover:text-white'
+                      ? 'stark-cmd-toggle stark-cmd-toggle-warn'
+                      : 'stark-cmd-toggle'
                   }`}
                   title="Quando ativo, na escuta por voz o assistente só executa frases que contiverem a palavra 'Jarvis'"
                 >
@@ -5666,26 +5959,32 @@ export default function App() {
                   type="text"
                   value={commandInput}
                   onChange={(e) => setCommandInput(e.target.value)}
-                  placeholder="Digite um comando ou diga 'Ocultar HUD' para modo furtivo..."
-                  className="w-full rounded-lg bg-[#02060d]/90 border border-[#00f3ff]/30 px-3.5 py-2 text-xs sm:text-sm text-cyan-50 placeholder:text-cyan-500/50 focus:border-[#00f3ff] focus:outline-none font-sans"
+                  placeholder={
+                    voiceState === 'processing'
+                      ? 'A processar comando neural...'
+                      : "Digite um comando ou diga 'Ocultar HUD' para modo furtivo..."
+                  }
+                  className="w-full rounded-lg stark-cmd-input px-3.5 py-2 text-xs sm:text-sm font-sans"
                 />
                 <button
                   type="submit"
                   disabled={!commandInput.trim() || voiceState === 'processing'}
-                  className="px-3.5 py-2 rounded-lg bg-[#00f3ff]/20 hover:bg-[#00f3ff] text-[#00f3ff] hover:text-[#02060d] border border-[#00f3ff]/40 font-display text-xs font-bold flex items-center gap-1.5 transition-colors disabled:opacity-40 shrink-0"
+                  className="px-3.5 py-2 rounded-lg stark-cmd-exec-btn font-display text-xs font-bold flex items-center gap-1.5 shrink-0"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span className="hidden sm:inline">EXECUTAR</span>
+                  <span className="hidden sm:inline">
+                    {voiceState === 'processing' ? 'A EXECUTAR...' : 'EXECUTAR'}
+                  </span>
                 </button>
               </form>
 
               <button
                 type="button"
                 onClick={() => setIsVoiceModalOpen(true)}
-                className={`p-2 rounded-lg border transition-colors shrink-0 ${
+                className={`p-2 rounded-lg shrink-0 ${
                   isElevenLabsConfigured
-                    ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-300'
-                    : 'bg-[#ff9900]/15 border-[#ff9900]/40 text-[#ff9900]'
+                    ? 'stark-cmd-toggle stark-cmd-toggle-active'
+                    : 'stark-cmd-toggle stark-cmd-toggle-warn'
                 }`}
                 title="Configurar Microfone, Tecla Push-to-Talk (Espaço) e Voz Neural"
               >
@@ -5695,10 +5994,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setTtsEnabled((v) => !v)}
-                className={`p-2 rounded-lg border transition-colors shrink-0 ${
+                className={`p-2 rounded-lg shrink-0 ${
                   ttsEnabled
-                    ? 'bg-[#00f3ff]/15 border-[#00f3ff]/40 text-[#00f3ff]'
-                    : 'bg-[#02060d] border-cyan-900 text-cyan-600'
+                    ? 'stark-cmd-toggle stark-cmd-toggle-accent'
+                    : 'stark-cmd-toggle opacity-60'
                 }`}
                 title={
                   ttsEnabled
@@ -5717,38 +6016,64 @@ export default function App() {
         </>
       )}
 
-      {/* Cartão Flutuante de Confirmação em 2 Passos para Operações Sensíveis do Windows */}
+      {/* Cartão Flutuante de Confirmação em 2 Passos para Operações Sensíveis do Windows (V1-C HOTFIX 01) */}
       {pendingConfirmation && (
-        <div className="fixed top-6 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,460px)] rounded-xl bg-[#04101f]/95 border border-[#ff9900]/70 shadow-[0_0_32px_rgba(255,153,0,0.35)] backdrop-blur-md p-4">
-          <div className="flex items-start gap-3">
-            <div className="p-2 rounded-lg bg-[#ff9900]/15 border border-[#ff9900]/50 text-[#ff9900] shrink-0">
-              <AlertTriangle className="w-5 h-5" />
-            </div>
-            <div className="flex-1 min-w-0">
-              <div className="font-display text-xs font-bold tracking-wider text-[#ff9900]">
-                CONFIRMAÇÃO DE SEGURANÇA // 2 PASSOS
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 pointer-events-none stark-confirm-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="stark-m01-confirm-title"
+        >
+          <div className="w-[min(92vw,480px)] rounded-xl stark-confirm-modal pointer-events-auto">
+            {/* Cabeçalho do Modal M01 */}
+            <div className="px-4 py-3 stark-confirm-header flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="p-2 rounded-lg stark-confirm-icon-box shrink-0">
+                  <AlertTriangle className="w-4 h-4 sm:w-5 sm:h-5" />
+                </div>
+                <div
+                  id="stark-m01-confirm-title"
+                  className="font-display text-xs sm:text-[13px] font-bold tracking-wider stark-text-accent truncate"
+                >
+                  CONFIRMAÇÃO DE SEGURANÇA M01 // 2 PASSOS
+                </div>
               </div>
-              <p className="mt-1 text-xs text-cyan-100/90 leading-relaxed">
-                Deseja realmente executar{' '}
-                <strong className="text-white">{pendingConfirmation.label}</strong>?
-                Diga <strong>&ldquo;Confirmar&rdquo;</strong> /{' '}
-                <strong>&ldquo;Cancelar&rdquo;</strong> ou use os botões abaixo.
+              <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded stark-confirm-badge shrink-0">
+                TTL 45S
+              </span>
+            </div>
+
+            {/* Corpo e Botões de Ação */}
+            <div className="p-4 sm:p-5 space-y-3.5">
+              <p className="text-xs sm:text-sm stark-text-body leading-relaxed">
+                Confirme a execução da operação crítica solicitada:
               </p>
-              <div className="mt-3 flex items-center gap-2">
+
+              <div className="px-3.5 py-2.5 rounded-lg stark-confirm-target-box font-mono text-xs sm:text-sm font-bold break-words">
+                {pendingConfirmation.label}
+              </div>
+
+              <p className="text-xs stark-text-muted leading-relaxed">
+                Diga <strong className="stark-text-strong">&ldquo;Confirmar&rdquo;</strong>{' '}
+                ou <strong className="stark-text-strong">&ldquo;Cancelar&rdquo;</strong> por
+                voz, ou utilize os controlos abaixo.
+              </p>
+
+              <div className="pt-1 grid grid-cols-2 gap-3">
                 <button
                   type="button"
                   onClick={() => void resolvePendingConfirmation(true)}
-                  className="flex-1 px-3 py-1.5 rounded-lg bg-[#ff9900]/20 hover:bg-[#ff9900] text-[#ff9900] hover:text-[#02060d] border border-[#ff9900]/60 font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                  className="min-h-[40px] px-4 py-2.5 rounded-lg stark-confirm-btn-approve font-display text-xs font-bold tracking-wider flex items-center justify-center gap-2"
                 >
-                  <Check className="w-3.5 h-3.5" />
+                  <Check className="w-4 h-4 shrink-0" />
                   <span>CONFIRMAR</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => void resolvePendingConfirmation(false)}
-                  className="flex-1 px-3 py-1.5 rounded-lg bg-[#02060d] hover:bg-cyan-950/60 text-cyan-300 border border-[#00f3ff]/40 font-display text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                  className="min-h-[40px] px-4 py-2.5 rounded-lg stark-confirm-btn-cancel font-display text-xs font-bold tracking-wider flex items-center justify-center gap-2"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4 shrink-0" />
                   <span>CANCELAR</span>
                 </button>
               </div>
