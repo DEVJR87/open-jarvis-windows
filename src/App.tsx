@@ -576,6 +576,7 @@ export default function App() {
   ttsEnabledRef.current = ttsEnabled;
   const f1HudPinnedRef = useRef<boolean>(f1HudPinned);
   f1HudPinnedRef.current = f1HudPinned;
+  const [f1OverlaySyncTick, setF1OverlaySyncTick] = useState<number>(0);
   const pttKeyCodeRef = useRef<string>(pttKeyCode);
   pttKeyCodeRef.current = pttKeyCode;
   const pttKeyLabelRef = useRef<string>(pttKeyLabel);
@@ -3207,43 +3208,61 @@ export default function App() {
         return true;
       }
 
-      // 3. Mostrar Telemetria F1 25 ("telemetria f1", "telemetria da pista", "telemetria do carro")
+      // 3. Mostrar Telemetria F1 25 ("telemetria f1", "telemetria f1 25", "telemetria da pista", "telemetria do carro")
       // Pedidos genéricos como "mostra a telemetria" / "apresenta a telemetria" seguem para o servidor (V6-B4 Etapa 1.2 Telemetria do Sistema)
       if (
-        /^(mostrar|mostra|abrir|abre|exibir|exibe|ativar|ativa)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria\s+(f1|da\s+pista|do\s+carro)$/.test(
+        /^(mostrar|mostra|abrir|abre|exibir|exibe|ativar|ativa)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria\s+(?:do\s+|da\s+)?(f1(?:\s*(?:20)?25)?|da\s+pista|do\s+carro)$/.test(
           norm
         ) ||
-        norm === 'telemetria f1'
+        /^telemetria\s+f1(?:\s*(?:20)?25)?$/.test(norm)
       ) {
         setHudVisible(true);
         setF1HudPinned(true);
         setOnDemandWing('none');
+        jarvisFetch('/api/jarvis/f1-overlay/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            enabled: true,
+            theme: hudThemeRef.current,
+            ecoMode: ecoModeRef.current,
+          }),
+        })
+          .then(() => setF1OverlaySyncTick((t) => t + 1))
+          .catch(() => {});
         appendLog(
           'INFO',
           'HUD.F1_TELEMETRY("SHOW")',
-          'Painel Holográfico de Telemetria F1 25 exibido.',
+          'Painel Holográfico e STARK F1 OVERLAY V1 de Telemetria F1 25 exibidos.',
           1
         );
         replyAndRecord(
-          'Telemetria de pista F1 25 projetada no HUD! Pneus, combustível, bateria ERS e aerodinâmica visíveis.'
+          'Telemetria de pista F1 25 projetada no HUD e na overlay! Pneus, combustível, bateria ERS e aerodinâmica visíveis.'
         );
         return true;
       }
 
       // 4. Ocultar Telemetria F1 25 ("ocultar telemetria", "fechar telemetria")
       if (
-        /^(ocultar|oculta|esconder|esconde|fechar|fecha)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria(\s+f1)?$/.test(
+        /^(ocultar|oculta|esconder|esconde|fechar|fecha)\s+(a\s+|o\s+)?(painel\s+de\s+)?telemetria(\s+(?:do\s+|da\s+)?f1(?:\s*(?:20)?25)?)?$/.test(
           norm
         )
       ) {
         setF1HudPinned(false);
+        jarvisFetch('/api/jarvis/f1-overlay/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        })
+          .then(() => setF1OverlaySyncTick((t) => t + 1))
+          .catch(() => {});
         appendLog(
           'INFO',
           'HUD.F1_TELEMETRY("HIDE")',
-          'Painel de Telemetria F1 recolhido.',
+          'Painel e STARK F1 OVERLAY V1 de Telemetria F1 recolhidos.',
           1
         );
-        replyAndRecord('Painel de telemetria recolhido.');
+        replyAndRecord('Telemetria F1 25 recolhida.');
         return true;
       }
 
@@ -4384,6 +4403,35 @@ export default function App() {
                 name: 'gerenciarTarefasETimers',
                 args,
                 windowsCommand: `HUD.TIMER_TASK(${acao || 'noop'}, "${descricao}")`,
+                executionMode: 'hud_interno',
+                status: 'sucesso',
+                timestamp: now,
+              });
+              break;
+            }
+
+            case 'controlarOverlayF1': {
+              const acao = String(args.acao || 'configurar');
+              if (typeof args.f1HudPinned === 'boolean') {
+                setF1HudPinned(args.f1HudPinned);
+                if (args.f1HudPinned) {
+                  setHudVisible(true);
+                }
+              } else if (args.enabled === true) {
+                setF1HudPinned(true);
+              }
+              setF1OverlaySyncTick((t) => t + 1);
+              appendLog(
+                'INFO',
+                `HUD.F1_OVERLAY("${acao.toUpperCase()}")`,
+                `STARK F1 OVERLAY V1 atualizada (${acao}${args.mode ? ` · MODO ${String(args.mode)}` : ''}).`,
+                1
+              );
+              executedCalls.push({
+                id: `fc-f1ov-${Date.now()}`,
+                name: 'controlarOverlayF1',
+                args,
+                windowsCommand: `HUD.F1_OVERLAY(${acao})`,
                 executionMode: 'hud_interno',
                 status: 'sucesso',
                 timestamp: now,
@@ -5730,6 +5778,9 @@ export default function App() {
               <F1TelemetryHudPanel
                 f1Telemetry={f1Telemetry}
                 f1HudPinned={f1HudPinned}
+                hudTheme={hudTheme}
+                ecoMode={ecoMode}
+                overlaySyncTick={f1OverlaySyncTick}
               />
 
               <div className="w-full max-w-xl px-4 py-2.5 rounded-xl hud-panel text-center space-y-1">

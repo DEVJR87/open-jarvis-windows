@@ -64,6 +64,7 @@ import {
 } from './src/server/windowsAutomation';
 import { getEffectiveUserTreatmentMemory, isUserTreatmentMemoryRule } from './src/voice/wakeWordFilter';
 import { globalWindowsPttManager } from './src/server/globalPttEngine';
+import { starkF1OverlayManager, matchF1OverlayVoiceCommand } from './src/server/f1OverlayEngine';
 import {
   resolveBindHost,
   createSecurityHeadersMiddleware,
@@ -11332,6 +11333,16 @@ REGRAS DE RESPOSTA:
       }) as typeof res.json;
     }
 
+    // INTERCEPTADORES DIRETOS DA STARK F1 OVERLAY V1 (< 10ms, ZERO LATÊNCIA DE NUVEM):
+    const f1OverlayIntercept = matchF1OverlayVoiceCommand(userMessage, (txt) =>
+      sanitizeChefeByMemory(txt, evolutionaryMemories)
+    );
+    if (f1OverlayIntercept) {
+      prewarmFreeNeuralTtsIfNeeded(f1OverlayIntercept.reply, voiceId);
+      res.json(f1OverlayIntercept);
+      return;
+    }
+
     // INTERCEPTADORES DIRETOS DE RÁDIO F1 25 (< 10ms, ZERO LATÊNCIA DE NUVEM):
     const f1RadioIntercept = matchF1RadioLocalQuery(userMessage, (txt) =>
       sanitizeChefeByMemory(txt, evolutionaryMemories)
@@ -12700,7 +12711,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 6. Downloads: \`controlarSistemaWindows(operacao="abrir_ultimo_download" | "organizar_downloads", parametro="...")\`.
 7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
-9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\`.
+9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\` (usar \`nvidia_overlay\`/\`nvidia_fps\` APENAS quando o utilizador pedir explicitamente NVIDIA/GeForce; nunca para overlay F1/F1 25).
 10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Rotinas: \`executarRotinaPC\`. Painel Holográfico (\`abrirPainelHolografico\`): usar APENAS em pedido explícito para mostrar/abrir no painel OU pedido explícito de criação de conteúdo estruturado/extenso (código, script, roteiro, relatório, documento, tabela, nota). PROIBIDO chamar \`abrirPainelHolografico\` em perguntas informativas, factuais, locais, restaurantes ou pessoas (responde diretamente no diálogo/voz sem abrir painel) ou se o utilizador pedir para não abrir o painel.`
       }`;
 
@@ -13387,6 +13398,18 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
     res.json({ ok: true, ...status });
   });
 
+  // STARK F1 OVERLAY V1 — Controlo e Estado Autenticado (Fase 2A, Desativada por defeito)
+  app.get('/api/jarvis/f1-overlay/status', (_req, res) => {
+    res.json({ ok: true, ...starkF1OverlayManager.getStatus() });
+  });
+
+  app.post('/api/jarvis/f1-overlay/config', (req, res) => {
+    const status = starkF1OverlayManager.configure(
+      req.body && typeof req.body === 'object' ? req.body : {}
+    );
+    res.json({ ok: true, ...status });
+  });
+
   // Middleware global de erros sem exposição de stack trace ou detalhes internos
   app.use(
     (
@@ -13472,6 +13495,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
     stopOpenWindowsPolling();
     stopF1UdpTelemetryListener();
     globalWindowsPttManager.shutdown();
+    starkF1OverlayManager.shutdown();
     try {
       if (fs.existsSync(PID_FILE_PATH)) {
         fs.unlinkSync(PID_FILE_PATH);
