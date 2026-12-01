@@ -22,6 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { ensureJarvisSession, jarvisFetch } from './services/jarvisAuthFetch';
+import { applyTaskVoiceAction, type TaskVoiceAction } from './taskVoiceResponsePt';
 import {
   INITIAL_QUICK_LAUNCH_ITEMS,
   INITIAL_ROUTINES,
@@ -3589,6 +3590,7 @@ export default function App() {
           ? data.functionCalls
           : [];
         let overrideSpokenReply = '';
+        let taskResultReply = '';
 
         // M01: Sincroniza o estado do modal de confirmação em 2 passos quando resolvido ou invalidado no servidor
         if (
@@ -3705,6 +3707,8 @@ export default function App() {
         // (Visão da Tela, Clipboard, Relatório de Sistema, Fechar Programa, Último Download, Organizar Downloads e Engenheiro F1).
         const needsDeferredSpeech = rawCalls.some(
           (fc: { name?: string; args?: Record<string, unknown> }) =>
+            (fc.name === 'gerenciarTarefasETimers' &&
+              ['adicionar_tarefa', 'concluir_tarefa', 'eliminar_tarefa'].includes(String(fc.args?.acao || '').toLowerCase())) ||
             fc.name === 'analisarTelaWindows' ||
             fc.name === 'processarAreaDeTransferencia' ||
             (fc.name === 'desfazerOuFecharUltimaAcao' &&
@@ -4371,31 +4375,44 @@ export default function App() {
                     return next;
                   });
                 }
-              } else if (acao === 'concluir_tarefa') {
-                setTasks((prev) =>
-                  prev.map((t) =>
-                    t.title.toLowerCase().includes(descricao.toLowerCase())
-                      ? { ...t, done: true }
-                      : t
-                  )
-                );
-              } else if (acao === 'eliminar_tarefa') {
-                setTasks((prev) =>
-                  prev.filter(
-                    (t) =>
-                      !t.title.toLowerCase().includes(descricao.toLowerCase())
-                  )
-                );
-              } else if (acao === 'adicionar_tarefa') {
-                setTasks((prev) => [
-                  {
+              } else if (
+                acao === 'concluir_tarefa' ||
+                acao === 'eliminar_tarefa' ||
+                acao === 'adicionar_tarefa'
+              ) {
+                // Resposta baseada no resultado REAL da alteração local, não no texto antecipado do Gemini.
+                // Mantém intocados a persistência existente, alarmes, temporizadores e confirmações M01.
+                const taskResult = applyTaskVoiceAction(
+                  tasksRef.current,
+                  acao as TaskVoiceAction,
+                  descricao,
+                  (title): HudTask => ({
                     id: `tk-${Date.now()}`,
-                    title: descricao,
+                    title,
                     done: false,
                     createdAt: now.slice(0, 5),
-                  },
-                  ...prev,
-                ]);
+                  }),
+                  speechLangRef.current
+                );
+                taskResultReply = taskResult.reply;
+                if (taskResult.outcome === 'success') {
+                  tasksRef.current = taskResult.tasks;
+                  setTasks(taskResult.tasks);
+                }
+                if (taskResult.outcome === 'success') {
+                  executedCalls.push({
+                    id: `fc-task-${Date.now()}`,
+                    name: 'gerenciarTarefasETimers',
+                    args,
+                    windowsCommand: `HUD.TIMER_TASK(${acao}, "${descricao}")`,
+                    executionMode: 'hud_interno',
+                    status: 'sucesso',
+                    timestamp: now,
+                  });
+                } else {
+                  appendLog('WARN', 'HUD.TASK_NOT_APPLIED()', taskResult.reply, 0);
+                }
+                break;
               }
 
               executedCalls.push({
@@ -4446,6 +4463,7 @@ export default function App() {
 
         const reply =
           overrideSpokenReply ||
+          (rawCalls.length === 1 && taskResultReply ? taskResultReply : '') ||
           data.reply ||
           'Entendido, chefe.';
 
