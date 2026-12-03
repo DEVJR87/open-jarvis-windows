@@ -1046,7 +1046,11 @@ export function registerJarvisMainCommandRoute(
         /\b(pasta|diret[oó]rio|downloads|transfer[eê]ncias|ambiente\s+de\s+trabalho|[aá]rea\s+de\s+trabalho|documentos|imagens|v[ií]deos|m[uú]sicas|disco\s+[cd])\b/i.test(
           cleanedUserCommand
         );
-      const isPureYouTubeOpen = /^youtube$/i.test(rawTarget);
+      const isPureYouTubeOpen =
+        /^(?:(?:o\s+|a\s+)?(?:site|p[aá]gina)\s+(?:do|da)\s+)?(?:youtube|you\s+tube)(?:\s+no\s+(?:meu\s+)?(?:navegador|browser))?$/i.test(
+          rawTarget
+        ) ||
+        /^(?:site|p[aá]gina)\s+(?:youtube|you\s+tube)$/i.test(rawTarget);
       const isYoutubeOrWebOrSpecial =
         !isPureYouTubeOpen &&
         /\b(youtube|video|v[ií]deo|musica|m[uú]sica|site|p[aá]gina|ultimo\s+download|[uú]ltimo\s+arquivo|[uú]ltimo\s+ficheiro|painel|relat[oó]rio|engenheiro|hud|tela|ecr[aã])\b/i.test(
@@ -1155,8 +1159,19 @@ export function registerJarvisMainCommandRoute(
           );
 
         if (!matchesConfiguredRoutine && !isSystemOrRoutineOrHudKeyword) {
+          const isSpotifyProtoUnavailable =
+            resolvedOpen.reason ===
+            'protocolo_spotify_indisponivel_ou_app_nao_instalada';
+          const isExplicitSecurityRejection =
+            resolvedOpen.reason === 'recusa_seguranca_alvo_spotify' ||
+            resolvedOpen.reason === 'recusa_seguranca_alvo_taskmgr';
+          const rawNotFoundMessage = isSpotifyProtoUnavailable
+            ? 'Não encontrei o Spotify instalado nem o protocolo "spotify:" disponível neste computador, chefe.'
+            : isExplicitSecurityRejection
+            ? `Por segurança, bloqueei a abertura de "${rawTarget}" porque o destino associado não é autorizado pela política de segurança do J.A.R.V.I.S., chefe.`
+            : `Não encontrei "${rawTarget}" instalado ou autorizado no catálogo do J.A.R.V.I.S., chefe. Se estiver instalado no PC, pode adicioná-lo no gestor de atalhos.`;
           const replyNotFound = sanitizeChefeByMemory(
-            `Não encontrei "${rawTarget}" instalado ou autorizado no catálogo do J.A.R.V.I.S., chefe. Se estiver instalado no PC, pode adicioná-lo no gestor de atalhos.`,
+            rawNotFoundMessage,
             evolutionaryMemories
           );
           prewarmFreeNeuralTtsIfNeeded(replyNotFound, voiceId);
@@ -1171,7 +1186,10 @@ export function registerJarvisMainCommandRoute(
               failureKind: 'FALHA_C_ALVO',
               identifiedIntent: 'abrir_aplicacao_ou_jogo',
               identifiedTarget: rawTarget,
-              rejectionOrAmbiguityReason: 'alvo_inexistente_no_catalogo',
+              rejectionOrAmbiguityReason:
+                isSpotifyProtoUnavailable || isExplicitSecurityRejection
+                  ? resolvedOpen.reason
+                  : 'alvo_inexistente_no_catalogo',
             }),
           });
           return;

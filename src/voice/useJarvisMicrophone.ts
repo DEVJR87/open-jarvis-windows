@@ -44,6 +44,140 @@ export function normalizeVoiceCommandPreservingTrailingWakeWord(
   return normalized;
 }
 
+export interface ActiveIncompleteWakedPrefix {
+  text: string;
+  timestampMs: number;
+}
+
+export const ACTIVE_INCOMPLETE_WAKED_PREFIX_TTL_MS = 2500;
+
+/**
+ * Fase 10B.4 — Deteta caudas de comando de voz ainda incompletas após "Jarvis"
+ * (ex.: "Jarvis, abre", "Jarvis, abre o", "Jarvis, abre o meu", "Jarvis, abre a minha",
+ * "Jarvis, abre os meus", "Jarvis, abre as minhas", "Jarvis, abre-me o meu"),
+ * garantindo que o microfone aguarda o resto da frase (2400ms) em vez de cortar prematuramente.
+ */
+export function isIncompleteVoiceCommandTail(
+  fullDraft: string,
+  rawCombinedDraft?: string
+): boolean {
+  const trimmed = String(fullDraft || '').trim();
+  if (!trimmed) return false;
+
+  const cleanAscii = trimmed
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[?.!,;:]+$/g, '')
+    .trim();
+
+  const hasEncliticPronounOrTrailingWake =
+    /-(?:o|a|os|as)\b/i.test(trimmed) ||
+    TRAILING_WAKE_ORIGINAL_REGEX.test(String(rawCombinedDraft ?? trimmed)) ||
+    /\b(?:fecha|fechar|encerra|encerrar|termina|terminar|desliga|desligar|abre|abrir|inicia|iniciar|minimiza|maximiza|restaura)\s+(?:o\s+jogo|a\s+aplicacao|o\s+programa|a\s+app)$/i.test(
+      cleanAscii
+    );
+
+  if (hasEncliticPronounOrTrailingWake) {
+    return false;
+  }
+
+  return /\b(?:abrir|abre|abra|iniciar|inicia|inicie|jogar|joga|executar|executa|execute|arrancar|arranca|lancar|lanca|rodar|roda|fechar|fecha|feche|encerrar|encerra)(?:-me|\s+me)?(?:\s+(?:la|ai|ja|agora))?(?:\s+(?:o|a|os|as|ao|um|uma|meu|minha|meus|minhas)){0,2}(?:\s+(?:jogo|game|programa|aplicativo|app|aplicacao|pasta|atalho))?$/i.test(
+    cleanAscii
+  );
+}
+
+/**
+ * Fase 10B.4 — Recompõe um fragmento final/interim sem wake word com o prefixo ativo
+ * da conversa atual (ex.: interim "Jarvis, abre" + final "o meu Gestor de Tarefas"
+ * -> "Jarvis, abre o meu Gestor de Tarefas"), removendo sobreposições de palavras e
+ * nunca reutilizando fragmentos expirados ou de conversas anteriores.
+ */
+export function recomposeVoiceFragmentWithActivePrefix(params: {
+  accumulatedFinal: string;
+  incomingFragment: string;
+  activeIncompletePrefix: ActiveIncompleteWakedPrefix | null;
+  nowMs: number;
+  activeConversationUntilMs: number;
+  wakeWordOnly: boolean;
+  ttlMs?: number;
+}): string {
+  const {
+    accumulatedFinal,
+    incomingFragment,
+    activeIncompletePrefix,
+    nowMs,
+    activeConversationUntilMs,
+    wakeWordOnly,
+    ttlMs = ACTIVE_INCOMPLETE_WAKED_PREFIX_TTL_MS,
+  } = params;
+
+  const cleanIncoming = String(incomingFragment || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleanIncoming) {
+    return String(accumulatedFinal || '').trim();
+  }
+
+  const cleanAccum = String(accumulatedFinal || '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const accumBeyondWake = stripLeadingWakeWord(cleanAccum).trim();
+
+  const isPrefixFresh =
+    activeIncompletePrefix !== null &&
+    nowMs < activeConversationUntilMs &&
+    nowMs - activeIncompletePrefix.timestampMs >= 0 &&
+    nowMs - activeIncompletePrefix.timestampMs <= ttlMs &&
+    hasWakeWordPhonetic(activeIncompletePrefix.text);
+
+  let effectivePrefix = cleanAccum;
+  if (!accumBeyondWake && isPrefixFresh && activeIncompletePrefix) {
+    effectivePrefix = activeIncompletePrefix.text.trim();
+  } else if (!effectivePrefix && wakeWordOnly) {
+    effectivePrefix = 'Jarvis';
+  }
+
+  if (!effectivePrefix) {
+    return cleanIncoming;
+  }
+
+  const prefixWords = effectivePrefix.split(/\s+/).filter(Boolean);
+  const incomingWords = cleanIncoming.split(/\s+/).filter(Boolean);
+
+  const normToken = (w: string) =>
+    w
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/^[,.\s!?:;-]+|[,.\s!?:;-]+$/g, '');
+
+  const maxOverlap = Math.min(prefixWords.length, incomingWords.length, 5);
+  let overlapCount = 0;
+  for (let k = maxOverlap; k >= 1; k--) {
+    let matches = true;
+    for (let j = 0; j < k; j++) {
+      const pTok = normToken(prefixWords[prefixWords.length - k + j]);
+      const iTok = normToken(incomingWords[j]);
+      if (!pTok || pTok !== iTok) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlapCount = k;
+      break;
+    }
+  }
+
+  const mergedWords = [
+    ...prefixWords,
+    ...incomingWords.slice(overlapCount),
+  ].slice(0, 18);
+
+  return mergedWords.join(' ').replace(/\s+/g, ' ').trim();
+}
+
 export interface SpeechRecognitionInstance {
   lang: string;
   continuous: boolean;
@@ -160,6 +294,8 @@ export function useJarvisMicrophone({
     text: string;
     timestampMs: number;
   } | null>(null);
+  const lastIncompleteWakedPrefixRef =
+    useRef<ActiveIncompleteWakedPrefix | null>(null);
   const lastAudibleMicMsRef = useRef<number>(0);
   const lastMicAmpUiUpdateMsRef = useRef<number>(0);
 
@@ -247,6 +383,7 @@ export function useJarvisMicrophone({
     pendingInterimRef.current = '';
     lastDraftTextRef.current = '';
     lastUnwakedShortChunkRef.current = null;
+    lastIncompleteWakedPrefixRef.current = null;
     activeConversationUntilRef.current = 0;
     setLiveTranscript('');
 
@@ -437,6 +574,7 @@ export function useJarvisMicrophone({
       pendingInterimRef.current = '';
       lastDraftTextRef.current = '';
       lastUnwakedShortChunkRef.current = null;
+      lastIncompleteWakedPrefixRef.current = null;
       // Fecha imediatamente a janela pós-wake-word ao despachar o comando para a TV nunca sequestrar a escuta seguinte!
       activeConversationUntilRef.current = 0;
       setLiveTranscript('');
@@ -505,6 +643,7 @@ export function useJarvisMicrophone({
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         lastDraftTextRef.current = '';
+        lastIncompleteWakedPrefixRef.current = null;
         activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         return;
@@ -582,6 +721,7 @@ export function useJarvisMicrophone({
           accumulatedFinalRef.current = '';
           pendingInterimRef.current = '';
           lastDraftTextRef.current = '';
+          lastIncompleteWakedPrefixRef.current = null;
           activeConversationUntilRef.current = 0;
           setLiveTranscript('');
           return;
@@ -608,30 +748,44 @@ export function useJarvisMicrophone({
             activeConversationUntilRef.current,
             nowChunkMs + 4500
           );
+          if (isIncompleteVoiceCommandTail(slicedFinal, candidateFinal)) {
+            lastIncompleteWakedPrefixRef.current = {
+              text: slicedFinal,
+              timestampMs: nowChunkMs,
+            };
+          } else {
+            lastIncompleteWakedPrefixRef.current = null;
+          }
         } else if (
           !wakeWordOnlyRef.current ||
           hasWakeWordPhonetic(accumulatedFinalRef.current) ||
           nowChunkMs < activeConversationUntilRef.current
         ) {
-          // O utilizador disse "Jarvis" há menos de 4,5s e agora completou a frase no bloco seguinte
+          // O utilizador disse "Jarvis" (ou "Jarvis, abre" em fragmento interim/final recente) e agora completou a frase no bloco seguinte
           lastUnwakedShortChunkRef.current = null;
-          const basePrefix =
-            accumulatedFinalRef.current ||
-            (wakeWordOnlyRef.current ? 'Jarvis' : '');
-          const combinedWords = [basePrefix, finalChunk.trim()]
-            .filter(Boolean)
-            .join(' ')
-            .replace(/\s+/g, ' ')
-            .trim()
-            .split(/\s+/)
-            .slice(0, 18)
-            .join(' ');
+          const combinedWords = recomposeVoiceFragmentWithActivePrefix({
+            accumulatedFinal: accumulatedFinalRef.current,
+            incomingFragment: finalChunk.trim(),
+            activeIncompletePrefix: lastIncompleteWakedPrefixRef.current,
+            nowMs: nowChunkMs,
+            activeConversationUntilMs: activeConversationUntilRef.current,
+            wakeWordOnly: wakeWordOnlyRef.current,
+          });
           accumulatedFinalRef.current = combinedWords;
           lastAccumulatedChunkMsRef.current = nowChunkMs;
+          if (isIncompleteVoiceCommandTail(combinedWords, combinedWords)) {
+            lastIncompleteWakedPrefixRef.current = {
+              text: combinedWords,
+              timestampMs: nowChunkMs,
+            };
+          } else {
+            lastIncompleteWakedPrefixRef.current = null;
+          }
         } else {
           // Fala de fundo / TV sem wake word: descarta imediatamente do acumulador principal,
           // mas guarda apenas frases curtas (<= 8 palavras) por 2,2s caso o utilizador diga "... Jarvis" no fim.
           accumulatedFinalRef.current = '';
+          lastIncompleteWakedPrefixRef.current = null;
           const trimmedShort = finalChunk.trim();
           const shortWords = trimmedShort.split(/\s+/).filter(Boolean);
           if (shortWords.length >= 1 && shortWords.length <= 8) {
@@ -668,6 +822,27 @@ export function useJarvisMicrophone({
             activeConversationUntilRef.current,
             nowChunkMs + 4500
           );
+          if (isIncompleteVoiceCommandTail(slicedInterim, candidateInterim)) {
+            lastIncompleteWakedPrefixRef.current = {
+              text: slicedInterim,
+              timestampMs: nowChunkMs,
+            };
+          }
+        } else if (
+          !accumulatedFinalRef.current &&
+          lastIncompleteWakedPrefixRef.current &&
+          nowChunkMs < activeConversationUntilRef.current &&
+          nowChunkMs - lastIncompleteWakedPrefixRef.current.timestampMs <=
+            ACTIVE_INCOMPLETE_WAKED_PREFIX_TTL_MS
+        ) {
+          pendingInterimRef.current = recomposeVoiceFragmentWithActivePrefix({
+            accumulatedFinal: '',
+            incomingFragment: interim.trim(),
+            activeIncompletePrefix: lastIncompleteWakedPrefixRef.current,
+            nowMs: nowChunkMs,
+            activeConversationUntilMs: activeConversationUntilRef.current,
+            wakeWordOnly: wakeWordOnlyRef.current,
+          });
         } else {
           pendingInterimRef.current = interim.trim();
         }
@@ -693,6 +868,7 @@ export function useJarvisMicrophone({
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         lastDraftTextRef.current = '';
+        lastIncompleteWakedPrefixRef.current = null;
         activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         return;
@@ -716,6 +892,7 @@ export function useJarvisMicrophone({
         }
         accumulatedFinalRef.current = '';
         lastDraftTextRef.current = '';
+        lastIncompleteWakedPrefixRef.current = null;
         setLiveTranscript('');
 
         if (nowChunkMs - lastFilteredPreviewUpdateMsRef.current >= 650) {
@@ -777,32 +954,23 @@ export function useJarvisMicrophone({
         interimCommitTimerRef.current = null;
       }
 
-      const cleanAscii = fullDraft
-        .toLowerCase()
-        .normalize('NFD')
-        .replace(/[\u0300-\u036f]/g, '')
-        .trim();
-
-      // Verifica se o utilizador disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o jogo...")
+      // Verifica se o utilizador disse APENAS "Jarvis" OU se parou no meio de uma frase incompleta ("Jarvis abre o meu...")
       const wordsBeyondWakeWord = stripLeadingWakeWord(fullDraft).replace(
         /[^a-zA-ZÀ-ÿ0-9]/g,
         ''
       );
 
-      // V6-B4 Etapa 1.4-A: Pronomes enclíticos ("Fecha-a", "Fecha-o", "Abre-o"), wake word no final ("Fecha a, Jarvis")
-      // e alvos contextuais completos ("fecha o jogo", "fecha a aplicacao") são comandos completos e não caudas truncadas.
-      const hasEncliticPronounOrTrailingWake =
-        /-(?:o|a|os|as)\b/i.test(fullDraft) ||
-        TRAILING_WAKE_ORIGINAL_REGEX.test(rawCombinedDraft) ||
-        /\b(?:fecha|fechar|encerra|encerrar|termina|terminar|desliga|desligar|abre|abrir|inicia|iniciar|minimiza|maximiza|restaura)\s+(?:o\s+jogo|a\s+aplicacao|o\s+programa|a\s+app)$/i.test(
-          cleanAscii
-        );
+      const isIncompleteCommandTail = isIncompleteVoiceCommandTail(
+        fullDraft,
+        rawCombinedDraft
+      );
 
-      const isIncompleteCommandTail =
-        !hasEncliticPronounOrTrailingWake &&
-        /\b(abrir|abre|abra|iniciar|inicia|jogar|joga|executar|executa|rodar|roda|fechar|fecha)(?:\s+(?:o|a|os|as|um|uma|meu|minha))?(?:\s+(?:jogo|game|programa|aplicativo|app|pasta))?$/i.test(
-          cleanAscii
-        );
+      if (isIncompleteCommandTail && hasWakeWordPhonetic(fullDraft)) {
+        lastIncompleteWakedPrefixRef.current = {
+          text: displayDraft || fullDraft,
+          timestampMs: nowChunkMs,
+        };
+      }
 
       const hasCompleteCommandAfterWakeWord =
         wordsBeyondWakeWord.length >= 2 && !isIncompleteCommandTail;
@@ -972,6 +1140,7 @@ export function useJarvisMicrophone({
         accumulatedFinalRef.current = '';
         pendingInterimRef.current = '';
         lastUnwakedShortChunkRef.current = null;
+        lastIncompleteWakedPrefixRef.current = null;
         activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         if (leftover && !isEchoFromJarvisSpeakers(leftover)) {
@@ -1137,6 +1306,7 @@ export function useJarvisMicrophone({
     accumulatedFinalRef.current = '';
     pendingInterimRef.current = '';
     lastDraftTextRef.current = '';
+    lastIncompleteWakedPrefixRef.current = null;
     setLiveTranscript('');
 
     // Interrompe imediatamente o reconhecimento de voz do navegador
@@ -1242,6 +1412,7 @@ export function useJarvisMicrophone({
     accumulatedFinalRef.current = '';
     pendingInterimRef.current = '';
     lastDraftTextRef.current = '';
+    lastIncompleteWakedPrefixRef.current = null;
     setLiveTranscript('');
     setFilteredPreviewText('');
 

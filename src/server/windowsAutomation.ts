@@ -2343,6 +2343,13 @@ function buildValidatedSpecForAuthorizedItem(
     return null;
   }
 
+  // Fase 10B.2: App Execution Aliases em Microsoft\WindowsApps\*.exe (reparse points IO_REPARSE_TAG_APPEXECLINK)
+  // não são executados diretamente (nem têm exceção em canonicalizeLocalWindowsPath); para o Spotify,
+  // buildWindowsNativeSpec aplica o fallback específico e autorizado para o protocolo "spotify:".
+  if (/[\\/]microsoft[\\/]windowsapps[\\/][^\\/]+\.exe$/i.test(unquoted)) {
+    return null;
+  }
+
   const canonical = canonicalizeLocalWindowsPath(unquoted, {
     checkRealpath: options?.checkRealpath ?? process.platform === 'win32',
   });
@@ -2400,6 +2407,303 @@ function buildValidatedSpecForAuthorizedItem(
     `LAUNCH_CATALOG("${item.name}")`,
     item.launchArgs
   );
+}
+
+let spotifyProtocolAvailabilityTestOverride: boolean | null = null;
+let cachedWin32SpotifyProtocolCheck: {
+  checkedAt: number;
+  available: boolean;
+} | null = null;
+
+export function setSpotifyProtocolAvailabilityForTest(
+  available: boolean | null
+): void {
+  spotifyProtocolAvailabilityTestOverride = available;
+  cachedWin32SpotifyProtocolCheck = null;
+}
+
+export function isSpotifyProtocolAvailable(): boolean {
+  if (spotifyProtocolAvailabilityTestOverride !== null) {
+    return spotifyProtocolAvailabilityTestOverride;
+  }
+  if (process.platform !== 'win32') {
+    return true;
+  }
+  const now = Date.now();
+  if (
+    cachedWin32SpotifyProtocolCheck &&
+    now - cachedWin32SpotifyProtocolCheck.checkedAt < 60_000
+  ) {
+    return cachedWin32SpotifyProtocolCheck.available;
+  }
+
+  let available = false;
+  try {
+    const appData = process.env.APPDATA || '';
+    const localAppData =
+      process.env.LOCALAPPDATA ||
+      (appData ? path.join(appData, '..\\Local') : '');
+
+    const candidateFiles = [
+      appData ? path.join(appData, 'Spotify\\Spotify.exe') : '',
+      localAppData ? path.join(localAppData, 'Spotify\\Spotify.exe') : '',
+      localAppData
+        ? path.join(localAppData, 'Microsoft\\WindowsApps\\Spotify.exe')
+        : '',
+    ].filter(Boolean);
+
+    if (candidateFiles.some((p) => fs.existsSync(p))) {
+      available = true;
+    }
+
+    if (!available && localAppData) {
+      const packagesDir = path.join(localAppData, 'Packages');
+      if (fs.existsSync(packagesDir)) {
+        const entries = fs.readdirSync(packagesDir);
+        if (entries.some((name) => /^SpotifyAB\.SpotifyMusic_/i.test(name))) {
+          available = true;
+        }
+      }
+    }
+
+    if (!available) {
+      try {
+        execFileSync('reg.exe', ['query', 'HKCR\\spotify'], {
+          windowsHide: true,
+          timeout: 1500,
+          stdio: 'ignore',
+        });
+        available = true;
+      } catch {
+        available = false;
+      }
+    }
+  } catch {
+    available = false;
+  }
+
+  cachedWin32SpotifyProtocolCheck = { checkedAt: now, available };
+  return available;
+}
+
+export function isExplicitSpotifyItemSecurityViolation(
+  item: ScannedPcItem,
+  options?: {
+    lnkInspector?: (lnkPath: string) => LnkInspectionResult | null;
+  }
+): boolean {
+  const rawTarget = String(item?.targetPath || '').trim();
+  if (!rawTarget || hasUnsafeControlChars(rawTarget)) return true;
+
+  const unquoted = rawTarget.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted) return true;
+
+  if (/^spotify:[a-z0-9._:/?=&-]{0,160}$/i.test(unquoted)) {
+    return false;
+  }
+
+  if (
+    isApprovedGameOrAppProtocol(unquoted) ||
+    Boolean(parseValidatedHttpUrl(unquoted))
+  ) {
+    return true;
+  }
+
+  if (isDangerousOrUncWindowsPath(unquoted).dangerous) {
+    return true;
+  }
+  if (isBlockedRawInterpreterOrScript(unquoted)) {
+    return true;
+  }
+
+  const ext = path.win32.extname(unquoted).toLowerCase();
+  const base = path.win32.basename(unquoted).toLowerCase();
+
+  if (ext === '.exe') {
+    return base !== 'spotify.exe';
+  }
+
+  if (ext === '.url') {
+    const canonicalUrl = canonicalizeLocalWindowsPath(unquoted, {
+      checkRealpath: false,
+    });
+    if (!canonicalUrl) return true;
+    try {
+      if (fs.existsSync(canonicalUrl)) {
+        const content = fs.readFileSync(canonicalUrl, 'utf8');
+        const parsed = parseAndValidateUrlShortcutContent(content);
+        if (!parsed.valid || !parsed.target) return true;
+        return !/^spotify:/i.test(parsed.target);
+      }
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
+  if (ext === '.lnk') {
+    const inspector = options?.lnkInspector || inspectWindowsLnkShortcutSync;
+    const inspected = inspector(unquoted);
+    if (!inspected) {
+      return false;
+    }
+    const lnkTarget = String(inspected.targetPath || '').trim();
+    const lnkArgs = String(inspected.arguments || '').trim();
+
+    if (lnkArgs) {
+      if (
+        hasUnsafeControlChars(lnkArgs) ||
+        /[|&;<>`]|(\$\()|\\\\|\/\//i.test(lnkArgs) ||
+        /\b(powershell|pwsh|cmd\.exe|wscript|cscript|mshta|rundll32|regsvr32|certutil|bitsadmin|msiexec|installutil|msbuild|invoke-expression|iex|downloadstring)\b/i.test(
+          lnkArgs
+        ) ||
+        /(?:^|\s)(?:-encodedcommand|-enc|-ec|\/c|\/k)(?=\s|$)/i.test(lnkArgs)
+      ) {
+        return true;
+      }
+    }
+
+    if (lnkTarget) {
+      if (isDangerousOrUncWindowsPath(lnkTarget).dangerous) return true;
+      if (isBlockedRawInterpreterOrScript(lnkTarget)) return true;
+      const lnkBase = path.win32.basename(lnkTarget).toLowerCase();
+      if (lnkBase && lnkBase !== 'spotify.exe') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return true;
+}
+
+const CANONICAL_SYSTEM32_TASKMGR_PATH = 'C:\\Windows\\System32\\taskmgr.exe';
+
+const TASK_MANAGER_NORMALIZED_ALIAS_SET = new Set([
+  'taskmgr',
+  'taskmgr.exe',
+  'taskmgr exe',
+  'gestor de tarefas',
+  'o meu gestor de tarefas',
+  'meu gestor de tarefas',
+  'gerenciador de tarefas',
+  'task manager',
+  'windows task manager',
+  'gestor tarefas',
+  'gerenciador tarefas',
+  'monitor de tarefas',
+]);
+
+export function getCanonicalSystem32TaskmgrPath(): string {
+  return CANONICAL_SYSTEM32_TASKMGR_PATH;
+}
+
+export function isCanonicalSystem32TaskmgrPath(
+  rawPath: string,
+  options?: { checkRealpath?: boolean }
+): boolean {
+  const trimmed = String(rawPath || '').trim();
+  if (!trimmed || hasUnsafeControlChars(trimmed)) return false;
+  const unquoted = trimmed.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted) return false;
+  if (isDangerousOrUncWindowsPath(unquoted).dangerous) return false;
+  if (isBlockedRawInterpreterOrScript(unquoted)) return false;
+
+  const canonical = canonicalizeLocalWindowsPath(unquoted, {
+    checkRealpath: options?.checkRealpath ?? false,
+  });
+  if (!canonical) return false;
+
+  return (
+    normalizePathKeyForCompare(canonical) ===
+    normalizePathKeyForCompare(CANONICAL_SYSTEM32_TASKMGR_PATH)
+  );
+}
+
+export function isExplicitTaskManagerItemSecurityViolation(
+  item: ScannedPcItem,
+  options?: {
+    lnkInspector?: (lnkPath: string) => LnkInspectionResult | null;
+  }
+): boolean {
+  if (!item || item.category === 'folder') return true;
+  if (Array.isArray(item.launchArgs) && item.launchArgs.length > 0) {
+    return true;
+  }
+
+  const rawTarget = String(item.targetPath || '').trim();
+  if (!rawTarget || hasUnsafeControlChars(rawTarget)) return true;
+
+  const unquoted = rawTarget.replace(/^["']|["']$/g, '').trim();
+  if (!unquoted) return true;
+
+  if (
+    isApprovedGameOrAppProtocol(unquoted) ||
+    Boolean(parseValidatedHttpUrl(unquoted))
+  ) {
+    return true;
+  }
+
+  if (isDangerousOrUncWindowsPath(unquoted).dangerous) {
+    return true;
+  }
+  if (isBlockedRawInterpreterOrScript(unquoted)) {
+    return true;
+  }
+
+  const ext = path.win32.extname(unquoted).toLowerCase();
+
+  if (ext === '.exe') {
+    if (
+      !/[\\/:]/.test(unquoted) &&
+      unquoted.toLowerCase() === 'taskmgr.exe' &&
+      (item.id === 'sys-alias-taskmgr' ||
+        item.source === 'Windows System Builtin')
+    ) {
+      return false;
+    }
+    return !isCanonicalSystem32TaskmgrPath(unquoted, { checkRealpath: false });
+  }
+
+  if (ext === '.lnk') {
+    const canonicalLnk = canonicalizeLocalWindowsPath(unquoted, {
+      checkRealpath: false,
+    });
+    if (!canonicalLnk) return true;
+
+    const inspector = options?.lnkInspector || inspectWindowsLnkShortcutSync;
+    const inspected = inspector(canonicalLnk);
+    if (!inspected) {
+      return true;
+    }
+
+    const lnkValidation = validateInspectedLnkTarget(inspected, {
+      checkRealpath: false,
+    });
+    if (!lnkValidation.valid) {
+      return true;
+    }
+
+    const lnkTarget = String(inspected.targetPath || '')
+      .trim()
+      .replace(/^["']|["']$/g, '')
+      .trim();
+    if (
+      !lnkTarget ||
+      !isCanonicalSystem32TaskmgrPath(lnkTarget, { checkRealpath: false })
+    ) {
+      return true;
+    }
+
+    const lnkArgs = String(inspected.arguments || '').trim();
+    if (lnkArgs && !/^\/[7d]$/i.test(lnkArgs)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  return true;
 }
 
 export function buildWindowsNativeSpec(params: {
@@ -2493,6 +2797,9 @@ export function buildWindowsNativeSpec(params: {
 
   // 1. Protocolos diretos aprovados de jogos ou apps (steam://, Epic, Spotify, Discord, ms-settings, Xbox)
   if (isApprovedGameOrAppProtocol(unquoted)) {
+    if (/^spotify:/i.test(unquoted) && !isSpotifyProtocolAvailable()) {
+      return null;
+    }
     return buildSafeStartProcessSpec(unquoted, `LAUNCH_PROTOCOL("${unquoted}")`);
   }
 
@@ -2516,20 +2823,99 @@ export function buildWindowsNativeSpec(params: {
   );
   const allAuthorizedItems = [...scannedItems, ...safeCustomItems];
 
-  // 3. Correspondência direta por caminho canónico com item autorizado (Catálogo do PC ou Atalho Personalizado do utilizador)
   const requestedPathKey = normalizePathKeyForCompare(unquoted);
-  if (requestedPathKey) {
-    const authorizedByPath = allAuthorizedItems.find((item) => {
-      const itemRaw =
-        extractDiscordSquirrelLaunch(item.targetPath)?.filePath ||
-        item.targetPath;
-      return normalizePathKeyForCompare(itemRaw) === requestedPathKey;
-    });
-    if (authorizedByPath) {
-      return buildValidatedSpecForAuthorizedItem(authorizedByPath, {
-        lnkInspector,
-      });
+  const authorizedByPath = requestedPathKey
+    ? allAuthorizedItems.find((item) => {
+        const itemRaw =
+          extractDiscordSquirrelLaunch(item.targetPath)?.filePath ||
+          item.targetPath;
+        return normalizePathKeyForCompare(itemRaw) === requestedPathKey;
+      })
+    : undefined;
+
+  // Fase 10B.4: Validação dedicada e lançamento canónico estrito para o Gestor de Tarefas
+  // (C:\Windows\System32\taskmgr.exe), inspecionando atalhos .lnk do Menu Iniciar e
+  // nunca confiando cegamente no lançamento direto de um .lnk ou de um taskmgr.exe fora de System32.
+  const normTargetForTaskmgr = normalizeText(target);
+  const normRawForTaskmgr = normalizeText(unquoted);
+  const isTaskmgrTargetOrAlias =
+    TASK_MANAGER_NORMALIZED_ALIAS_SET.has(normTargetForTaskmgr) ||
+    (!/[\\/:]/.test(unquoted) &&
+      TASK_MANAGER_NORMALIZED_ALIAS_SET.has(normRawForTaskmgr)) ||
+    isCanonicalSystem32TaskmgrPath(unquoted, { checkRealpath: false }) ||
+    (authorizedByPath !== undefined &&
+      TASK_MANAGER_NORMALIZED_ALIAS_SET.has(
+        normalizeText(authorizedByPath.name)
+      ));
+
+  if (isTaskmgrTargetOrAlias && targetType !== 'folder') {
+    const isInputPathAcceptableForTaskmgr =
+      isCanonicalSystem32TaskmgrPath(unquoted, { checkRealpath: false }) ||
+      (!/[\\/:]/.test(unquoted) &&
+        TASK_MANAGER_NORMALIZED_ALIAS_SET.has(normRawForTaskmgr)) ||
+      (authorizedByPath !== undefined &&
+        !isExplicitTaskManagerItemSecurityViolation(authorizedByPath, {
+          lnkInspector,
+        }));
+
+    if (!isInputPathAcceptableForTaskmgr) {
+      return null;
     }
+
+    const catalogTaskmgrCandidates = allAuthorizedItems.filter((it) => {
+      if (it.isFallbackOnly || it.category === 'folder') return false;
+      return TASK_MANAGER_NORMALIZED_ALIAS_SET.has(normalizeText(it.name));
+    });
+
+    for (const cand of catalogTaskmgrCandidates) {
+      if (
+        isExplicitTaskManagerItemSecurityViolation(cand, {
+          lnkInspector,
+        })
+      ) {
+        return null;
+      }
+    }
+
+    return buildSafeStartProcessSpec(
+      CANONICAL_SYSTEM32_TASKMGR_PATH,
+      `LAUNCH_ALLOWLIST("${CANONICAL_SYSTEM32_TASKMGR_PATH}")`
+    );
+  }
+
+  // 3. Correspondência direta por caminho canónico com item autorizado (Catálogo do PC ou Atalho Personalizado do utilizador)
+  if (authorizedByPath) {
+    const validatedSpec = buildValidatedSpecForAuthorizedItem(
+      authorizedByPath,
+      {
+        lnkInspector,
+      }
+    );
+    if (validatedSpec) {
+      return validatedSpec;
+    }
+
+    // Fase 10B.2: Se o item autorizado for inequivocamente o Spotify (ex.: Microsoft Store App Execution Alias
+    // em WindowsApps\Spotify.exe ou atalho UWP da Store sem TargetPath Win32 direto), distingue falha técnica
+    // de resolução vs. recusa de segurança. Apenas permite fallback para "spotify:" se NÃO houver violação
+    // de segurança e o protocolo "spotify:" estiver disponível.
+    const isUnmistakablySpotify =
+      normalizeText(authorizedByPath.name) === 'spotify' &&
+      (!target || normalizeText(target) === 'spotify');
+    if (
+      isUnmistakablySpotify &&
+      !isExplicitSpotifyItemSecurityViolation(authorizedByPath, {
+        lnkInspector,
+      }) &&
+      isSpotifyProtocolAvailable()
+    ) {
+      return buildSafeStartProcessSpec(
+        'spotify:',
+        'LAUNCH_PROTOCOL("spotify:")'
+      );
+    }
+
+    return null;
   }
 
   // 3.5. Pastas locais legítimas ou documentos não-executáveis seguros existentes no disco
@@ -2593,7 +2979,26 @@ export function buildWindowsNativeSpec(params: {
   }
 
   if (matched) {
-    return buildValidatedSpecForAuthorizedItem(matched, { lnkInspector });
+    const validatedMatchedSpec = buildValidatedSpecForAuthorizedItem(matched, {
+      lnkInspector,
+    });
+    if (validatedMatchedSpec) {
+      return validatedMatchedSpec;
+    }
+    const isMatchedSpotify =
+      normalizeText(matched.name) === 'spotify' &&
+      (normTargetQuery === 'spotify' || normRawQuery === 'spotify');
+    if (
+      isMatchedSpotify &&
+      !isExplicitSpotifyItemSecurityViolation(matched, { lnkInspector }) &&
+      isSpotifyProtocolAvailable()
+    ) {
+      return buildSafeStartProcessSpec(
+        'spotify:',
+        'LAUNCH_PROTOCOL("spotify:")'
+      );
+    }
+    return null;
   }
 
   // 5. Pastas clássicas do Windows por palavra-chave (PT-PT, PT-BR, EN e OneDrive)
@@ -2655,10 +3060,15 @@ export function buildWindowsNativeSpec(params: {
     mspaint: 'mspaint.exe',
     'mspaint.exe': 'mspaint.exe',
     paint: 'mspaint.exe',
-    taskmgr: 'taskmgr.exe',
-    'taskmgr.exe': 'taskmgr.exe',
-    'gestor de tarefas': 'taskmgr.exe',
-    'gerenciador de tarefas': 'taskmgr.exe',
+    taskmgr: CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'taskmgr.exe': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'gestor de tarefas': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'gerenciador de tarefas': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'task manager': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'windows task manager': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'gestor tarefas': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'gerenciador tarefas': CANONICAL_SYSTEM32_TASKMGR_PATH,
+    'monitor de tarefas': CANONICAL_SYSTEM32_TASKMGR_PATH,
     explorer: 'explorer.exe',
     'explorer.exe': 'explorer.exe',
     explorador: 'explorer.exe',
@@ -2691,6 +3101,9 @@ export function buildWindowsNativeSpec(params: {
     SAFE_BUILTIN_APP_ALIASES[aliasCandidate] ||
     SAFE_BUILTIN_APP_ALIASES[normalizeText(target)];
   if (resolvedBuiltin) {
+    if (resolvedBuiltin === 'spotify:' && !isSpotifyProtocolAvailable()) {
+      return null;
+    }
     if (resolvedBuiltin === 'explorer.exe') {
       return buildSafeExplorerSpec(resolveStandardUserFolders().home);
     }
@@ -3240,6 +3653,15 @@ const SMART_CLOSE_PROCESS_ALIASES: Record<string, string[]> = {
   telegram: ['telegram'],
   vlc: ['vlc'],
   photoshop: ['photoshop'],
+  taskmgr: ['taskmgr'],
+  'taskmgr.exe': ['taskmgr'],
+  'gestor de tarefas': ['taskmgr'],
+  'gestor tarefas': ['taskmgr'],
+  'gerenciador de tarefas': ['taskmgr'],
+  'gerenciador tarefas': ['taskmgr'],
+  'task manager': ['taskmgr'],
+  'windows task manager': ['taskmgr'],
+  'monitor de tarefas': ['taskmgr'],
 };
 
 const SMART_CLOSE_GENERIC_FORBIDDEN_TOKENS = new Set([
@@ -3975,6 +4397,15 @@ const SMART_CLOSE_CANONICAL_DISPLAY_NAMES: Record<string, string> = {
   cs2: 'Counter-Strike 2',
   'counter strike': 'Counter-Strike 2',
   'counter strike 2': 'Counter-Strike 2',
+  taskmgr: 'Gestor de Tarefas',
+  'taskmgr.exe': 'Gestor de Tarefas',
+  'gestor de tarefas': 'Gestor de Tarefas',
+  'gestor tarefas': 'Gestor de Tarefas',
+  'gerenciador de tarefas': 'Gestor de Tarefas',
+  'gerenciador tarefas': 'Gestor de Tarefas',
+  'task manager': 'Gestor de Tarefas',
+  'windows task manager': 'Gestor de Tarefas',
+  'monitor de tarefas': 'Gestor de Tarefas',
 };
 
 /**

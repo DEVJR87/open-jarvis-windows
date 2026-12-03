@@ -1,9 +1,17 @@
 import path from 'path';
 import {
   type ScannedPcItem,
+  type LnkInspectionResult,
   normalizeText,
   getScannedPcItems,
   findBestPcMatchWithScore,
+  buildWindowsNativeSpec,
+  isSpotifyProtocolAvailable,
+  isExplicitSpotifyItemSecurityViolation,
+  getCanonicalSystem32TaskmgrPath,
+  isExplicitTaskManagerItemSecurityViolation,
+  isDangerousOrUncWindowsPath,
+  isBlockedRawInterpreterOrScript,
 } from './windowsAutomation';
 import { validateHolographicPanelIntent } from './hardwareTelemetryEngine';
 
@@ -486,7 +494,60 @@ export const DETERMINISTIC_CATALOG_ALIAS_GROUPS: DeterministicCatalogAliasGroup[
       canonicalName: 'Spotify',
       canonicalCloseQuery: 'spotify',
       category: 'app',
-      exactAliases: ['spotify', 'app spotify', 'programa spotify'],
+      defaultTargetPath: 'spotify:',
+      exactAliases: [
+        'spotify',
+        'app spotify',
+        'programa spotify',
+        'aplicacao spotify',
+        'aplicativo spotify',
+      ],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-taskmgr',
+      canonicalName: 'Gestor de Tarefas',
+      canonicalCloseQuery: 'taskmgr',
+      category: 'app',
+      defaultTargetPath: getCanonicalSystem32TaskmgrPath(),
+      exactAliases: [
+        'gestor de tarefas',
+        'o meu gestor de tarefas',
+        'meu gestor de tarefas',
+        'gerenciador de tarefas',
+        'o meu gerenciador de tarefas',
+        'meu gerenciador de tarefas',
+        'task manager',
+        'windows task manager',
+        'taskmgr',
+        'taskmgr.exe',
+        'taskmgr exe',
+        'gestor tarefas',
+        'gerenciador tarefas',
+        'monitor de tarefas',
+      ],
+      shortOrContextualAliases: [],
+    },
+    {
+      id: 'alias-youtube',
+      canonicalName: 'YouTube',
+      canonicalCloseQuery: 'youtube',
+      category: 'app',
+      defaultTargetPath: 'https://www.youtube.com',
+      exactAliases: [
+        'youtube',
+        'you tube',
+        'site youtube',
+        'site do youtube',
+        'site da youtube',
+        'pagina youtube',
+        'pagina do youtube',
+        'pagina da youtube',
+        'youtube no navegador',
+        'you tube no navegador',
+        'site do you tube',
+        'pagina do you tube',
+      ],
       shortOrContextualAliases: [],
     },
     {
@@ -607,8 +668,21 @@ export function buildCombinedCatalogItemsForResolution(
         catRaw === 'game' || catRaw === 'folder' ? catRaw : 'app';
       const targetPath = String(r.targetPath || '').trim();
       const normName = normalizeText(name);
+      const reqId = String(r.id || '').trim();
+      if (
+        !targetPath &&
+        combined.some(
+          (existing) =>
+            (reqId && existing.id === reqId) ||
+            existing.normalizedName === normName
+        )
+      ) {
+        continue;
+      }
       const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
-        (g) => normalizeText(g.canonicalName) === normName
+        (g) =>
+          normalizeText(g.canonicalName) === normName ||
+          g.exactAliases.some((a) => normalizeText(a) === normName)
       );
       const effectivePath =
         targetPath || aliasGroup?.defaultTargetPath || '';
@@ -632,19 +706,20 @@ export function stripNaturalOpenTargetAffixes(rawTarget: string): string {
     .replace(/[?.!,;:]+\s*$/g, '')
     .trim();
 
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 6; i++) {
     const prev = cleaned;
     cleaned = cleaned
       .replace(
-        /\s+(?:a\s+(?:funcionar|dar|rodar|correr|trabalhar|jogar|abrir|arrancar)|para\s+(?:eu\s+)?(?:jogar|usar|ver|trabalhar)|em\s+execu[cç][aã]o|[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|completamente|por\s+completo|agora\s+mesmo|por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá])$/i,
+        /\s+(?:a\s+(?:funcionar|dar|rodar|correr|trabalhar|jogar|abrir|arrancar)|para\s+(?:eu\s+)?(?:jogar|usar|ver|trabalhar)|em\s+execu[cç][aã]o|[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|completamente|por\s+completo|agora\s+mesmo|por\s+favor|por\s+gentileza|se\s+faz\s+favor|para\s+mim|por\s+mim|chefe|j[uú]nior|jarvis|agora|j[aá])$/i,
         ''
       )
       .replace(
         /^(?:[àa]\s+for[cç]a|com\s+for[cç]a|for[cç]adamente|de\s+forma\s+for[cç]ada|de\s+modo\s+for[cç]ado|por\s+for[cç]a|completamente|por\s+completo)\s+/i,
         ''
       )
+      .replace(/^(?:-?me|l[aá]|a[ií]|j[aá]|agora)\s+/i, '')
       .replace(
-        /^(?:com\s+o|com\s+a|ao|o|a|os|as|um|uma|meu|minha|este|esta|esse|essa|aquele|aquela|de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|do|da|dos|das)\s+/i,
+        /^(?:com\s+o|com\s+a|ao|o|a|os|as|um|uma|meu|minha|meus|minhas|este|esta|esse|essa|aquele|aquela|de(?!\s+(?:football|foot\s+ball|futebol|fute\s+bol|futbol|fut\s+bol|fotball)\b(?!\s+manager\b))|do|da|dos|das)\s+/i,
         ''
       )
       .replace(
@@ -741,7 +816,7 @@ function selectPreferredSameAppCatalogEntry(
     if (/^(steam:\/\/rungameid\/|com\.epicgames\.launcher:\/\/)/i.test(tp)) {
       p += 30;
     } else if (tp.endsWith('.exe')) {
-      p += 20;
+      p += /[\\/]microsoft[\\/]windowsapps[\\/]/i.test(tp) ? 5 : 20;
     } else if (tp.endsWith('.lnk') || tp.endsWith('.url')) {
       p += 10;
     }
@@ -921,6 +996,7 @@ export function resolveCatalogGameOrAppTarget(
     onlyFolders?: boolean;
     excludeFolders?: boolean;
     explicitGameContext?: boolean;
+    lnkInspector?: (lnkPath: string) => LnkInspectionResult | null;
   }
 ): CatalogTargetResolutionResult {
   const combinedCatalog = buildCombinedCatalogItemsForResolution(
@@ -934,6 +1010,169 @@ export function resolveCatalogGameOrAppTarget(
 
   if (!normTarget) {
     return { status: 'not_found', reason: 'alvo_vazio' };
+  }
+
+  const aliasGroup = resolveAliasGroupForTarget(cleanedTarget, combinedCatalog, {
+    explicitGameContext: options?.explicitGameContext,
+    forClose: options?.forClose,
+  });
+
+  // Fase 10B.2 — YouTube: Para uma intenção explícita de abertura simples da página inicial,
+  // encaminha sempre para a URL fixa autorizada (https://www.youtube.com), sem depender
+  // nem ser substituído por atalhos locais .lnk de PWAs do Edge/Chrome.
+  if (aliasGroup?.id === 'alias-youtube' && !options?.onlyFolders) {
+    const youtubeFixedItem: ScannedPcItem = {
+      id: 'sys-youtube',
+      name: 'YouTube',
+      normalizedName: 'youtube',
+      category: 'app',
+      targetPath: 'https://www.youtube.com',
+      source: 'Web App Fallback',
+    };
+    return {
+      status: 'resolved',
+      item: youtubeFixedItem,
+      aliasGroup,
+      canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+      reason: `alias_deterministico:${aliasGroup.id}`,
+    };
+  }
+
+  // Fase 10B.2 / 10B.4 — Gestor de Tarefas: Resolução determinística para o executável nativo canónico
+  // autorizado (C:\Windows\System32\taskmgr.exe) em PT-PT, PT-BR, Inglês e nome do executável,
+  // inspecionando atalhos .lnk do Menu Iniciar (Task Manager.lnk) e bloqueando qualquer adulteração.
+  if (aliasGroup?.id === 'alias-taskmgr' && !options?.onlyFolders) {
+    if (options?.forClose) {
+      return {
+        status: 'resolved',
+        aliasGroup,
+        canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+        reason: `alias_fecho_direto:${aliasGroup.id}`,
+      };
+    }
+    const taskmgrCandidates = combinedCatalog.filter((it) => {
+      if (it.isFallbackOnly || it.category === 'folder') return false;
+      const n = normalizeText(it.name);
+      return (
+        n === 'gestor de tarefas' ||
+        n === 'gerenciador de tarefas' ||
+        n === 'task manager' ||
+        n === 'windows task manager' ||
+        n === 'taskmgr' ||
+        n === 'taskmgr.exe' ||
+        n === 'gestor tarefas' ||
+        n === 'gerenciador tarefas' ||
+        n === 'monitor de tarefas'
+      );
+    });
+    for (const cand of taskmgrCandidates) {
+      if (
+        isExplicitTaskManagerItemSecurityViolation(cand, {
+          lnkInspector: options?.lnkInspector,
+        })
+      ) {
+        return {
+          status: 'not_found',
+          reason: 'recusa_seguranca_alvo_taskmgr',
+        };
+      }
+    }
+    const taskmgrItem: ScannedPcItem = {
+      id: 'sys-alias-taskmgr',
+      name: aliasGroup.canonicalName,
+      normalizedName: normalizeText(aliasGroup.canonicalName),
+      category: 'app',
+      targetPath: getCanonicalSystem32TaskmgrPath(),
+      source: 'Windows System Builtin',
+    };
+    return {
+      status: 'resolved',
+      item: taskmgrItem,
+      aliasGroup,
+      canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+      reason: `alias_builtin_windows:${aliasGroup.id}`,
+    };
+  }
+
+  // Fase 10B.2 — Spotify: Distingue instalação Win32 clássica, Microsoft Store (WindowsApps),
+  // falha técnica de atalho, fallback autorizado para protocolo "spotify:", protocolo indisponível
+  // e recusa explícita de segurança (que NUNCA pode ser contornada por fallback).
+  if (aliasGroup?.id === 'alias-spotify' && !options?.onlyFolders) {
+    if (options?.forClose) {
+      return {
+        status: 'resolved',
+        aliasGroup,
+        canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+        reason: `alias_fecho_direto:${aliasGroup.id}`,
+      };
+    }
+
+    const spotifyCatalogCandidates = combinedCatalog.filter((it) => {
+      if (it.isFallbackOnly || it.category === 'folder') return false;
+      const n = normalizeText(it.name);
+      return n === 'spotify' || it.normalizedName === 'spotify';
+    });
+
+    for (const candidate of spotifyCatalogCandidates) {
+      if (
+        isExplicitSpotifyItemSecurityViolation(candidate, {
+          lnkInspector: options?.lnkInspector,
+        })
+      ) {
+        return {
+          status: 'not_found',
+          reason: 'recusa_seguranca_alvo_spotify',
+        };
+      }
+    }
+
+    for (const candidate of spotifyCatalogCandidates) {
+      const tp = String(candidate.targetPath || '').trim();
+      const isWindowsAppsAlias =
+        /[\\/]microsoft[\\/]windowsapps[\\/]spotify\.exe$/i.test(tp);
+      if (isWindowsAppsAlias) {
+        continue;
+      }
+      const directSpec = buildWindowsNativeSpec({
+        target: candidate.name,
+        targetType: candidate.category,
+        targetPath: tp,
+        scannedItemsOverride: [candidate],
+        lnkInspector: options?.lnkInspector,
+      });
+      if (directSpec && !/^LAUNCH_PROTOCOL\("spotify:"\)$/i.test(directSpec.displayCommand)) {
+        return {
+          status: 'resolved',
+          item: candidate,
+          aliasGroup,
+          canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+          reason: `alias_deterministico:${aliasGroup.id}`,
+        };
+      }
+    }
+
+    if (!isSpotifyProtocolAvailable()) {
+      return {
+        status: 'not_found',
+        reason: 'protocolo_spotify_indisponivel_ou_app_nao_instalada',
+      };
+    }
+
+    const spotifyProtocolItem: ScannedPcItem = {
+      id: `sys-${aliasGroup.id}`,
+      name: aliasGroup.canonicalName,
+      normalizedName: 'spotify',
+      category: 'app',
+      targetPath: 'spotify:',
+      source: 'Windows System Builtin',
+    };
+    return {
+      status: 'resolved',
+      item: spotifyProtocolItem,
+      aliasGroup,
+      canonicalCloseQuery: aliasGroup.canonicalCloseQuery,
+      reason: `alias_builtin_windows:${aliasGroup.id}`,
+    };
   }
 
   // 1. Verifica ambiguidade explícita entre itens reais do catálogo antes de escolher
@@ -955,15 +1194,15 @@ export function resolveCatalogGameOrAppTarget(
 
   const singleExactMatch = selectPreferredSameAppCatalogEntry(exactCatalogMatches);
   if (singleExactMatch) {
-    const aliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
+    const matchedAliasGroup = DETERMINISTIC_CATALOG_ALIAS_GROUPS.find(
       (g) => normalizeText(g.canonicalName) === normalizeText(singleExactMatch.name)
     );
     return {
       status: 'resolved',
       item: singleExactMatch,
-      aliasGroup,
+      aliasGroup: matchedAliasGroup,
       canonicalCloseQuery:
-        aliasGroup?.canonicalCloseQuery || normalizeText(singleExactMatch.name),
+        matchedAliasGroup?.canonicalCloseQuery || normalizeText(singleExactMatch.name),
       reason: 'match_exato_catalogo',
     };
   }
@@ -979,11 +1218,6 @@ export function resolveCatalogGameOrAppTarget(
 
   // Verifica se o termo é um prefixo/token parcial que coincide com múltiplos jogos/apps distintos do catálogo
   // (sem que nenhum tenha alias determinístico exclusivo)
-  const aliasGroup = resolveAliasGroupForTarget(cleanedTarget, combinedCatalog, {
-    explicitGameContext: options?.explicitGameContext,
-    forClose: options?.forClose,
-  });
-
   if (!aliasGroup && normTarget.length >= 3) {
     // Caso especial de ambiguidade para "futebol" / "jogo de futebol" / "jogo do futebol" quando múltiplos jogos de futebol coexistem
     if (/^(?:o\s+)?(?:jogo\s+(?:de|do)\s+)?futebol$/i.test(normTarget)) {
@@ -1679,7 +1913,7 @@ export function extractNaturalOpenCommandTarget(
 
   // Padrão A: "põe a funcionar o X", "mete a dar o X", "coloca a rodar o X", "põe para funcionar o X"
   const putToRunFirstMatch = cmd.match(
-    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:p[oõ]e|p[oô]r|poe|por|mete|meter|coloca|colocar|bota|botar)(?:-me)?\s+(?:a|para)\s+(?:funcionar|dar|rodar|correr|trabalhar)\s+(?:o\s+|a\s+|os\s+|as\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)$/i
+    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|faz\s+(?:o\s+)?favor\s+de)(?:-me|\s+me)?\s+)?(?:p[oõ]e|p[oô]r|poe|por|mete|meter|coloca|colocar|bota|botar)(?:-me|\s+me)?\s+(?:a|para)\s+(?:funcionar|dar|rodar|correr|trabalhar)\s+(?:(?:o|a|os|as|ao|um|uma|meu|minha|meus|minhas)\s+)*(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)$/i
   );
   if (putToRunFirstMatch && putToRunFirstMatch[2]) {
     const explicitKind = (putToRunFirstMatch[1] || '').toLowerCase();
@@ -1699,7 +1933,7 @@ export function extractNaturalOpenCommandTarget(
 
   // Padrão B: "abre / inicia / executa / arranca / lança / quero jogar / põe o X a funcionar / mete o X a dar"
   const mainOpenMatch = cmd.match(
-    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|apetecia(?:-me)?|apetece(?:-me)?|faz\s+(?:o\s+)?favor\s+de)\s+)?(?:abrir|abre|abra|abro|iniciar|inicia|inicie|jogar(?:\s+ao)?|joga(?:\s+ao)?|jogue|executar|executa|execute|arrancar(?:\s+com)?|arranca(?:\s+com)?|arranque(?:\s+com)?|lan[cç]ar|lan[cç]a|lance|rodar|roda|rode|correr|corre|ligar|liga|ligue|carregar|carrega|carregue|entrar\s+(?:no|na)|entra\s+(?:no|na)|p[oõ]e|p[oô]r|poe|por|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta)(?:-me)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))?\s+(?:o\s+|a\s+|os\s+|as\s+|ao\s+|um\s+|uma\s+|meu\s+|minha\s+)?(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
+    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|d[aá]\s+para|quero|preciso|apetecia(?:-me)?|apetece(?:-me)?|faz\s+(?:o\s+)?favor\s+de)(?:-me|\s+me)?\s+(?:por\s+favor\s*,?\s*)?)?(?:abrir|abre|abra|abro|iniciar|inicia|inicie|jogar(?:\s+ao)?|joga(?:\s+ao)?|jogue|executar|executa|execute|arrancar(?:\s+com)?|arranca(?:\s+com)?|arranque(?:\s+com)?|lan[cç]ar|lan[cç]a|lance|rodar|roda|rode|correr|corre|ligar|liga|ligue|carregar|carrega|carregue|entrar\s+(?:no|na)|entra\s+(?:no|na)|p[oõ]e|p[oô]r|poe|por|colocar|coloca|coloque|botar|bota|bote|meter|mete|meta)(?:-me|\s+me)?(?:\s*,?\s*por\s+favor\s*,?)?(?:\s+(?:l[aá]|a[ií]|j[aá]|agora))*\s+(?:(?:o|a|os|as|ao|um|uma|meu|minha|meus|minhas)\s+)*(?:(jogo|game|programa|aplicativo|app|aplicac[aã]o|atalho|pasta|diret[oó]rio)(?:\s+(?:de|do|da|dos|das))?\s+)?(.+?)[,.\s]*(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|para\s+mim|por\s+mim|chefe|j[uú]nior|jarvis|agora|j[aá])[,.\s]*)*[?.!,;:]*$/i
   );
 
   if (!mainOpenMatch || !mainOpenMatch[2]) {
@@ -2260,9 +2494,9 @@ export function detectSuspectedTranscriptionFailureA(
     };
   }
 
-  // Palavras soltas que são apenas verbo truncado sem alvo quando o PTT foi largado cedo demais ("abre", "abre o", "fecha", "fecha o", "inicia", "encerra")
+  // Palavras soltas que são apenas verbo truncado sem alvo quando o PTT foi largado cedo demais ("abre", "abre o", "abre o meu", "abre-me o meu", "fecha", "fecha o", "inicia", "encerra")
   if (
-    /^(?:abre|abrir|fecha|fechar|inicia|iniciar|executa|executar|encerra|encerrar|termina|terminar|desliga|desligar|arranca|lanca|mete|poe|coloca)(?:\s+(?:o|a|os|as|um|uma|meu|minha|no|na|do|da))?$/.test(
+    /^(?:(?:pode|podes|poderia|poderias|podias|consegue|consegues|da\s+para|quero|preciso)\s+)?(?:abre|abrir|abra|fecha|fechar|feche|inicia|iniciar|inicie|executa|executar|execute|encerra|encerrar|encerre|termina|terminar|termine|desliga|desligar|desligue|arranca|arrancar|lanca|lancar|roda|rodar|joga|jogar|mete|meter|poe|por|coloca|colocar)(?:-me|\s+me)?(?:\s+(?:la|ai|ja|agora))?(?:\s+(?:o|a|os|as|ao|um|uma|meu|minha|meus|minhas|no|na|do|da|dos|das)){0,2}$/.test(
       norm
     )
   ) {
