@@ -14,6 +14,10 @@ import {
   isBlockedRawInterpreterOrScript,
 } from './windowsAutomation';
 import { validateHolographicPanelIntent } from './hardwareTelemetryEngine';
+import {
+  type WindowsAudioSessionQueryResult,
+  resolveAuthorizedAudioAppTarget,
+} from './windowsAudioSessionEngine';
 
 export type VoiceCatalogSpokenReplySanitizer = (
   text: string,
@@ -2791,3 +2795,351 @@ export function evaluateSearchSourcesPanelPolicy(params: {
     nextSessionSearch: null,
   };
 }
+
+// ============================================================================
+// FASE 11B.2.2 — INTEGRAÇÃO READ-ONLY DO WINDOWS AUDIO SESSION ENGINE
+// ============================================================================
+export type AppAudioSessionVoiceIntentKind =
+  | 'query_app_audio'
+  | 'blocked_modify_app_audio_readonly'
+  | 'none';
+
+export interface AppAudioSessionVoiceIntent {
+  kind: AppAudioSessionVoiceIntentKind;
+  rawTarget: string;
+  reason: string;
+}
+
+const GLOBAL_SYSTEM_AUDIO_TARGETS_REGEX =
+  /^(?:(?:o|a|os|as|meu|minha|meus|minhas|este|esta)\s+)?(?:pc|computador|sistema|sistema\s+operativo|windows|geral|global|master|mestre|principal|tudo|todos|ecra|monitor|colunas|altifalantes|fones|headphones|headset|microfone|som|audio|volume|silencio|mudo|mute)$/;
+
+const ABSTRACT_APP_AUDIO_TARGETS_REGEX =
+  /^(?:(?:o|a|os|as|alguma|algum|cada|qualquer)\s+)?(?:aplicacao|aplicacoes|aplicativo|aplicativos|app|apps|programa|programas|sessao|sessoes|sessao\s+de\s+(?:audio|som|volume)|sessoes\s+de\s+(?:audio|som|volume)|(?:(?:audio|som|volume)\s+)?(?:ativas?|abertas?)|sessoes\s+ativas|misturador(?:\s+de\s+(?:volume|som|audio))?|mixer(?:\s+de\s+(?:volume|som|audio))?|individual|individuais)$/;
+
+function cleanExtractedAudioAppTargetCandidate(rawCandidate: string): string {
+  let cleaned = String(rawCandidate || '')
+    .trim()
+    .replace(
+      /\s+(?:(?:esta|encontra-se|continua|fica|ficou|tem)\s+(?:atualmente\s+|agora\s+)?)?(?:(?:para|a|em|nos|nas)\s+\d{1,3}(?:\s*%|\s+por\s+cento)?|mais\s+(?:alto|baixo)|no\s+(?:maximo|minimo|mudo)|em\s+(?:silencio|mute)|do\s+(?:silencio|mudo|mute)|mutad[oa]s?|silenciad[oa]s?|desmutad[oa]s?|sem\s+(?:som|audio)|com\s+(?:o\s+)?(?:som|audio)(?:\s+ativo)?|a\s+dar\s+som|ativo|ativa|inativo|inativa|um\s+(?:pouco|bocado)|no\s+(?:meu\s+)?(?:pc|computador|windows|sistema|misturador|mixer)|neste\s+momento|agora|atualmente|por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|jarvis).*$/i,
+      ''
+    )
+    .replace(/^(?:o|a|os|as|meu|minha|no|na|do|da|de)\s+/i, '')
+    .trim();
+
+  // Remove prefixos genéricos de categoria quando seguidos do nome real da aplicação
+  // (ex.: "navegador Microsoft Edge" -> "microsoft edge", "aplicação Discord" -> "discord", "aplicação Calculadora" -> "calculadora")
+  const categoryPrefixMatch = cleaned.match(
+    /^(?:navegador|browser|aplicacao|aplicativo|app|programa|processo|sessao(?:\s+de\s+(?:audio|som|volume))?)\s+(?:do\s+|da\s+|de\s+)?(.+)$/i
+  );
+  if (categoryPrefixMatch && categoryPrefixMatch[1]) {
+    const inner = categoryPrefixMatch[1]
+      .replace(/^(?:o|a|meu|minha)\s+/i, '')
+      .trim();
+    if (inner) {
+      cleaned = inner;
+    }
+  }
+
+  return cleaned
+    .replace(
+      /\s+(?:esta\s+(?:em\s+silencio|no\s+mudo|em\s+mute|mutad[oa]|silenciad[oa]|desmutad[oa]|sem\s+som|com\s+som|ativo|ativa|inativo|inativa)|no\s+(?:windows|pc|computador|sistema|misturador|mixer))$/i,
+      ''
+    )
+    .trim();
+}
+
+/**
+ * Classifica determinística e uniformemente comandos de voz relativos a sessões
+ * de áudio de aplicações (Fase 11B.2.2):
+ * - kind: 'query_app_audio' | 'blocked_modify_app_audio_readonly' | 'none'
+ * - Executado antes de isConversationalOrAdviceQuery e antes dos comandos de volume global.
+ * - Bloqueia qualquer tentativa de alterar volume/mute de uma aplicação específica
+ *   para proteger o modo Read-Only e evitar mutação acidental do volume global do Windows.
+ */
+export function classifyAppAudioSessionVoiceIntent(
+  cleanedCommand: string
+): AppAudioSessionVoiceIntent {
+  let cmd = String(cleanedCommand || '').trim();
+  for (let i = 0; i < 3; i++) {
+    const prev = cmd;
+    cmd = cmd
+      .replace(
+        /^(?:(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|ent[aã]o|olha|ouve|escuta|ei|oi|ol[aá]|agora|j[aá])\s*[,.\s!:-]*)+/i,
+        ''
+      )
+      .replace(
+        /[,.\s!:-]*(?:por\s+favor|por\s+gentileza|se\s+faz\s+favor|chefe|j[uú]nior|jarvis|agora|j[aá]|neste\s+momento|atualmente)[?.!,;:\s]*$/i,
+        ''
+      )
+      .trim();
+    if (cmd === prev) break;
+  }
+
+  if (!cmd) {
+    return { kind: 'none', rawTarget: '', reason: '' };
+  }
+
+  const norm = normalizeText(cmd)
+    .replace(/[?.!,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!norm) {
+    return { kind: 'none', rawTarget: '', reason: '' };
+  }
+
+  // Não intercetar pesquisas ou reprodução de vídeos/música no YouTube ("pesquisa som de chuva no YouTube")
+  if (
+    /\b(?:pesquisa|pesquisar|pesquise|procura|procurar|procure|busca|buscar|busque|reproduz|reproduzir|reproduza|toca|tocar|toque)\b.+\bno\s+youtube\b/.test(
+      norm
+    )
+  ) {
+    return { kind: 'none', rawTarget: '', reason: '' };
+  }
+
+  // Verificar presença de termos semânticos de áudio/volume/mute/sessão
+  const hasAudioKeyword =
+    /\b(?:volume|som|audio|silencio|silenciad[oa]s?|silenciar|silencia|silencie|mudo|mute|mutad[oa]s?|mutar|muta|desmutad[oa]s?|desmutar|desmuta|desmute|sessao\s+de\s+(?:audio|som|volume)|sessoes\s+de\s+(?:audio|som|volume)|misturador(?:\s+de\s+(?:volume|som|audio))?|mixer(?:\s+de\s+(?:volume|som|audio))?)\b/.test(
+      norm
+    );
+
+  if (!hasAudioKeyword) {
+    return { kind: 'none', rawTarget: '', reason: '' };
+  }
+
+  // Remover prefixos auxiliares corteses ("podes", "pode", "quero", "consegues", "faz o favor de")
+  const coreNorm = norm
+    .replace(
+      /^(?:(?:podes|pode|podias|poderia|poderias|consegues|consegue|da\s+para|quero|preciso|gostaria\s+de|faz\s+(?:o\s+)?favor\s+de)\s+)+/,
+      ''
+    )
+    .trim();
+
+  // Distinguir intenção de consulta (leitura) vs. modificação (escrita bloqueada em Read-Only)
+  const hasExplicitQueryFraming =
+    /^(?:qual|quais|quanto|quantos|como\s+esta|como\s+estao|a\s+quanto\s+esta|em\s+quanto\s+esta|a\s+que\s+nivel|em\s+que\s+nivel|a\s+que\s+volume|em\s+que\s+volume|com\s+que\s+volume|que\s+volume|verifica|verificar|verifique|consulta|consultar|consulte|confirma|confirmar|confirme|checa|checar|cheque|confere|conferir|ve|ver|veja|olha|olhar|mostra|mostrar|mostre|diz(?:-me)?|me\s+diz|dizer|diga|informa|informar|informe|saber|sabes|lista|listar|liste|que\s+(?:aplicacoes|programas|apps|sessoes))\b/.test(
+      coreNorm
+    ) ||
+    /\b(?:qual\s+(?:e\s+)?o\s+(?:volume|som|audio|estado)|a\s+quanto\s+esta\s+o\s+(?:volume|som|audio)|como\s+esta\s+o\s+(?:volume|som|audio))\b/.test(
+      coreNorm
+    ) ||
+    /^(?:se\s+)?(?:(?:o|a)\s+)?.+?\s+(?:esta|encontra-se|continua|tem)\s+(?:atualmente\s+|agora\s+)?(?:em\s+silencio|no\s+mudo|em\s+mute|mutad[oa]|silenciad[oa]|desmutad[oa]|sem\s+som|com\s+som|com\s+o\s+som\s+ativo|com\s+audio|sem\s+audio|a\s+dar\s+som)\b/.test(
+      coreNorm
+    );
+
+  const hasModifyActionVerb =
+    !hasExplicitQueryFraming &&
+    (/^(?:aumenta|aumentar|aumente|sobe|subir|suba|eleva|elevar|baixa|baixar|baixe|abaixa|abaixar|abaixe|diminui|diminuir|diminua|desce|descer|reduz|reduzir|ajusta|ajustar|ajuste|mete|meter|meta|poe|por|ponha|coloca|colocar|coloque|define|definir|defina|muda|mudar|mude|altera|alterar|altere|bota|botar|bote|regula|regular|regule|silencia|silenciar|silencie|muta|mutar|mute|desmuta|desmutar|desmute|corta|cortar|corte|tira|tirar|tire|ativa|ativar|ative|reativa|reativar|reative|desativa|desativar|desative|liga|ligar|ligue|desliga|desligar|desligue)\b/.test(
+      coreNorm
+    ) ||
+      /^(?:o\s+)?(?:volume|som|audio)\s+(?:individual\s+|da\s+sessao\s+)?(?:do|da|de|no|na)\s+.+?\s+(?:para|a|em|nos|nas)\s+\d{1,3}(?:\s*%|\s+por\s+cento)?$/.test(
+        coreNorm
+      ));
+
+  if (!hasExplicitQueryFraming && !hasModifyActionVerb) {
+    return { kind: 'none', rawTarget: '', reason: '' };
+  }
+
+  // Extrair o candidato a alvo da frase
+  let rawCandidate = '';
+
+  // Padrão 1: "... volume/som/áudio/sessão [individual] do/da/no/na <alvo>"
+  const afterAudioNounMatch = coreNorm.match(
+    /\b(?:volume|som|audio|silencio|mudo|mute|(?:sessao|sessoes)(?:\s+de\s+(?:audio|som|volume))?)(?:\s+individual|\s+individuais|\s+da\s+sessao|\s+das\s+sessoes|\s+atual|\s+ativas?|\s+abertas?)?\s+(?:do|da|dos|das|de(?!\s+(?:audio|som|volume)\b)|no|na)\s+(.+)$/
+  );
+  if (afterAudioNounMatch && afterAudioNounMatch[1]) {
+    rawCandidate = afterAudioNounMatch[1];
+  }
+
+  // Padrão 2: "o/a <alvo> está em silêncio / mutado / no mudo / sem som / com som..."
+  if (!rawCandidate) {
+    const subjectStateMatch =
+      coreNorm.match(
+        /^(?:(?:verifica|confirma|consulta|ve|diz(?:-me)?|me\s+diz|saber)\s+se\s+)?(?:(?:o|a)\s+)?(.+?)\s+(?:esta|encontra-se|continua|tem)\s+(?:atualmente\s+|agora\s+)?(?:em\s+silencio|no\s+mudo|em\s+mute|mutad[oa]|silenciad[oa]|desmutad[oa]|sem\s+som|com\s+som|com\s+o\s+som\s+ativo|com\s+audio|sem\s+audio|a\s+dar\s+som|com\s+que\s+volume|em\s+que\s+volume|a\s+quanto\s+de\s+volume)\b/
+      ) ||
+      coreNorm.match(
+        /^(?:a\s+que\s+volume|em\s+que\s+volume|com\s+que\s+volume|a\s+quanto|em\s+quanto)\s+esta\s+(?:o\s+(?:volume|som|audio)\s+d[oa]\s+|a\s+sessao\s+d[oa]\s+|o\s+|a\s+)?(.+)$/
+      );
+    if (subjectStateMatch && subjectStateMatch[1]) {
+      rawCandidate = subjectStateMatch[1];
+    }
+  }
+
+  // Padrão 3: "no/do <alvo> qual é o volume / a quanto está o som..."
+  if (!rawCandidate) {
+    const leadingTargetMatch = coreNorm.match(
+      /^(?:no|na|do|da|para\s+o|para\s+a)\s+(.+?)\s+(?:qual|como|a\s+quanto|em\s+quanto|verifica|consulta)\b/
+    );
+    if (leadingTargetMatch && leadingTargetMatch[1]) {
+      rawCandidate = leadingTargetMatch[1];
+    }
+  }
+
+  // Padrão 4: Verbos diretos de mute/silêncio sobre um alvo ("muta o discord", "silencia o spotify", "desmuta o edge", "mete o chrome em silêncio", "tira o discord do mudo")
+  if (!rawCandidate && hasModifyActionVerb) {
+    const directMuteVerbMatch =
+      coreNorm.match(
+        /^(?:muta|mutar|mute|desmuta|desmutar|desmute|silencia|silenciar|silencie)\s+(?:o\s+(?:som|audio|volume)\s+d[oa]\s+|a\s+sessao\s+d[oa]\s+|o\s+|a\s+)?(.+)$/
+      ) ||
+      coreNorm.match(
+        /^(?:mete|meter|meta|poe|por|ponha|coloca|colocar|coloque|tira|tirar|tire|deixa|deixar)\s+(?:o\s+|a\s+)?(.+?)\s+(?:em\s+silencio|no\s+mudo|em\s+mute|sem\s+som|do\s+silencio|do\s+mudo|do\s+mute)$/
+      );
+    if (directMuteVerbMatch && directMuteVerbMatch[1]) {
+      rawCandidate = directMuteVerbMatch[1];
+    }
+  }
+
+  const cleanedTarget = cleanExtractedAudioAppTargetCandidate(rawCandidate);
+
+  // 1. Se o alvo extraído for um termo global do sistema/PC ("pc", "computador", "sistema", "windows", "geral", "som", "volume"),
+  // NÃO é consulta nem alteração por aplicação — mantém o fluxo atual de volume global ('none').
+  if (cleanedTarget && GLOBAL_SYSTEM_AUDIO_TARGETS_REGEX.test(cleanedTarget)) {
+    return {
+      kind: 'none',
+      rawTarget: '',
+      reason: 'global_system_audio_target',
+    };
+  }
+
+  // 2. Se o alvo extraído for uma referência abstrata a aplicação/sessão ("da aplicação", "das aplicações", "da app", "das sessões de áudio")
+  // ou se a frase pedir explicitamente sessões/aplicações sem especificar qual aplicação:
+  const mentionsAbstractAppOrSessionScope =
+    (cleanedTarget !== '' &&
+      ABSTRACT_APP_AUDIO_TARGETS_REGEX.test(cleanedTarget)) ||
+    (!cleanedTarget &&
+      /\b(?:aplicacao|aplicacoes|aplicativo|aplicativos|app|apps|programa|programas|sessao\s+de\s+(?:audio|som|volume)|sessoes\s+de\s+(?:audio|som|volume)|sessoes\s+ativas|volume\s+individual|volumes\s+individuais|misturador(?:\s+de\s+(?:volume|som|audio))?|mixer(?:\s+de\s+(?:volume|som|audio))?)\b/.test(
+        coreNorm
+      ));
+
+  if (mentionsAbstractAppOrSessionScope) {
+    if (hasModifyActionVerb) {
+      return {
+        kind: 'blocked_modify_app_audio_readonly',
+        rawTarget: '',
+        reason: 'readonly_app_audio_modification_blocked',
+      };
+    }
+    return {
+      kind: 'query_app_audio',
+      rawTarget: '',
+      reason: 'missing_target',
+    };
+  }
+
+  // 3. Se não há alvo específico nem menção a aplicação/sessão (ex.: "qual é o volume?", "aumenta o volume", "mete o volume a 40%", "silencia o som"):
+  // mantém o fluxo de volume global ('none').
+  if (!cleanedTarget) {
+    return { kind: 'none', rawTarget: '', reason: '' };
+  }
+
+  // 4. Alvo específico extraído (quer pertença à allowlist — Discord, Spotify, Edge, Chrome, etc. — quer seja outra app como Calculadora):
+  const allowlistEntry = resolveAuthorizedAudioAppTarget(cleanedTarget);
+  const resolvedOrRawTarget = allowlistEntry
+    ? allowlistEntry.targetId
+    : cleanedTarget;
+
+  if (hasModifyActionVerb) {
+    return {
+      kind: 'blocked_modify_app_audio_readonly',
+      rawTarget: resolvedOrRawTarget,
+      reason: 'readonly_app_audio_modification_blocked',
+    };
+  }
+
+  return {
+    kind: 'query_app_audio',
+    rawTarget: resolvedOrRawTarget,
+    reason: allowlistEntry
+      ? 'authorized_allowlist_target'
+      : 'unlisted_specific_target',
+  };
+}
+
+/**
+ * Constrói uma resposta determinística em português de Portugal (PT-PT) exclusivamente
+ * a partir dos campos reais de WindowsAudioSessionQueryResult devolvidos pelo Windows Core Audio.
+ *
+ * Campos reais utilizados:
+ * - result.status ('OK' | 'APP_NOT_RUNNING' | 'NO_AUDIO_SESSION' | 'TARGET_NOT_AUTHORIZED' | 'PLATFORM_NOT_SUPPORTED' | 'EXECUTION_ERROR')
+ * - result.targetDisplayName / result.requestedTarget
+ * - result.sessions (volumePercent, rawVolumeScalar, muted, state, outputDeviceName, pid)
+ * - result.activeSessionCount / result.inactiveSessionCount
+ * - result.errorCode
+ *
+ * Distingue obrigatoriamente o estado de mute (session.muted) do estado de atividade da sessão
+ * (session.state: 'Active' vs 'Inactive') e, em múltiplas sessões, apresenta os valores individuais
+ * de cada sessão sem inventar um volume único.
+ */
+export function formatWindowsAudioSessionQueryReplyPt(
+  result: WindowsAudioSessionQueryResult
+): string {
+  const appName =
+    (typeof result.targetDisplayName === 'string' &&
+      result.targetDisplayName.trim()) ||
+    (typeof result.requestedTarget === 'string' &&
+      result.requestedTarget.trim()) ||
+    'a aplicação';
+
+  switch (result.status) {
+    case 'OK': {
+      if (!Array.isArray(result.sessions) || result.sessions.length === 0) {
+        return `O ${appName} está em execução no Windows, mas não tem nenhuma sessão de áudio registada no misturador do sistema neste momento, chefe.`;
+      }
+
+      if (result.sessions.length === 1) {
+        const s = result.sessions[0];
+        const muteDesc = s.muted
+          ? 'silenciado (em mute)'
+          : 'não silenciado (sem mute)';
+        const stateDesc =
+          s.state === 'Active'
+            ? 'ativa (Active)'
+            : 'inativa (Inactive)';
+        const devName =
+          typeof s.outputDeviceName === 'string' && s.outputDeviceName.trim()
+            ? s.outputDeviceName.trim()
+            : 'dispositivo de saída padrão';
+
+        return `O ${appName} tem 1 sessão de áudio no dispositivo ${devName}: volume individual da sessão a ${s.volumePercent}% (escalar ${s.rawVolumeScalar}, relativo ao volume geral do Windows), estado de mute ${muteDesc} e estado da sessão ${stateDesc}, chefe.`;
+      }
+
+      const perSessionDetails = result.sessions.map((s, idx) => {
+        const muteDesc = s.muted
+          ? 'silenciada (em mute)'
+          : 'não silenciada (sem mute)';
+        const stateDesc =
+          s.state === 'Active'
+            ? 'ativa (Active)'
+            : 'inativa (Inactive)';
+        const devName =
+          typeof s.outputDeviceName === 'string' && s.outputDeviceName.trim()
+            ? s.outputDeviceName.trim()
+            : 'dispositivo de saída padrão';
+        return `sessão ${idx + 1} (PID ${s.pid}) com volume individual a ${s.volumePercent}% (escalar ${s.rawVolumeScalar}), ${muteDesc}, estado ${stateDesc} em ${devName}`;
+      });
+
+      return `O ${appName} tem ${result.sessions.length} sessões de áudio (${result.activeSessionCount} ativas e ${result.inactiveSessionCount} inativas), com volumes individuais relativos ao volume geral do Windows: ${perSessionDetails.join('; ')}, chefe.`;
+    }
+
+    case 'NO_AUDIO_SESSION':
+      return `O ${appName} está em execução no Windows, mas não tem nenhuma sessão de áudio registada no misturador do sistema neste momento, chefe.`;
+
+    case 'APP_NOT_RUNNING':
+      return `O ${appName} não está em execução no Windows neste momento, pelo que não existem sessões de áudio para consultar, chefe.`;
+
+    case 'TARGET_NOT_AUTHORIZED': {
+      const requestedLabel =
+        (typeof result.requestedTarget === 'string' &&
+          result.requestedTarget.trim()) ||
+        'indicado';
+      return `Por segurança, o alvo "${requestedLabel}" não pertence à allowlist de consulta de sessões de áudio. Apenas posso consultar o volume individual de: Discord, Spotify, Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera, VLC Media Player e OBS Studio, chefe.`;
+    }
+
+    case 'PLATFORM_NOT_SUPPORTED':
+      return `A consulta nativa de sessões de áudio do Windows Core Audio para ${appName} requer um sistema Windows 11 de 64 bits (${result.errorCode || 'PLATFORM_NOT_WIN32_X64'}), chefe.`;
+
+    case 'EXECUTION_ERROR':
+      return `Não foi possível concluir a leitura da sessão de áudio de ${appName} no Windows Core Audio (${result.errorCode || 'EXECUTION_ERROR'}), chefe.`;
+  }
+}
+

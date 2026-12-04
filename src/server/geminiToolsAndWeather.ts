@@ -61,19 +61,19 @@ export const executarRotinaPCDeclaration: FunctionDeclaration = {
 export const controlarSistemaWindowsDeclaration: FunctionDeclaration = {
   name: 'controlarSistemaWindows',
   description:
-    'Executa controles avançados, produtividade e energia no Windows: suspender/dormir/colocar o computador em suspensão (suspender_pc), hibernar o computador (hibernar_pc), reiniciar/recomeçar o computador (reiniciar_pc), desligar/encerrar o computador ou fechar o Windows (desligar_pc), cancelar desligamento (cancelar_desligamento), bloquear tela (Win+L), minimizar tudo, alternar janela (Alt+Tab), maximizar janela, dividir tela à esquerda/direita, ativar FPS/painel NVIDIA, controlar volume ou definir % exata, consultar inventário de hardware e componentes instalados (inventario_hardware), gerar relatório de telemetria e utilização em tempo real do sistema (relatorio_sistema), fechar programas, criar arquivos na Área de Trabalho, digitar/colar texto automaticamente na janela ativa onde está o cursor (WhatsApp, Discord, Notas, Navegador), abrir o último arquivo baixado na pasta Downloads, organizar a pasta Downloads em subpastas ou ativar o Engenheiro de Corrida F1 (avisos de posição).',
+    'Executa controles avançados, produtividade e energia no Windows: suspender/dormir/colocar o computador em suspensão (suspender_pc), hibernar o computador (hibernar_pc), reiniciar/recomeçar o computador (reiniciar_pc), desligar/encerrar o computador ou fechar o Windows (desligar_pc), cancelar desligamento (cancelar_desligamento), bloquear tela (Win+L), minimizar tudo, alternar janela (Alt+Tab), maximizar janela, dividir tela à esquerda/direita, ativar FPS/painel NVIDIA, controlar volume global ou definir % exata, consultar em modo somente-leitura o volume individual e estado de silêncio da sessão de áudio de uma aplicação (consultar_audio_aplicacao), consultar inventário de hardware e componentes instalados (inventario_hardware), gerar relatório de telemetria e utilização em tempo real do sistema (relatorio_sistema), fechar programas, criar arquivos na Área de Trabalho, digitar/colar texto automaticamente na janela ativa onde está o cursor (WhatsApp, Discord, Notas, Navegador), abrir o último arquivo baixado na pasta Downloads, organizar a pasta Downloads em subpastas ou ativar o Engenheiro de Corrida F1 (avisos de posição).',
   parameters: {
     type: Type.OBJECT,
     properties: {
       operacao: {
         type: Type.STRING,
         description:
-          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "alternar_janela", "maximizar_janela", "dividir_tela_esquerda", "dividir_tela_direita", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "ajustar_volume_nivel", "mutar_volume", "inventario_hardware", "relatorio_sistema", "fechar_programa", "criar_arquivo_desktop", "digitar_texto_janela_ativa", "abrir_ultimo_download", "organizar_downloads" ou "f1_engenheiro_pista".',
+          'Operação: "suspender_pc", "hibernar_pc", "reiniciar_pc", "desligar_pc", "cancelar_desligamento", "bloquear_pc", "minimizar_tudo", "alternar_janela", "maximizar_janela", "dividir_tela_esquerda", "dividir_tela_direita", "nvidia_fps", "nvidia_overlay", "nvidia_record", "nvidia_replay", "aumentar_volume", "diminuir_volume", "ajustar_volume_nivel", "mutar_volume", "consultar_audio_aplicacao", "inventario_hardware", "relatorio_sistema", "fechar_programa", "criar_arquivo_desktop", "digitar_texto_janela_ativa", "abrir_ultimo_download", "organizar_downloads" ou "f1_engenheiro_pista".',
       },
       parametro: {
         type: Type.STRING,
         description:
-          'Parâmetro: foco de hardware ("geral", "cpu", "ram", "gpu", "armazenamento", "motherboard", "so"), texto a digitar (ou "enter" se quiser enviar após colar), porcentagem de volume, tempo em segundos, nome do processo a fechar, nome do arquivo a criar, ou "ativar"/"desativar" para f1_engenheiro_pista.',
+          'Parâmetro: nome da aplicação para consultar_audio_aplicacao ("discord", "spotify", "edge", "chrome", "firefox", "brave", "opera", "vlc", "obs"), foco de hardware ("geral", "cpu", "ram", "gpu", "armazenamento", "motherboard", "so"), texto a digitar (ou "enter" se quiser enviar após colar), porcentagem de volume, tempo em segundos, nome do processo a fechar, nome do arquivo a criar, ou "ativar"/"desativar" para f1_engenheiro_pista.',
       },
       conteudoArquivo: {
         type: Type.STRING,

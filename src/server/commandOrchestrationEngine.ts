@@ -74,7 +74,13 @@ import {
   detectSuspectedTranscriptionFailureA,
   stripFalsePanelClaimsFromText,
   recoverInformativeReplyFromBlockedPanel,
+  classifyAppAudioSessionVoiceIntent,
+  formatWindowsAudioSessionQueryReplyPt,
 } from './voiceCatalogAndContextEngine';
+import {
+  queryWindowsAppAudioSessions,
+  resolveAuthorizedAudioAppTarget,
+} from './windowsAudioSessionEngine';
 import {
   getRamDiskState,
   getAuthorizedCustomCatalogItems,
@@ -331,11 +337,17 @@ export function registerJarvisMainCommandRoute(
     const hwOrTelemetryIntent =
       classifyHardwareOrTelemetryIntent(cleanedUserCommand);
 
+    // FASE 11B.2.2: Classifica consultas de sessões de áudio por aplicação e bloqueia alterações individuais (Read-Only)
+    // antes de isConversationalOrAdviceQuery e antes dos comandos de volume global.
+    const appAudioVoiceIntent =
+      classifyAppAudioSessionVoiceIntent(cleanedUserCommand);
+
     // CLASSIFICADOR GLOBAL DE INTENÇÃO CONVERSACIONAL / DICAS (CONVERSA vs. EXECUÇÃO):
     // Quando o utilizador pede dicas, ajuda, explicação, tutorial ou faz perguntas ("dá-me dicas sobre o jogo Rob Run",
     // "como jogar X", "o que é Y", "como passar de nível"), NUNCA sequestra a frase para abrir/fechar jogos ou tirar print da tela!
     const isConversationalOrAdviceQuery =
       hwOrTelemetryIntent.kind === 'none' &&
+      appAudioVoiceIntent.kind === 'none' &&
       /\b(dica|dicas|conselho|conselhos|estrat[eé]gia|estrat[eé]gias|segredo|segredos|truque|truques|tutorial|guia|ajuda(?:-me)?\s+(?:a|com|no|na|sobre|para)|ensina(?:-me)?|explica(?:-me)?|como\s+(?:jogar|jogo|fa[cç]o|fazer|passar|ganhar|vencer|subir|melhorar|funciona|usar|configurar|derrotar|fecho\s+uma\s+fase)|o\s+que\s+(?:[eé]|achas|acha|faz|significa|fazer)|qual\s+(?:[eé]|a\s+melhor|o\s+melhor)|quais\s+s[aã]o|fala(?:-me)?\s+sobre|conta(?:-me)?\s+sobre|(?:dizer|diz(?:-me)?)\s+sobre|sobre\s+o\s+jogo|hist[oó]ria\s+do\s+jogo|vale\s+a\s+pena|requisitos\s+do)\b/i.test(
         cleanedUserCommand
       );
@@ -727,6 +739,98 @@ export function registerJarvisMainCommandRoute(
           failureKind: 'NONE',
           identifiedIntent: `${hwOrTelemetryIntent.kind}:${hwOrTelemetryIntent.focus}`,
           identifiedTarget: 'sistema_windows',
+        }),
+      });
+      return;
+    }
+
+    // INTERCEPTADOR DETERMINÍSTICO DE SESSÕES DE ÁUDIO POR APLICAÇÃO (FASE 11B.2.2 — READ-ONLY OPERACIONAL):
+    // 1. Bloqueia qualquer pedido de modificação de volume/mute por aplicação antes dos comandos globais e do Gemini.
+    // 2. Executa consultas de leitura por aplicação exclusivamente no servidor via queryWindowsAppAudioSessions().
+    if (appAudioVoiceIntent.kind === 'blocked_modify_app_audio_readonly') {
+      const resolvedTargetEntry = appAudioVoiceIntent.rawTarget
+        ? resolveAuthorizedAudioAppTarget(appAudioVoiceIntent.rawTarget)
+        : null;
+      const targetDisplayLabel =
+        resolvedTargetEntry?.displayName ||
+        appAudioVoiceIntent.rawTarget ||
+        'aplicações individuais';
+      const replyBlockedModify = sanitizeChefeByMemory(
+        `Por segurança, o motor de sessões de áudio por aplicação encontra-se em modo exclusivamente de leitura (Read-Only) nesta fase, pelo que não alterei o volume nem o estado de mute de ${targetDisplayLabel} nem o volume geral do Windows, chefe.`,
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyBlockedModify, voiceId);
+      res.json({
+        reply: replyBlockedModify,
+        functionCalls: [],
+        searchSources: [],
+        voiceDiagnostic: createVoiceDiagnostic({
+          speechLang,
+          recognizedText: userMessage,
+          normalizedText: cleanedUserCommand,
+          failureKind: 'NONE',
+          identifiedIntent: 'blocked_modify_app_audio_readonly',
+          identifiedTarget: targetDisplayLabel,
+          rejectionOrAmbiguityReason: appAudioVoiceIntent.reason,
+        }),
+      });
+      return;
+    }
+
+    if (appAudioVoiceIntent.kind === 'query_app_audio') {
+      if (
+        !appAudioVoiceIntent.rawTarget ||
+        appAudioVoiceIntent.reason === 'missing_target'
+      ) {
+        const replyMissingAudioTarget = sanitizeChefeByMemory(
+          'Qual aplicação pretende consultar, chefe? Posso verificar o volume individual e o estado de silêncio das sessões de: Discord, Spotify, Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera, VLC Media Player e OBS Studio.',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyMissingAudioTarget, voiceId);
+        res.json({
+          reply: replyMissingAudioTarget,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: 'query_app_audio',
+            identifiedTarget: '',
+            rejectionOrAmbiguityReason: 'missing_target',
+          }),
+        });
+        return;
+      }
+
+      const audioQueryResult = await queryWindowsAppAudioSessions(
+        appAudioVoiceIntent.rawTarget
+      );
+      const replyAppAudio = sanitizeChefeByMemory(
+        formatWindowsAudioSessionQueryReplyPt(audioQueryResult),
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyAppAudio, voiceId);
+      res.json({
+        reply: replyAppAudio,
+        functionCalls: [],
+        searchSources: [],
+        voiceDiagnostic: createVoiceDiagnostic({
+          speechLang,
+          recognizedText: userMessage,
+          normalizedText: cleanedUserCommand,
+          failureKind:
+            audioQueryResult.status === 'TARGET_NOT_AUTHORIZED'
+              ? 'FALHA_C_ALVO'
+              : 'NONE',
+          identifiedIntent: `query_app_audio:${audioQueryResult.status}`,
+          identifiedTarget:
+            audioQueryResult.targetDisplayName ||
+            audioQueryResult.requestedTarget,
+          ...(audioQueryResult.errorCode
+            ? { rejectionOrAmbiguityReason: audioQueryResult.errorCode }
+            : {}),
         }),
       });
       return;
@@ -1678,7 +1782,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 6. Downloads: \`controlarSistemaWindows(operacao="abrir_ultimo_download" | "organizar_downloads", parametro="...")\`.
 7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
-9. Sistema/Janelas/Energia/F1: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\` (usar \`nvidia_overlay\`/\`nvidia_fps\` APENAS quando o utilizador pedir explicitamente NVIDIA/GeForce; nunca para overlay F1/F1 25).
+9. Sistema/Janelas/Energia/F1/Áudio de Aplicação: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "consultar_audio_aplicacao" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\` (usar \`consultar_audio_aplicacao\` apenas para ler em modo Read-Only o volume individual/mute de uma aplicação como Discord, Spotify, Edge ou Chrome; usar \`nvidia_overlay\`/\`nvidia_fps\` APENAS quando o utilizador pedir explicitamente NVIDIA/GeForce; nunca para overlay F1/F1 25).
 10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Rotinas: \`executarRotinaPC\`. Painel Holográfico (\`abrirPainelHolografico\`): usar APENAS em pedido explícito para mostrar/abrir no painel OU pedido explícito de criação de conteúdo estruturado/extenso (código, script, roteiro, relatório, documento, tabela, nota). PROIBIDO chamar \`abrirPainelHolografico\` em perguntas informativas, factuais, locais, restaurantes ou pessoas (responde diretamente no diálogo/voz sem abrir painel) ou se o utilizador pedir para não abrir o painel.`
       }`;
 
@@ -2150,6 +2254,50 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
                 },
               });
             }
+            continue;
+          }
+
+          if (op === 'consultar_audio_aplicacao') {
+            const rawParam = String(args.parametro || '').trim();
+            const userAudioIntent =
+              classifyAppAudioSessionVoiceIntent(rawUserForGuard);
+
+            if (userAudioIntent.kind === 'blocked_modify_app_audio_readonly') {
+              const targetEntry = userAudioIntent.rawTarget
+                ? resolveAuthorizedAudioAppTarget(userAudioIntent.rawTarget)
+                : null;
+              const label =
+                targetEntry?.displayName ||
+                userAudioIntent.rawTarget ||
+                rawParam ||
+                'aplicações individuais';
+              spokenReply = sanitizeChefeByMemory(
+                `Por segurança, o motor de sessões de áudio por aplicação encontra-se em modo exclusivamente de leitura (Read-Only) nesta fase, pelo que não alterei o volume nem o estado de mute de ${label} nem o volume geral do Windows, chefe.`,
+                mergedMemories
+              );
+              continue;
+            }
+
+            const effectiveTarget =
+              rawParam ||
+              (userAudioIntent.kind === 'query_app_audio'
+                ? userAudioIntent.rawTarget
+                : '');
+
+            if (!effectiveTarget) {
+              spokenReply = sanitizeChefeByMemory(
+                'Qual aplicação pretende consultar, chefe? Posso verificar o volume individual e o estado de silêncio das sessões de: Discord, Spotify, Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera, VLC Media Player e OBS Studio.',
+                mergedMemories
+              );
+              continue;
+            }
+
+            const audioQueryResult =
+              await queryWindowsAppAudioSessions(effectiveTarget);
+            spokenReply = sanitizeChefeByMemory(
+              formatWindowsAudioSessionQueryReplyPt(audioQueryResult),
+              mergedMemories
+            );
             continue;
           }
         }
