@@ -75,11 +75,14 @@ import {
   stripFalsePanelClaimsFromText,
   recoverInformativeReplyFromBlockedPanel,
   classifyAppAudioSessionVoiceIntent,
+  parseAndValidateGeminiAppAudioControlParam,
   formatWindowsAudioSessionQueryReplyPt,
+  formatWindowsAudioSessionControlReplyPt,
 } from './voiceCatalogAndContextEngine';
 import {
   queryWindowsAppAudioSessions,
-  resolveAuthorizedAudioAppTarget,
+  setWindowsAppAudioVolume,
+  setWindowsAppAudioMute,
 } from './windowsAudioSessionEngine';
 import {
   getRamDiskState,
@@ -744,46 +747,18 @@ export function registerJarvisMainCommandRoute(
       return;
     }
 
-    // INTERCEPTADOR DETERMINÍSTICO DE SESSÕES DE ÁUDIO POR APLICAÇÃO (FASE 11B.2.2 — READ-ONLY OPERACIONAL):
-    // 1. Bloqueia qualquer pedido de modificação de volume/mute por aplicação antes dos comandos globais e do Gemini.
-    // 2. Executa consultas de leitura por aplicação exclusivamente no servidor via queryWindowsAppAudioSessions().
-    if (appAudioVoiceIntent.kind === 'blocked_modify_app_audio_readonly') {
-      const resolvedTargetEntry = appAudioVoiceIntent.rawTarget
-        ? resolveAuthorizedAudioAppTarget(appAudioVoiceIntent.rawTarget)
-        : null;
-      const targetDisplayLabel =
-        resolvedTargetEntry?.displayName ||
-        appAudioVoiceIntent.rawTarget ||
-        'aplicações individuais';
-      const replyBlockedModify = sanitizeChefeByMemory(
-        `Por segurança, o motor de sessões de áudio por aplicação encontra-se em modo exclusivamente de leitura (Read-Only) nesta fase, pelo que não alterei o volume nem o estado de mute de ${targetDisplayLabel} nem o volume geral do Windows, chefe.`,
-        evolutionaryMemories
-      );
-      prewarmFreeNeuralTtsIfNeeded(replyBlockedModify, voiceId);
-      res.json({
-        reply: replyBlockedModify,
-        functionCalls: [],
-        searchSources: [],
-        voiceDiagnostic: createVoiceDiagnostic({
-          speechLang,
-          recognizedText: userMessage,
-          normalizedText: cleanedUserCommand,
-          failureKind: 'NONE',
-          identifiedIntent: 'blocked_modify_app_audio_readonly',
-          identifiedTarget: targetDisplayLabel,
-          rejectionOrAmbiguityReason: appAudioVoiceIntent.reason,
-        }),
-      });
-      return;
-    }
-
+    // INTERCEPTADOR DETERMINÍSTICO DE SESSÕES DE ÁUDIO POR APLICAÇÃO (FASE 11B.3 ETAPA 2):
+    // 1. Executa antes do Gemini, antes dos comandos de volume global e antes de extractNaturalOpenCommandTarget.
+    // 2. Suporta consulta (query_app_audio), alteração de volume individual (set_app_volume),
+    //    silenciar (mute_app_audio) e reativar som (unmute_app_audio) exclusivamente no servidor.
+    // 3. Nunca chama o Gemini para comandos inequívocos e nunca envia tool calls para o frontend.
     if (appAudioVoiceIntent.kind === 'query_app_audio') {
       if (
         !appAudioVoiceIntent.rawTarget ||
         appAudioVoiceIntent.reason === 'missing_target'
       ) {
         const replyMissingAudioTarget = sanitizeChefeByMemory(
-          'Qual aplicação pretende consultar, chefe? Posso verificar o volume individual e o estado de silêncio das sessões de: Discord, Spotify, Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera, VLC Media Player e OBS Studio.',
+          'Qual é a aplicação cujo áudio pretende consultar?',
           evolutionaryMemories
         );
         prewarmFreeNeuralTtsIfNeeded(replyMissingAudioTarget, voiceId);
@@ -804,11 +779,37 @@ export function registerJarvisMainCommandRoute(
         return;
       }
 
+      if (!appAudioVoiceIntent.authorizedTarget) {
+        const replyUnauthorizedQuery = sanitizeChefeByMemory(
+          'Não tenho autorização para consultar individualmente o áudio dessa aplicação. Posso consultar Spotify, Discord, Edge, Chrome, Firefox, Brave, Opera, VLC e OBS.',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyUnauthorizedQuery, voiceId);
+        res.json({
+          reply: replyUnauthorizedQuery,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: 'query_app_audio:TARGET_NOT_AUTHORIZED',
+            identifiedTarget: appAudioVoiceIntent.rawTarget,
+            rejectionOrAmbiguityReason: 'TARGET_NOT_IN_ALLOWLIST',
+          }),
+        });
+        return;
+      }
+
       const audioQueryResult = await queryWindowsAppAudioSessions(
-        appAudioVoiceIntent.rawTarget
+        appAudioVoiceIntent.authorizedTarget.targetId
       );
       const replyAppAudio = sanitizeChefeByMemory(
-        formatWindowsAudioSessionQueryReplyPt(audioQueryResult),
+        formatWindowsAudioSessionQueryReplyPt(
+          audioQueryResult,
+          appAudioVoiceIntent.queryFocus || 'general'
+        ),
         evolutionaryMemories
       );
       prewarmFreeNeuralTtsIfNeeded(replyAppAudio, voiceId);
@@ -830,6 +831,222 @@ export function registerJarvisMainCommandRoute(
             audioQueryResult.requestedTarget,
           ...(audioQueryResult.errorCode
             ? { rejectionOrAmbiguityReason: audioQueryResult.errorCode }
+            : {}),
+        }),
+      });
+      return;
+    }
+
+    if (appAudioVoiceIntent.kind === 'set_app_volume') {
+      if (
+        !appAudioVoiceIntent.rawTarget ||
+        appAudioVoiceIntent.reason === 'missing_target'
+      ) {
+        const replyMissingTarget = sanitizeChefeByMemory(
+          'Qual é a aplicação cujo volume pretende ajustar?',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyMissingTarget, voiceId);
+        res.json({
+          reply: replyMissingTarget,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: 'set_app_volume',
+            identifiedTarget: '',
+            rejectionOrAmbiguityReason: 'missing_target',
+          }),
+        });
+        return;
+      }
+
+      if (!appAudioVoiceIntent.authorizedTarget) {
+        const replyUnauthorizedVolume = sanitizeChefeByMemory(
+          'Não tenho autorização para controlar individualmente o áudio dessa aplicação. Posso controlar Spotify, Discord, Edge, Chrome, Firefox, Brave, Opera, VLC e OBS.',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyUnauthorizedVolume, voiceId);
+        res.json({
+          reply: replyUnauthorizedVolume,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: 'set_app_volume:TARGET_NOT_AUTHORIZED',
+            identifiedTarget: appAudioVoiceIntent.rawTarget,
+            rejectionOrAmbiguityReason: 'TARGET_NOT_IN_ALLOWLIST',
+          }),
+        });
+        return;
+      }
+
+      if (appAudioVoiceIntent.reason === 'missing_volume_level') {
+        const replyMissingLevel = sanitizeChefeByMemory(
+          `Para que percentagem pretende ajustar o volume do ${appAudioVoiceIntent.authorizedTarget.displayName}?`,
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyMissingLevel, voiceId);
+        res.json({
+          reply: replyMissingLevel,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'NONE',
+            identifiedIntent: 'set_app_volume:MISSING_VOLUME_LEVEL',
+            identifiedTarget: appAudioVoiceIntent.authorizedTarget.displayName,
+            rejectionOrAmbiguityReason: 'missing_volume_level',
+          }),
+        });
+        return;
+      }
+
+      if (
+        appAudioVoiceIntent.reason === 'invalid_volume_level' ||
+        typeof appAudioVoiceIntent.volumePercent !== 'number'
+      ) {
+        const replyInvalidLevel = sanitizeChefeByMemory(
+          'Indique uma percentagem de volume válida, num número inteiro entre 0% e 100%.',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyInvalidLevel, voiceId);
+        res.json({
+          reply: replyInvalidLevel,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'NONE',
+            identifiedIntent: 'set_app_volume:INVALID_VOLUME_LEVEL',
+            identifiedTarget: appAudioVoiceIntent.authorizedTarget.displayName,
+            rejectionOrAmbiguityReason: 'INVALID_VOLUME_PERCENT',
+          }),
+        });
+        return;
+      }
+
+      const audioControlResult = await setWindowsAppAudioVolume(
+        appAudioVoiceIntent.authorizedTarget.targetId,
+        appAudioVoiceIntent.volumePercent
+      );
+      const replySetVolume = sanitizeChefeByMemory(
+        formatWindowsAudioSessionControlReplyPt(audioControlResult),
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replySetVolume, voiceId);
+      res.json({
+        reply: replySetVolume,
+        functionCalls: [],
+        searchSources: [],
+        voiceDiagnostic: createVoiceDiagnostic({
+          speechLang,
+          recognizedText: userMessage,
+          normalizedText: cleanedUserCommand,
+          failureKind: 'NONE',
+          identifiedIntent: `set_app_volume:${audioControlResult.status}`,
+          identifiedTarget:
+            audioControlResult.targetDisplayName ||
+            audioControlResult.requestedTarget,
+          ...(audioControlResult.errorCode
+            ? { rejectionOrAmbiguityReason: audioControlResult.errorCode }
+            : {}),
+        }),
+      });
+      return;
+    }
+
+    if (
+      appAudioVoiceIntent.kind === 'mute_app_audio' ||
+      appAudioVoiceIntent.kind === 'unmute_app_audio'
+    ) {
+      const isMute = appAudioVoiceIntent.kind === 'mute_app_audio';
+
+      if (
+        !appAudioVoiceIntent.rawTarget ||
+        appAudioVoiceIntent.reason === 'missing_target'
+      ) {
+        const replyMissingMuteTarget = sanitizeChefeByMemory(
+          isMute
+            ? 'Qual é a aplicação que pretende silenciar?'
+            : 'Qual é a aplicação cujo som pretende reativar?',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyMissingMuteTarget, voiceId);
+        res.json({
+          reply: replyMissingMuteTarget,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: appAudioVoiceIntent.kind,
+            identifiedTarget: '',
+            rejectionOrAmbiguityReason: 'missing_target',
+          }),
+        });
+        return;
+      }
+
+      if (!appAudioVoiceIntent.authorizedTarget) {
+        const replyUnauthorizedMute = sanitizeChefeByMemory(
+          'Não tenho autorização para controlar individualmente o áudio dessa aplicação. Posso controlar Spotify, Discord, Edge, Chrome, Firefox, Brave, Opera, VLC e OBS.',
+          evolutionaryMemories
+        );
+        prewarmFreeNeuralTtsIfNeeded(replyUnauthorizedMute, voiceId);
+        res.json({
+          reply: replyUnauthorizedMute,
+          functionCalls: [],
+          searchSources: [],
+          voiceDiagnostic: createVoiceDiagnostic({
+            speechLang,
+            recognizedText: userMessage,
+            normalizedText: cleanedUserCommand,
+            failureKind: 'FALHA_C_ALVO',
+            identifiedIntent: `${appAudioVoiceIntent.kind}:TARGET_NOT_AUTHORIZED`,
+            identifiedTarget: appAudioVoiceIntent.rawTarget,
+            rejectionOrAmbiguityReason: 'TARGET_NOT_IN_ALLOWLIST',
+          }),
+        });
+        return;
+      }
+
+      const muteControlResult = await setWindowsAppAudioMute(
+        appAudioVoiceIntent.authorizedTarget.targetId,
+        isMute
+      );
+      const replyMuteControl = sanitizeChefeByMemory(
+        formatWindowsAudioSessionControlReplyPt(muteControlResult),
+        evolutionaryMemories
+      );
+      prewarmFreeNeuralTtsIfNeeded(replyMuteControl, voiceId);
+      res.json({
+        reply: replyMuteControl,
+        functionCalls: [],
+        searchSources: [],
+        voiceDiagnostic: createVoiceDiagnostic({
+          speechLang,
+          recognizedText: userMessage,
+          normalizedText: cleanedUserCommand,
+          failureKind: 'NONE',
+          identifiedIntent: `${appAudioVoiceIntent.kind}:${muteControlResult.status}`,
+          identifiedTarget:
+            muteControlResult.targetDisplayName ||
+            muteControlResult.requestedTarget,
+          ...(muteControlResult.errorCode
+            ? { rejectionOrAmbiguityReason: muteControlResult.errorCode }
             : {}),
         }),
       });
@@ -2086,7 +2303,25 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         )
         .filter(Boolean);
 
-      // Se o Gemini chamou salvarMemoriaEvolutiva ou gerenciarTarefasETimers, executa e valida no estado autoritativo do servidor
+      // Contabilizar operações de áudio individual emitidas pelo Gemini para bloquear execuções múltiplas/ambíguas no mesmo turno
+      const APP_AUDIO_GEMINI_OPS = new Set([
+        'consultar_audio_aplicacao',
+        'definir_volume_aplicacao',
+        'silenciar_audio_aplicacao',
+        'reativar_audio_aplicacao',
+      ]);
+      const appAudioGeminiCallCount = functionCalls.filter((fc) => {
+        if (fc.name !== 'controlarSistemaWindows') return false;
+        const opName = String(
+          (fc.args as Record<string, unknown>)?.operacao || ''
+        )
+          .trim()
+          .toLowerCase();
+        return APP_AUDIO_GEMINI_OPS.has(opName);
+      }).length;
+      let multiAppAudioClarificationHandled = false;
+
+      // Se o Gemini chamou salvarMemoriaEvolutiva, gerenciarTarefasETimers ou controlarSistemaWindows (áudio individual), executa e valida no estado autoritativo do servidor
       const updatedFunctionCalls: typeof functionCalls = [];
       for (const fc of functionCalls) {
         if (fc.name === 'salvarMemoriaEvolutiva') {
@@ -2257,48 +2492,156 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
             continue;
           }
 
-          if (op === 'consultar_audio_aplicacao') {
+          if (APP_AUDIO_GEMINI_OPS.has(op)) {
+            // Rejeitar múltiplas ações de áudio individual emitidas pelo Gemini para uma intenção ambígua
+            if (appAudioGeminiCallCount > 1) {
+              if (!multiAppAudioClarificationHandled) {
+                multiAppAudioClarificationHandled = true;
+                spokenReply = sanitizeChefeByMemory(
+                  'Por segurança, só posso executar uma operação de áudio individual de cada vez. Qual é a aplicação e a alteração exata que pretende realizar?',
+                  mergedMemories
+                );
+              }
+              continue;
+            }
+
             const rawParam = String(args.parametro || '').trim();
             const userAudioIntent =
               classifyAppAudioSessionVoiceIntent(rawUserForGuard);
-
-            if (userAudioIntent.kind === 'blocked_modify_app_audio_readonly') {
-              const targetEntry = userAudioIntent.rawTarget
-                ? resolveAuthorizedAudioAppTarget(userAudioIntent.rawTarget)
-                : null;
-              const label =
-                targetEntry?.displayName ||
-                userAudioIntent.rawTarget ||
-                rawParam ||
-                'aplicações individuais';
-              spokenReply = sanitizeChefeByMemory(
-                `Por segurança, o motor de sessões de áudio por aplicação encontra-se em modo exclusivamente de leitura (Read-Only) nesta fase, pelo que não alterei o volume nem o estado de mute de ${label} nem o volume geral do Windows, chefe.`,
-                mergedMemories
-              );
-              continue;
-            }
-
-            const effectiveTarget =
-              rawParam ||
-              (userAudioIntent.kind === 'query_app_audio'
-                ? userAudioIntent.rawTarget
-                : '');
-
-            if (!effectiveTarget) {
-              spokenReply = sanitizeChefeByMemory(
-                'Qual aplicação pretende consultar, chefe? Posso verificar o volume individual e o estado de silêncio das sessões de: Discord, Spotify, Microsoft Edge, Google Chrome, Mozilla Firefox, Brave, Opera, VLC Media Player e OBS Studio.',
-                mergedMemories
-              );
-              continue;
-            }
-
-            const audioQueryResult =
-              await queryWindowsAppAudioSessions(effectiveTarget);
-            spokenReply = sanitizeChefeByMemory(
-              formatWindowsAudioSessionQueryReplyPt(audioQueryResult),
-              mergedMemories
+            const validation = parseAndValidateGeminiAppAudioControlParam(
+              op,
+              rawParam
             );
-            continue;
+
+            if (op === 'consultar_audio_aplicacao') {
+              if (validation.reason === 'missing_target') {
+                spokenReply = sanitizeChefeByMemory(
+                  'Qual é a aplicação cujo áudio pretende consultar?',
+                  mergedMemories
+                );
+                continue;
+              }
+              if (
+                !validation.ok ||
+                validation.reason === 'target_not_authorized' ||
+                !validation.authorizedTarget
+              ) {
+                spokenReply = sanitizeChefeByMemory(
+                  'Não tenho autorização para consultar individualmente o áudio dessa aplicação. Posso consultar Spotify, Discord, Edge, Chrome, Firefox, Brave, Opera, VLC e OBS.',
+                  mergedMemories
+                );
+                continue;
+              }
+
+              const audioQueryResult = await queryWindowsAppAudioSessions(
+                validation.authorizedTarget.targetId
+              );
+              const queryFocus =
+                userAudioIntent.kind === 'query_app_audio' &&
+                userAudioIntent.queryFocus
+                  ? userAudioIntent.queryFocus
+                  : 'general';
+              spokenReply = sanitizeChefeByMemory(
+                formatWindowsAudioSessionQueryReplyPt(
+                  audioQueryResult,
+                  queryFocus
+                ),
+                mergedMemories
+              );
+              continue;
+            }
+
+            if (op === 'definir_volume_aplicacao') {
+              if (validation.reason === 'missing_target') {
+                spokenReply = sanitizeChefeByMemory(
+                  'Qual é a aplicação cujo volume pretende ajustar?',
+                  mergedMemories
+                );
+                continue;
+              }
+              if (
+                validation.reason === 'target_not_authorized' ||
+                !validation.authorizedTarget
+              ) {
+                spokenReply = sanitizeChefeByMemory(
+                  'Não tenho autorização para controlar individualmente o áudio dessa aplicação. Posso controlar Spotify, Discord, Edge, Chrome, Firefox, Brave, Opera, VLC e OBS.',
+                  mergedMemories
+                );
+                continue;
+              }
+              // Proteção contra percentagem inventada pelo modelo quando o utilizador não indicou número
+              const userProvidedNumber = /\d/.test(rawUserForGuard);
+              if (
+                validation.reason === 'missing_volume_level' ||
+                !userProvidedNumber ||
+                userAudioIntent.reason === 'missing_volume_level'
+              ) {
+                spokenReply = sanitizeChefeByMemory(
+                  `Para que percentagem pretende ajustar o volume do ${validation.authorizedTarget.displayName}?`,
+                  mergedMemories
+                );
+                continue;
+              }
+              if (
+                !validation.ok ||
+                validation.reason === 'invalid_volume_level' ||
+                userAudioIntent.reason === 'invalid_volume_level' ||
+                typeof validation.volumePercent !== 'number'
+              ) {
+                spokenReply = sanitizeChefeByMemory(
+                  'Indique uma percentagem de volume válida, num número inteiro entre 0% e 100%.',
+                  mergedMemories
+                );
+                continue;
+              }
+
+              const controlResult = await setWindowsAppAudioVolume(
+                validation.authorizedTarget.targetId,
+                validation.volumePercent
+              );
+              spokenReply = sanitizeChefeByMemory(
+                formatWindowsAudioSessionControlReplyPt(controlResult),
+                mergedMemories
+              );
+              continue;
+            }
+
+            if (
+              op === 'silenciar_audio_aplicacao' ||
+              op === 'reativar_audio_aplicacao'
+            ) {
+              const isMuteOp = op === 'silenciar_audio_aplicacao';
+              if (validation.reason === 'missing_target') {
+                spokenReply = sanitizeChefeByMemory(
+                  isMuteOp
+                    ? 'Qual é a aplicação que pretende silenciar?'
+                    : 'Qual é a aplicação cujo som pretende reativar?',
+                  mergedMemories
+                );
+                continue;
+              }
+              if (
+                !validation.ok ||
+                validation.reason === 'target_not_authorized' ||
+                !validation.authorizedTarget
+              ) {
+                spokenReply = sanitizeChefeByMemory(
+                  'Não tenho autorização para controlar individualmente o áudio dessa aplicação. Posso controlar Spotify, Discord, Edge, Chrome, Firefox, Brave, Opera, VLC e OBS.',
+                  mergedMemories
+                );
+                continue;
+              }
+
+              const muteResult = await setWindowsAppAudioMute(
+                validation.authorizedTarget.targetId,
+                isMuteOp
+              );
+              spokenReply = sanitizeChefeByMemory(
+                formatWindowsAudioSessionControlReplyPt(muteResult),
+                mergedMemories
+              );
+              continue;
+            }
           }
         }
 
