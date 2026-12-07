@@ -1,0 +1,1560 @@
+
+J.A.R.V.I.S. / STARK OS V6-B3
+
+FASE F1.3-A.4
+ADVANCED RACE ENGINEER INTELLIGENCE
+
+RADIO LATENCY FIX
+SELECTIVE TTS CANCELLATION
+COLLISION & DAMAGE INTELLIGENCE
+PENALTY MANAGEMENT
+
+=========================================================
+0. AUTORIZAÇÃO E OBJETIVO
+=========================================================
+
+IMPLEMENTAÇÃO CONTROLADA.
+AUTORIZAÇÃO EXPLÍCITA CONCEDIDA PELO UTILIZADOR.
+
+Objetivo:
+
+Evoluir o J.A.R.V.I.S. para um engenheiro de corrida capaz de:
+
+1. Comunicar imediatamente após acontecimentos importantes.
+2. Não reproduzir mensagens táticas antigas.
+3. Cancelar seletivamente uma fala F1 obsoleta.
+4. Reconhecer acidentes envolvendo o piloto.
+5. Inspecionar danos reais após uma colisão.
+6. Monitorizar danos completos no carro.
+7. Reconhecer penalizações e respetivos motivos.
+8. Distinguir advertências, penalizações e voltas invalidadas.
+9. Confirmar o cumprimento de Drive Through e Stop Go.
+10. Atualizar o contexto do Gemini com informação fiável.
+11. Preservar todas as funções existentes do J.A.R.V.I.S.
+
+A comunicação deve continuar a ser em português de Portugal,
+com frases naturais, profissionais e adequadas ao contexto
+da corrida.
+
+Não inventar dados.
+Não atribuir culpa sem evidência.
+Não anunciar danos que não estejam confirmados.
+Não anunciar penalizações pertencentes a outros pilotos.
+
+=========================================================
+1. FICHEIROS AUTORIZADOS
+=========================================================
+
+ALTERAR EXCLUSIVAMENTE ESTES QUATRO FICHEIROS:
+
+1. src/server/f1TelemetryEngine.ts
+2. src/server/auxiliaryHttpRoutes.ts
+3. src/App.tsx
+4. src/server/commandOrchestrationEngine.ts
+
+HASHES SHA-256 OBRIGATÓRIOS ANTES DA ALTERAÇÃO:
+
+src/server/f1TelemetryEngine.ts
+76628f84b4e2ff1a8b954405f799863bfcbbc8014375fe59f961e5b15aafafb4
+
+src/server/auxiliaryHttpRoutes.ts
+6b35ea8460a3ba1c6a2cad835ce0a865b487cfce72a12e5066f8e7ec3c253ee7
+
+src/App.tsx
+84afce38d6c341cff364fb2c310eeaccb00f144e8fe588d92dbd4b2dc6870c11
+
+src/server/commandOrchestrationEngine.ts
+5b7a47fc3ff1229f929fff5835a31185b93838fe6ed00b30144c1023e7fb9b38
+
+ANTES DE ALTERAR:
+
+- Calcular os quatro SHA-256.
+- Confirmar a correspondência exata.
+- Se algum for diferente, interromper.
+- Não adaptar automaticamente a uma versão diferente.
+
+PROIBIDO:
+
+- Alterar server.ts.
+- Alterar qualquer outro ficheiro.
+- Criar ficheiros.
+- Apagar ficheiros.
+- Instalar dependências.
+- Alterar package.json.
+- Alterar package-lock.json.
+- Modificar configurações do projeto.
+- Fazer commits.
+- Fazer pushes.
+
+A regressão visual da overlay já foi resolvida com a
+instalação do App.tsx correto.
+
+PROTEGER INTEGRALMENTE:
+- Sistema de temas.
+- Propagação das cores.
+- HUD.
+- F1TelemetryHudPanel.
+- F1 overlay web.
+- Overlay nativa WPF.
+- Voz normal do J.A.R.V.I.S.
+- Global PTT.
+- SSE.
+- Temporizadores pessoais.
+- Alarmes gerais.
+
+Não alterar a lógica visual do tema nem introduzir cores fixas.
+
+=========================================================
+2. BASE TÉCNICA UDP — FORMATO 2025 E 2026
+=========================================================
+
+A configuração real do utilizador é:
+
+F1 25 — 2026 Season Pack UDP.
+Porta 20777.
+IP 127.0.0.1.
+Taxa de envio 60 Hz.
+
+Preservar também a compatibilidade UDP 2025.
+
+O código deve escolher a estrutura correta utilizando
+packetFormat e os metadados reais de cada pacote.
+
+PRESERVAR:
+
+- Header de 29 bytes.
+- sessionUID.
+- overallFrameIdentifier.
+- Proteção contra duplicados.
+- Proteção contra pacotes fora de ordem.
+- Rollover uint32.
+- Flashbacks.
+- playerCarIndex.
+- Freshness.
+- Estados da sessão.
+
+Todas as estruturas são Little Endian e packed.
+
+Não assumir que os layouts 2025 e 2026 são sempre idênticos.
+
+=========================================================
+3. CORREÇÃO DO ATRASO DO RÁDIO E TTS
+=========================================================
+
+PROBLEMA COMPROVADO NA AUDITORIA:
+
+Existem três pontos onde uma mensagem F1 pode sobreviver
+ao fim da corrida:
+
+A. Fila do servidor.
+B. Fila do cliente.
+C. Fala já iniciada ou em síntese dentro de speakWithJarvis.
+
+A F1.3-A.2 resolveu as filas pendentes, mas não consegue
+cancelar seletivamente uma fala F1 já iniciada.
+
+Também foi identificado que o polling HTTP de 2800 ms
+contribui para a demora na propagação do estado terminal.
+
+---------------------------------------------------------
+3.1 METADADOS DE CADA FALA
+---------------------------------------------------------
+
+Em src/App.tsx, analisar todo o pipeline de speakWithJarvis.
+
+Introduzir metadados de origem e validade:
+
+type F1SpeechSource =
+  | 'f1_tactical'
+  | 'f1_terminal'
+  | 'assistant'
+  | 'system_timer';
+
+Estrutura conceptual:
+
+{
+  source: F1SpeechSource;
+  sessionUID: string | null;
+  queueEpoch: number | null;
+  speechGeneration: number;
+}
+
+Implementar um activeSpeechMetaRef coerente com a arquitetura
+existente.
+
+Todos os chamadores de speakWithJarvis devem preservar
+a respetiva origem.
+
+Não assumir que toda a fala emitida pelo J.A.R.V.I.S.
+é uma mensagem F1.
+
+---------------------------------------------------------
+3.2 CANCELAMENTO SELETIVO DE FALAS F1
+---------------------------------------------------------
+
+Criar uma função equivalente a:
+
+cancelActiveF1TacticalSpeechIfObsolete(reason)
+
+Só pode cancelar a fala ativa quando:
+
+activeSpeechMetaRef.current?.source === 'f1_tactical'
+
+E se:
+
+- A sessão passou para PLAYER_FINISHED.
+- A sessão passou para SESSION_ENDED.
+- sessionUID mudou.
+- queueEpoch deixou de corresponder.
+
+Nunca cancelar por esta via:
+
+- Respostas Gemini.
+- Respostas normais do J.A.R.V.I.S.
+- system_timer.
+- Temporizadores pessoais.
+- f1_terminal da sessão atual.
+
+Para ElevenLabs/AudioBufferSourceNode:
+
+- Manter referência à origem de áudio ativa.
+- Usar stop() apenas na fala F1 que está identificada.
+- Invalidar a geração anterior através de speechGenerationIdRef.
+- Tratar erros de stop() quando o áudio já terminou.
+- Não deixar callbacks antigos iniciar novo áudio.
+
+Para síntese assíncrona:
+
+Após cada await de synthesizeElevenLabsSpeechBlob:
+- Verificar speechGeneration.
+- Verificar source.
+- Verificar sessionUID.
+- Verificar queueEpoch.
+- Verificar estado da sessão.
+
+Se a mensagem se tornou obsoleta durante a síntese:
+- Não iniciar a reprodução.
+- Descartar o resultado.
+- Libertar corretamente o estado de fala.
+
+Se a função existente aceitar AbortSignal, avaliar o seu uso.
+Não introduzir uma API de cancelamento inexistente.
+
+IMPORTANTE SOBRE window.speechSynthesis:
+
+speechSynthesis.cancel() pode cancelar toda a fila nativa,
+não apenas uma utterance.
+
+Nunca utilizar esse método indiscriminadamente se puder
+interromper respostas Gemini ou system_timer.
+
+Se não existir cancelamento seletivo seguro no fallback nativo:
+- Invalidar a geração F1.
+- Impedir qualquer reprodução subsequente da fila F1.
+- Documentar que a utterance atual pode ter de terminar.
+- Não interromper outras origens.
+
+Não utilizar stopSpeech global.
+
+---------------------------------------------------------
+3.3 COMUNICADO FINAL
+---------------------------------------------------------
+
+O comunicado terminal deve ter prioridade máxima dentro
+da fila F1.
+
+Quando PLAYER_FINISHED chega:
+
+1. Eliminar F1 tático pendente.
+2. Cancelar seletivamente F1 tático em reprodução,
+   se for tecnicamente seguro.
+3. Não interromper uma resposta Gemini.
+4. Não interromper system_timer.
+5. Preservar um único comunicado final.
+6. Reproduzir o comunicado assim que o canal de voz estiver livre.
+
+O comunicado terminal não deve expirar pelo TTL tático
+de 10 segundos.
+
+Manter no máximo um comunicado terminal por sessão.
+
+Enquanto aguarda uma resposta normal ou um temporizador,
+preservar o terminal de forma limitada e associada a sessionUID
+e queueEpoch.
+
+Expirar ou invalidar o terminal quando:
+- For efetivamente reproduzido.
+- Começar legitimamente uma nova sessão.
+- A sua sessão deixar de corresponder.
+
+Não permitir que um terminal antigo apareça numa corrida nova.
+
+---------------------------------------------------------
+3.4 HISTÓRICO VISUAL
+---------------------------------------------------------
+
+Não inserir alertas F1 no histórico visual através de setMessages
+no momento em que chegam do servidor se ainda estão apenas
+pendentes para reprodução.
+
+O histórico deve distinguir:
+- Mensagem recebida.
+- Mensagem realmente reproduzida.
+- Mensagem descartada por obsolescência.
+
+Não apresentar uma mensagem como falada se foi eliminada
+antes de chegar ao TTS.
+
+---------------------------------------------------------
+3.5 LATÊNCIA E POLLING
+---------------------------------------------------------
+
+O polling atual é de 2800 ms.
+
+Analisar a possibilidade de utilizar primeiro uma infraestrutura
+SSE já existente para comunicar transições de estado.
+
+Não criar dependências nem alterar server.ts.
+
+Se não existir um mecanismo push reutilizável e seguro:
+
+Implementar polling dinâmico e sem sobreposição de pedidos.
+
+Objetivo recomendado durante ACTIVE/CHEQUERED:
+intervalo de aproximadamente 250 ms.
+
+Fora de uma sessão ativa:
+intervalo mais lento, adequado ao estado da aplicação.
+
+Utilizar um mecanismo que impeça fetchTelemetry concorrentes.
+
+Não manter setInterval com pedidos sobrepostos.
+
+Justificar o impacto na CPU e rede.
+
+O estado PLAYER_FINISHED deve ser propagado sem esperar
+pelo intervalo de 2800 ms.
+
+A fila do servidor continua limitada:
+- Máximo 3 alertas táticos.
+- Prioridades 3 > 2 > 1.
+- TTL tático 10000 ms.
+- Validar sessionUID e queueEpoch.
+
+Não aumentar o limite para compensar o atraso.
+
+---------------------------------------------------------
+3.6 PRÉ-AQUECIMENTO DO TTS
+---------------------------------------------------------
+
+Investigar as funções de cache e prewarm já disponíveis.
+
+Se existir mecanismo compatível:
+- Pré-aquecer o comunicado terminal.
+- Executar o pré-aquecimento em background.
+- Não bloquear processF1UdpPacketBuffer.
+- Não esperar pelo TTS neural no caminho síncrono do UDP.
+- Tratar erros sem lançar exceções não tratadas.
+
+Não criar um fornecedor TTS alternativo.
+
+A arquitetura continua Gemini-only.
+
+=========================================================
+4. ACIDENTES — PACKET 3 COLL
+=========================================================
+
+Implementar o processamento de colisões.
+
+EVENT PACKET:
+Tamanho total: 45 bytes.
+
+Código:
+COLL
+
+Offset 29..32:
+eventStringCode.
+
+Offset 33:
+vehicle1Idx.
+
+Offset 34:
+vehicle2Idx.
+
+DIFERENÇA ENTRE FORMATOS:
+
+UDP 2025:
+- vehicle1Idx em 33.
+- vehicle2Idx em 34.
+- Não existe severity neste evento.
+
+UDP 2026:
+- vehicle1Idx em 33.
+- vehicle2Idx em 34.
+- severity em 35.
+
+severity:
+0 = LOW
+1 = MEDIUM
+2 = HIGH
+
+Não ler severity no formato 2025.
+
+Validar:
+- Tamanho exato.
+- packetFormat.
+- Índices dentro de maxCars.
+- vehicle1Idx diferente de vehicle2Idx.
+- playerCarIndex válido.
+
+RELEVÂNCIA:
+
+Só comunicar COLL quando:
+
+vehicle1Idx === playerCarIndex
+OU
+vehicle2Idx === playerCarIndex.
+
+Colisões entre dois adversários:
+- Não gerar alertas de rádio para o jogador.
+
+Nunca atribuir culpa.
+Nunca presumir que o jogador causou a colisão.
+
+---------------------------------------------------------
+4.1 DEDUPLICAÇÃO DE COLISÕES
+---------------------------------------------------------
+
+Criar um identificador por incidente:
+
+sessionUID + par de veículos + frame/time do evento.
+
+Implementar:
+
+- Janela de deduplicação por par de veículos de aproximadamente
+  4000 ms.
+- Agrupamento de contactos muito próximos num incidente.
+- Controlo de memória e limpeza dos incidentes antigos.
+- Reset da tabela em nova sessão.
+
+Não bloquear uma nova colisão genuína depois de o incidente
+anterior ter sido resolvido.
+
+A severidade 2026 pode influenciar a prioridade da mensagem,
+mas não comprova danos.
+
+No UDP 2025, quando não existe severidade:
+não inventar a intensidade do impacto.
+
+=========================================================
+5. INSPEÇÃO PÓS-COLISÃO — PACKET 10
+=========================================================
+
+Implementar correlação entre:
+
+Packet 3 COLL
++
+Packet 10 Car Damage.
+
+Packet 10:
+2025 = 1041 bytes.
+2026 = 1133 bytes.
+
+Stride por carro:
+46 bytes em ambos.
+
+Base do carro:
+29 + playerCarIndex * 46.
+
+---------------------------------------------------------
+5.1 LAYOUT COMPLETO CAR DAMAGE
+---------------------------------------------------------
+
+Relativamente ao início de CarDamageData:
+
++0..15   m_tyresWear[4]            float[4]
++16..19  m_tyresDamage[4]          uint8[4]
++20..23  m_brakesDamage[4]         uint8[4]
++24..27  m_tyreBlisters[4]         uint8[4]
++28      m_frontLeftWingDamage     uint8
++29      m_frontRightWingDamage    uint8
++30      m_rearWingDamage          uint8
++31      m_floorDamage             uint8
++32      m_diffuserDamage          uint8
++33      m_sidepodDamage            uint8
++34      m_drsFault                uint8
++35      m_ersFault                uint8
++36      m_gearBoxDamage           uint8
++37      m_engineDamage            uint8
++38      m_engineMGUHWear          uint8
++39      m_engineESWear            uint8
++40      m_engineCEWear            uint8
++41      m_engineICEWear           uint8
++42      m_engineMGUKWear          uint8
++43      m_engineTCWear            uint8
++44      m_engineBlown             uint8
++45      m_engineSeized            uint8
+
+Extrair os campos em falta.
+
+Não inventar percentagens de suspensão:
+não existe um campo percentual de suspensão independente
+nesta estrutura CarDamageData.
+
+Validar:
+- Comprimento total exato por formato.
+- playerCarIndex.
+- Valores percentuais plausíveis.
+- Campos binários de falha.
+- Frescura.
+- Identidade da sessão.
+- Frame mais recente.
+
+---------------------------------------------------------
+5.2 INSPEÇÃO EM DUAS FASES
+---------------------------------------------------------
+
+Criar pendingCollisionInspection.
+
+Dados conceptuais:
+
+{
+  sessionUID;
+  incidentId;
+  collisionAtMs;
+  collisionFrameIdentifier;
+  involvedVehicle1;
+  involvedVehicle2;
+  collisionSeverity;
+  baselineDamageSnapshot;
+  baselineDamageFrameIdentifier;
+  inspectionState;
+}
+
+FASE 1 — CONTACTO:
+
+Quando chega COLL envolvendo o jogador:
+
+- Registar incidente.
+- Guardar snapshot de danos anterior, se existir e for fresco.
+- Registar o frame da colisão.
+- Não declarar danos sem confirmação.
+
+Se não chegar um Packet 10 posterior à colisão dentro
+de uma janela curta configurável (aprox. 500 ms):
+
+"Contacto confirmado. Estou a verificar os danos."
+
+Prioridade 1, salvo severidade crítica confirmada
+no formato 2026.
+
+Não utilizar dados de Packet 10 anteriores ao acidente
+como confirmação dos danos atuais.
+
+FASE 2 — INSPEÇÃO:
+
+O primeiro Packet 10 válido e posterior ao frame da colisão
+deve resolver a inspeção.
+
+Comparar com baselineDamageSnapshot quando este existir.
+
+Se não existir baseline válido:
+- Não inventar variação.
+- Apresentar apenas valores absolutos atuais.
+- Dizer claramente que não foi possível comparar
+  com o estado anterior.
+
+Não atribuir automaticamente todos os danos registados
+à colisão recém-detetada.
+
+Usar formulações como:
+"Depois do contacto, o registo mostra 28% de dano na asa
+dianteira esquerda."
+
+---------------------------------------------------------
+5.3 CLASSIFICAÇÃO DE DANOS
+---------------------------------------------------------
+
+Utilizar estes intervalos como política interna do engenheiro,
+não como classificação oficial da EA ou da FIA:
+
+0% de aumento:
+Sem novo dano detetável.
+
+5% a 24%:
+Dano ligeiro.
+
+25% a 54%:
+Dano significativo.
+
+55% ou mais:
+Dano crítico.
+
+Campos de falha:
+- drsFault === 1.
+- ersFault === 1.
+- engineBlown === 1.
+- engineSeized === 1.
+
+Estas falhas devem ser tratadas de acordo com a gravidade
+mecânica e sem transformar um simples indicador em diagnóstico
+que a telemetria não fornece.
+
+Exemplos:
+
+Contacto sem dano novo:
+"Contacto confirmado. Não deteto aumento de danos."
+
+Dano ligeiro:
+"Temos 18% de dano na asa dianteira esquerda.
+Mantém o controlo."
+
+Dano significativo:
+"Temos 35% de dano no fundo plano.
+Vamos avaliar a entrada na box."
+
+Dano crítico:
+"Dano crítico de 65% na asa dianteira esquerda.
+Recomendo parar na box nesta volta."
+
+Não afirmar perda de apoio, instabilidade ou outro efeito físico
+específico sem dados que o comprovem.
+
+A recomendação de box deve ser proporcional ao dano,
+sem transformar a recomendação em certeza absoluta.
+
+---------------------------------------------------------
+5.4 DANOS SEM COLISÃO
+---------------------------------------------------------
+
+Continuar a detetar incrementos reais em Packet 10
+mesmo quando não existe evento COLL.
+
+Evitar alertas repetitivos:
+
+- Deduplicar por peça.
+- Considerar incremento real.
+- Considerar patamar de severidade.
+- Aplicar cooldown controlado.
+- Reanunciar apenas se existir agravamento relevante.
+
+Incluir:
+- Asa dianteira esquerda.
+- Asa dianteira direita.
+- Asa traseira.
+- Fundo plano.
+- Difusor.
+- Sidepods.
+- Caixa de velocidades.
+- Motor.
+- Falhas DRS/ERS.
+- Pneus.
+- Travões.
+
+Não criar mensagens para peças sem dados disponíveis.
+
+=========================================================
+6. PENALIZAÇÕES — PACKET 3 PENA
+=========================================================
+
+Implementar o parsing de PENA.
+
+Packet Event:
+45 bytes.
+
+PENA:
+
+Offset 33:
+penaltyType.
+
+Offset 34:
+infringementType.
+
+Offset 35:
+vehicleIdx.
+
+Offset 36:
+otherVehicleIdx.
+
+Offset 37:
+time.
+
+Offset 38:
+lapNum.
+
+Offset 39:
+placesGained.
+
+O campo time é dependente do tipo de evento/penalização.
+Não assumir que significa sempre segundos de penalização.
+
+Só comunicar quando:
+
+vehicleIdx === playerCarIndex.
+
+Se a penalização pertence a outro piloto:
+não emitir alerta para o utilizador.
+
+Validar todos os valores e limites.
+
+---------------------------------------------------------
+6.1 MAPEAMENTO OFICIAL penaltyType
+---------------------------------------------------------
+
+Utilizar o mapeamento correto:
+
+0  = Drive Through
+1  = Stop Go
+2  = Grid Penalty
+3  = Penalty Reminder
+4  = Time Penalty
+5  = Warning
+6  = Disqualified
+7  = Removed From Formation Lap
+8  = Parked Too Long Timer
+9  = Tyre Regulations
+10 = This Lap Invalidated
+11 = This And Next Lap Invalidated
+12 = This Lap Invalidated Without Reason
+13 = This And Next Lap Invalidated Without Reason
+14 = This And Previous Lap Invalidated
+15 = This And Previous Lap Invalidated Without Reason
+16 = Retired
+17 = Black Flag Timer
+
+ATENÇÃO:
+Não trocar os códigos 16 e 17.
+Não classificar 15 como Black Flag Timer.
+
+O código 5 é advertência, não penalização de tempo.
+
+Os códigos desconhecidos devem gerar uma descrição genérica
+com o valor do código, sem interpretação inventada.
+
+---------------------------------------------------------
+6.2 MAPEAMENTO infringementType
+---------------------------------------------------------
+
+Utilizar a tabela oficial para os códigos suportados:
+
+0  Blocking by slow driving
+1  Blocking by wrong way driving
+2  Reversing off the start line
+3  Big Collision
+4  Small Collision
+5  Collision failed to hand back position single
+6  Collision failed to hand back position multiple
+7  Corner cutting gained time
+8  Corner cutting overtake single
+9  Corner cutting overtake multiple
+10 Crossed pit exit lane
+11 Ignoring blue flags
+12 Ignoring yellow flags
+13 Ignoring drive through
+14 Too many drive throughs
+15 Drive through reminder serve within N laps
+16 Drive through reminder serve this lap
+17 Pit lane speeding
+18 Parked for too long
+19 Ignoring tyre regulations
+20 Too many penalties
+21 Multiple warnings
+22 Approaching disqualification
+23 Tyre regulations select single
+24 Tyre regulations select multiple
+25 Lap invalidated corner cutting
+26 Lap invalidated running wide
+27 Corner cutting ran wide gained time minor
+28 Corner cutting ran wide gained time significant
+29 Corner cutting ran wide gained time extreme
+30 Lap invalidated wall riding
+31 Lap invalidated flashback used
+32 Lap invalidated reset to track
+33 Blocking the pitlane
+34 Jump start
+35 Safety car to car collision
+36 Safety car illegal overtake
+37 Safety car exceeding allowed pace
+38 Virtual safety car exceeding allowed pace
+39 Formation lap below allowed speed
+40 Formation lap parking
+41 Retired mechanical failure
+42 Retired terminally damaged
+43 Safety car falling too far back
+44 Black flag timer
+45 Unserved stop go penalty
+46 Unserved drive through penalty
+47 Engine component change
+48 Gearbox change
+49 Parc Fermé change
+50 League grid penalty
+51 Retry penalty
+52 Illegal time gain
+53 Mandatory pitstop
+54 Attribute assigned
+
+Criar descrições PT-PT coerentes.
+
+Não agrupar códigos diferentes em motivos genéricos
+quando a especificação fornece descrições distintas.
+
+Os códigos não suportados devem ser tratados de forma neutra.
+
+=========================================================
+7. CUMPRIMENTO DE PENALIZAÇÕES
+=========================================================
+
+Implementar o processamento dos seguintes eventos:
+
+DTSV:
+Drive Through Served.
+
+Offset 33:
+vehicleIdx.
+
+SGSV:
+Stop Go Served.
+
+Offset 33:
+vehicleIdx.
+
+Offset 34..37:
+stopTime float32 Little Endian.
+
+Validar:
+- Tamanho do Packet Event.
+- playerCarIndex.
+- sessionUID.
+- Dados numéricos.
+- Estado da penalização.
+
+Só anunciar cumprimento se o evento disser respeito
+ao jogador.
+
+O evento SGSV deve conservar o stopTime.
+
+Mensagens:
+
+"Drive Through cumprido. Voltamos ao plano de corrida."
+
+"Stop Go cumprido. Penalização concluída."
+
+Não afirmar que uma penalização foi cumprida apenas
+porque o jogador entrou na box.
+
+---------------------------------------------------------
+7.1 PACKET 2 — CAMPOS DE PENALIZAÇÃO
+---------------------------------------------------------
+
+Para o carro do jogador, extrair:
+
+Relativos ao campo m_carPosition:
+
++5  m_currentLapInvalid
++6  m_penalties
++7  m_totalWarnings
++8  m_cornerCuttingWarnings
++9  m_numUnservedDriveThroughPens
++10 m_numUnservedStopGoPens
++11 m_gridPosition
++13 m_resultStatus
++19 m_pitStopShouldServePen
+
+Confirmar estes offsets contra a estrutura real do Packet 2.
+
+Adicionar estado persistente para comparar contadores anteriores
+e atuais.
+
+Detectar transições:
+- Nova advertência.
+- Aumento de penalizações de tempo.
+- Drive Through pendente.
+- Stop Go pendente.
+- Volta invalidada.
+- Cumprimento confirmado.
+
+m_pitStopShouldServePen é uma indicação de que a penalização
+deve ser cumprida nessa paragem, não uma confirmação
+de que foi cumprida.
+
+Não deduzir cumprimento apenas por:
+- pitStatus === 1.
+- pitStatus === 2.
+- Saída da box.
+
+Usar DTSV / SGSV como confirmação principal de cumprimento.
+
+Se os contadores unserved diminuírem, só confirmar cumprimento
+quando a sequência e os dados forem coerentes.
+
+Uma penalização de tempo não deve ser declarada cumprida
+por simples redução arbitrária de m_penalties.
+
+---------------------------------------------------------
+7.2 VOLTA INVALIDADA
+---------------------------------------------------------
+
+Utilizar:
+- PENA penaltyType 10..15.
+- m_currentLapInvalid.
+- currentLap.
+
+Detetar apenas a transição válida 0 -> 1 na volta atual.
+
+Deduplicar por sessionUID + lapNum.
+
+Não anunciar repetidamente a mesma volta invalidada.
+
+Mensagem:
+"Volta invalidada por limites de pista. Concentra-te na próxima."
+
+O motivo tem de corresponder aos dados reais.
+
+=========================================================
+8. DEDUPLICAÇÃO E PRIORIDADES
+=========================================================
+
+Implementar um sistema coerente de deduplicação por sessão
+e ocorrência.
+
+Não depender exclusivamente do texto da mensagem.
+
+Chaves devem considerar, quando aplicável:
+- sessionUID.
+- packet/event code.
+- overallFrameIdentifier.
+- vehicleIdx.
+- penaltyType.
+- infringementType.
+- lapNum.
+- Incident ID.
+
+Manter tabelas limitadas e limpar no reset de sessão.
+
+Prioridades recomendadas:
+
+Prioridade 3:
+- Desqualificação.
+- Bandeira preta.
+- Dano crítico.
+- Falha crítica do motor.
+- Comunicado terminal.
+
+Prioridade 2:
+- Drive Through.
+- Stop Go.
+- Penalização de tempo.
+- Dano significativo.
+- Dano ligeiro confirmado após colisão.
+- Confirmação de penalização cumprida.
+
+Prioridade 1:
+- Contacto ainda a verificar.
+- Advertência.
+- Volta invalidada.
+- Informação sem urgência.
+
+Ajustar prioridades se a condição real justificar,
+mas nunca classificar uma advertência como penalização crítica.
+
+Preservar:
+- Máximo de 3 alertas táticos.
+- Prioridades 3 > 2 > 1.
+- TTL 10000 ms para alertas táticos.
+- Uma comunicação terminal por sessão.
+- system_timer independente.
+
+Um alerta crítico não deve ficar preso atrás de vários
+alertas normais.
+
+=========================================================
+9. INTERAÇÃO COM PLAYER_FINISHED E SESSION_ENDED
+=========================================================
+
+Manter a máquina de estados F1.3-A.2:
+
+INACTIVE
+ACTIVE
+CHEQUERED
+PLAYER_FINISHED
+SESSION_ENDED
+
+Antes de PLAYER_FINISHED:
+- Comunicar acidentes e penalizações relevantes.
+- Verificar danos.
+- Acompanhar cumprimento das obrigações.
+
+Depois de PLAYER_FINISHED:
+- Bloquear novos alertas estratégicos.
+- Bloquear novos alertas de acidente tático.
+- Bloquear novas instruções de cumprimento em pista.
+- Limpar alertas táticos pendentes.
+- Preservar resumo final.
+- Não reproduzir mensagens antigas.
+
+Eventos COLL ou PENA recebidos depois do estado terminal
+não podem voltar a abrir uma corrida.
+
+Uma nova sessão com sessionUID legítimo deve reativar
+corretamente o sistema e limpar a deduplicação anterior.
+
+Preservar sempre o alarme pessoal do utilizador.
+
+=========================================================
+10. AUXILIARY HTTP ROUTES E COMUNICADO TERMINAL
+=========================================================
+
+Ficheiro:
+src/server/auxiliaryHttpRoutes.ts
+
+Preservar o contrato atual de /api/jarvis/telemetry.
+
+Adicionar apenas metadados necessários:
+- Origem do alerta.
+- Categoria do alerta.
+- sessionUID.
+- queueEpoch.
+- priority.
+- createdAtMs.
+- isTerminal.
+
+O cliente deve conseguir distinguir:
+- F1 tático.
+- F1 terminal.
+- Resposta normal.
+- Temporizador pessoal.
+
+Se existir mecanismo de prewarm neural utilizável:
+preparar o comunicado terminal de forma assíncrona.
+
+Nunca bloquear:
+processF1UdpPacketBuffer.
+
+Não criar novos fornecedores nem dependências.
+
+=========================================================
+11. APP.TSX — INTEGRAÇÃO FINAL DE VOZ
+=========================================================
+
+Ficheiro:
+src/App.tsx
+
+Integrar os metadados de fala e cancelamento seletivo.
+
+Garantir que todas as rotas de fala passam corretamente:
+- source.
+- sessionUID.
+- queueEpoch.
+
+Reconciliar filas antes de cada reprodução.
+
+Verificar novamente os metadados depois de cada await.
+
+Não reproduzir:
+- F1 tático de sessão antiga.
+- F1 de epoch antigo.
+- F1 expirado.
+- F1 tático após PLAYER_FINISHED.
+
+Preservar:
+- system_timer.
+- Alarmes pessoais.
+- Gemini.
+- Voz normal.
+- Respostas a comandos Windows.
+- Global PTT.
+- TTS geral.
+
+O comunicado terminal:
+- Tem prioridade sobre F1 tático.
+- Não corta uma resposta Gemini.
+- Não corta um system_timer.
+- Não expira pelo TTL tático de 10 segundos.
+- Mantém-se associado à sessão correta.
+
+Não introduzir alterações no sistema de temas, overlay ou HUD.
+
+=========================================================
+12. COMMAND ORCHESTRATION — CONTEXTO GEMINI
+=========================================================
+
+Ficheiro:
+src/server/commandOrchestrationEngine.ts
+
+Durante ACTIVE/CHEQUERED:
+
+Incluir apenas dados frescos:
+- Danos.
+- Falhas DRS/ERS.
+- Estado do motor.
+- Caixa de velocidades.
+- Penalizações por cumprir.
+- Advertências.
+- Volta invalidada.
+- Último incidente confirmado.
+
+Depois de PLAYER_FINISHED / SESSION_ENDED:
+
+- Não descrever dados antigos como telemetria ao vivo.
+- Utilizar resumo final oficial/provisório.
+- Incluir penalizações oficiais.
+- Incluir danos apenas como último registo conhecido,
+  identificando-os como histórico da sessão.
+
+A diretiva do engenheiro deve impedir o Gemini de inventar:
+- Danos.
+- Penalizações.
+- Cumprimento de penalizações.
+- Culpabilidade em colisões.
+- Recomendações táticas depois da corrida.
+
+A arquitetura continua Gemini-only.
+
+=========================================================
+13. TESTES OBRIGATÓRIOS — RADIO E TTS
+=========================================================
+
+RADIO01:
+Corrida ativa com TTS livre.
+
+RADIO02:
+Piloto termina com alerta F1 pendente.
+
+RADIO03:
+Piloto termina durante reprodução de F1 tático.
+
+RADIO04:
+Piloto termina durante await de síntese TTS F1.
+
+RADIO05:
+Piloto termina durante resposta Gemini.
+
+RADIO06:
+Piloto termina com system_timer pendente.
+
+RADIO07:
+Comunicado final compete com resposta Gemini longa.
+
+RADIO08:
+Comunicado final não expira pelo TTL tático.
+
+RADIO09:
+Nova sessão invalida fala F1 antiga ainda em síntese.
+
+RADIO10:
+Nova sessão invalida fila F1 antiga no cliente.
+
+RADIO11:
+TTS F1 ativo é cancelado seletivamente sem interromper
+fala Gemini ou system_timer.
+
+RADIO12:
+Fallback window.speechSynthesis não elimina fala alheia.
+
+RADIO13:
+Polling sem pedidos sobrepostos.
+
+RADIO14:
+Propagação terminal dentro do objetivo de latência definido.
+
+RADIO15:
+Histórico visual não apresenta como falada uma mensagem
+que foi descartada.
+
+RADIO16:
+Novo incidente após Flashback não herda deduplicação antiga.
+
+=========================================================
+14. TESTES OBRIGATÓRIOS — COLLISION
+=========================================================
+
+ACC01:
+COLL 2025 envolvendo playerCarIndex.
+Esperado: contacto confirmado.
+
+ACC02:
+COLL 2026 envolvendo playerCarIndex com severity LOW.
+
+ACC03:
+COLL 2026 com severity MEDIUM.
+
+ACC04:
+COLL 2026 com severity HIGH.
+
+ACC05:
+COLL envolve apenas dois adversários.
+Esperado: silêncio no rádio do jogador.
+
+ACC06:
+COLL com índices inválidos.
+Esperado: rejeição.
+
+ACC07:
+COLL com playerCarIndex inválido.
+Esperado: rejeição.
+
+ACC08:
+COLL repetido para o mesmo par em 4 segundos.
+Esperado: incidente deduplicado.
+
+ACC09:
+Nova colisão real depois de o incidente anterior ter sido
+resolvido.
+Esperado: novo incidente.
+
+ACC10:
+COLL seguido de Packet 10 sem novo dano.
+Esperado: conclusão baseada em snapshot fresco.
+
+ACC11:
+COLL seguido de dano ligeiro na asa.
+
+ACC12:
+COLL seguido de dano significativo no fundo plano.
+
+ACC13:
+COLL seguido de dano no difusor/sidepod.
+
+ACC14:
+COLL seguido de dano crítico.
+
+ACC15:
+COLL sem baseline anterior de CarDamage.
+Esperado: nunca afirmar aumento de danos não comprovado.
+
+ACC16:
+Packet 10 chega antes de COLL.
+Esperado: não utilizar pacote anterior como confirmação
+pós-impacto.
+
+ACC17:
+Packet 10 chega depois de COLL com frame posterior.
+Esperado: resolver inspeção.
+
+ACC18:
+Packet 10 desatualizado.
+Esperado: não confirmar ausência de danos.
+
+ACC19:
+Danos graves no motor ou motor seized/blown.
+Esperado: alerta mecânico apropriado.
+
+ACC20:
+COLL imediatamente antes de PLAYER_FINISHED.
+Esperado: incidente tático eliminado na transição terminal.
+
+ACC21:
+COLL depois de PLAYER_FINISHED.
+Esperado: ignorado para rádio tático.
+
+ACC22:
+Alteração de floorDamage sem COLL.
+Esperado: monitorização válida sem repetição.
+
+=========================================================
+15. TESTES OBRIGATÓRIOS — DAMAGE
+=========================================================
+
+DAMAGE01:
+2025 Packet 10 de 1041 bytes.
+
+DAMAGE02:
+2026 Packet 10 de 1133 bytes.
+
+DAMAGE03:
+Stride 46 bytes correto.
+
+DAMAGE04:
+Extração de tyresDamage.
+
+DAMAGE05:
+Extração de brakesDamage.
+
+DAMAGE06:
+Extração de tyreBlisters.
+
+DAMAGE07:
+Asa dianteira esquerda e direita.
+
+DAMAGE08:
+Asa traseira.
+
+DAMAGE09:
+Fundo plano.
+
+DAMAGE10:
+Difusor e sidepod.
+
+DAMAGE11:
+drsFault e ersFault.
+
+DAMAGE12:
+gearBoxDamage e engineDamage.
+
+DAMAGE13:
+Engine wear.
+
+DAMAGE14:
+engineBlown e engineSeized.
+
+DAMAGE15:
+Packet truncado.
+
+DAMAGE16:
+PlayerCarIndex inválido.
+
+DAMAGE17:
+Pacotes duplicados/out of order.
+
+DAMAGE18:
+Pacote de nova sessão não contamina snapshot anterior.
+
+DAMAGE19:
+Sem dados de suspensão independentes.
+Esperado: nenhuma percentagem inventada.
+
+=========================================================
+16. TESTES OBRIGATÓRIOS — PENALTIES
+=========================================================
+
+PEN01:
+PENA para o jogador.
+
+PEN02:
+PENA para outro piloto.
+
+PEN03:
+Drive Through.
+
+PEN04:
+Stop Go.
+
+PEN05:
+Grid Penalty.
+
+PEN06:
+Penalty Reminder.
+
+PEN07:
+Time Penalty de 5 segundos.
+
+PEN08:
+Warning.
+
+PEN09:
+Disqualified.
+
+PEN10:
+Removed From Formation Lap.
+
+PEN11:
+Parked Too Long Timer.
+
+PEN12:
+Tyre Regulations.
+
+PEN13:
+Volta invalidada.
+
+PEN14:
+Retired.
+
+PEN15:
+Black Flag Timer.
+
+PEN16:
+Infringement type conhecido.
+
+PEN17:
+Infringement type desconhecido.
+
+PEN18:
+PENA repetido com mesmo frame/evento.
+
+PEN19:
+PENA distinto na mesma volta.
+
+PEN20:
+DTSV para o jogador.
+
+PEN21:
+DTSV para outro piloto.
+
+PEN22:
+SGSV para o jogador, com stopTime float.
+
+PEN23:
+SGSV para outro piloto.
+
+PEN24:
+Packet 2 aumento m_penalties sem PENA.
+
+PEN25:
+Packet 2 aumento unservedDriveThrough.
+
+PEN26:
+Packet 2 aumento unservedStopGo.
+
+PEN27:
+m_pitStopShouldServePen.
+
+PEN28:
+Diminuição unserved após evento de cumprimento.
+
+PEN29:
+Entrada na box com penalização pendente.
+
+PEN30:
+Saída da box sem confirmação de cumprimento.
+
+PEN31:
+Penalização de tempo não confundida com Drive Through.
+
+PEN32:
+Advertência nunca classificada como penalização
+de tempo.
+
+PEN33:
+Volta invalidada anunciada uma única vez.
+
+PEN34:
+Duas penalizações distintas na mesma volta.
+
+PEN35:
+Penalização seguida de fim da corrida.
+
+PEN36:
+Evento de penalização de sessão anterior.
+
+=========================================================
+17. TESTES DE REGRESSÃO F1
+=========================================================
+
+Reexecutar:
+
+- UDP 2025.
+- UDP 2026.
+- Header 29 bytes.
+- Packet 3 Event 45 bytes.
+- Packet 8 Final Classification.
+- Packet 10 Car Damage.
+- sessionUID.
+- overallFrameIdentifier.
+- Duplicados.
+- Fora de ordem.
+- Rollover.
+- Flashbacks.
+- playerCarIndex.
+- CarTelemetry.
+- CarStatus.
+- Combustível.
+- ERS.
+- Pneus.
+- Danos.
+- Safety Car.
+- VSC.
+- Volta de Formação.
+- Estados DRS.
+- Máquina de estados da sessão.
+- Resumo pós-corrida.
+- TTL.
+- Prioridades de rádio.
+- Proteção system_timer.
+- Consultas locais.
+- PT-PT.
+
+Não quebrar nenhuma funcionalidade aprovada nas etapas
+F1.1, F1.1A, F1.3-A, F1.3-A.1 e F1.3-A.2.
+
+=========================================================
+18. TESTES DE INTEGRAÇÃO VISUAL
+=========================================================
+
+A regressão da overlay cyan foi resolvida através do App.tsx
+correto.
+
+Preservar esta correção.
+
+Verificar, sem alterar a lógica do tema:
+
+- Tema azul.
+- Tema vermelho.
+- Tema verde.
+- Tema roxo.
+- Overlay a acompanhar o tema.
+- HUD a continuar funcional.
+- Alternância do tema sem reiniciar aplicação.
+
+=========================================================
+19. VALIDAÇÃO TÉCNICA
+=========================================================
+
+Executar:
+
+npx tsc --noEmit
+
+npm run build
+
+Executar testes disponíveis sobre as funções reais.
+
+Não criar ficheiros de teste adicionais.
+
+Quando forem utilizados testes em memória via npx tsx -e:
+- Utilizar as funções reais exportadas.
+- Não duplicar a lógica da implementação no próprio teste.
+- Indicar exatamente o que foi exercitado.
+- Distinguir integração real de simulação.
+
+Para testes React/TTS que não possam ser executados sem browser
+ou harness existente, declarar claramente essa limitação.
+
+Não declarar PASS sem execução.
+
+Não afirmar que cancelamento seletivo de TTS funciona
+se apenas foi validado por teste de estado sem reprodução real.
+
+=========================================================
+20. RELATÓRIO FINAL OBRIGATÓRIO
+=========================================================
+
+Entregar relatório completo:
+
+A. SHA-256 antes e depois dos quatro ficheiros.
+B. Confirmação de que só os quatro ficheiros autorizados
+   foram alterados.
+C. Alterações por função e responsabilidade.
+D. Solução de latência do rádio.
+E. Cancelamento seletivo do TTS.
+F. Proteção das falas Gemini e system_timer.
+G. Processamento COLL em 2025 e 2026.
+H. Inspeção pós-colisão.
+I. Campos completos de CarDamageData.
+J. Processamento PENA e infringementType.
+K. Processamento DTSV e SGSV.
+L. Estado de penalizações por cumprir.
+M. Deduplicação.
+N. Exemplos de mensagens em PT-PT.
+O. Resultado de cada teste ACC.
+P. Resultado de cada teste DAMAGE.
+Q. Resultado de cada teste PEN.
+R. Resultado de cada teste RADIO.
+S. Resultado dos testes de regressão.
+T. TypeScript.
+U. Build.
+V. Testes não executados.
+W. Limitações conhecidas.
+X. Impacto na utilização de CPU/rede.
+Y. Confirmação de que os temas e overlay foram preservados.
+
+Se não existir diretório .git:
+declarar essa limitação e apresentar comparação de hashes.
+
+Não criar commits.
+Não criar pushes.
+
+NÃO INSTALAR AINDA NO WINDOWS.
+
+Aguardar a revisão do relatório técnico antes de qualquer
+substituição dos ficheiros locais.
+
+FIM DA FASE F1.3-A.4.

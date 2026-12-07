@@ -2,6 +2,7 @@ import type express from 'express';
 import os from 'os';
 import {
   f1TelemetryState,
+  isF1PacketCategoryFresh,
   matchF1RadioLocalQuery,
 } from './f1TelemetryEngine';
 import {
@@ -1902,23 +1903,103 @@ export function registerJarvisMainCommandRoute(
         refreshOpenWindowsInBackground();
       }
 
-      const isF1LiveNow = Date.now() - f1TelemetryState.lastPacketAtMs < 15000;
+      const nowF1Ms = Date.now();
+      const isF1LiveNow =
+        f1TelemetryState.lastPacketAtMs > 0 &&
+        nowF1Ms - f1TelemetryState.lastPacketAtMs < 15000;
+      const isF1TerminalSession =
+        f1TelemetryState.sessionLifecycleState === 'PLAYER_FINISHED' ||
+        f1TelemetryState.sessionLifecycleState === 'SESSION_ENDED';
+      const postRaceSummary =
+        f1TelemetryState.finalClassification ||
+        f1TelemetryState.lastCompletedRaceSummary;
       const isF1RelatedQuery =
         isF1LiveNow ||
-        /f1|formula\s*1|corrida|pista|volta|box|pneu|drs|combust[ií]vel|ers|asa/i.test(
+        isF1TerminalSession ||
+        postRaceSummary !== null ||
+        /f1|formula\s*1|corrida|pista|volta|box|pneu|drs|combust[ií]vel|ers|asa|dano|colis[aã]o|contacto|toque|penaliza|aviso|corte|drive[\s-]*through|stop[\s-]*and[\s-]*go|resultado|lugar|pontos|paragens/i.test(
           userMessage
         );
       const isEngineerPersonaActive =
         f1TelemetryState.raceEngineerMode && isF1RelatedQuery;
 
-      const f1ContextBlock = isF1LiveNow
-        ? `TELEMETRIA OFICIAL F1 25 AO VIVO (UDP 20777): Posição = P${f1TelemetryState.position} | Volta = ${f1TelemetryState.currentLap} | Gap Frente = ${f1TelemetryState.gapToCarAheadSec}s | Velocidade = ${f1TelemetryState.speedKmh} km/h (Marcha ${f1TelemetryState.gear}, ${f1TelemetryState.engineRpm} RPM) | DRS = ${f1TelemetryState.drsActive ? 'ABERTO' : f1TelemetryState.drsAllowed ? 'DISPONÍVEL' : 'FECHADO'} | Composto = ${f1TelemetryState.visualTyreLabelPt} (${f1TelemetryState.tyresAgeLaps} voltas) | Desgaste Pneus = FL:${f1TelemetryState.tyresWear.fl}% FR:${f1TelemetryState.tyresWear.fr}% RL:${f1TelemetryState.tyresWear.rl}% RR:${f1TelemetryState.tyresWear.rr}% (Máx: ${f1TelemetryState.maxTyreWear}% no ${f1TelemetryState.mostWornTyreLabelPt}) | Temp Interna Pneus = FL:${f1TelemetryState.tyresInnerTempC.fl}°C FR:${f1TelemetryState.tyresInnerTempC.fr}°C RL:${f1TelemetryState.tyresInnerTempC.rl}°C RR:${f1TelemetryState.tyresInnerTempC.rr}°C | Combustível = ${f1TelemetryState.fuelInTankKg}kg (${f1TelemetryState.fuelRemainingLaps >= 0 ? '+' : ''}${f1TelemetryState.fuelRemainingLaps} voltas) | Bateria ERS = ${f1TelemetryState.ersBatteryPct}% (Modo ${f1TelemetryState.ersDeployMode}) | Danos = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Assoalho:${f1TelemetryState.floorDamage}% | Status Box = ${f1TelemetryState.pitStatus === 0 ? 'Na Pista' : 'No Pit Lane/Box'}`
-        : isF1RelatedQuery
-        ? '(Sem pacotes UDP F1 20777 nos últimos 15s — chame analisarTelaWindows se o usuário perguntar a posição na corrida!)'
-        : '';
+      const buildLiveF1FreshContextBlock = (): string => {
+        const parts: string[] = [
+          `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777 | Estado Sessão = ${f1TelemetryState.sessionLifecycleState})`,
+        ];
+        if (isF1PacketCategoryFresh('lap', nowF1Ms)) {
+          const lastPenTxt = f1TelemetryState.lastPenaltyRecord
+            ? ` | Último Registo Oficial = ${f1TelemetryState.lastPenaltyRecord.penaltyTypeLabelPt} (${f1TelemetryState.lastPenaltyRecord.infringementTypeLabelPt}${f1TelemetryState.lastPenaltyRecord.timeSec > 0 && f1TelemetryState.lastPenaltyRecord.timeSec !== 255 ? `, ${f1TelemetryState.lastPenaltyRecord.timeSec}s` : ''}, V${f1TelemetryState.lastPenaltyRecord.lapNum})`
+            : '';
+          parts.push(
+            `[Packet 2 LapData FRESCO]: Posição = P${f1TelemetryState.position} | Volta = ${f1TelemetryState.currentLap} | Gap Frente = ${f1TelemetryState.gapToCarAheadSec}s | Status Box = ${f1TelemetryState.pitStatus === 0 ? 'Na Pista' : f1TelemetryState.pitStatus === 1 ? 'No Pit Lane' : 'Na Box'} | Volta Atual Inválida = ${f1TelemetryState.currentLapInvalid ? 'SIM' : 'NÃO'} | Penalizações Acumuladas = ${f1TelemetryState.penaltiesSec}s | Avisos Totais = ${f1TelemetryState.totalWarnings} | Avisos Limites de Pista = ${f1TelemetryState.cornerWarnings} | Drive-Through Por Cumprir = ${f1TelemetryState.unservedDriveThroughPens} | Stop-Go Por Cumprir = ${f1TelemetryState.unservedStopGoPens} | Paragem Deve Cumprir Penalização = ${f1TelemetryState.pitStopShouldServePen ? 'SIM' : 'NÃO'}${lastPenTxt}`
+          );
+        } else {
+          parts.push('[Packet 2 LapData: SEM DADOS FRESCOS]');
+        }
+
+        if (isF1PacketCategoryFresh('carTelemetry', nowF1Ms)) {
+          parts.push(
+            `[Packet 6 CarTelemetry FRESCO]: Velocidade = ${f1TelemetryState.speedKmh} km/h (Mudança ${f1TelemetryState.gear}, ${f1TelemetryState.engineRpm} RPM) | DRS Ativo = ${f1TelemetryState.drsActive ? 'ABERTO' : 'FECHADO'} | Temp Interna Pneus = FL:${f1TelemetryState.tyresInnerTempC.fl}°C FR:${f1TelemetryState.tyresInnerTempC.fr}°C RL:${f1TelemetryState.tyresInnerTempC.rl}°C RR:${f1TelemetryState.tyresInnerTempC.rr}°C | Temp Motor = ${f1TelemetryState.engineTempC}°C`
+          );
+        } else {
+          parts.push('[Packet 6 CarTelemetry: SEM DADOS FRESCOS]');
+        }
+
+        if (isF1PacketCategoryFresh('carStatus', nowF1Ms)) {
+          parts.push(
+            `[Packet 7 CarStatus FRESCO]: DRS Permitido = ${f1TelemetryState.drsAllowed ? 'DISPONÍVEL' : 'INDISPONÍVEL'} | Composto = ${f1TelemetryState.visualTyreLabelPt} (${f1TelemetryState.tyresAgeLaps} voltas) | Combustível = ${f1TelemetryState.fuelInTankKg}kg (${f1TelemetryState.fuelRemainingLaps >= 0 ? '+' : ''}${f1TelemetryState.fuelRemainingLaps} voltas) | Bateria ERS = ${f1TelemetryState.ersBatteryPct}% (Modo ${f1TelemetryState.ersDeployMode})`
+          );
+        } else {
+          parts.push('[Packet 7 CarStatus: SEM DADOS FRESCOS]');
+        }
+
+        if (isF1PacketCategoryFresh('carDamage', nowF1Ms)) {
+          parts.push(
+            `[Packet 10 CarDamage FRESCO]: Desgaste Pneus = FL:${f1TelemetryState.tyresWear.fl}% FR:${f1TelemetryState.tyresWear.fr}% RL:${f1TelemetryState.tyresWear.rl}% RR:${f1TelemetryState.tyresWear.rr}% (Máx: ${f1TelemetryState.maxTyreWear}% no ${f1TelemetryState.mostWornTyreLabelPt}) | Danos Estruturais = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Fundo:${f1TelemetryState.floorDamage}% Difusor:${f1TelemetryState.diffuserDamage}% Flancos:${f1TelemetryState.sidepodDamage}% | Danos Pneus = FL:${f1TelemetryState.tyresDamage.fl}% FR:${f1TelemetryState.tyresDamage.fr}% RL:${f1TelemetryState.tyresDamage.rl}% RR:${f1TelemetryState.tyresDamage.fr}% | Bolhas Pneus (Blisters) = FL:${f1TelemetryState.tyreBlisters.fl}% FR:${f1TelemetryState.tyreBlisters.fr}% RL:${f1TelemetryState.tyreBlisters.rl}% RR:${f1TelemetryState.tyreBlisters.rr}% | Danos Travões = FL:${f1TelemetryState.brakesDamage.fl}% FR:${f1TelemetryState.brakesDamage.fr}% RL:${f1TelemetryState.brakesDamage.rl}% RR:${f1TelemetryState.brakesDamage.rr}% | Caixa de Velocidades = ${f1TelemetryState.gearBoxDamage}% | Motor = ${f1TelemetryState.engineDamage}% (Falha/Blown:${f1TelemetryState.engineBlown ? 'SIM' : 'NÃO'}, Gripado/Seized:${f1TelemetryState.engineSeized ? 'SIM' : 'NÃO'}) | Avarias = DRS:${f1TelemetryState.drsFault ? 'FALHA' : 'OK'} ERS:${f1TelemetryState.ersFault ? 'FALHA' : 'OK'}`
+          );
+        } else {
+          parts.push('[Packet 10 CarDamage: SEM DADOS FRESCOS]');
+        }
+
+        if (isF1PacketCategoryFresh('session', nowF1Ms)) {
+          const scStatus =
+            f1TelemetryState.safetyCarStatus === 1
+              ? 'Safety Car em pista'
+              : f1TelemetryState.safetyCarStatus === 2
+              ? 'Virtual Safety Car ativo'
+              : f1TelemetryState.safetyCarStatus === 3
+              ? 'Volta de Formação'
+              : 'Pista livre';
+          parts.push(`[Packet 1 Session FRESCO]: Estado Pista = ${scStatus}`);
+        }
+
+        const lastCol =
+          f1TelemetryState.pendingCollisionInspection ||
+          f1TelemetryState.lastResolvedCollisionInspection;
+        if (lastCol && nowF1Ms - lastCol.collisionAtMs < 60000) {
+          parts.push(
+            `[Última Colisão Confirmada]: Carro #${lastCol.otherVehicleIdx} | Severidade = ${lastCol.collisionSeverity ?? 'não especificada (formato 2025)'} | Estado = ${lastCol.inspectionState} | Resumo = ${lastCol.resolutionSummaryPt || 'Em avaliação'}`
+          );
+        }
+
+        return parts.join(' || ');
+      };
+
+      const f1ContextBlock =
+        (isF1TerminalSession || (!isF1LiveNow && postRaceSummary !== null)) &&
+        postRaceSummary
+          ? `TELEMETRIA OFICIAL F1 — REGISTO HISTÓRICO PÓS-CORRIDA (Estado = ${f1TelemetryState.sessionLifecycleState} | Fonte = ${postRaceSummary.isOfficial ? 'Classificação Oficial Packet 8' : 'Resumo Provisório'}): Posição Final = P${postRaceSummary.position} | Grelha de Partida = ${postRaceSummary.gridPosition > 0 ? `P${postRaceSummary.gridPosition}` : 'N/D'} | Voltas Completadas = ${postRaceSummary.numLaps} | Pontos = ${postRaceSummary.points} | Paragens na Box = ${postRaceSummary.numPitStops} | Estado Final = ${postRaceSummary.resultStatusLabelPt}${postRaceSummary.resultReasonLabelPt ? ` (${postRaceSummary.resultReasonLabelPt})` : ''} | Melhor Volta = ${postRaceSummary.bestLapTimeFormatted || 'N/D'} | Penalizações Oficiais = ${postRaceSummary.penaltiesTimeSec}s (${postRaceSummary.numPenalties ?? 0} penalizações)${f1TelemetryState.lastPenaltyRecord ? ` | Última Penalização Registada = ${f1TelemetryState.lastPenaltyRecord.penaltyTypeLabelPt} por ${f1TelemetryState.lastPenaltyRecord.infringementTypeLabelPt}` : ''} | Registo Histórico de Danos Finais = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Fundo:${f1TelemetryState.floorDamage}% Difusor:${f1TelemetryState.diffuserDamage}% Flancos:${f1TelemetryState.sidepodDamage}% Caixa:${f1TelemetryState.gearBoxDamage}% Motor:${f1TelemetryState.engineDamage}%. DIRETRIZ OBRIGATÓRIA PÓS-CORRIDA: A corrida já terminou! Estes dados são exclusivamente um REGISTO HISTÓRICO PÓS-CORRIDA. Responda apenas em português de Portugal (PT-PT) e NUNCA dê instruções táticas de corrida ativa (não mande parar na box, não mande gerir pneus, combustível ou ERS, nem atacar em pista).`
+          : isF1LiveNow
+          ? buildLiveF1FreshContextBlock()
+          : isF1RelatedQuery
+          ? '(Sem pacotes UDP F1 20777 nos últimos 15s — chame analisarTelaWindows se o utilizador perguntar a posição na corrida!)'
+          : '';
 
       const engineerPersonaDirective = isEngineerPersonaActive
-        ? `\nMODO ENGENHEIRO DE CORRIDA DE FÓRMULA 1 ATIVO NO RÁDIO:\n- Aja como um Engenheiro de Pista de F1 (curto, tático e direto: DRS, vácuo, tração, freada, box, bateria ERS).`
+        ? isF1TerminalSession || (!isF1LiveNow && postRaceSummary !== null)
+          ? `\nMODO ENGENHEIRO DE CORRIDA DE FÓRMULA 1 (REGISTO HISTÓRICO PÓS-CORRIDA):\n- A corrida já terminou. Aja como o Engenheiro de Pista no debriefing pós-corrida em português de Portugal (PT-PT): curto, claro e objetivo sobre o resultado final, voltas, pontos, paragens, penalizações oficiais e registo histórico de danos finais.\n- PROIBIÇÃO ABSOLUTA: NUNCA invente danos, NUNCA invente penalizações, NUNCA invente cumprimento de penalização, NUNCA atribua culpa de colisões e NUNCA dê ordens táticas depois do fim da corrida.`
+          : `\nMODO ENGENHEIRO DE CORRIDA DE FÓRMULA 1 ATIVO NO RÁDIO:\n- Aja como um Engenheiro de Pista de F1 em português de Portugal (PT-PT): curto, tático, factual e direto (mudança, travões, paragem na box, pit lane, fundo do carro, flancos, caixa de velocidades, bateria ERS).\n- PROIBIÇÃO ABSOLUTA: Use apenas as categorias de telemetria marcadas como FRESCAS; se uma categoria estiver marcada como SEM DADOS FRESCOS, diga que não tem leitura atualizada desse subsistema. NUNCA invente danos, NUNCA invente penalizações, NUNCA invente que uma penalização foi cumprida e NUNCA atribua culpa numa colisão.`
         : '';
 
       const normUserMsg = normalizeText(userMessage);

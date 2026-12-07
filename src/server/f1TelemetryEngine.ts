@@ -3,14 +3,640 @@ import dgram from 'dgram';
 // ============================================================================
 // TELEMETRIA UDP NATIVA EA SPORTS F1 (F1 23 / F1 24 / F1 25 — PORTA 20777)
 // Monitora posição na corrida, volta atual e Safety Car com 0ms de latência!
+// ETAPA F1.1: Validação estrita de cabeçalho 29B, sessionUID (uint64 lossless),
+// ordenação por overallFrameIdentifier (com suporte a Flashbacks e rollover uint32),
+// tabela explícita de formatos suportados, Safety Car no offset 153 e validade
+// por categoria de pacote sem valores predefinidos falsos.
 // ============================================================================
-export type F1AlertPriority = 1 | 2 | 3; // 3 = CRÍTICA (SC, VSC, Punição, Box), 2 = ALTA (Ultrapassagem/Perda), 1 = NORMAL (Volta/DRS)
+export type F1AlertPriority = 1 | 2 | 3; // 3 = CRÍTICA (SC, VSC, Punição, Box), 2 = ALTA (Ultrapassagem/Perda), 1 = NORMAL (Volta/DRS/Volta de Formação)
 export type F1EngineerUrgencyLevel = 'calm' | 'push' | 'defend' | 'critical';
+
+export type F1SessionLifecycleState =
+  | 'INACTIVE'
+  | 'ACTIVE'
+  | 'CHEQUERED'
+  | 'PLAYER_FINISHED'
+  | 'SESSION_ENDED';
+
+/**
+ * Enumeração oficial do campo m_resultStatus (Packet 2 LapData e Packet 8 FinalClassification):
+ * 0 = INVALID
+ * 1 = INACTIVE
+ * 2 = ACTIVE
+ * 3 = FINISHED
+ * 4 = DID_NOT_FINISH
+ * 5 = DISQUALIFIED
+ * 6 = NOT_CLASSIFIED
+ * 7 = RETIRED
+ */
+export enum F1PlayerResultStatus {
+  INVALID = 0,
+  INACTIVE = 1,
+  ACTIVE = 2,
+  FINISHED = 3,
+  DID_NOT_FINISH = 4,
+  DISQUALIFIED = 5,
+  NOT_CLASSIFIED = 6,
+  RETIRED = 7,
+}
+
+/**
+ * Enumeração oficial do campo m_safetyCarStatus no Packet 1 (offset absoluto 153):
+ * 0 = NONE (Sem Safety Car)
+ * 1 = FULL_SAFETY_CAR (Safety Car completo)
+ * 2 = VIRTUAL_SAFETY_CAR (Virtual Safety Car)
+ * 3 = FORMATION_LAP (Volta de formação — NUNCA classificar como Bandeira Vermelha)
+ */
+export enum F1SafetyCarStatus {
+  NONE = 0,
+  FULL_SAFETY_CAR = 1,
+  VIRTUAL_SAFETY_CAR = 2,
+  FORMATION_LAP = 3,
+}
+
+export type F1PacketCategory =
+  | 'session'
+  | 'lap'
+  | 'carTelemetry'
+  | 'carStatus'
+  | 'carDamage';
+
+export type F1PacketRejectReason =
+  | 'none'
+  | 'packet_too_short'
+  | 'unsupported_format'
+  | 'invalid_header'
+  | 'duplicate_frame'
+  | 'out_of_order_frame'
+  | 'payload_truncated'
+  | 'layout_unverified';
+
+export interface F1PacketHeaderInfo {
+  packetFormat: number;
+  gameYear: number;
+  gameMajorVersion: number;
+  gameMinorVersion: number;
+  packetVersion: number;
+  packetId: number;
+  sessionUidBigInt: bigint;
+  sessionUID: string;
+  sessionTime: number;
+  frameIdentifier: number;
+  overallFrameIdentifier: number;
+  playerCarIndex: number;
+  secondaryPlayerCarIndex: number;
+}
+
+export interface F1PacketProcessOutcome {
+  accepted: boolean;
+  reason: F1PacketRejectReason;
+  packetId: number | null;
+  packetFormat: number | null;
+  sessionUID: string;
+  sessionResetTriggered: boolean;
+  playerCarChanged: boolean;
+  formatChanged: boolean;
+  flashbackDetected: boolean;
+}
+
+export interface F1UdpFormatSpec {
+  packetFormat: number;
+  label: string;
+  headerSize: number;
+  maxCars: number;
+  candidateCarCounts: readonly number[];
+  sessionPacket: {
+    minLength: number;
+    preMarshalFieldsBytes: number;
+    marshalZoneCount: number;
+    marshalZoneStride: number;
+    numMarshalZonesOffset: number;
+    safetyCarStatusOffset: number;
+  };
+  lapDataPacket: {
+    minStride: number;
+    maxStride: number;
+    officialStride: number;
+    officialPosOffset: number;
+    priorityPosOffsets: readonly number[];
+  };
+  carTelemetryPacket: {
+    minStride: number;
+    maxStride: number;
+    officialStride: number;
+    officialTrailingBytes: number;
+    officialPacketSize: number;
+    engineTempOffset: number;
+    engineTempType: 'uint16' | 'uint8';
+    tyresPressureOffset: number;
+    surfaceTypeOffset: number;
+  };
+  carStatusPacket: {
+    minStride: number;
+    maxStride: number;
+    officialStride: number;
+    officialTrailingBytes: number;
+    officialPacketSize: number;
+    ersOffset: number;
+  };
+  carDamagePacket: {
+    minStride: number;
+    maxStride: number;
+    officialStride: number;
+    wingDamageOffset: number;
+  };
+}
+
+/**
+ * Tabela explícita de especificações de formato UDP com validação e limites próprios.
+ * Formatos sem implementação demonstrada são rejeitados de forma segura.
+ * Para Packet 1 (Session):
+ * - PacketHeader: 29 bytes (offsets 0..28)
+ * - Campos anteriores à matriz MarshalZone: 19 bytes (offsets 29..47, numMarshalZones no offset 47)
+ * - MarshalZone: matriz fixa de 21 elementos x 5 bytes = 105 bytes (offsets 48..152)
+ * - safetyCarStatus: offset absoluto 153 (29 + 19 + 21 * 5 = 153)
+ *
+ * Referências estruturais 2025 vs 2026:
+ * - F1 25 UDP 2025 (22 carros):
+ *   - CarTelemetryData: 60B/carro (Packet 6 = 29 + 22*60 + 3 = 1352B, engineTemperature = uint16 no offset 38, tyresPressure no offset 40)
+ *   - CarStatusData: 55B/carro (Packet 7 = 29 + 22*55 = 1239B)
+ * - F1 25 Season Pack UDP 2026 (24 carros):
+ *   - CarTelemetryData: 59B/carro (Packet 6 = 29 + 24*59 + 3 = 1448B, engineTemperature = uint8 no offset 38, tyresPressure no offset 39)
+ *   - CarStatusData: 59B/carro (Packet 7 = 29 + 24*59 = 1445B)
+ */
+export const SUPPORTED_F1_UDP_FORMAT_SPECS: Readonly<
+  Record<number, F1UdpFormatSpec>
+> = {
+  2023: {
+    packetFormat: 2023,
+    label: 'F1 23 UDP 2023',
+    headerSize: 29,
+    maxCars: 22,
+    candidateCarCounts: [22, 20],
+    sessionPacket: {
+      minLength: 154,
+      preMarshalFieldsBytes: 19,
+      marshalZoneCount: 21,
+      marshalZoneStride: 5,
+      numMarshalZonesOffset: 47,
+      safetyCarStatusOffset: 153,
+    },
+    lapDataPacket: {
+      minStride: 48,
+      maxStride: 64,
+      officialStride: 50,
+      officialPosOffset: 32,
+      priorityPosOffsets: [32, 33, 30, 31, 34, 35],
+    },
+    carTelemetryPacket: {
+      minStride: 56,
+      maxStride: 68,
+      officialStride: 60,
+      officialTrailingBytes: 3,
+      officialPacketSize: 1352,
+      engineTempOffset: 38,
+      engineTempType: 'uint16',
+      tyresPressureOffset: 40,
+      surfaceTypeOffset: 56,
+    },
+    carStatusPacket: {
+      minStride: 52,
+      maxStride: 64,
+      officialStride: 55,
+      officialTrailingBytes: 0,
+      officialPacketSize: 1239,
+      ersOffset: 37,
+    },
+    carDamagePacket: {
+      minStride: 40,
+      maxStride: 52,
+      officialStride: 42,
+      wingDamageOffset: 24,
+    },
+  },
+  2024: {
+    packetFormat: 2024,
+    label: 'F1 24 UDP 2024',
+    headerSize: 29,
+    maxCars: 22,
+    candidateCarCounts: [22, 20],
+    sessionPacket: {
+      minLength: 154,
+      preMarshalFieldsBytes: 19,
+      marshalZoneCount: 21,
+      marshalZoneStride: 5,
+      numMarshalZonesOffset: 47,
+      safetyCarStatusOffset: 153,
+    },
+    lapDataPacket: {
+      minStride: 50,
+      maxStride: 66,
+      officialStride: 57,
+      officialPosOffset: 33,
+      priorityPosOffsets: [33, 32, 34, 35, 30, 31],
+    },
+    carTelemetryPacket: {
+      minStride: 56,
+      maxStride: 68,
+      officialStride: 60,
+      officialTrailingBytes: 3,
+      officialPacketSize: 1352,
+      engineTempOffset: 38,
+      engineTempType: 'uint16',
+      tyresPressureOffset: 40,
+      surfaceTypeOffset: 56,
+    },
+    carStatusPacket: {
+      minStride: 52,
+      maxStride: 64,
+      officialStride: 55,
+      officialTrailingBytes: 0,
+      officialPacketSize: 1239,
+      ersOffset: 37,
+    },
+    carDamagePacket: {
+      minStride: 42,
+      maxStride: 54,
+      officialStride: 46,
+      wingDamageOffset: 28,
+    },
+  },
+  2025: {
+    packetFormat: 2025,
+    label: 'F1 25 UDP 2025',
+    headerSize: 29,
+    maxCars: 22,
+    candidateCarCounts: [22, 20],
+    sessionPacket: {
+      minLength: 154,
+      preMarshalFieldsBytes: 19,
+      marshalZoneCount: 21,
+      marshalZoneStride: 5,
+      numMarshalZonesOffset: 47,
+      safetyCarStatusOffset: 153,
+    },
+    lapDataPacket: {
+      minStride: 50,
+      maxStride: 66,
+      officialStride: 57,
+      officialPosOffset: 33,
+      priorityPosOffsets: [33, 32, 34, 35, 30, 31],
+    },
+    carTelemetryPacket: {
+      minStride: 56,
+      maxStride: 68,
+      officialStride: 60,
+      officialTrailingBytes: 3,
+      officialPacketSize: 1352,
+      engineTempOffset: 38,
+      engineTempType: 'uint16',
+      tyresPressureOffset: 40,
+      surfaceTypeOffset: 56,
+    },
+    carStatusPacket: {
+      minStride: 52,
+      maxStride: 64,
+      officialStride: 55,
+      officialTrailingBytes: 0,
+      officialPacketSize: 1239,
+      ersOffset: 37,
+    },
+    carDamagePacket: {
+      minStride: 42,
+      maxStride: 54,
+      officialStride: 46,
+      wingDamageOffset: 28,
+    },
+  },
+  2026: {
+    packetFormat: 2026,
+    label: 'F1 25 2026 Season Pack (24 Carros)',
+    headerSize: 29,
+    maxCars: 24,
+    candidateCarCounts: [24, 22, 20],
+    sessionPacket: {
+      minLength: 154,
+      preMarshalFieldsBytes: 19,
+      marshalZoneCount: 21,
+      marshalZoneStride: 5,
+      numMarshalZonesOffset: 47,
+      safetyCarStatusOffset: 153,
+    },
+    lapDataPacket: {
+      minStride: 50,
+      maxStride: 68,
+      officialStride: 57,
+      officialPosOffset: 33,
+      priorityPosOffsets: [33, 32, 34, 35, 30, 31],
+    },
+    carTelemetryPacket: {
+      minStride: 56,
+      maxStride: 68,
+      officialStride: 59,
+      officialTrailingBytes: 3,
+      officialPacketSize: 1448,
+      engineTempOffset: 38,
+      engineTempType: 'uint8',
+      tyresPressureOffset: 39,
+      surfaceTypeOffset: 55,
+    },
+    carStatusPacket: {
+      minStride: 52,
+      maxStride: 66,
+      officialStride: 59,
+      officialTrailingBytes: 0,
+      officialPacketSize: 1445,
+      ersOffset: 37,
+    },
+    carDamagePacket: {
+      minStride: 42,
+      maxStride: 56,
+      officialStride: 46,
+      wingDamageOffset: 28,
+    },
+  },
+};
+
+export function getSupportedF1FormatSpec(
+  packetFormat: number
+): F1UdpFormatSpec | null {
+  return Object.prototype.hasOwnProperty.call(
+    SUPPORTED_F1_UDP_FORMAT_SPECS,
+    packetFormat
+  )
+    ? SUPPORTED_F1_UDP_FORMAT_SPECS[packetFormat]
+    : null;
+}
+
+export const F1_CATEGORY_DEFAULT_MAX_AGE_MS = 12000;
+export const F1_VOICE_ALERT_MAX_AGE_MS = 10000;
+export const F1_TERMINAL_FALLBACK_TIMEOUT_MS = 15000;
+export const F1_EVENT_PACKET_SIZE_BYTES = 45;
+export const F1_FINAL_CLASSIFICATION_STRIDE_BYTES = 46;
+export const F1_CAR_DAMAGE_OFFICIAL_STRIDE_BYTES = 46;
+export const F1_COLLISION_DEDUP_WINDOW_MS = 4000;
+export const F1_COLLISION_STAGE1_WAIT_MS = 350;
+export const F1_COLLISION_MAX_WAIT_TIMEOUT_MS = 3000;
+export const F1_MAX_DEDUP_ENTRIES = 120;
+
+export type F1VoiceAlertSource = 'f1_tactical' | 'f1_terminal';
+
+export type F1VoiceAlertCategory =
+  | 'tactical'
+  | 'terminal_summary'
+  | 'collision_contact'
+  | 'collision_inspection'
+  | 'collision_damage'
+  | 'car_damage'
+  | 'damage'
+  | 'penalty'
+  | 'warning'
+  | 'lap_invalidated'
+  | 'lap_invalid'
+  | 'penalty_served'
+  | 'pit';
+
+export type F1CollisionSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | null;
+
+export type F1CollisionInspectionState =
+  | 'WAITING_POST_DAMAGE'
+  | 'PENDING_PACKET_10'
+  | 'STAGE1_ANNOUNCED_WAITING_PACKET_10'
+  | 'RESOLVED'
+  | 'TIMED_OUT';
+
+export interface F1CarDamageSnapshot {
+  sessionUID: string;
+  playerCarIndex: number;
+  overallFrameIdentifier: number;
+  frameIdentifier?: number;
+  recordedAtMs: number;
+  tyresWear: F1TyresFour;
+  tyresDamage: F1TyresFour;
+  brakesDamage: F1TyresFour;
+  tyreBlisters: F1TyresFour;
+  frontLeftWingDamage: number;
+  frontRightWingDamage: number;
+  rearWingDamage: number;
+  floorDamage: number;
+  diffuserDamage: number;
+  sidepodDamage: number;
+  drsFault: number;
+  ersFault: number;
+  gearBoxDamage: number;
+  engineDamage: number;
+  engineMGUHWear: number;
+  engineESWear: number;
+  engineCEWear: number;
+  engineICEWear: number;
+  engineMGUKWear: number;
+  engineTCWear: number;
+  engineBlown: number;
+  engineSeized: number;
+}
+
+export interface F1PendingCollisionInspection {
+  sessionUID: string;
+  playerCarIndex: number;
+  incidentId: string;
+  collisionAtMs: number;
+  collisionFrameIdentifier: number;
+  vehicle1Idx: number;
+  vehicle2Idx: number;
+  otherVehicleIdx: number;
+  collisionSeverity: F1CollisionSeverity;
+  inspectionState: F1CollisionInspectionState;
+  stage1AlertEmitted: boolean;
+  baselineDamageSnapshot: F1CarDamageSnapshot | null;
+  resolutionSummaryPt?: string;
+}
+
+export interface F1PenaltyEventRecord {
+  sessionUID: string;
+  recordedAtMs: number;
+  overallFrameIdentifier: number;
+  penaltyType: number;
+  penaltyTypeLabelPt: string;
+  infringementType: number;
+  infringementTypeLabelPt: string;
+  vehicleIdx: number;
+  otherVehicleIdx: number;
+  timeSec: number;
+  lapNum: number;
+  placesGained: number;
+}
+
+/**
+ * Mapeamento oficial do campo penaltyType (Packet 3 Event 'PENA'):
+ * 0  = Drive Through
+ * 1  = Stop Go
+ * 2  = Grid Penalty
+ * 3  = Penalty Reminder
+ * 4  = Time Penalty
+ * 5  = Warning
+ * 6  = Disqualified
+ * 7  = Removed from formation lap
+ * 8  = Parked too long timer
+ * 9  = Tyre regulations
+ * 10 = This lap invalidated
+ * 11 = This and next lap invalidated
+ * 12 = This lap invalidated without reason
+ * 13 = This and next lap invalidated without reason
+ * 14 = This and previous lap invalidated
+ * 15 = This and previous lap invalidated without reason
+ * 16 = Retired
+ * 17 = Black flag timer
+ */
+export const F1_PENALTY_TYPE_LABELS_PT: Readonly<Record<number, string>> = {
+  0: 'Drive Through',
+  1: 'Stop Go',
+  2: 'Penalização de grelha',
+  3: 'Lembrete de penalização',
+  4: 'Penalização de tempo',
+  5: 'Advertência',
+  6: 'Desqualificado',
+  7: 'Removido da volta de formação',
+  8: 'Temporizador por permanência excessiva parado',
+  9: 'Infração de regulamento de pneus',
+  10: 'Volta atual invalidada',
+  11: 'Volta atual e seguinte invalidadas',
+  12: 'Volta atual invalidada sem motivo especificado',
+  13: 'Volta atual e seguinte invalidadas sem motivo especificado',
+  14: 'Volta atual e anterior invalidadas',
+  15: 'Volta atual e anterior invalidadas sem motivo especificado',
+  16: 'Abandono',
+  17: 'Temporizador de bandeira preta',
+};
+
+export function getF1PenaltyTypeLabelPt(penaltyType: number): string {
+  if (
+    Object.prototype.hasOwnProperty.call(F1_PENALTY_TYPE_LABELS_PT, penaltyType)
+  ) {
+    return F1_PENALTY_TYPE_LABELS_PT[penaltyType];
+  }
+  return `Penalização (código ${penaltyType})`;
+}
+
+/**
+ * Mapeamento oficial do campo infringementType (Packet 3 Event 'PENA', códigos 0..54):
+ * Cada código possui uma descrição própria e distinta em português de Portugal (PT-PT).
+ */
+export const F1_INFRINGEMENT_TYPE_LABELS_PT: Readonly<Record<number, string>> =
+  {
+    0: 'bloqueio por condução lenta',
+    1: 'bloqueio por condução em sentido contrário',
+    2: 'marcha-atrás na linha de partida',
+    3: 'colisão grave',
+    4: 'colisão ligeira',
+    5: 'colisão sem devolver a posição',
+    6: 'colisão sem devolver múltiplas posições',
+    7: 'corte de curva com ganho de tempo',
+    8: 'ultrapassagem por corte de curva',
+    9: 'múltiplas ultrapassagens por corte de curva',
+    10: 'transposição da linha de saída da via das boxes',
+    11: 'bandeiras azuis ignoradas',
+    12: 'bandeiras amarelas ignoradas',
+    13: 'Drive Through ignorado',
+    14: 'excesso de penalizações Drive Through',
+    15: 'lembrete para cumprir Drive Through nas próximas voltas',
+    16: 'lembrete para cumprir Drive Through nesta volta',
+    17: 'excesso de velocidade na via das boxes',
+    18: 'permanência excessiva parado',
+    19: 'incumprimento do regulamento de pneus',
+    20: 'acumulação excessiva de penalizações',
+    21: 'acumulação de múltiplas advertências',
+    22: 'aproximação ao limite de desqualificação',
+    23: 'seleção inválida de composto único no regulamento de pneus',
+    24: 'seleção inválida de múltiplos compostos no regulamento de pneus',
+    25: 'volta invalidada por corte de curva',
+    26: 'volta invalidada por saída larga de pista',
+    27: 'corte de curva ou saída larga com ganho ligeiro de tempo',
+    28: 'corte de curva ou saída larga com ganho significativo de tempo',
+    29: 'corte de curva ou saída larga com ganho extremo de tempo',
+    30: 'volta invalidada por contacto com o muro',
+    31: 'volta invalidada por utilização de Flashback',
+    32: 'volta invalidada por reposição em pista',
+    33: 'bloqueio na via das boxes',
+    34: 'falsa partida',
+    35: 'colisão com o Safety Car',
+    36: 'ultrapassagem ilegal sob Safety Car',
+    37: 'excesso de ritmo sob Safety Car',
+    38: 'excesso de ritmo sob Safety Car Virtual',
+    39: 'velocidade abaixo do permitido na volta de formação',
+    40: 'paragem indevida na volta de formação',
+    41: 'abandono por falha mecânica',
+    42: 'abandono por dano terminal',
+    43: 'distância excessiva atrás do Safety Car',
+    44: 'temporizador de bandeira preta',
+    45: 'penalização Stop Go não cumprida',
+    46: 'penalização Drive Through não cumprida',
+    47: 'alteração de componente do motor',
+    48: 'substituição da caixa de velocidades',
+    49: 'alteração em regime de Parque Fechado',
+    50: 'penalização de grelha da liga',
+    51: 'penalização por repetição de tentativa',
+    52: 'ganho ilegal de tempo',
+    53: 'paragem obrigatória nas boxes',
+    54: 'atributo regulamentar atribuído',
+  };
+
+export function getF1InfringementTypeLabelPt(infringementType: number): string {
+  if (
+    infringementType >= 0 &&
+    infringementType <= 54 &&
+    Object.prototype.hasOwnProperty.call(
+      F1_INFRINGEMENT_TYPE_LABELS_PT,
+      infringementType
+    )
+  ) {
+    return F1_INFRINGEMENT_TYPE_LABELS_PT[infringementType];
+  }
+  return `infração registada (código ${infringementType})`;
+}
+
+export interface F1FinalClassificationSummary {
+  sessionUID: string;
+  packetFormat: number;
+  recordedAtMs: number;
+  isOfficial: boolean;
+  position: number;
+  gridPosition: number;
+  numLaps: number;
+  points: number;
+  numPitStops: number;
+  resultStatus: number;
+  resultStatusLabelPt: string;
+  resultReason: number;
+  resultReasonLabelPt: string;
+  bestLapTimeMs: number;
+  bestLapTimeFormatted: string;
+  totalRaceTimeSec: number;
+  penaltiesTimeSec: number;
+  numPenalties: number;
+  numTyreStints: number;
+  tyreStintsVisual: number[];
+  tyreStintsActual: number[];
+  tyreStintsEndLaps: number[];
+}
+
+export interface F1RadioQueueStats {
+  purgedExpired: number;
+  purgedBySessionEnd: number;
+  purgedBySessionReset: number;
+  purgedLowPriority: number;
+  droppedInTerminalState: number;
+}
 
 export interface F1VoiceAlertItem {
   text: string;
   priority: F1AlertPriority;
   createdAtMs: number;
+  sessionUID: string;
+  lap: number;
+  queueEpoch: number;
+  isTerminalSummary?: boolean;
+  source?: F1VoiceAlertSource;
+  category?: F1VoiceAlertCategory;
 }
 
 export interface F1TyresFour {
@@ -23,7 +649,50 @@ export interface F1TyresFour {
 export interface F1LiveTelemetryState {
   lastPacketAtMs: number;
   packetFormat: number;
+  lockedPacketFormat: number;
   gameYear: number;
+  sessionUID: string; // Representação textual decimal sem perda do uint64 (offset 7)
+  sessionTime: number; // float32 (offset 15)
+  frameIdentifier: number; // uint32 (offset 19)
+  overallFrameIdentifier: number; // uint32 (offset 23)
+  playerCarIndex: number; // uint8 (offset 27), -1 antes do primeiro pacote válido
+  secondaryPlayerCarIndex: number; // uint8 (offset 28), 255 quando inativo
+  // Ciclo de vida da sessão e classificação final (FASE F1.3-A.2)
+  sessionLifecycleState: F1SessionLifecycleState;
+  hasEventPacket: boolean; // Packet 3
+  hasFinalClassificationPacket: boolean; // Packet 8
+  lastEventPacketAtMs: number;
+  lastFinalClassificationPacketAtMs: number;
+  lastEventStringCode: string;
+  chequeredFlagAtMs: number;
+  playerFinishedAtMs: number;
+  sessionEndedAtMs: number;
+  lastPlayerActiveAtMs: number;
+  raceWinnerVehicleIdx: number;
+  playerResultStatus: number; // 0=Invalid, 1=Inactive, 2=Active, 3=Finished, 4=DNF, 5=DSQ, 6=NotClassified, 7=Retired
+  gridPosition: number;
+  numPitStops: number;
+  radioQueueEpoch: number;
+  terminalCalloutEmitted: boolean;
+  finalClassification: F1FinalClassificationSummary | null;
+  lastCompletedRaceSummary: F1FinalClassificationSummary | null;
+  radioQueueStats: F1RadioQueueStats;
+  // Indicadores explícitos de receção por categoria
+  hasSessionPacket: boolean; // Packet 1
+  hasLapPacket: boolean; // Packet 2
+  hasCarTelemetryPacket: boolean; // Packet 6
+  hasCarStatusPacket: boolean; // Packet 7
+  hasCarDamagePacket: boolean; // Packet 10
+  // Timestamps de receção por categoria e por packetId
+  lastSessionPacketAtMs: number;
+  lastLapPacketAtMs: number;
+  lastCarTelemetryPacketAtMs: number;
+  lastCarStatusPacketAtMs: number;
+  lastCarDamagePacketAtMs: number;
+  packetReceivedAtMs: Record<number, number>;
+  // Histórico de ordenação de frames por packetId
+  lastOverallFrameByPacketId: Record<number, number>;
+  lastFrameByPacketId: Record<number, number>;
   position: number;
   candidatePosition: number;
   candidatePositionSinceMs: number;
@@ -41,8 +710,19 @@ export interface F1LiveTelemetryState {
   lastLapGapBehindSec: number;
   paceDeltaAheadSec: number;
   paceDeltaBehindSec: number;
+  // Penalizações, advertências e volta invalidada (Packet 2 & Packet 3)
+  currentLapInvalid: number; // 0=válida, 1=invalidada
   penaltiesSec: number;
+  totalWarnings: number;
   cornerWarnings: number;
+  unservedDriveThroughPens: number;
+  unservedStopGoPens: number;
+  pitStopShouldServePen: number;
+  lastServedStopGoTimeSec: number;
+  lastDriveThroughServedAtMs: number;
+  lastStopGoServedAtMs: number;
+  lastPenaltyRecord: F1PenaltyEventRecord | null;
+  penaltyHistory: F1PenaltyEventRecord[];
   safetyCarStatus: number;
   weatherStatus: number; // 0=Clear, 1=LightCloud, 2=Overcast, 3=LightRain, 4=HeavyRain, 5=Storm
   trackTempC: number;
@@ -54,22 +734,42 @@ export interface F1LiveTelemetryState {
   fuelMix: number; // 0=Lean, 1=Standard, 2=Rich, 3=Max
   ersBatteryPct: number; // 0..100
   ersDeployMode: number; // 0=None, 1=Medium, 2=Hotlap, 3=Overtake
-  visualTyreCompound: string; // 'SOFT' | 'MEDIUM' | 'HARD' | 'INTER' | 'WET'
-  visualTyreLabelPt: string; // 'Macio' | 'Médio' | 'Duro' | 'Intermediário' | 'Chuva'
+  visualTyreCompound: string; // 'SOFT' | 'MEDIUM' | 'HARD' | 'INTER' | 'WET' | ''
+  visualTyreLabelPt: string; // 'Macio' | 'Médio' | 'Duro' | 'Intermédio' | 'Chuva' | ''
   tyresAgeLaps: number;
-  // Packet 10 (Car Damage)
+  // Packet 10 (Car Damage Completo — 46 bytes por carro)
   tyresWear: F1TyresFour; // RL, RR, FL, FR (%)
+  tyresDamage: F1TyresFour; // RL, RR, FL, FR (%)
+  brakesDamage: F1TyresFour; // RL, RR, FL, FR (%)
+  tyreBlisters: F1TyresFour; // RL, RR, FL, FR (%)
   maxTyreWear: number;
   mostWornTyreLabelPt: string;
   frontLeftWingDamage: number;
   frontRightWingDamage: number;
   rearWingDamage: number;
   floorDamage: number;
+  diffuserDamage: number;
+  sidepodDamage: number;
+  drsFault: number; // 0=OK, 1=Fault
+  ersFault: number; // 0=OK, 1=Fault
+  gearBoxDamage: number; // %
+  engineDamage: number; // %
+  engineMGUHWear: number; // %
+  engineESWear: number; // %
+  engineCEWear: number; // %
+  engineICEWear: number; // %
+  engineMGUKWear: number; // %
+  engineTCWear: number; // %
+  engineBlown: number; // 0=OK, 1=Fault
+  engineSeized: number; // 0=OK, 1=Fault
+  lastDamageSnapshot: F1CarDamageSnapshot | null;
+  pendingCollisionInspection: F1PendingCollisionInspection | null;
+  lastResolvedCollisionInspection: F1PendingCollisionInspection | null;
   // Packet 6 (Car Telemetry Temperatures)
   tyresSurfaceTempC: F1TyresFour;
   tyresInnerTempC: F1TyresFour;
   engineTempC: number;
-  // Controle de Alertas e Cooldown Anti-Spam
+  // Controle de Alertas, Deduplicação e Cooldown Anti-Spam
   alertsEnabled: boolean;
   raceEngineerMode: boolean;
   lastAlertAtMs: number;
@@ -83,9 +783,13 @@ export interface F1LiveTelemetryState {
   warnedFullErs: boolean;
   lastWarnedFrontWingDamage: number;
   lastWarnedRearWingDamage: number;
+  lastWarnedDamageByComponent: Record<string, number>;
+  lastWarnedDamageAtMsByComponent: Record<string, number>;
   lastOvertakeVariant: number;
   lastLossVariant: number;
+  lastLapSummaryLap: number;
   lastRadioVariantByCategory: Record<string, number>;
+  lastSpokenVariantTextByCategory: Record<string, string>;
   hasLoggedConnection: boolean;
   hasLoggedLapPacket: boolean;
   lockedHeaderSize: number;
@@ -96,10 +800,56 @@ export interface F1LiveTelemetryState {
   lastEnqueuedAlertAtMs: number;
 }
 
+// Estado inicializado sem valores predefinidos fictícios (zero temperaturas, combustível, ERS ou composto falsos)
 export const f1TelemetryState: F1LiveTelemetryState = {
   lastPacketAtMs: 0,
-  packetFormat: 2026,
+  packetFormat: 2025,
+  lockedPacketFormat: 0,
   gameYear: 25,
+  sessionUID: '',
+  sessionTime: 0,
+  frameIdentifier: 0,
+  overallFrameIdentifier: 0,
+  playerCarIndex: -1,
+  secondaryPlayerCarIndex: 255,
+  sessionLifecycleState: 'INACTIVE',
+  hasEventPacket: false,
+  hasFinalClassificationPacket: false,
+  lastEventPacketAtMs: 0,
+  lastFinalClassificationPacketAtMs: 0,
+  lastEventStringCode: '',
+  chequeredFlagAtMs: 0,
+  playerFinishedAtMs: 0,
+  sessionEndedAtMs: 0,
+  lastPlayerActiveAtMs: 0,
+  raceWinnerVehicleIdx: -1,
+  playerResultStatus: 0,
+  gridPosition: 0,
+  numPitStops: 0,
+  radioQueueEpoch: 0,
+  terminalCalloutEmitted: false,
+  finalClassification: null,
+  lastCompletedRaceSummary: null,
+  radioQueueStats: {
+    purgedExpired: 0,
+    purgedBySessionEnd: 0,
+    purgedBySessionReset: 0,
+    purgedLowPriority: 0,
+    droppedInTerminalState: 0,
+  },
+  hasSessionPacket: false,
+  hasLapPacket: false,
+  hasCarTelemetryPacket: false,
+  hasCarStatusPacket: false,
+  hasCarDamagePacket: false,
+  lastSessionPacketAtMs: 0,
+  lastLapPacketAtMs: 0,
+  lastCarTelemetryPacketAtMs: 0,
+  lastCarStatusPacketAtMs: 0,
+  lastCarDamagePacketAtMs: 0,
+  packetReceivedAtMs: {},
+  lastOverallFrameByPacketId: {},
+  lastFrameByPacketId: {},
   position: 0,
   candidatePosition: 0,
   candidatePositionSinceMs: 0,
@@ -117,31 +867,61 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   lastLapGapBehindSec: 0,
   paceDeltaAheadSec: 0,
   paceDeltaBehindSec: 0,
+  currentLapInvalid: 0,
   penaltiesSec: 0,
+  totalWarnings: 0,
   cornerWarnings: 0,
+  unservedDriveThroughPens: 0,
+  unservedStopGoPens: 0,
+  pitStopShouldServePen: 0,
+  lastServedStopGoTimeSec: 0,
+  lastDriveThroughServedAtMs: 0,
+  lastStopGoServedAtMs: 0,
+  lastPenaltyRecord: null,
+  penaltyHistory: [],
   safetyCarStatus: 0,
   weatherStatus: 0,
-  trackTempC: 32,
-  airTempC: 24,
+  trackTempC: 0,
+  airTempC: 0,
   urgencyLevel: 'calm',
   fuelInTankKg: 0,
-  fuelRemainingLaps: 1.5,
-  fuelMix: 1,
-  ersBatteryPct: 100,
-  ersDeployMode: 1,
-  visualTyreCompound: 'SOFT',
-  visualTyreLabelPt: 'Macio',
+  fuelRemainingLaps: 0,
+  fuelMix: 0,
+  ersBatteryPct: 0,
+  ersDeployMode: 0,
+  visualTyreCompound: '',
+  visualTyreLabelPt: '',
   tyresAgeLaps: 0,
   tyresWear: { rl: 0, rr: 0, fl: 0, fr: 0 },
+  tyresDamage: { rl: 0, rr: 0, fl: 0, fr: 0 },
+  brakesDamage: { rl: 0, rr: 0, fl: 0, fr: 0 },
+  tyreBlisters: { rl: 0, rr: 0, fl: 0, fr: 0 },
   maxTyreWear: 0,
-  mostWornTyreLabelPt: 'dianteiro esquerdo',
+  mostWornTyreLabelPt: '',
   frontLeftWingDamage: 0,
   frontRightWingDamage: 0,
   rearWingDamage: 0,
   floorDamage: 0,
-  tyresSurfaceTempC: { rl: 85, rr: 85, fl: 88, fr: 88 },
-  tyresInnerTempC: { rl: 92, rr: 92, fl: 95, fr: 95 },
-  engineTempC: 105,
+  diffuserDamage: 0,
+  sidepodDamage: 0,
+  drsFault: 0,
+  ersFault: 0,
+  gearBoxDamage: 0,
+  engineDamage: 0,
+  engineMGUHWear: 0,
+  engineESWear: 0,
+  engineCEWear: 0,
+  engineICEWear: 0,
+  engineMGUKWear: 0,
+  engineTCWear: 0,
+  engineBlown: 0,
+  engineSeized: 0,
+  lastDamageSnapshot: null,
+  pendingCollisionInspection: null,
+  lastResolvedCollisionInspection: null,
+  tyresSurfaceTempC: { rl: 0, rr: 0, fl: 0, fr: 0 },
+  tyresInnerTempC: { rl: 0, rr: 0, fl: 0, fr: 0 },
+  engineTempC: 0,
   alertsEnabled: true,
   raceEngineerMode: true,
   lastAlertAtMs: 0,
@@ -155,9 +935,13 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   warnedFullErs: false,
   lastWarnedFrontWingDamage: 0,
   lastWarnedRearWingDamage: 0,
+  lastWarnedDamageByComponent: {},
+  lastWarnedDamageAtMsByComponent: {},
   lastOvertakeVariant: -1,
   lastLossVariant: -1,
+  lastLapSummaryLap: 0,
   lastRadioVariantByCategory: {},
+  lastSpokenVariantTextByCategory: {},
   hasLoggedConnection: false,
   hasLoggedLapPacket: false,
   lockedHeaderSize: -1,
@@ -168,45 +952,332 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   lastEnqueuedAlertAtMs: 0,
 };
 
+let activeSessionUidBigInt: bigint | null = null;
+let maxLapSummarizedInSession = 0;
 let sanitizeF1TextFn: (text: string) => string = (text: string) => text;
+let terminalTtsPrewarmHook: ((text: string) => void) | null = null;
+
+export function registerF1TerminalTtsPrewarmHook(
+  hook: ((text: string) => void) | null
+): void {
+  terminalTtsPrewarmHook = hook;
+}
+
+interface F1CollisionDedupEntry {
+  sessionUID: string;
+  pairKey: string;
+  incidentId: string;
+  collisionAtMs: number;
+  overallFrameIdentifier: number;
+  frameIdentifier: number;
+  resolved: boolean;
+}
+
+interface F1PenaltyDedupEntry {
+  key: string;
+  sessionUID: string;
+  recordedAtMs: number;
+  overallFrameIdentifier: number;
+  frameIdentifier: number;
+}
+
+let collisionDedupTable: F1CollisionDedupEntry[] = [];
+let penaltyDedupTable: F1PenaltyDedupEntry[] = [];
+let invalidatedLapDedupSet = new Set<string>();
+let lastPenaTimePenaltyAtMs = 0;
+let lastPenaDriveThroughAtMs = 0;
+let lastPenaStopGoAtMs = 0;
+let lastPenaWarningAtMs = 0;
+
+function clearF1EventDeduplicationTables(): void {
+  collisionDedupTable = [];
+  penaltyDedupTable = [];
+  invalidatedLapDedupSet.clear();
+  lastPenaTimePenaltyAtMs = 0;
+  lastPenaDriveThroughAtMs = 0;
+  lastPenaStopGoAtMs = 0;
+  lastPenaWarningAtMs = 0;
+}
+
+function pruneF1DeduplicationOnFlashback(currentFrameId: number): void {
+  collisionDedupTable = collisionDedupTable.filter(
+    (entry) =>
+      compareUint32FrameOrder(currentFrameId, entry.frameIdentifier) !==
+      'out_of_order'
+  );
+  penaltyDedupTable = penaltyDedupTable.filter(
+    (entry) =>
+      compareUint32FrameOrder(currentFrameId, entry.frameIdentifier) !==
+      'out_of_order'
+  );
+  invalidatedLapDedupSet.clear();
+  lastPenaTimePenaltyAtMs = 0;
+  lastPenaDriveThroughAtMs = 0;
+  lastPenaStopGoAtMs = 0;
+  lastPenaWarningAtMs = 0;
+  // Cancela qualquer inspeção de colisão pendente e invalida o snapshot anterior ao Flashback
+  f1TelemetryState.pendingCollisionInspection = null;
+  f1TelemetryState.lastDamageSnapshot = null;
+  f1TelemetryState.lastWarnedDamageByComponent = {};
+  f1TelemetryState.lastWarnedDamageAtMsByComponent = {};
+  f1TelemetryState.pendingVoiceAlerts =
+    f1TelemetryState.pendingVoiceAlerts.filter(
+      (a) =>
+        a.category !== 'collision_contact' &&
+        a.category !== 'collision_inspection' &&
+        a.category !== 'collision_damage'
+    );
+  for (const pidStr of Object.keys(f1TelemetryState.lastFrameByPacketId)) {
+    const pid = Number(pidStr);
+    const prevF = f1TelemetryState.lastFrameByPacketId[pid];
+    if (
+      typeof prevF === 'number' &&
+      compareUint32FrameOrder(currentFrameId, prevF) === 'out_of_order'
+    ) {
+      f1TelemetryState.lastFrameByPacketId[pid] = currentFrameId;
+    }
+  }
+}
+
+/**
+ * Verifica se uma categoria específica de pacote UDP foi efetivamente recebida na sessão atual
+ * e se o respetivo timestamp permanece atual (dentro de `maxAgeMs`).
+ */
+export function isF1PacketCategoryFresh(
+  category: F1PacketCategory,
+  nowMs = Date.now(),
+  maxAgeMs = F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+  state: F1LiveTelemetryState = f1TelemetryState
+): boolean {
+  switch (category) {
+    case 'session':
+      return (
+        state.hasSessionPacket &&
+        state.lastSessionPacketAtMs > 0 &&
+        nowMs - state.lastSessionPacketAtMs <= maxAgeMs
+      );
+    case 'lap':
+      return (
+        state.hasLapPacket &&
+        state.lastLapPacketAtMs > 0 &&
+        nowMs - state.lastLapPacketAtMs <= maxAgeMs
+      );
+    case 'carTelemetry':
+      return (
+        state.hasCarTelemetryPacket &&
+        state.lastCarTelemetryPacketAtMs > 0 &&
+        nowMs - state.lastCarTelemetryPacketAtMs <= maxAgeMs
+      );
+    case 'carStatus':
+      return (
+        state.hasCarStatusPacket &&
+        state.lastCarStatusPacketAtMs > 0 &&
+        nowMs - state.lastCarStatusPacketAtMs <= maxAgeMs
+      );
+    case 'carDamage':
+      return (
+        state.hasCarDamagePacket &&
+        state.lastCarDamagePacketAtMs > 0 &&
+        nowMs - state.lastCarDamagePacketAtMs <= maxAgeMs
+      );
+    default:
+      return false;
+  }
+}
+
+/**
+ * Extrai e valida o cabeçalho oficial de 29 bytes dos pacotes UDP F1.
+ * Não converte `sessionUID` (uint64) para Number; preserva `bigint` e string decimal exata.
+ */
+export function parseAndValidateF1PacketHeader(msg: Buffer): {
+  ok: boolean;
+  reason: F1PacketRejectReason;
+  header: F1PacketHeaderInfo | null;
+  formatSpec: F1UdpFormatSpec | null;
+} {
+  if (!Buffer.isBuffer(msg) || msg.length < 29) {
+    return {
+      ok: false,
+      reason: 'packet_too_short',
+      header: null,
+      formatSpec: null,
+    };
+  }
+
+  const packetFormat = msg.readUInt16LE(0);
+  const formatSpec = getSupportedF1FormatSpec(packetFormat);
+  if (!formatSpec) {
+    return {
+      ok: false,
+      reason: 'unsupported_format',
+      header: null,
+      formatSpec: null,
+    };
+  }
+
+  const gameYear = msg.readUInt8(2);
+  const gameMajorVersion = msg.readUInt8(3);
+  const gameMinorVersion = msg.readUInt8(4);
+  const packetVersion = msg.readUInt8(5);
+  const packetId = msg.readUInt8(6);
+  const sessionUidBigInt = msg.readBigUInt64LE(7);
+  const sessionUID = sessionUidBigInt.toString(10);
+  const sessionTime = msg.readFloatLE(15);
+  const frameIdentifier = msg.readUInt32LE(19);
+  const overallFrameIdentifier = msg.readUInt32LE(23);
+  const playerCarIndex = msg.readUInt8(27);
+  const secondaryPlayerCarIndex = msg.readUInt8(28);
+
+  if (
+    packetId > 15 ||
+    !Number.isFinite(sessionTime) ||
+    sessionTime < 0 ||
+    playerCarIndex >= formatSpec.maxCars
+  ) {
+    return {
+      ok: false,
+      reason: 'invalid_header',
+      header: null,
+      formatSpec,
+    };
+  }
+
+  return {
+    ok: true,
+    reason: 'none',
+    header: {
+      packetFormat,
+      gameYear,
+      gameMajorVersion,
+      gameMinorVersion,
+      packetVersion,
+      packetId,
+      sessionUidBigInt,
+      sessionUID,
+      sessionTime,
+      frameIdentifier,
+      overallFrameIdentifier,
+      playerCarIndex,
+      secondaryPlayerCarIndex,
+    },
+    formatSpec,
+  };
+}
+
+/**
+ * Compara identificadores uint32 com suporte a rollover em aritmética modular de 32 bits (RFC 1982).
+ * - 'duplicate': incoming === previous
+ * - 'newer': 1 <= ((incoming - previous) >>> 0) < 0x80000000
+ * - 'out_of_order': ((incoming - previous) >>> 0) >= 0x80000000
+ */
+export function compareUint32FrameOrder(
+  incomingFrame: number,
+  previousFrame: number
+): 'newer' | 'duplicate' | 'out_of_order' {
+  const inc = incomingFrame >>> 0;
+  const prev = previousFrame >>> 0;
+  if (inc === prev) {
+    return 'duplicate';
+  }
+  const diff = (inc - prev) >>> 0;
+  if (diff > 0 && diff < 0x80000000) {
+    return 'newer';
+  }
+  return 'out_of_order';
+}
 
 export function pickRadioVariant(
   category: string,
   variants: readonly string[]
 ): string {
   if (!variants.length) return '';
-  if (variants.length === 1) return variants[0];
+  if (variants.length === 1) {
+    f1TelemetryState.lastRadioVariantByCategory[category] = 0;
+    f1TelemetryState.lastSpokenVariantTextByCategory[category] = variants[0];
+    return variants[0];
+  }
   const prevIdx =
     typeof f1TelemetryState.lastRadioVariantByCategory[category] === 'number'
       ? f1TelemetryState.lastRadioVariantByCategory[category]
       : -1;
-  const nextIdx = (prevIdx + 1) % variants.length;
+  let nextIdx = (prevIdx + 1) % variants.length;
+  const prevText = f1TelemetryState.lastSpokenVariantTextByCategory[category];
+  if (prevText && variants[nextIdx] === prevText) {
+    nextIdx = (nextIdx + 1) % variants.length;
+  }
   f1TelemetryState.lastRadioVariantByCategory[category] = nextIdx;
+  f1TelemetryState.lastSpokenVariantTextByCategory[category] =
+    variants[nextIdx];
   return variants[nextIdx];
 }
 
 export function evaluateF1EngineerUrgency(
-  state: F1LiveTelemetryState = f1TelemetryState
+  state: F1LiveTelemetryState = f1TelemetryState,
+  nowMs = Date.now()
 ): F1EngineerUrgencyLevel {
-  const maxAeroDamage = Math.max(
-    state.frontLeftWingDamage,
-    state.frontRightWingDamage,
-    state.rearWingDamage,
-    state.floorDamage
+  const hasDamage = isF1PacketCategoryFresh(
+    'carDamage',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
   );
+  const hasStatus = isF1PacketCategoryFresh(
+    'carStatus',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasTelemetry = isF1PacketCategoryFresh(
+    'carTelemetry',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasSession = isF1PacketCategoryFresh(
+    'session',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasLap = isF1PacketCategoryFresh(
+    'lap',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+
+  const maxAeroDamage = hasDamage
+    ? Math.max(
+        state.frontLeftWingDamage,
+        state.frontRightWingDamage,
+        state.rearWingDamage,
+        state.floorDamage,
+        state.diffuserDamage,
+        state.sidepodDamage,
+        state.gearBoxDamage,
+        state.engineDamage
+      )
+    : 0;
+
   if (
-    maxAeroDamage >= 25 ||
-    state.fuelRemainingLaps < 0.4 ||
-    state.maxTyreWear >= 68 ||
-    state.engineTempC >= 125 ||
-    state.safetyCarStatus >= 1
+    (hasDamage &&
+      (maxAeroDamage >= 25 ||
+        state.maxTyreWear >= 68 ||
+        state.engineBlown === 1 ||
+        state.engineSeized === 1)) ||
+    (hasStatus && state.fuelRemainingLaps < 0.4) ||
+    (hasTelemetry && state.engineTempC >= 125) ||
+    (hasSession &&
+      (state.safetyCarStatus === F1SafetyCarStatus.FULL_SAFETY_CAR ||
+        state.safetyCarStatus === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR))
   ) {
     return 'critical';
   }
-  if (state.gapToCarBehindSec > 0.05 && state.gapToCarBehindSec <= 1.0) {
+  if (hasLap && state.gapToCarBehindSec > 0.05 && state.gapToCarBehindSec <= 1.0) {
     return 'defend';
   }
   if (
+    hasLap &&
     state.position > 1 &&
     state.gapToCarAheadSec > 0.05 &&
     state.gapToCarAheadSec <= 1.5
@@ -216,19 +1287,327 @@ export function evaluateF1EngineerUrgency(
   return 'calm';
 }
 
+export function getF1ResultStatusLabelPt(status: number): string {
+  switch (status) {
+    case F1PlayerResultStatus.FINISHED:
+      return 'Terminada';
+    case F1PlayerResultStatus.DID_NOT_FINISH:
+      return 'Não terminou (DNF)';
+    case F1PlayerResultStatus.DISQUALIFIED:
+      return 'Desqualificado';
+    case F1PlayerResultStatus.NOT_CLASSIFIED:
+      return 'Não classificado';
+    case F1PlayerResultStatus.RETIRED:
+      return 'Abandono';
+    case F1PlayerResultStatus.ACTIVE:
+      return 'Em pista';
+    case F1PlayerResultStatus.INACTIVE:
+      return 'Inativo';
+    default:
+      return 'Indisponível';
+  }
+}
+
+export function getF1ResultReasonLabelPt(reason: number): string {
+  switch (reason) {
+    case 0:
+      return 'Inválido';
+    case 1:
+      return 'Abandono';
+    case 2:
+      return 'Limite de voltas excedido';
+    case 3:
+      return 'Limite de tempo';
+    case 4:
+      return 'Pontos insuficientes';
+    case 5:
+      return 'Não arrancou';
+    case 6:
+      return 'Desqualificado';
+    case 7:
+      return 'Acidente';
+    case 8:
+      return 'Falha mecânica';
+    case 9:
+      return 'Motor avariado';
+    case 10:
+      return 'Luzes vermelhas ignoradas';
+    case 11:
+      return 'Estacionamento inseguro';
+    case 12:
+      return 'Colisão grave';
+    case 13:
+      return 'Fora de pista';
+    case 14:
+      return 'Punição não cumprida';
+    case 15:
+      return 'Terminada normalmente';
+    default:
+      return 'Não especificado';
+  }
+}
+
+export function formatF1LapTimeMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  const totalMs = Math.round(ms);
+  const minutes = Math.floor(totalMs / 60000);
+  const remMs = totalMs % 60000;
+  const seconds = Math.floor(remMs / 1000);
+  const millis = remMs % 1000;
+  if (minutes > 0) {
+    return `${minutes}:${String(seconds).padStart(2, '0')}.${String(millis).padStart(3, '0')}`;
+  }
+  return `${seconds}.${String(millis).padStart(3, '0')}`;
+}
+
+export function isF1SessionInTerminalState(
+  state: F1LiveTelemetryState = f1TelemetryState
+): boolean {
+  return (
+    state.sessionLifecycleState === 'PLAYER_FINISHED' ||
+    state.sessionLifecycleState === 'SESSION_ENDED'
+  );
+}
+
+/**
+ * Limpa os alertas pendentes da fila de rádio F1 no servidor e incrementa `radioQueueEpoch`
+ * para que o cliente reconcilie e descarte alertas táticos da época anterior.
+ */
+export function clearF1PendingVoiceAlerts(
+  reason: 'session_end' | 'session_reset' | 'manual' = 'manual',
+  preserveTerminal = false
+): number {
+  const prevLen = f1TelemetryState.pendingVoiceAlerts.length;
+  f1TelemetryState.radioQueueEpoch += 1;
+
+  if (preserveTerminal) {
+    const kept = f1TelemetryState.pendingVoiceAlerts.filter(
+      (item) => item.isTerminalSummary === true
+    );
+    for (const item of kept) {
+      item.queueEpoch = f1TelemetryState.radioQueueEpoch;
+    }
+    f1TelemetryState.pendingVoiceAlerts = kept;
+  } else {
+    f1TelemetryState.pendingVoiceAlerts = [];
+  }
+
+  const removedCount = Math.max(
+    0,
+    prevLen - f1TelemetryState.pendingVoiceAlerts.length
+  );
+  if (reason === 'session_end') {
+    f1TelemetryState.radioQueueStats.purgedBySessionEnd += removedCount;
+  } else if (reason === 'session_reset') {
+    f1TelemetryState.radioQueueStats.purgedBySessionReset += removedCount;
+  }
+
+  f1TelemetryState.lastEnqueuedAlertText = '';
+  f1TelemetryState.lastEnqueuedAlertAtMs = 0;
+  return removedCount;
+}
+
+/**
+ * Fallback seguro por timeout:
+ * Transita exclusivamente `PLAYER_FINISHED -> SESSION_ENDED` quando já existem sinais prévios
+ * de fim de corrida para o jogador (`playerFinishedAtMs > 0`) e não há atividade de corrida ativa
+ * durante pelo menos 15 segundos (`F1_TERMINAL_FALLBACK_TIMEOUT_MS`).
+ * NUNCA encerra uma corrida ativa (`ACTIVE` ou `CHEQUERED`) por falha temporária de pacotes UDP!
+ */
+export function evaluateF1TerminalSessionFallback(nowMs = Date.now()): boolean {
+  if (
+    f1TelemetryState.sessionLifecycleState === 'PLAYER_FINISHED' &&
+    f1TelemetryState.playerFinishedAtMs > 0 &&
+    f1TelemetryState.playerResultStatus !== F1PlayerResultStatus.ACTIVE
+  ) {
+    const referenceMs = Math.max(
+      f1TelemetryState.playerFinishedAtMs,
+      f1TelemetryState.lastPlayerActiveAtMs
+    );
+    if (nowMs - referenceMs >= F1_TERMINAL_FALLBACK_TIMEOUT_MS) {
+      transitionF1SessionLifecycle('SESSION_ENDED', {
+        nowMs,
+        reason: 'terminal_timeout_fallback',
+      });
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Avalia o estado de qualquer inspeção pós-colisão pendente (`pendingCollisionInspection`):
+ * - Nunca resolve como "sem novos danos" sem um Packet 10 válido e posterior ao evento COLL.
+ * - Se não chegar Packet 10 dentro de 350 ms (`F1_COLLISION_STAGE1_WAIT_MS`), emite:
+ *   "Contacto confirmado. Ainda estou a aguardar dados atualizados para verificar os danos."
+ *   e mantém a inspeção num estado pendente limitado (`STAGE1_ANNOUNCED_WAITING_PACKET_10`).
+ * - Se a telemetria de danos não chegar dentro do timeout máximo (`F1_COLLISION_MAX_WAIT_TIMEOUT_MS`, 3000 ms),
+ *   emite: "Não consegui confirmar os danos. A telemetria do carro ainda não foi atualizada."
+ *   e encerra a inspeção pendente como `TIMED_OUT`.
+ */
+export function evaluateF1PendingCollisionInspection(
+  nowMs = Date.now()
+): void {
+  const pendingColl = f1TelemetryState.pendingCollisionInspection;
+  if (!pendingColl) return;
+
+  if (
+    isF1SessionInTerminalState(f1TelemetryState) ||
+    pendingColl.sessionUID !== f1TelemetryState.sessionUID ||
+    (f1TelemetryState.playerCarIndex >= 0 &&
+      pendingColl.playerCarIndex !== f1TelemetryState.playerCarIndex)
+  ) {
+    f1TelemetryState.pendingCollisionInspection = null;
+    return;
+  }
+
+  const elapsedMs = nowMs - pendingColl.collisionAtMs;
+
+  if (elapsedMs >= F1_COLLISION_MAX_WAIT_TIMEOUT_MS) {
+    for (const entry of collisionDedupTable) {
+      if (entry.incidentId === pendingColl.incidentId) {
+        entry.resolved = true;
+      }
+    }
+    const timeoutMsg =
+      'Não consegui confirmar os danos. A telemetria do carro ainda não foi atualizada.';
+    pendingColl.inspectionState = 'TIMED_OUT';
+    pendingColl.resolutionSummaryPt = timeoutMsg;
+    f1TelemetryState.lastResolvedCollisionInspection = { ...pendingColl };
+    f1TelemetryState.pendingCollisionInspection = null;
+
+    if (
+      !isF1SessionInTerminalState(f1TelemetryState) &&
+      f1TelemetryState.alertsEnabled
+    ) {
+      f1TelemetryState.lastAlertAtMs = nowMs;
+      enqueueF1VoiceAlert(timeoutMsg, 2, nowMs, {
+        category: 'collision_inspection',
+      });
+    }
+    return;
+  }
+
+  if (
+    elapsedMs >= F1_COLLISION_STAGE1_WAIT_MS &&
+    !pendingColl.stage1AlertEmitted
+  ) {
+    pendingColl.stage1AlertEmitted = true;
+    pendingColl.inspectionState = 'STAGE1_ANNOUNCED_WAITING_PACKET_10';
+    const waitingMsg =
+      'Contacto confirmado. Ainda estou a aguardar dados atualizados para verificar os danos.';
+    pendingColl.resolutionSummaryPt = waitingMsg;
+
+    if (
+      !isF1SessionInTerminalState(f1TelemetryState) &&
+      f1TelemetryState.alertsEnabled
+    ) {
+      const stage1Priority: F1AlertPriority =
+        pendingColl.collisionSeverity === 'HIGH' ? 2 : 1;
+      f1TelemetryState.lastAlertAtMs = nowMs;
+      enqueueF1VoiceAlert(waitingMsg, stage1Priority, nowMs, {
+        category: 'collision_contact',
+      });
+    }
+  }
+}
+
+/**
+ * Purga itens expirados (TTL > 10000 ms para alertas táticos; o comunicado terminal não expira pelo TTL tático de 10s),
+ * de outra sessão (`sessionUID`), de outra época (`queueEpoch`),
+ * ou alertas táticos não terminais quando a sessão já está em estado terminal.
+ */
+export function purgeExpiredF1VoiceAlerts(
+  nowMs = Date.now(),
+  maxAgeMs = F1_VOICE_ALERT_MAX_AGE_MS
+): number {
+  evaluateF1TerminalSessionFallback(nowMs);
+  evaluateF1PendingCollisionInspection(nowMs);
+  if (f1TelemetryState.pendingVoiceAlerts.length === 0) return 0;
+
+  const isTerminalState = isF1SessionInTerminalState(f1TelemetryState);
+  const currentUid = f1TelemetryState.sessionUID;
+  const currentEpoch = f1TelemetryState.radioQueueEpoch;
+
+  const validItems: F1VoiceAlertItem[] = [];
+  let purgedCount = 0;
+
+  for (const item of f1TelemetryState.pendingVoiceAlerts) {
+    const isTerminalItem = item.isTerminalSummary === true;
+    // O comunicado terminal não expira pelo TTL tático de 10 segundos (Section 3.3, RADIO08)
+    const effectiveMaxAgeMs = isTerminalItem
+      ? Math.max(maxAgeMs, 120000)
+      : maxAgeMs;
+    const isExpired = nowMs - item.createdAtMs > effectiveMaxAgeMs;
+    const isWrongSession = item.sessionUID !== currentUid;
+    const isWrongEpoch = !isTerminalItem && item.queueEpoch !== currentEpoch;
+    const isTacticalInTerminal = isTerminalState && !isTerminalItem;
+
+    if (
+      isExpired ||
+      isWrongSession ||
+      isWrongEpoch ||
+      isTacticalInTerminal
+    ) {
+      purgedCount += 1;
+      if (isTacticalInTerminal) {
+        f1TelemetryState.radioQueueStats.purgedBySessionEnd += 1;
+      } else if (isWrongSession) {
+        f1TelemetryState.radioQueueStats.purgedBySessionReset += 1;
+      } else {
+        f1TelemetryState.radioQueueStats.purgedExpired += 1;
+      }
+    } else {
+      validItems.push(item);
+    }
+  }
+
+  f1TelemetryState.pendingVoiceAlerts = validItems;
+  return purgedCount;
+}
+
+/**
+ * Extrai o próximo alerta válido da fila de rádio F1 após purgar itens expirados ou inválidos.
+ */
+export function popNextValidF1VoiceAlert(
+  nowMs = Date.now()
+): F1VoiceAlertItem | null {
+  purgeExpiredF1VoiceAlerts(nowMs, F1_VOICE_ALERT_MAX_AGE_MS);
+  if (f1TelemetryState.pendingVoiceAlerts.length === 0) {
+    return null;
+  }
+  return f1TelemetryState.pendingVoiceAlerts.shift() || null;
+}
+
 // Fila Inteligente de Prioridade de Rádio F1 25:
-// 3 = CRÍTICA (Safety Car, VSC, Punição, Box), 2 = ALTA (Ultrapassagem, Perda de Posição), 1 = NORMAL (Volta, DRS)
-// Nunca permite que um alerta NORMAL apague um alerta ALTA ou CRÍTICA, e evita duplicatas seguidas!
+// 3 = CRÍTICA (Safety Car, VSC, Desqualificação, Bandeira Preta, Dano Crítico, Fim de Corrida),
+// 2 = ALTA (Drive Through, Stop Go, Penalização de Tempo, Dano Significativo/Ligeiro pós-colisão, Ultrapassagem),
+// 1 = NORMAL (Contacto a verificar, Advertência, Volta Invalidada, Volta, DRS)
 export function enqueueF1VoiceAlert(
   rawText: string,
-  priority: F1AlertPriority
+  priority: F1AlertPriority,
+  nowMs = Date.now(),
+  options?: {
+    isTerminalSummary?: boolean;
+    category?: F1VoiceAlertCategory;
+  }
 ): void {
   const cleanText = sanitizeF1TextFn(rawText.trim());
   if (!cleanText) return;
-  const nowMs = Date.now();
+
+  purgeExpiredF1VoiceAlerts(nowMs, F1_VOICE_ALERT_MAX_AGE_MS);
+
+  const isTerminal = Boolean(options?.isTerminalSummary);
+  if (isF1SessionInTerminalState(f1TelemetryState)) {
+    if (!isTerminal || f1TelemetryState.terminalCalloutEmitted) {
+      f1TelemetryState.radioQueueStats.droppedInTerminalState += 1;
+      return;
+    }
+  }
 
   // Evita enfileirar o mesmo alerta repetido em menos de 6 segundos
   if (
+    !isTerminal &&
     f1TelemetryState.lastEnqueuedAlertText === cleanText &&
     nowMs - f1TelemetryState.lastEnqueuedAlertAtMs < 6000
   ) {
@@ -242,10 +1621,15 @@ export function enqueueF1VoiceAlert(
   f1TelemetryState.lastEnqueuedAlertAtMs = nowMs;
 
   // Se chegar um alerta CRÍTICO (3) ou ALTA (2), descarta avisos NORMAIS (1) antigos que ainda não foram falados
-  // para que uma ultrapassagem ou Safety Car seja falado imediatamente sem atraso!
   if (priority >= 2) {
+    const beforeLen = f1TelemetryState.pendingVoiceAlerts.length;
     f1TelemetryState.pendingVoiceAlerts =
       f1TelemetryState.pendingVoiceAlerts.filter((a) => a.priority >= 2);
+    const removedLow =
+      beforeLen - f1TelemetryState.pendingVoiceAlerts.length;
+    if (removedLow > 0) {
+      f1TelemetryState.radioQueueStats.purgedLowPriority += removedLow;
+    }
   } else {
     // Se chegar um alerta NORMAL (1) mas já houver um alerta CRÍTICO (3) ou ALTA (2) esperando na fila,
     // ignora o aviso menor para não congestionar o rádio!
@@ -253,7 +1637,28 @@ export function enqueueF1VoiceAlert(
       (a) => a.priority >= 2
     );
     if (hasHighPriorityPending) {
+      f1TelemetryState.radioQueueStats.purgedLowPriority += 1;
       return;
+    }
+  }
+
+  if (isTerminal) {
+    f1TelemetryState.terminalCalloutEmitted = true;
+    // Garante no máximo um comunicado terminal por sessão na fila
+    f1TelemetryState.pendingVoiceAlerts =
+      f1TelemetryState.pendingVoiceAlerts.filter(
+        (a) => a.isTerminalSummary !== true
+      );
+    // Pré-aquece o comunicado terminal em background sem bloquear o caminho síncrono do UDP (Section 3.6)
+    if (terminalTtsPrewarmHook) {
+      const hookFn = terminalTtsPrewarmHook;
+      setImmediate(() => {
+        try {
+          hookFn(cleanText);
+        } catch {
+          // ignore
+        }
+      });
     }
   }
 
@@ -261,35 +1666,338 @@ export function enqueueF1VoiceAlert(
     text: cleanText,
     priority,
     createdAtMs: nowMs,
+    sessionUID: f1TelemetryState.sessionUID,
+    lap: f1TelemetryState.currentLap,
+    queueEpoch: f1TelemetryState.radioQueueEpoch,
+    isTerminalSummary: isTerminal ? true : undefined,
+    source: isTerminal ? 'f1_terminal' : 'f1_tactical',
+    category:
+      options?.category || (isTerminal ? 'terminal_summary' : 'tactical'),
   });
 
-  // Ordena por maior prioridade primeiro e mais antigo dentro da mesma prioridade, mantendo no máximo 3 alertas
-  f1TelemetryState.pendingVoiceAlerts.sort((a, b) =>
-    b.priority !== a.priority
-      ? b.priority - a.priority
-      : a.createdAtMs - b.createdAtMs
-  );
+  // Ordena por comunicado terminal primeiro, depois maior prioridade (3 > 2 > 1) e mais antigo dentro da mesma prioridade
+  f1TelemetryState.pendingVoiceAlerts.sort((a, b) => {
+    const aTerm = a.isTerminalSummary === true ? 1 : 0;
+    const bTerm = b.isTerminalSummary === true ? 1 : 0;
+    if (bTerm !== aTerm) return bTerm - aTerm;
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    return a.createdAtMs - b.createdAtMs;
+  });
   if (f1TelemetryState.pendingVoiceAlerts.length > 3) {
+    const droppedOverflow = f1TelemetryState.pendingVoiceAlerts.length - 3;
+    f1TelemetryState.radioQueueStats.purgedLowPriority += droppedOverflow;
     f1TelemetryState.pendingVoiceAlerts.length = 3;
   }
+}
+
+function buildProvisionalF1RaceSummary(
+  nowMs: number,
+  resultStatusOverride?: number
+): F1FinalClassificationSummary {
+  const status =
+    typeof resultStatusOverride === 'number' && resultStatusOverride >= 1
+      ? resultStatusOverride
+      : f1TelemetryState.playerResultStatus >= 3
+      ? f1TelemetryState.playerResultStatus
+      : F1PlayerResultStatus.FINISHED;
+  const pos = f1TelemetryState.position > 0 ? f1TelemetryState.position : 0;
+  const gridPos =
+    f1TelemetryState.gridPosition > 0 ? f1TelemetryState.gridPosition : 0;
+  const laps =
+    f1TelemetryState.currentLap > 0
+      ? f1TelemetryState.currentLap
+      : f1TelemetryState.totalLaps;
+  const defaultReason =
+    status === F1PlayerResultStatus.FINISHED
+      ? 15
+      : status === F1PlayerResultStatus.DISQUALIFIED
+      ? 6
+      : status === F1PlayerResultStatus.RETIRED ||
+        status === F1PlayerResultStatus.DID_NOT_FINISH
+      ? 1
+      : 0;
+
+  return {
+    sessionUID: f1TelemetryState.sessionUID,
+    packetFormat: f1TelemetryState.packetFormat,
+    recordedAtMs: nowMs,
+    isOfficial: false,
+    position: pos,
+    gridPosition: gridPos,
+    numLaps: laps,
+    points: 0,
+    numPitStops: f1TelemetryState.numPitStops,
+    resultStatus: status,
+    resultStatusLabelPt: getF1ResultStatusLabelPt(status),
+    resultReason: defaultReason,
+    resultReasonLabelPt: getF1ResultReasonLabelPt(defaultReason),
+    bestLapTimeMs: 0,
+    bestLapTimeFormatted: '',
+    totalRaceTimeSec: Number((f1TelemetryState.sessionTime || 0).toFixed(3)),
+    penaltiesTimeSec: f1TelemetryState.penaltiesSec,
+    numPenalties: f1TelemetryState.penaltiesSec > 0 ? 1 : 0,
+    numTyreStints: f1TelemetryState.numPitStops + 1,
+    tyreStintsVisual: [],
+    tyreStintsActual: [],
+    tyreStintsEndLaps: [],
+  };
+}
+
+function buildTerminalRaceCalloutText(
+  resultStatus: number,
+  position: number,
+  gridPosition: number,
+  isRaceWinner: boolean
+): string {
+  if (resultStatus === F1PlayerResultStatus.DID_NOT_FINISH) {
+    return 'Fim de corrida para nós, não conseguimos terminar.';
+  }
+  if (resultStatus === F1PlayerResultStatus.DISQUALIFIED) {
+    return 'Confirmada a desqualificação. Sessão terminada.';
+  }
+  if (resultStatus === F1PlayerResultStatus.NOT_CLASSIFIED) {
+    return 'Sessão terminada sem classificação final.';
+  }
+  if (resultStatus === F1PlayerResultStatus.RETIRED) {
+    return 'Abandono confirmado. Desliga o carro em segurança.';
+  }
+
+  // Resultado válido: FINISHED (3) ou vitória confirmada
+  if (isRaceWinner || position === 1) {
+    return pickRadioVariant('terminal_finish_p1', [
+      'Bandeira de xadrez, P1! Grande vitória, corrida impecável.',
+      'Vitória confirmada, P1! Excelente trabalho do início ao fim.',
+    ]);
+  }
+  if (position >= 2 && position <= 3) {
+    return pickRadioVariant('terminal_finish_podium', [
+      `Bandeira de xadrez, P${position}! Estamos no pódio, excelente corrida.`,
+      `Fim de corrida, P${position}! Lugar no pódio confirmado, grande condução.`,
+    ]);
+  }
+  if (position > 3) {
+    if (gridPosition > position && gridPosition - position >= 2) {
+      return `Bandeira de xadrez, terminámos em P${position}. Boa recuperação desde P${gridPosition} na grelha.`;
+    }
+    return `Bandeira de xadrez, terminámos em P${position}. Traz o carro devagar para as boxes.`;
+  }
+  return 'Bandeira de xadrez, corrida terminada. Traz o carro devagar para as boxes.';
+}
+
+export interface F1LifecycleTransitionOptions {
+  nowMs?: number;
+  reason?: string;
+  resultStatus?: number;
+  isRaceWinner?: boolean;
+  emitTerminalCallout?: boolean;
+  provisionalSummary?: F1FinalClassificationSummary;
+}
+
+/**
+ * Máquina de estados centralizada do ciclo de vida da sessão F1 (`INACTIVE`, `ACTIVE`, `CHEQUERED`, `PLAYER_FINISHED`, `SESSION_ENDED`).
+ */
+export function transitionF1SessionLifecycle(
+  targetState: F1SessionLifecycleState,
+  options?: F1LifecycleTransitionOptions
+): F1SessionLifecycleState {
+  const nowMs = options?.nowMs ?? Date.now();
+  const prevState = f1TelemetryState.sessionLifecycleState;
+
+  if (targetState === 'INACTIVE') {
+    f1TelemetryState.sessionLifecycleState = 'INACTIVE';
+    return 'INACTIVE';
+  }
+
+  if (targetState === 'ACTIVE') {
+    if (
+      prevState === 'INACTIVE' ||
+      options?.reason === 'event_SSTA'
+    ) {
+      f1TelemetryState.sessionLifecycleState = 'ACTIVE';
+      f1TelemetryState.lastPlayerActiveAtMs = nowMs;
+    }
+    return f1TelemetryState.sessionLifecycleState;
+  }
+
+  if (targetState === 'CHEQUERED') {
+    if (prevState === 'INACTIVE' || prevState === 'ACTIVE') {
+      f1TelemetryState.sessionLifecycleState = 'CHEQUERED';
+      if (f1TelemetryState.chequeredFlagAtMs <= 0) {
+        f1TelemetryState.chequeredFlagAtMs = nowMs;
+      }
+    }
+    return f1TelemetryState.sessionLifecycleState;
+  }
+
+  if (targetState === 'PLAYER_FINISHED') {
+    if (
+      typeof options?.resultStatus === 'number' &&
+      options.resultStatus >= 3
+    ) {
+      f1TelemetryState.playerResultStatus = options.resultStatus;
+    } else if (f1TelemetryState.playerResultStatus < 3) {
+      f1TelemetryState.playerResultStatus = F1PlayerResultStatus.FINISHED;
+    }
+
+    if (prevState === 'PLAYER_FINISHED' || prevState === 'SESSION_ENDED') {
+      if (options?.provisionalSummary) {
+        f1TelemetryState.lastCompletedRaceSummary = options.provisionalSummary;
+      }
+      return f1TelemetryState.sessionLifecycleState;
+    }
+
+    f1TelemetryState.sessionLifecycleState = 'PLAYER_FINISHED';
+    f1TelemetryState.playerFinishedAtMs = nowMs;
+    // Descarta qualquer inspeção tática de colisão pendente na transição terminal (ACC20)
+    f1TelemetryState.pendingCollisionInspection = null;
+
+    // 1. Limpa imediatamente todos os alertas táticos pendentes e incrementa radioQueueEpoch
+    clearF1PendingVoiceAlerts('session_end', false);
+
+    // 2. Preserva o resumo provisório (ou oficial se já veio de Packet 8)
+    if (options?.provisionalSummary) {
+      f1TelemetryState.lastCompletedRaceSummary = options.provisionalSummary;
+    } else if (
+      !f1TelemetryState.lastCompletedRaceSummary ||
+      f1TelemetryState.lastCompletedRaceSummary.sessionUID !==
+        f1TelemetryState.sessionUID ||
+      !f1TelemetryState.lastCompletedRaceSummary.isOfficial
+    ) {
+      f1TelemetryState.lastCompletedRaceSummary =
+        buildProvisionalF1RaceSummary(
+          nowMs,
+          f1TelemetryState.playerResultStatus
+        );
+    }
+
+    // 3. Emite no máximo UMA comunicação final de encerramento
+    if (
+      !f1TelemetryState.terminalCalloutEmitted &&
+      f1TelemetryState.alertsEnabled &&
+      options?.emitTerminalCallout !== false
+    ) {
+      const summary = f1TelemetryState.lastCompletedRaceSummary;
+      const effectiveStatus =
+        summary?.resultStatus || f1TelemetryState.playerResultStatus;
+      const effectivePos =
+        summary && summary.position > 0
+          ? summary.position
+          : f1TelemetryState.position;
+      const effectiveGrid =
+        summary && summary.gridPosition > 0
+          ? summary.gridPosition
+          : f1TelemetryState.gridPosition;
+      const isWinner =
+        Boolean(options?.isRaceWinner) ||
+        (effectiveStatus === F1PlayerResultStatus.FINISHED &&
+          effectivePos === 1);
+
+      const terminalText = buildTerminalRaceCalloutText(
+        effectiveStatus,
+        effectivePos,
+        effectiveGrid,
+        isWinner
+      );
+      f1TelemetryState.lastAlertAtMs = nowMs;
+      enqueueF1VoiceAlert(terminalText, 3, nowMs, {
+        isTerminalSummary: true,
+        category: 'terminal_summary',
+      });
+    }
+
+    return f1TelemetryState.sessionLifecycleState;
+  }
+
+  if (targetState === 'SESSION_ENDED') {
+    if (prevState === 'SESSION_ENDED') {
+      return 'SESSION_ENDED';
+    }
+    f1TelemetryState.sessionLifecycleState = 'SESSION_ENDED';
+    f1TelemetryState.sessionEndedAtMs = nowMs;
+    if (f1TelemetryState.playerFinishedAtMs <= 0) {
+      f1TelemetryState.playerFinishedAtMs = nowMs;
+    }
+    f1TelemetryState.pendingCollisionInspection = null;
+
+    // Purga qualquer alerta tático, mas preserva o alerta terminal único se ainda estiver por consumir na fila
+    clearF1PendingVoiceAlerts('session_end', true);
+
+    if (
+      !f1TelemetryState.lastCompletedRaceSummary &&
+      (f1TelemetryState.position > 0 || f1TelemetryState.currentLap > 0)
+    ) {
+      f1TelemetryState.lastCompletedRaceSummary =
+        buildProvisionalF1RaceSummary(
+          nowMs,
+          f1TelemetryState.playerResultStatus >= 3
+            ? f1TelemetryState.playerResultStatus
+            : F1PlayerResultStatus.FINISHED
+        );
+    }
+
+    return 'SESSION_ENDED';
+  }
+
+  return f1TelemetryState.sessionLifecycleState;
+}
+
+export type F1DrsContextState = 'active' | 'available' | 'none';
+
+/**
+ * Determina o estado contextual do DRS reutilizando a frescura por categoria:
+ * - 'active': Packet 6 (carTelemetry) fresco e drsActive === true (tem precedência se ambos forem verdadeiros)
+ * - 'available': Packet 7 (carStatus) fresco e drsAllowed === true, sem drsActive confirmado
+ * - 'none': nenhum estado fresco e verdadeiro confirmado
+ */
+export function resolveF1DrsContextState(
+  nowMs = Date.now(),
+  state: F1LiveTelemetryState = f1TelemetryState
+): F1DrsContextState {
+  const hasFreshTelemetry = isF1PacketCategoryFresh(
+    'carTelemetry',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  if (hasFreshTelemetry && state.drsActive) {
+    return 'active';
+  }
+  const hasFreshStatus = isF1PacketCategoryFresh(
+    'carStatus',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  if (hasFreshStatus && state.drsAllowed) {
+    return 'available';
+  }
+  return 'none';
 }
 
 function pickF1OvertakeCallout(
   prevPos: number,
   newPos: number,
   lapNum: number,
-  gapAheadSec = 0
+  gapAheadSec = 0,
+  nowMs = Date.now()
 ): string {
   const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
+  const hasFreshLap = isF1PacketCategoryFresh('lap', nowMs);
+  const hasFreshStatus = isF1PacketCategoryFresh('carStatus', nowMs);
+  const drsState = resolveF1DrsContextState(nowMs);
+
   const gapHint =
-    newPos > 1 && gapAheadSec > 0.1 && gapAheadSec < 15
-      ? ` O P${newPos - 1} está a ${gapAheadSec.toFixed(1).replace('.', ',')} segundos à frente!`
+    hasFreshLap && newPos > 1 && gapAheadSec > 0.1 && gapAheadSec < 15
+      ? ` O P${newPos - 1} está a ${gapAheadSec.toFixed(1).replace('.', ',')} segundos.`
       : '';
+
   if (newPos === 1) {
     const p1Lines = [
-      `Liderança da corrida, P1! Bela manobra${lapSuffix}, agora abre vantagem e controla o ritmo!`,
-      `Assumimos o P1${lapSuffix}! Ultrapassagem perfeita, pista limpa pela frente!`,
-      `P1 é nosso${lapSuffix}! Excelente execução na freada, agora gerencia os pneus e a bateria!`,
+      `Assumimos a liderança, P1${lapSuffix}. Pista livre, controla o ritmo.`,
+      `Subimos para P1${lapSuffix}. Abre margem na frente e mantém a consistência.`,
+      hasFreshStatus
+        ? `P1 confirmado${lapSuffix}. Pista limpa, gere os pneus e a bateria.`
+        : `Liderança confirmada, P1${lapSuffix}. Ar limpo pela frente, mantém a consistência.`,
     ];
     f1TelemetryState.lastOvertakeVariant =
       (f1TelemetryState.lastOvertakeVariant + 1) % p1Lines.length;
@@ -298,8 +2006,8 @@ function pickF1OvertakeCallout(
 
   if (newPos <= 3 && prevPos > 3) {
     const podiumLines = [
-      `Entramos na zona de pódio! Subimos de P${prevPos} para P${newPos}${lapSuffix}, bela manobra!${gapHint}`,
-      `P${newPos} garantido${lapSuffix}! Estamos no pódio, mantém esse ritmo forte!${gapHint}`,
+      `Subimos de P${prevPos} para P${newPos}${lapSuffix}, lugar de pódio.${gapHint || ' Mantém este ritmo.'}`,
+      `Estamos no pódio, P${newPos}${lapSuffix}.${gapHint || ' Mantém a concentração e o ritmo.'}`,
     ];
     f1TelemetryState.lastOvertakeVariant =
       (f1TelemetryState.lastOvertakeVariant + 1) % podiumLines.length;
@@ -308,14 +2016,23 @@ function pickF1OvertakeCallout(
     );
   }
 
+  const nextObjTxt = ` O próximo objetivo é o P${newPos - 1}.`;
   const lines = [
-    `Boa manobra na freada! Subimos de P${prevPos} para P${newPos}${lapSuffix}!${gapHint}`,
-    `Bela ultrapassagem por dentro! P${newPos} é nosso${lapSuffix}!${gapHint || ' Já foca no próximo carro à frente!'}`,
-    `Posição ganha! Deixamos o P${prevPos} para trás, estamos em P${newPos}${lapSuffix}.${gapHint || ' Ritmo excelente!'}`,
-    `Ultrapassagem limpa! Subimos para P${newPos}${lapSuffix}, cuida da tração na saída de curva!${gapHint}`,
-    `Isso aí, bela execução! Ganhamos o P${newPos}${lapSuffix}, mantém o pé embaixo!${gapHint}`,
-    `Passamos! P${newPos} confirmado${lapSuffix}, usa o DRS para descolar do carro de trás!`,
+    `Subimos para P${newPos}${lapSuffix}.${gapHint || nextObjTxt}`,
+    `Estamos em P${newPos}${lapSuffix}. Mantém o ritmo e aproxima-te do próximo carro.`,
+    `Subimos de P${prevPos} para P${newPos}${lapSuffix}.${gapHint || ' Foca na próxima referência.'}`,
+    `Ganhámos posição, estamos em P${newPos}${lapSuffix}.${gapHint || ' Mantém a consistência.'}`,
   ];
+  if (drsState === 'active') {
+    lines.push(
+      `Subimos para P${newPos}${lapSuffix}. DRS aberto, aproveita a reta.`
+    );
+  } else if (drsState === 'available') {
+    lines.push(
+      `Subimos para P${newPos}${lapSuffix}. DRS disponível nesta zona.`
+    );
+  }
+
   f1TelemetryState.lastOvertakeVariant =
     (f1TelemetryState.lastOvertakeVariant + 1) % lines.length;
   return sanitizeF1TextFn(lines[f1TelemetryState.lastOvertakeVariant]);
@@ -324,16 +2041,33 @@ function pickF1OvertakeCallout(
 function pickF1PositionLossCallout(
   prevPos: number,
   newPos: number,
-  lapNum: number
+  lapNum: number,
+  nowMs = Date.now()
 ): string {
   const lapSuffix = lapNum >= 1 ? ` na volta ${lapNum}` : '';
+  const hasFreshStatus = isF1PacketCategoryFresh('carStatus', nowMs);
+  const drsState = resolveF1DrsContextState(nowMs);
+
   const lines = [
-    `Perdemos posição, caímos de P${prevPos} para P${newPos}${lapSuffix}. Cola no vácuo para dar o troco no DRS!`,
-    `Caímos para P${newPos}${lapSuffix}. Cabeça fria, prepara a saída de curva e busca de volta na reta!`,
-    `Posição perdida, estamos em P${newPos}${lapSuffix}. Economiza bateria agora para contra-atacar na zona de DRS!`,
-    `Fomos ultrapassados, P${newPos} agora${lapSuffix}. Mantém a pressão no espelho dele que ele vai errar!`,
-    `Descemos de P${prevPos} para P${newPos}${lapSuffix}. Sem pânico, mantém o ritmo constante que a janela vai abrir!`,
+    `Caímos para P${newPos}${lapSuffix}. Vamos recuperar terreno.`,
+    `Estamos em P${newPos}${lapSuffix}. Mantém a concentração e protege a posição.`,
+    `Descemos de P${prevPos} para P${newPos}${lapSuffix}. Mantém o ritmo constante.`,
   ];
+  if (hasFreshStatus && f1TelemetryState.ersBatteryPct < 50) {
+    lines.push(
+      `Descemos para P${newPos}${lapSuffix}. Poupa bateria agora para preparar o ataque.`
+    );
+  }
+  if (drsState === 'active') {
+    lines.push(
+      `Caímos para P${newPos}${lapSuffix}. DRS ativo, aproveita a reta para recuperar terreno.`
+    );
+  } else if (drsState === 'available') {
+    lines.push(
+      `Caímos para P${newPos}${lapSuffix}. DRS disponível nesta zona, prepara o ataque.`
+    );
+  }
+
   f1TelemetryState.lastLossVariant =
     (f1TelemetryState.lastLossVariant + 1) % lines.length;
   return sanitizeF1TextFn(lines[f1TelemetryState.lastLossVariant]);
@@ -341,7 +2075,7 @@ function pickF1PositionLossCallout(
 
 function detectLapDataLayout(
   msg: Buffer,
-  packetFormat = 2026
+  formatSpec: F1UdpFormatSpec
 ): {
   headerSize: number;
   carStride: number;
@@ -349,13 +2083,10 @@ function detectLapDataLayout(
   playerCarIdx: number;
   numCars: number;
 } | null {
-  // No Formato UDP 2026 (F1 25 Expansão 2026 com 11 equipes), m_lapData tem 24 carros (m_lapData[24]).
-  // Nos Formatos 2023/2024/2025, m_lapData tem 22 carros (m_lapData[22]).
-  const candidateCarCounts =
-    packetFormat >= 2026 ? [24, 22, 20] : [22, 24, 20];
-  const candidateHeaders = [29, 28, 30, 24, 31, 32];
+  const candidateCarCounts = formatSpec.candidateCarCounts;
+  const candidateHeaders = [formatSpec.headerSize, 28, 30, 24, 31, 32];
   const candidateTrails = [2, 0, 1, 3, 4, 6, 8];
-  const priorityOffsets = [32, 33, 34, 30, 31, 35, 36, 37, 38];
+  const priorityOffsets = [...formatSpec.lapDataPacket.priorityPosOffsets];
 
   let bestMatch: {
     headerSize: number;
@@ -370,7 +2101,11 @@ function detectLapDataLayout(
     for (const h of candidateHeaders) {
       for (const trail of candidateTrails) {
         const rem = msg.length - h - trail;
-        if (rem < numCars * 40 || rem > numCars * 72 || rem % numCars !== 0) {
+        if (
+          rem < numCars * formatSpec.lapDataPacket.minStride ||
+          rem > numCars * formatSpec.lapDataPacket.maxStride ||
+          rem % numCars !== 0
+        ) {
           continue;
         }
         const stride = rem / numCars;
@@ -400,7 +2135,7 @@ function detectLapDataLayout(
           const playerInvalid = msg.readUInt8(playerBase + off + 5);
 
           // Valida os 6 bytes consecutivos reais da estrutura LapData da EA Sports:
-          // [0]=carPosition(1..24), [1]=currentLapNum(0..200), [2]=pitStatus(0..2),
+          // [0]=carPosition(1..numCars), [1]=currentLapNum(0..200), [2]=pitStatus(0..2),
           // [3]=numPitStops(0..25), [4]=sector(0..2), [5]=currentLapInvalid(0..1)
           if (
             playerPos < 1 ||
@@ -451,12 +2186,13 @@ function detectLapDataLayout(
           let score = activeCars * 15;
           if (seenPositions.has(1)) score += 25;
           if (activeCars >= 10 && maxPosSeen === activeCars) score += 30;
-          if (h === 29) score += 25;
+          if (h === formatSpec.headerSize) score += 25;
           if (trail === 2) score += 25;
-          if (off === 32 || off === 33 || off === 30) score += 35;
+          if (off === formatSpec.lapDataPacket.officialPosOffset) score += 40;
+          else if (off === 32 || off === 33 || off === 30) score += 35;
           else if (off >= 30 && off <= 35) score += 20;
-          if (packetFormat >= 2026 && numCars === 24) score += 30;
-          if (packetFormat < 2026 && numCars === 22) score += 30;
+          if (numCars === formatSpec.maxCars) score += 30;
+          if (stride === formatSpec.lapDataPacket.officialStride) score += 25;
 
           if (laps.length >= 2) {
             const minLap = Math.min(...laps);
@@ -479,35 +2215,43 @@ function detectLapDataLayout(
     }
   }
 
-  // Fallback direto para a geometria oficial do PacketLapData (ID=2) caso o jogador esteja em Time Trial ou volta única
-  if (!bestMatch && msg.length >= 900) {
-    const h = 29;
-    const numCars =
-      (msg.length - h - 2) % 24 === 0
-        ? 24
-        : (msg.length - h - 2) % 22 === 0
-        ? 22
-        : packetFormat >= 2026
-        ? 24
-        : 22;
+  // Fallback direto para a geometria oficial do PacketLapData (ID=2) do formato validado
+  if (
+    !bestMatch &&
+    msg.length >=
+      formatSpec.headerSize + 20 * formatSpec.lapDataPacket.minStride
+  ) {
+    const h = formatSpec.headerSize;
+    let numCars = formatSpec.maxCars;
+    for (const candidateCars of formatSpec.candidateCarCounts) {
+      if ((msg.length - h - 2) % candidateCars === 0) {
+        numCars = candidateCars;
+        break;
+      }
+    }
     const stride = Math.floor((msg.length - h) / numCars);
-    const pIdx = msg.readUInt8(27) < numCars ? msg.readUInt8(27) : 0;
-    const playerBase = h + pIdx * stride;
+    if (
+      stride >= formatSpec.lapDataPacket.minStride &&
+      stride <= formatSpec.lapDataPacket.maxStride
+    ) {
+      const pIdx = msg.readUInt8(27) < numCars ? msg.readUInt8(27) : 0;
+      const playerBase = h + pIdx * stride;
 
-    for (const off of [32, 33, 30, 34, 31, 35]) {
-      if (playerBase + off + 5 < msg.length) {
-        const pos = msg.readUInt8(playerBase + off);
-        const pit = msg.readUInt8(playerBase + off + 2);
-        const sec = msg.readUInt8(playerBase + off + 4);
-        const inv = msg.readUInt8(playerBase + off + 5);
-        if (pos >= 1 && pos <= numCars && pit <= 2 && sec <= 2 && inv <= 1) {
-          return {
-            headerSize: h,
-            carStride: stride,
-            posOffset: off,
-            playerCarIdx: pIdx,
-            numCars,
-          };
+      for (const off of formatSpec.lapDataPacket.priorityPosOffsets) {
+        if (playerBase + off + 5 < msg.length) {
+          const pos = msg.readUInt8(playerBase + off);
+          const pit = msg.readUInt8(playerBase + off + 2);
+          const sec = msg.readUInt8(playerBase + off + 4);
+          const inv = msg.readUInt8(playerBase + off + 5);
+          if (pos >= 1 && pos <= numCars && pit <= 2 && sec <= 2 && inv <= 1) {
+            return {
+              headerSize: h,
+              carStride: stride,
+              posOffset: off,
+              playerCarIdx: pIdx,
+              numCars,
+            };
+          }
         }
       }
     }
@@ -516,13 +2260,42 @@ function detectLapDataLayout(
   return bestMatch;
 }
 
-export function resetF1SessionTelemetryState(): void {
+/**
+ * Invalida exclusivamente os dados voláteis associados ao carro anterior quando
+ * `playerCarIndex` muda dentro da mesma sessão, preservando o estado de sessão
+ * (Packet 1: meteorologia, totalLaps, safetyCarStatus, sessionUID) e preferências.
+ */
+export function invalidateF1PlayerCarTelemetryState(
+  nextPlayerCarIndex = -1
+): void {
+  clearF1EventDeduplicationTables();
+  f1TelemetryState.playerCarIndex = nextPlayerCarIndex;
+  f1TelemetryState.hasLapPacket = false;
+  f1TelemetryState.hasCarTelemetryPacket = false;
+  f1TelemetryState.hasCarStatusPacket = false;
+  f1TelemetryState.hasCarDamagePacket = false;
+  f1TelemetryState.lastLapPacketAtMs = 0;
+  f1TelemetryState.lastCarTelemetryPacketAtMs = 0;
+  f1TelemetryState.lastCarStatusPacketAtMs = 0;
+  f1TelemetryState.lastCarDamagePacketAtMs = 0;
+  delete f1TelemetryState.packetReceivedAtMs[2];
+  delete f1TelemetryState.packetReceivedAtMs[6];
+  delete f1TelemetryState.packetReceivedAtMs[7];
+  delete f1TelemetryState.packetReceivedAtMs[10];
+
   f1TelemetryState.position = 0;
   f1TelemetryState.candidatePosition = 0;
   f1TelemetryState.candidatePositionSinceMs = 0;
   f1TelemetryState.currentLap = 0;
-  f1TelemetryState.totalLaps = 0;
   f1TelemetryState.pitStatus = 0;
+  f1TelemetryState.gridPosition = 0;
+  f1TelemetryState.numPitStops = 0;
+  f1TelemetryState.playerResultStatus = 0;
+  f1TelemetryState.speedKmh = 0;
+  f1TelemetryState.gear = 0;
+  f1TelemetryState.engineRpm = 0;
+  f1TelemetryState.drsActive = false;
+  f1TelemetryState.drsAllowed = false;
   f1TelemetryState.gapToCarAheadSec = 0;
   f1TelemetryState.gapToCarBehindSec = 0;
   f1TelemetryState.lastLapGapAheadSec = 0;
@@ -531,9 +2304,60 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.paceDeltaBehindSec = 0;
   f1TelemetryState.penaltiesSec = 0;
   f1TelemetryState.cornerWarnings = 0;
-  f1TelemetryState.safetyCarStatus = 0;
-  f1TelemetryState.urgencyLevel = 'calm';
-  f1TelemetryState.lastDrsDefenseAlertAtMs = 0;
+  f1TelemetryState.currentLapInvalid = 0;
+  f1TelemetryState.totalWarnings = 0;
+  f1TelemetryState.unservedDriveThroughPens = 0;
+  f1TelemetryState.unservedStopGoPens = 0;
+  f1TelemetryState.pitStopShouldServePen = 0;
+  f1TelemetryState.lastServedStopGoTimeSec = 0;
+  f1TelemetryState.lastDriveThroughServedAtMs = 0;
+  f1TelemetryState.lastStopGoServedAtMs = 0;
+  f1TelemetryState.lastPenaltyRecord = null;
+  f1TelemetryState.penaltyHistory = [];
+
+  f1TelemetryState.fuelInTankKg = 0;
+  f1TelemetryState.fuelRemainingLaps = 0;
+  f1TelemetryState.fuelMix = 0;
+  f1TelemetryState.ersBatteryPct = 0;
+  f1TelemetryState.ersDeployMode = 0;
+  f1TelemetryState.visualTyreCompound = '';
+  f1TelemetryState.visualTyreLabelPt = '';
+  f1TelemetryState.tyresAgeLaps = 0;
+
+  f1TelemetryState.tyresWear = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.maxTyreWear = 0;
+  f1TelemetryState.mostWornTyreLabelPt = '';
+  f1TelemetryState.tyresDamage = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.brakesDamage = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.tyreBlisters = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.frontLeftWingDamage = 0;
+  f1TelemetryState.frontRightWingDamage = 0;
+  f1TelemetryState.rearWingDamage = 0;
+  f1TelemetryState.floorDamage = 0;
+  f1TelemetryState.diffuserDamage = 0;
+  f1TelemetryState.sidepodDamage = 0;
+  f1TelemetryState.drsFault = 0;
+  f1TelemetryState.ersFault = 0;
+  f1TelemetryState.gearBoxDamage = 0;
+  f1TelemetryState.engineDamage = 0;
+  f1TelemetryState.engineMGUHWear = 0;
+  f1TelemetryState.engineESWear = 0;
+  f1TelemetryState.engineCEWear = 0;
+  f1TelemetryState.engineICEWear = 0;
+  f1TelemetryState.engineMGUKWear = 0;
+  f1TelemetryState.engineTCWear = 0;
+  f1TelemetryState.engineBlown = 0;
+  f1TelemetryState.engineSeized = 0;
+  f1TelemetryState.lastDamageSnapshot = null;
+  f1TelemetryState.pendingCollisionInspection = null;
+  f1TelemetryState.lastResolvedCollisionInspection = null;
+  f1TelemetryState.lastWarnedDamageByComponent = {};
+  f1TelemetryState.lastWarnedDamageAtMsByComponent = {};
+
+  f1TelemetryState.tyresSurfaceTempC = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.tyresInnerTempC = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.engineTempC = 0;
+
   f1TelemetryState.warnedTyreWear50 = false;
   f1TelemetryState.warnedTyreWear70 = false;
   f1TelemetryState.warnedLowFuel = false;
@@ -541,9 +2365,3425 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.warnedFullErs = false;
   f1TelemetryState.lastWarnedFrontWingDamage = 0;
   f1TelemetryState.lastWarnedRearWingDamage = 0;
+  f1TelemetryState.lastLapSummaryLap = 0;
+  maxLapSummarizedInSession = 0;
+  f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(f1TelemetryState);
+}
+
+/**
+ * Invalida o estado dependente do layout quando o `packetFormat` muda,
+ * reconstruindo a validação do layout para o novo formato.
+ */
+export function invalidateF1FormatDependentState(nextFormat = 0): void {
+  f1TelemetryState.lockedPacketFormat = nextFormat;
   f1TelemetryState.lockedHeaderSize = -1;
   f1TelemetryState.lockedCarStride = -1;
   f1TelemetryState.lockedPosOffset = -1;
+  f1TelemetryState.hasLoggedLapPacket = false;
+  f1TelemetryState.lastOverallFrameByPacketId = {};
+  f1TelemetryState.lastFrameByPacketId = {};
+  invalidateF1PlayerCarTelemetryState(f1TelemetryState.playerCarIndex);
+}
+
+/**
+ * Limpa integralmente os dados voláteis da sessão anterior, caches de comparação
+ * de posição/ritmo, histórico de pacotes por tipo, alertas pendentes, cooldowns
+ * e dados de carro/pneus, preservando as preferências do utilizador (`alertsEnabled`, `raceEngineerMode`),
+ * o resumo da última corrida concluída (`lastCompletedRaceSummary`) e o contador monotónico `radioQueueEpoch`.
+ */
+export function resetF1SessionTelemetryState(): void {
+  clearF1PendingVoiceAlerts('session_reset', false);
+  clearF1EventDeduplicationTables();
+  activeSessionUidBigInt = null;
+  f1TelemetryState.lastPacketAtMs = 0;
+  f1TelemetryState.lockedPacketFormat = 0;
+  f1TelemetryState.sessionUID = '';
+  f1TelemetryState.sessionTime = 0;
+  f1TelemetryState.frameIdentifier = 0;
+  f1TelemetryState.overallFrameIdentifier = 0;
+  f1TelemetryState.playerCarIndex = -1;
+  f1TelemetryState.secondaryPlayerCarIndex = 255;
+
+  f1TelemetryState.sessionLifecycleState = 'INACTIVE';
+  f1TelemetryState.hasEventPacket = false;
+  f1TelemetryState.hasFinalClassificationPacket = false;
+  f1TelemetryState.lastEventPacketAtMs = 0;
+  f1TelemetryState.lastFinalClassificationPacketAtMs = 0;
+  f1TelemetryState.lastEventStringCode = '';
+  f1TelemetryState.chequeredFlagAtMs = 0;
+  f1TelemetryState.playerFinishedAtMs = 0;
+  f1TelemetryState.sessionEndedAtMs = 0;
+  f1TelemetryState.lastPlayerActiveAtMs = 0;
+  f1TelemetryState.raceWinnerVehicleIdx = -1;
+  f1TelemetryState.playerResultStatus = 0;
+  f1TelemetryState.gridPosition = 0;
+  f1TelemetryState.numPitStops = 0;
+  f1TelemetryState.terminalCalloutEmitted = false;
+  f1TelemetryState.finalClassification = null;
+
+  f1TelemetryState.hasSessionPacket = false;
+  f1TelemetryState.hasLapPacket = false;
+  f1TelemetryState.hasCarTelemetryPacket = false;
+  f1TelemetryState.hasCarStatusPacket = false;
+  f1TelemetryState.hasCarDamagePacket = false;
+
+  f1TelemetryState.lastSessionPacketAtMs = 0;
+  f1TelemetryState.lastLapPacketAtMs = 0;
+  f1TelemetryState.lastCarTelemetryPacketAtMs = 0;
+  f1TelemetryState.lastCarStatusPacketAtMs = 0;
+  f1TelemetryState.lastCarDamagePacketAtMs = 0;
+  f1TelemetryState.packetReceivedAtMs = {};
+
+  f1TelemetryState.lastOverallFrameByPacketId = {};
+  f1TelemetryState.lastFrameByPacketId = {};
+
+  f1TelemetryState.position = 0;
+  f1TelemetryState.candidatePosition = 0;
+  f1TelemetryState.candidatePositionSinceMs = 0;
+  f1TelemetryState.currentLap = 0;
+  f1TelemetryState.totalLaps = 0;
+  f1TelemetryState.pitStatus = 0;
+  f1TelemetryState.speedKmh = 0;
+  f1TelemetryState.gear = 0;
+  f1TelemetryState.engineRpm = 0;
+  f1TelemetryState.drsActive = false;
+  f1TelemetryState.drsAllowed = false;
+  f1TelemetryState.gapToCarAheadSec = 0;
+  f1TelemetryState.gapToCarBehindSec = 0;
+  f1TelemetryState.lastLapGapAheadSec = 0;
+  f1TelemetryState.lastLapGapBehindSec = 0;
+  f1TelemetryState.paceDeltaAheadSec = 0;
+  f1TelemetryState.paceDeltaBehindSec = 0;
+  f1TelemetryState.penaltiesSec = 0;
+  f1TelemetryState.cornerWarnings = 0;
+  f1TelemetryState.currentLapInvalid = 0;
+  f1TelemetryState.totalWarnings = 0;
+  f1TelemetryState.unservedDriveThroughPens = 0;
+  f1TelemetryState.unservedStopGoPens = 0;
+  f1TelemetryState.pitStopShouldServePen = 0;
+  f1TelemetryState.lastServedStopGoTimeSec = 0;
+  f1TelemetryState.lastDriveThroughServedAtMs = 0;
+  f1TelemetryState.lastStopGoServedAtMs = 0;
+  f1TelemetryState.lastPenaltyRecord = null;
+  f1TelemetryState.penaltyHistory = [];
+  f1TelemetryState.safetyCarStatus = 0;
+  f1TelemetryState.weatherStatus = 0;
+  f1TelemetryState.trackTempC = 0;
+  f1TelemetryState.airTempC = 0;
+  f1TelemetryState.urgencyLevel = 'calm';
+
+  f1TelemetryState.fuelInTankKg = 0;
+  f1TelemetryState.fuelRemainingLaps = 0;
+  f1TelemetryState.fuelMix = 0;
+  f1TelemetryState.ersBatteryPct = 0;
+  f1TelemetryState.ersDeployMode = 0;
+  f1TelemetryState.visualTyreCompound = '';
+  f1TelemetryState.visualTyreLabelPt = '';
+  f1TelemetryState.tyresAgeLaps = 0;
+
+  f1TelemetryState.tyresWear = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.maxTyreWear = 0;
+  f1TelemetryState.mostWornTyreLabelPt = '';
+  f1TelemetryState.tyresDamage = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.brakesDamage = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.tyreBlisters = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.frontLeftWingDamage = 0;
+  f1TelemetryState.frontRightWingDamage = 0;
+  f1TelemetryState.rearWingDamage = 0;
+  f1TelemetryState.floorDamage = 0;
+  f1TelemetryState.diffuserDamage = 0;
+  f1TelemetryState.sidepodDamage = 0;
+  f1TelemetryState.drsFault = 0;
+  f1TelemetryState.ersFault = 0;
+  f1TelemetryState.gearBoxDamage = 0;
+  f1TelemetryState.engineDamage = 0;
+  f1TelemetryState.engineMGUHWear = 0;
+  f1TelemetryState.engineESWear = 0;
+  f1TelemetryState.engineCEWear = 0;
+  f1TelemetryState.engineICEWear = 0;
+  f1TelemetryState.engineMGUKWear = 0;
+  f1TelemetryState.engineTCWear = 0;
+  f1TelemetryState.engineBlown = 0;
+  f1TelemetryState.engineSeized = 0;
+  f1TelemetryState.lastDamageSnapshot = null;
+  f1TelemetryState.pendingCollisionInspection = null;
+  f1TelemetryState.lastResolvedCollisionInspection = null;
+  f1TelemetryState.lastWarnedDamageByComponent = {};
+  f1TelemetryState.lastWarnedDamageAtMsByComponent = {};
+
+  f1TelemetryState.tyresSurfaceTempC = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.tyresInnerTempC = { rl: 0, rr: 0, fl: 0, fr: 0 };
+  f1TelemetryState.engineTempC = 0;
+
+  f1TelemetryState.lastAlertAtMs = 0;
+  f1TelemetryState.lastDrsAlertAtMs = 0;
+  f1TelemetryState.lastDrsDefenseAlertAtMs = 0;
+  f1TelemetryState.lastErsAlertAtMs = 0;
+  f1TelemetryState.warnedTyreWear50 = false;
+  f1TelemetryState.warnedTyreWear70 = false;
+  f1TelemetryState.warnedLowFuel = false;
+  f1TelemetryState.warnedLowErs = false;
+  f1TelemetryState.warnedFullErs = false;
+  f1TelemetryState.lastWarnedFrontWingDamage = 0;
+  f1TelemetryState.lastWarnedRearWingDamage = 0;
+  f1TelemetryState.lastLapSummaryLap = 0;
+  maxLapSummarizedInSession = 0;
+  f1TelemetryState.lastRadioVariantByCategory = {};
+  f1TelemetryState.lastSpokenVariantTextByCategory = {};
+  f1TelemetryState.lockedHeaderSize = -1;
+  f1TelemetryState.lockedCarStride = -1;
+  f1TelemetryState.lockedPosOffset = -1;
+  f1TelemetryState.hasLoggedLapPacket = false;
+
+  f1TelemetryState.pendingVoiceAlerts = [];
+  f1TelemetryState.lastEnqueuedAlertText = '';
+  f1TelemetryState.lastEnqueuedAlertAtMs = 0;
+}
+
+/**
+ * Processador determinístico e auditável de pacotes binários UDP F1 (2023, 2024, 2025 e 2026).
+ * Chamado diretamente pelo socket UDP 20777 e pela bateria de testes simulados.
+ */
+export function processF1UdpPacketBuffer(
+  msg: Buffer,
+  nowMs = Date.now()
+): F1PacketProcessOutcome {
+  evaluateF1TerminalSessionFallback(nowMs);
+  evaluateF1PendingCollisionInspection(nowMs);
+
+  const headerValidation = parseAndValidateF1PacketHeader(msg);
+  if (
+    !headerValidation.ok ||
+    !headerValidation.header ||
+    !headerValidation.formatSpec
+  ) {
+    return {
+      accepted: false,
+      reason: headerValidation.reason,
+      packetId:
+        Buffer.isBuffer(msg) && msg.length >= 7 ? msg.readUInt8(6) : null,
+      packetFormat:
+        Buffer.isBuffer(msg) && msg.length >= 2 ? msg.readUInt16LE(0) : null,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered: false,
+      playerCarChanged: false,
+      formatChanged: false,
+      flashbackDetected: false,
+    };
+  }
+
+  const { header, formatSpec } = headerValidation;
+  const { packetFormat, packetId } = header;
+
+  // Validação estrutural de comprimento por tipo de pacote ANTES de mutar histórico de frames ou sessão
+  if (packetId === 1) {
+    if (msg.length < formatSpec.sessionPacket.minLength) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  } else if (packetId === 2) {
+    if (
+      msg.length <
+      formatSpec.headerSize + 20 * formatSpec.lapDataPacket.minStride
+    ) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  } else if (packetId === 3) {
+    if (msg.length < F1_EVENT_PACKET_SIZE_BYTES) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+    if (msg.length !== F1_EVENT_PACKET_SIZE_BYTES) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  } else if (packetId === 6) {
+    if (
+      msg.length <
+      formatSpec.headerSize + 20 * formatSpec.carTelemetryPacket.minStride
+    ) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  } else if (packetId === 7) {
+    if (
+      msg.length <
+      formatSpec.headerSize + 20 * formatSpec.carStatusPacket.minStride
+    ) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  } else if (packetId === 8) {
+    const expectedFinalClassSize =
+      formatSpec.headerSize +
+      1 +
+      formatSpec.maxCars * F1_FINAL_CLASSIFICATION_STRIDE_BYTES;
+    if (msg.length < expectedFinalClassSize) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+    if (msg.length !== expectedFinalClassSize) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+    const numCarsInClass = msg.readUInt8(29);
+    if (numCarsInClass < 1 || numCarsInClass > formatSpec.maxCars) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  } else if (packetId === 10) {
+    const expectedOfficialDamageSize =
+      formatSpec.headerSize +
+      formatSpec.maxCars * F1_CAR_DAMAGE_OFFICIAL_STRIDE_BYTES;
+    if (packetFormat === 2025 || packetFormat === 2026) {
+      if (msg.length < expectedOfficialDamageSize) {
+        return {
+          accepted: false,
+          reason: 'payload_truncated',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered: false,
+          playerCarChanged: false,
+          formatChanged: false,
+          flashbackDetected: false,
+        };
+      }
+      if (msg.length !== expectedOfficialDamageSize) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered: false,
+          playerCarChanged: false,
+          formatChanged: false,
+          flashbackDetected: false,
+        };
+      }
+    } else if (
+      msg.length <
+      formatSpec.headerSize + 20 * formatSpec.carDamagePacket.minStride
+    ) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+  }
+
+  let sessionResetTriggered = false;
+  let playerCarChanged = false;
+  let formatChanged = false;
+  let flashbackDetected = false;
+  const prevLockedFormat = f1TelemetryState.lockedPacketFormat;
+
+  // 1. Deteção de mudança de sessão por sessionUID (uint64 lossless) ou inatividade > 20s
+  const incomingUid = header.sessionUidBigInt;
+  if (incomingUid !== 0n) {
+    if (
+      activeSessionUidBigInt !== null &&
+      activeSessionUidBigInt !== 0n &&
+      incomingUid !== activeSessionUidBigInt
+    ) {
+      resetF1SessionTelemetryState();
+      sessionResetTriggered = true;
+    } else if (
+      f1TelemetryState.lastPacketAtMs > 0 &&
+      nowMs - f1TelemetryState.lastPacketAtMs > 20000 &&
+      activeSessionUidBigInt === null
+    ) {
+      resetF1SessionTelemetryState();
+      sessionResetTriggered = true;
+    }
+    activeSessionUidBigInt = incomingUid;
+    f1TelemetryState.sessionUID = header.sessionUID;
+  } else {
+    // sessionUID ausente ou zero (0n): NUNCA provoca resets repetidos!
+    if (
+      f1TelemetryState.lastPacketAtMs > 0 &&
+      nowMs - f1TelemetryState.lastPacketAtMs > 20000
+    ) {
+      resetF1SessionTelemetryState();
+      sessionResetTriggered = true;
+    }
+    if (activeSessionUidBigInt === null) {
+      activeSessionUidBigInt = 0n;
+    }
+    if (!f1TelemetryState.sessionUID) {
+      f1TelemetryState.sessionUID = '0';
+    }
+  }
+
+  // 2. Deteção de mudança de packetFormat -> invalida estado dependente do formato e reconstrói layout
+  if (prevLockedFormat !== 0 && packetFormat !== prevLockedFormat) {
+    invalidateF1FormatDependentState(packetFormat);
+    formatChanged = true;
+  } else if (f1TelemetryState.lockedPacketFormat === 0) {
+    f1TelemetryState.lockedPacketFormat = packetFormat;
+  }
+
+  // 3. Deteção de mudança de playerCarIndex -> invalida dados associados ao carro anterior
+  if (
+    f1TelemetryState.playerCarIndex >= 0 &&
+    header.playerCarIndex !== f1TelemetryState.playerCarIndex
+  ) {
+    invalidateF1PlayerCarTelemetryState(header.playerCarIndex);
+    playerCarChanged = true;
+  }
+
+  // 4. Ordenação e frescura por packetId usando overallFrameIdentifier (com suporte a Flashbacks e rollover uint32)
+  const prevOverallFrame =
+    f1TelemetryState.lastOverallFrameByPacketId[packetId];
+  const prevFrame = f1TelemetryState.lastFrameByPacketId[packetId];
+
+  if (typeof prevOverallFrame === 'number') {
+    const order = compareUint32FrameOrder(
+      header.overallFrameIdentifier,
+      prevOverallFrame
+    );
+    if (order === 'duplicate') {
+      return {
+        accepted: false,
+        reason: 'duplicate_frame',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected: false,
+      };
+    }
+    if (order === 'out_of_order') {
+      return {
+        accepted: false,
+        reason: 'out_of_order_frame',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected: false,
+      };
+    }
+
+    // Se overallFrameIdentifier avançou mas frameIdentifier recuou, ocorreu um Flashback legítimo!
+    if (typeof prevFrame === 'number') {
+      const frameOrder = compareUint32FrameOrder(
+        header.frameIdentifier,
+        prevFrame
+      );
+      if (frameOrder === 'out_of_order') {
+        flashbackDetected = true;
+        pruneF1DeduplicationOnFlashback(header.frameIdentifier);
+      }
+    }
+  }
+
+  // Helper seguro de resolução de Stride para pacotes por carro usando a especificação explícita do formato
+  // Prioriza o officialStride do formato ativo antes de aceitar strides alternativos dentro de [minStride, maxStride].
+  const resolveCarPacketBase = (
+    trailCandidates: readonly number[],
+    minStride: number,
+    maxStride: number,
+    officialStride: number
+  ): { base: number; stride: number; numCars: number } | null => {
+    const headerLen = formatSpec.headerSize;
+    if (msg.length <= headerLen + 20 * minStride) return null;
+    const carCounts = formatSpec.candidateCarCounts;
+
+    // 1.ª passagem: correspondência exata com o officialStride do formato validado
+    for (const nCars of carCounts) {
+      for (const trail of trailCandidates) {
+        const rem = msg.length - headerLen - trail;
+        if (rem > 0 && rem % nCars === 0) {
+          const s = rem / nCars;
+          if (s === officialStride) {
+            const rawIdx =
+              header.playerCarIndex < nCars ? header.playerCarIndex : 0;
+            const base = headerLen + rawIdx * s;
+            if (base + s <= msg.length) {
+              return { base, stride: s, numCars: nCars };
+            }
+          }
+        }
+      }
+    }
+
+    // 2.ª passagem: correspondência dentro dos limites [minStride, maxStride] do formato
+    for (const nCars of carCounts) {
+      for (const trail of trailCandidates) {
+        const rem = msg.length - headerLen - trail;
+        if (rem > 0 && rem % nCars === 0) {
+          const s = rem / nCars;
+          if (s >= minStride && s <= maxStride) {
+            const rawIdx =
+              header.playerCarIndex < nCars ? header.playerCarIndex : 0;
+            const base = headerLen + rawIdx * s;
+            if (base + s <= msg.length) {
+              return { base, stride: s, numCars: nCars };
+            }
+          }
+        }
+      }
+    }
+    const fallbackCars = formatSpec.maxCars;
+    const fallbackStride = Math.floor((msg.length - headerLen) / fallbackCars);
+    if (fallbackStride >= minStride && fallbackStride <= maxStride) {
+      const pIdx =
+        header.playerCarIndex < fallbackCars ? header.playerCarIndex : 0;
+      const base = headerLen + pIdx * fallbackStride;
+      if (base + fallbackStride <= msg.length) {
+        return { base, stride: fallbackStride, numCars: fallbackCars };
+      }
+    }
+    return null;
+  };
+
+  // ==========================================================================
+  // PACKET ID 1 = Session Packet (Weather, Track/Air Temp, Total Laps, Safety Car status)
+  // ==========================================================================
+  if (packetId === 1) {
+    const sSpec = formatSpec.sessionPacket;
+    const sHeader = formatSpec.headerSize; // 29 bytes
+    if (
+      msg.length < sSpec.minLength ||
+      sSpec.safetyCarStatusOffset >= msg.length ||
+      sSpec.numMarshalZonesOffset >= msg.length
+    ) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // Valida numMarshalZones (offset 47, 0..21), mantendo o offset fixo (153) da matriz MarshalZone[21]
+    const numMarshalZones = msg.readUInt8(sSpec.numMarshalZonesOffset);
+    if (numMarshalZones > sSpec.marshalZoneCount) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    const scStatus = msg.readUInt8(sSpec.safetyCarStatusOffset);
+    if (scStatus > 3) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // Regista receção confirmada do Packet 1
+    const hadPreviousSessionPacket = f1TelemetryState.hasSessionPacket;
+    const prevScStatus = f1TelemetryState.safetyCarStatus;
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[1] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[1] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[1] = nowMs;
+    f1TelemetryState.hasSessionPacket = true;
+    f1TelemetryState.lastSessionPacketAtMs = nowMs;
+
+    if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+      transitionF1SessionLifecycle('ACTIVE', {
+        nowMs,
+        reason: 'packet_1_session',
+      });
+    }
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    const weather = msg.readUInt8(sHeader);
+    const trackTemp = msg.readInt8(sHeader + 1);
+    const airTemp = msg.readInt8(sHeader + 2);
+    const totLaps = msg.readUInt8(sHeader + 3);
+    if (weather <= 5) f1TelemetryState.weatherStatus = weather;
+    if (trackTemp >= -10 && trackTemp <= 85) {
+      f1TelemetryState.trackTempC = trackTemp;
+    }
+    if (airTemp >= -10 && airTemp <= 65) {
+      f1TelemetryState.airTempC = airTemp;
+    }
+    if (totLaps >= 1 && totLaps <= 200) {
+      f1TelemetryState.totalLaps = totLaps;
+    }
+
+    // Enumeração oficial m_safetyCarStatus:
+    // 0 = NONE, 1 = FULL_SAFETY_CAR, 2 = VIRTUAL_SAFETY_CAR, 3 = FORMATION_LAP
+    // NUNCA classificar scStatus === 3 como Bandeira Vermelha!
+    if (
+      !isF1SessionInTerminalState(f1TelemetryState) &&
+      f1TelemetryState.alertsEnabled &&
+      scStatus >= 1 &&
+      (!hadPreviousSessionPacket || scStatus !== prevScStatus)
+    ) {
+      if (scStatus === F1SafetyCarStatus.FULL_SAFETY_CAR) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Safety Car na pista! Reduz o ritmo e confirma se aproveitamos a janela de box.',
+          3,
+          nowMs
+        );
+      } else if (scStatus === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Safety Car Virtual ativado! Mantém o delta positivo e poupa pneus.',
+          3,
+          nowMs
+        );
+      } else if (scStatus === F1SafetyCarStatus.FORMATION_LAP) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Volta de formação em curso. Aquece bem os pneus e os travões antes de alinhar na grelha.',
+          1,
+          nowMs
+        );
+      }
+    }
+
+    f1TelemetryState.safetyCarStatus = scStatus;
+    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
+      f1TelemetryState,
+      nowMs
+    );
+
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // ==========================================================================
+  // PACKET ID 3 = Event Packet (45 bytes: SSTA, CHQF, RCWN, SEND, COLL, PENA, DTSV, SGSV, etc.)
+  // ==========================================================================
+  if (packetId === 3) {
+    // Valida que os 4 bytes em 29..32 correspondem a caracteres ASCII imprimíveis
+    for (let i = 29; i < 33; i++) {
+      const ch = msg.readUInt8(i);
+      if (ch < 0x20 || ch > 0x7e) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+    }
+
+    const eventCode = msg.toString('ascii', 29, 33);
+    if (eventCode === 'RCWN') {
+      const winnerIdxCheck = msg.readUInt8(33);
+      if (winnerIdxCheck >= formatSpec.maxCars) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+    } else if (eventCode === 'COLL') {
+      const v1Check = msg.readUInt8(33);
+      const v2Check = msg.readUInt8(34);
+      if (
+        v1Check >= formatSpec.maxCars ||
+        v2Check >= formatSpec.maxCars ||
+        v1Check === v2Check
+      ) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+      if (packetFormat === 2026) {
+        const sevCheck = msg.readUInt8(35);
+        if (sevCheck > 2) {
+          return {
+            accepted: false,
+            reason: 'layout_unverified',
+            packetId,
+            packetFormat,
+            sessionUID: f1TelemetryState.sessionUID,
+            sessionResetTriggered,
+            playerCarChanged,
+            formatChanged,
+            flashbackDetected,
+          };
+        }
+      }
+    } else if (eventCode === 'PENA') {
+      const penVehIdxCheck = msg.readUInt8(35);
+      const penOtherIdxCheck = msg.readUInt8(36);
+      if (
+        penVehIdxCheck >= formatSpec.maxCars ||
+        (penOtherIdxCheck >= formatSpec.maxCars && penOtherIdxCheck !== 255)
+      ) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+    } else if (eventCode === 'DTSV') {
+      const dtVehIdxCheck = msg.readUInt8(33);
+      if (dtVehIdxCheck >= formatSpec.maxCars) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+    } else if (eventCode === 'SGSV') {
+      const sgVehIdxCheck = msg.readUInt8(33);
+      const sgStopTimeCheck = msg.readFloatLE(34);
+      if (
+        sgVehIdxCheck >= formatSpec.maxCars ||
+        !Number.isFinite(sgStopTimeCheck) ||
+        sgStopTimeCheck < 0 ||
+        sgStopTimeCheck > 120
+      ) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+    }
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[3] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[3] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[3] = nowMs;
+    f1TelemetryState.hasEventPacket = true;
+    f1TelemetryState.lastEventPacketAtMs = nowMs;
+    f1TelemetryState.lastEventStringCode = eventCode;
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    if (eventCode === 'SSTA') {
+      f1TelemetryState.chequeredFlagAtMs = 0;
+      f1TelemetryState.playerFinishedAtMs = 0;
+      f1TelemetryState.sessionEndedAtMs = 0;
+      f1TelemetryState.raceWinnerVehicleIdx = -1;
+      f1TelemetryState.playerResultStatus = F1PlayerResultStatus.ACTIVE;
+      f1TelemetryState.terminalCalloutEmitted = false;
+      f1TelemetryState.finalClassification = null;
+      transitionF1SessionLifecycle('ACTIVE', {
+        nowMs,
+        reason: 'event_SSTA',
+      });
+    } else if (eventCode === 'CHQF') {
+      f1TelemetryState.chequeredFlagAtMs = nowMs;
+      transitionF1SessionLifecycle('CHEQUERED', {
+        nowMs,
+        reason: 'event_CHQF',
+      });
+    } else if (eventCode === 'RCWN') {
+      const winnerIdx = msg.readUInt8(33);
+      f1TelemetryState.raceWinnerVehicleIdx = winnerIdx;
+      if (winnerIdx === header.playerCarIndex) {
+        f1TelemetryState.position = 1;
+        f1TelemetryState.candidatePosition = 1;
+        f1TelemetryState.playerResultStatus = F1PlayerResultStatus.FINISHED;
+        transitionF1SessionLifecycle('PLAYER_FINISHED', {
+          nowMs,
+          reason: 'event_RCWN_player',
+          resultStatus: F1PlayerResultStatus.FINISHED,
+          isRaceWinner: true,
+          emitTerminalCallout: true,
+        });
+      } else if (
+        f1TelemetryState.sessionLifecycleState === 'INACTIVE' ||
+        f1TelemetryState.sessionLifecycleState === 'ACTIVE'
+      ) {
+        // Outro piloto venceu a corrida; o jogador pode ainda estar a concluir a última volta!
+        transitionF1SessionLifecycle('CHEQUERED', {
+          nowMs,
+          reason: 'event_RCWN_other',
+        });
+      }
+    } else if (eventCode === 'SEND') {
+      transitionF1SessionLifecycle('SESSION_ENDED', {
+        nowMs,
+        reason: 'event_SEND',
+      });
+    } else if (eventCode === 'FLBK') {
+      const flbkTargetFrame = msg.readUInt32LE(33);
+      flashbackDetected = true;
+      pruneF1DeduplicationOnFlashback(
+        flbkTargetFrame > 0 ? flbkTargetFrame : header.frameIdentifier
+      );
+    } else if (eventCode === 'COLL') {
+      const v1 = msg.readUInt8(33);
+      const v2 = msg.readUInt8(34);
+      const collisionSeverity: F1CollisionSeverity =
+        packetFormat === 2026
+          ? msg.readUInt8(35) === 0
+            ? 'LOW'
+            : msg.readUInt8(35) === 1
+            ? 'MEDIUM'
+            : 'HIGH'
+          : null;
+
+      const involvesPlayer =
+        v1 === header.playerCarIndex || v2 === header.playerCarIndex;
+
+      if (involvesPlayer && !isF1SessionInTerminalState(f1TelemetryState)) {
+        if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+          transitionF1SessionLifecycle('ACTIVE', {
+            nowMs,
+            reason: 'event_COLL_player',
+          });
+        }
+
+        const minV = Math.min(v1, v2);
+        const maxV = Math.max(v1, v2);
+        const pairKey = `${minV}:${maxV}`;
+
+        // Deduplicação por (sessionUID, min(v1,v2), max(v1,v2)) na janela de 4s enquanto o incidente não foi resolvido,
+        // ou na janela curta de 1500ms para pacotes COLL duplicados do mesmo embate
+        const isDuplicateCollision = collisionDedupTable.some(
+          (entry) =>
+            entry.sessionUID === f1TelemetryState.sessionUID &&
+            entry.pairKey === pairKey &&
+            ((!entry.resolved &&
+              nowMs - entry.collisionAtMs <= F1_COLLISION_DEDUP_WINDOW_MS) ||
+              nowMs - entry.collisionAtMs <= 1500)
+        );
+
+        if (!isDuplicateCollision) {
+          const lastSnap = f1TelemetryState.lastDamageSnapshot;
+          const hasValidBaseline =
+            lastSnap !== null &&
+            lastSnap.sessionUID === f1TelemetryState.sessionUID &&
+            lastSnap.playerCarIndex === header.playerCarIndex &&
+            isF1PacketCategoryFresh('carDamage', nowMs) &&
+            compareUint32FrameOrder(
+              header.overallFrameIdentifier,
+              lastSnap.overallFrameIdentifier
+            ) === 'newer';
+
+          const baselineSnapshot: F1CarDamageSnapshot | null = hasValidBaseline
+            ? {
+                ...lastSnap,
+                tyresWear: { ...lastSnap.tyresWear },
+                tyresDamage: { ...lastSnap.tyresDamage },
+                brakesDamage: { ...lastSnap.brakesDamage },
+                tyreBlisters: { ...lastSnap.tyreBlisters },
+              }
+            : null;
+
+          const incidentId = `coll_${f1TelemetryState.sessionUID}_${header.overallFrameIdentifier}_${nowMs}`;
+          const otherVehicleIdx = v1 === header.playerCarIndex ? v2 : v1;
+
+          collisionDedupTable.push({
+            sessionUID: f1TelemetryState.sessionUID,
+            pairKey,
+            incidentId,
+            collisionAtMs: nowMs,
+            overallFrameIdentifier: header.overallFrameIdentifier,
+            frameIdentifier: header.frameIdentifier,
+            resolved: false,
+          });
+          if (collisionDedupTable.length > F1_MAX_DEDUP_ENTRIES) {
+            collisionDedupTable.shift();
+          }
+
+          f1TelemetryState.pendingCollisionInspection = {
+            incidentId,
+            sessionUID: f1TelemetryState.sessionUID,
+            playerCarIndex: header.playerCarIndex,
+            collisionAtMs: nowMs,
+            collisionFrameIdentifier: header.overallFrameIdentifier,
+            vehicle1Idx: v1,
+            vehicle2Idx: v2,
+            otherVehicleIdx,
+            collisionSeverity,
+            inspectionState: 'WAITING_POST_DAMAGE',
+            stage1AlertEmitted: false,
+            baselineDamageSnapshot: baselineSnapshot,
+            resolutionSummaryPt:
+              'Contacto confirmado. Ainda estou a aguardar dados atualizados para verificar os danos.',
+          };
+        }
+      }
+    } else if (eventCode === 'PENA') {
+      const penaltyType = msg.readUInt8(33);
+      const infringementType = msg.readUInt8(34);
+      const vehicleIdx = msg.readUInt8(35);
+      const otherVehicleIdx = msg.readUInt8(36);
+      const timeSec = msg.readUInt8(37);
+      const lapNum = msg.readUInt8(38);
+      const placesGained = msg.readUInt8(39);
+
+      // Só processar penalizações e avisos dirigidos ao carro do jogador (vehicleIdx === playerCarIndex)
+      if (vehicleIdx === header.playerCarIndex) {
+        if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+          transitionF1SessionLifecycle('ACTIVE', {
+            nowMs,
+            reason: 'event_PENA_player',
+          });
+        }
+
+        const penKey = `${f1TelemetryState.sessionUID}:${vehicleIdx}:${penaltyType}:${infringementType}:${lapNum}:${timeSec}`;
+        const isDuplicatePenalty = penaltyDedupTable.some(
+          (entry) => entry.key === penKey
+        );
+
+        if (!isDuplicatePenalty) {
+          penaltyDedupTable.push({
+            key: penKey,
+            sessionUID: f1TelemetryState.sessionUID,
+            recordedAtMs: nowMs,
+            overallFrameIdentifier: header.overallFrameIdentifier,
+            frameIdentifier: header.frameIdentifier,
+          });
+          if (penaltyDedupTable.length > F1_MAX_DEDUP_ENTRIES) {
+            penaltyDedupTable.shift();
+          }
+
+          const penaltyTypeLabelPt = getF1PenaltyTypeLabelPt(penaltyType);
+          const infringementTypeLabelPt =
+            getF1InfringementTypeLabelPt(infringementType);
+
+          const record: F1PenaltyEventRecord = {
+            sessionUID: f1TelemetryState.sessionUID,
+            recordedAtMs: nowMs,
+            overallFrameIdentifier: header.overallFrameIdentifier,
+            penaltyType,
+            penaltyTypeLabelPt,
+            infringementType,
+            infringementTypeLabelPt,
+            vehicleIdx,
+            otherVehicleIdx,
+            timeSec,
+            lapNum,
+            placesGained,
+          };
+
+          f1TelemetryState.lastPenaltyRecord = record;
+          f1TelemetryState.penaltyHistory.push(record);
+          if (f1TelemetryState.penaltyHistory.length > 50) {
+            f1TelemetryState.penaltyHistory.shift();
+          }
+
+          if (penaltyType === 0) {
+            lastPenaDriveThroughAtMs = nowMs;
+          } else if (penaltyType === 1) {
+            lastPenaStopGoAtMs = nowMs;
+          } else if (penaltyType === 4) {
+            lastPenaTimePenaltyAtMs = nowMs;
+          } else if (penaltyType === 5) {
+            lastPenaWarningAtMs = nowMs;
+          } else if (penaltyType >= 10 && penaltyType <= 15) {
+            const targetLap =
+              lapNum > 0 ? lapNum : f1TelemetryState.currentLap;
+            invalidatedLapDedupSet.add(
+              `${f1TelemetryState.sessionUID}:${targetLap}`
+            );
+          }
+
+          if (
+            !isF1SessionInTerminalState(f1TelemetryState) &&
+            f1TelemetryState.alertsEnabled
+          ) {
+            let penMsg = '';
+            let penPriority: F1AlertPriority = 2;
+
+            if (penaltyType === 0) {
+              penPriority = 3;
+              if (infringementType === 13 || infringementType === 46) {
+                penMsg =
+                  'Penalização de Drive Through pendente. Temos de cumprir passagem pela via das boxes.';
+              } else {
+                penMsg = `Drive Through por ${infringementTypeLabelPt}. Temos de cumprir passagem pela via das boxes.`;
+              }
+            } else if (penaltyType === 1) {
+              penPriority = 3;
+              const stopTimeClause =
+                timeSec > 0 && timeSec !== 255
+                  ? ` de ${timeSec} segundos`
+                  : '';
+              if (infringementType === 45) {
+                penMsg = `Penalização de Stop Go${stopTimeClause} pendente. Prepara a paragem para cumprir.`;
+              } else {
+                penMsg = `Penalização de Stop Go${stopTimeClause} confirmada por ${infringementTypeLabelPt}. Prepara a paragem para cumprir.`;
+              }
+            } else if (penaltyType === 2) {
+              penPriority = 2;
+              if (infringementType === 50) {
+                penMsg = 'Penalização de grelha da liga confirmada.';
+              } else {
+                penMsg = `Penalização de grelha associada a ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 3) {
+              penPriority = 2;
+              if (infringementType === 15) {
+                penMsg =
+                  'Lembrete da direção de corrida: cumprir Drive Through nas próximas voltas.';
+              } else if (infringementType === 16) {
+                penMsg =
+                  'Lembrete da direção de corrida: cumprir Drive Through nesta volta.';
+              } else if (infringementType === 45) {
+                penMsg =
+                  'Lembrete da direção de corrida: penalização Stop Go por cumprir.';
+              } else if (infringementType === 46) {
+                penMsg =
+                  'Lembrete da direção de corrida: penalização Drive Through por cumprir.';
+              } else {
+                penMsg = `Lembrete de penalização pendente por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 4) {
+              penPriority = timeSec >= 5 && timeSec !== 255 ? 3 : 2;
+              const timeClause =
+                timeSec > 0 && timeSec !== 255
+                  ? ` (${timeSec} segundos)`
+                  : '';
+              penMsg = `Penalização de tempo${timeClause} por ${infringementTypeLabelPt}.`;
+            } else if (penaltyType === 5) {
+              penPriority = 1;
+              if (infringementType === 21) {
+                penMsg =
+                  'Advertência oficial por acumulação de múltiplos avisos.';
+              } else {
+                penMsg = `Advertência oficial da direção de corrida por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 6) {
+              penPriority = 3;
+              if (infringementType === 22) {
+                penMsg = 'Desqualificado da sessão pela direção de corrida.';
+              } else {
+                penMsg = `Desqualificado da sessão por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 7) {
+              penPriority = 2;
+              if (infringementType === 39) {
+                penMsg =
+                  'Removido da volta de formação por velocidade abaixo do permitido.';
+              } else if (infringementType === 40) {
+                penMsg =
+                  'Removido da volta de formação por paragem indevida.';
+              } else {
+                penMsg = `Removido da volta de formação por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 8) {
+              penPriority = 2;
+              if (infringementType === 18) {
+                penMsg = 'Temporizador por permanência excessiva parado.';
+              } else if (infringementType === 40) {
+                penMsg =
+                  'Temporizador por permanência excessiva parado na volta de formação.';
+              } else {
+                penMsg = `Temporizador por permanência excessiva parado por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 9) {
+              penPriority = 2;
+              if (infringementType === 19) {
+                penMsg = 'Infração do regulamento de pneus.';
+              } else if (infringementType === 23) {
+                penMsg =
+                  'Infração do regulamento de pneus por seleção inválida de composto único.';
+              } else if (infringementType === 24) {
+                penMsg =
+                  'Infração do regulamento de pneus por seleção inválida de múltiplos compostos.';
+              } else {
+                penMsg = `Infração do regulamento de pneus por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType >= 10 && penaltyType <= 15) {
+              penPriority = penaltyType === 11 || penaltyType === 13 ? 2 : 1;
+              const cleanInfringementCause = infringementTypeLabelPt.replace(
+                /^volta invalidada por\s+/i,
+                ''
+              );
+              if (
+                (penaltyType === 12 ||
+                  penaltyType === 13 ||
+                  penaltyType === 15) &&
+                infringementType === 54
+              ) {
+                penMsg = `${penaltyTypeLabelPt}.`;
+              } else {
+                penMsg = `${penaltyTypeLabelPt} por ${cleanInfringementCause}.`;
+              }
+            } else if (penaltyType === 16) {
+              penPriority = 3;
+              if (infringementType === 41) {
+                penMsg = 'Abandono confirmado por falha mecânica.';
+              } else if (infringementType === 42) {
+                penMsg = 'Abandono confirmado devido a danos terminais.';
+              } else {
+                penMsg = `Abandono confirmado por ${infringementTypeLabelPt}.`;
+              }
+            } else if (penaltyType === 17) {
+              penPriority = 3;
+              if (infringementType === 44) {
+                penMsg = 'Temporizador de bandeira preta ativo.';
+              } else {
+                penMsg = `Temporizador de bandeira preta ativo por ${infringementTypeLabelPt}.`;
+              }
+            } else {
+              penPriority = 2;
+              penMsg = `${penaltyTypeLabelPt} por ${infringementTypeLabelPt}.`;
+            }
+
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(penMsg, penPriority, nowMs, {
+              category: 'penalty',
+            });
+          }
+        }
+      }
+    } else if (eventCode === 'DTSV') {
+      const dtVehIdx = msg.readUInt8(33);
+      if (dtVehIdx === header.playerCarIndex) {
+        f1TelemetryState.lastDriveThroughServedAtMs = nowMs;
+        if (
+          !isF1SessionInTerminalState(f1TelemetryState) &&
+          f1TelemetryState.alertsEnabled
+        ) {
+          f1TelemetryState.lastAlertAtMs = nowMs;
+          enqueueF1VoiceAlert(
+            'Passagem pela via das boxes cumprida. Podes retomar o ritmo normal.',
+            2,
+            nowMs,
+            { category: 'penalty_served' }
+          );
+        }
+      }
+    } else if (eventCode === 'SGSV') {
+      const sgVehIdx = msg.readUInt8(33);
+      const sgStopTime = msg.readFloatLE(34);
+      if (sgVehIdx === header.playerCarIndex) {
+        f1TelemetryState.lastStopGoServedAtMs = nowMs;
+        f1TelemetryState.lastServedStopGoTimeSec = Number(
+          sgStopTime.toFixed(1)
+        );
+        if (
+          !isF1SessionInTerminalState(f1TelemetryState) &&
+          f1TelemetryState.alertsEnabled
+        ) {
+          f1TelemetryState.lastAlertAtMs = nowMs;
+          enqueueF1VoiceAlert(
+            'Penalização de Stop and Go cumprida. Saída limpa, foca no aquecimento dos pneus.',
+            2,
+            nowMs,
+            { category: 'penalty_served' }
+          );
+        }
+      }
+    }
+
+    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
+      f1TelemetryState,
+      nowMs
+    );
+
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // ==========================================================================
+  // PACKET ID 6 = Car Telemetry Packet (Velocidade, Marcha, RPM, DRS Ativo, Temperaturas de Pneus e Motor)
+  // ==========================================================================
+  if (packetId === 6) {
+    const tSpec = formatSpec.carTelemetryPacket;
+    const layout6 = resolveCarPacketBase(
+      [tSpec.officialTrailingBytes, 3, 0, 1, 2, 4],
+      tSpec.minStride,
+      tSpec.maxStride,
+      tSpec.officialStride
+    );
+    if (!layout6) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+    const { base } = layout6;
+    const engTempByteLen = tSpec.engineTempType === 'uint8' ? 1 : 2;
+    if (base + tSpec.engineTempOffset + engTempByteLen > msg.length) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[6] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[6] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[6] = nowMs;
+    f1TelemetryState.hasCarTelemetryPacket = true;
+    f1TelemetryState.lastCarTelemetryPacketAtMs = nowMs;
+
+    if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+      transitionF1SessionLifecycle('ACTIVE', {
+        nowMs,
+        reason: 'packet_6_telemetry',
+      });
+    }
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    // Offset 0: m_speed (uint16)
+    const spd = msg.readUInt16LE(base);
+    if (spd >= 0 && spd <= 420) {
+      f1TelemetryState.speedKmh = spd;
+    }
+
+    // Offset 15: m_gear (int8), Offset 16: m_engineRPM (uint16), Offset 18: m_drs (uint8)
+    const gear = msg.readInt8(base + 15);
+    const rpm = msg.readUInt16LE(base + 16);
+    const drs = msg.readUInt8(base + 18);
+    if (gear >= -1 && gear <= 8) f1TelemetryState.gear = gear;
+    if (rpm >= 0 && rpm <= 18000) f1TelemetryState.engineRpm = rpm;
+    if (drs === 0 || drs === 1) f1TelemetryState.drsActive = drs === 1;
+
+    // Offset 30..33: m_tyresSurfaceTemperature[4] (uint8[4]: RL, RR, FL, FR)
+    // Offset 34..37: m_tyresInnerTemperature[4] (uint8[4]: RL, RR, FL, FR)
+    // Offset 38: m_engineTemperature (2023/2024/2025 = uint16 [offsets 38..39]; 2026 = uint8 [offset 38, tyresPressure começa no 39])
+    const sRL = msg.readUInt8(base + 30);
+    const sRR = msg.readUInt8(base + 31);
+    const sFL = msg.readUInt8(base + 32);
+    const sFR = msg.readUInt8(base + 33);
+    if (sRL >= 0 && sRL <= 220 && sFL >= 0 && sFL <= 220) {
+      f1TelemetryState.tyresSurfaceTempC = {
+        rl: sRL,
+        rr: sRR,
+        fl: sFL,
+        fr: sFR,
+      };
+    }
+    const iRL = msg.readUInt8(base + 34);
+    const iRR = msg.readUInt8(base + 35);
+    const iFL = msg.readUInt8(base + 36);
+    const iFR = msg.readUInt8(base + 37);
+    if (iRL >= 0 && iRL <= 230 && iFL >= 0 && iFL <= 230) {
+      f1TelemetryState.tyresInnerTempC = {
+        rl: iRL,
+        rr: iRR,
+        fl: iFL,
+        fr: iFR,
+      };
+    }
+    const engTemp =
+      tSpec.engineTempType === 'uint8'
+        ? msg.readUInt8(base + tSpec.engineTempOffset)
+        : msg.readUInt16LE(base + tSpec.engineTempOffset);
+    if (engTemp >= 0 && engTemp <= 190) {
+      f1TelemetryState.engineTempC = engTemp;
+    }
+
+    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
+      f1TelemetryState,
+      nowMs
+    );
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // ==========================================================================
+  // PACKET ID 7 = Car Status Packet (Combustível, Bateria ERS %, Modo ERS, Composto de Pneu, Idade, DRS Permitido)
+  // ==========================================================================
+  if (packetId === 7) {
+    const stSpec = formatSpec.carStatusPacket;
+    const layout7 = resolveCarPacketBase(
+      [stSpec.officialTrailingBytes, 0, 1, 2, 3, 4],
+      stSpec.minStride,
+      stSpec.maxStride,
+      stSpec.officialStride
+    );
+    if (!layout7) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+    const { base, stride } = layout7;
+    const ersOffset =
+      stride >= 55 ? formatSpec.carStatusPacket.ersOffset : 29;
+    if (base + ersOffset + 5 > msg.length) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[7] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[7] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[7] = nowMs;
+    f1TelemetryState.hasCarStatusPacket = true;
+    f1TelemetryState.lastCarStatusPacketAtMs = nowMs;
+
+    if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+      transitionF1SessionLifecycle('ACTIVE', {
+        nowMs,
+        reason: 'packet_7_status',
+      });
+    }
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    // Offset 2: m_fuelMix (uint8), Offset 5: m_fuelInTank (float), Offset 13: m_fuelRemainingLaps (float)
+    const mix = msg.readUInt8(base + 2);
+    const fuelKg = msg.readFloatLE(base + 5);
+    const fuelLaps = msg.readFloatLE(base + 13);
+    if (mix <= 3) f1TelemetryState.fuelMix = mix;
+    if (Number.isFinite(fuelKg) && fuelKg >= 0 && fuelKg <= 160) {
+      f1TelemetryState.fuelInTankKg = Number(fuelKg.toFixed(1));
+    }
+    if (Number.isFinite(fuelLaps) && fuelLaps >= -30 && fuelLaps <= 150) {
+      f1TelemetryState.fuelRemainingLaps = Number(fuelLaps.toFixed(2));
+
+      // Alerta CRÍTICO (3): Combustível abaixo de 0.4 voltas (com trava anti-spam)
+      if (fuelLaps > 0.85) {
+        f1TelemetryState.warnedLowFuel = false;
+      } else if (
+        !isF1SessionInTerminalState(f1TelemetryState) &&
+        fuelLaps < 0.4 &&
+        fuelLaps > -10 &&
+        !f1TelemetryState.warnedLowFuel &&
+        f1TelemetryState.currentLap >= 1 &&
+        f1TelemetryState.pitStatus === 0 &&
+        f1TelemetryState.alertsEnabled
+      ) {
+        f1TelemetryState.warnedLowFuel = true;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        const fuelStr = fuelLaps.toFixed(1).replace('.', ',');
+        enqueueF1VoiceAlert(
+          pickRadioVariant('proactive_fuel_low', [
+            `Combustível no limite, margem de ${fuelStr} voltas! Faz Lift and Coast nas travagens agora.`,
+            `Alerta de combustível, ${fuelStr} voltas de margem! Levanta o pé antes da travagem para poupar.`,
+          ]),
+          3,
+          nowMs
+        );
+      }
+    }
+
+    // Offset 22: m_drsAllowed (uint8), Offset 26: m_visualTyreCompound (uint8), Offset 27: m_tyresAgeLaps (uint8)
+    const drsAll = msg.readUInt8(base + 22);
+    const visComp = msg.readUInt8(base + 26);
+    const ageLaps = msg.readUInt8(base + 27);
+    if (drsAll === 0 || drsAll === 1) {
+      f1TelemetryState.drsAllowed = drsAll === 1;
+    }
+    if (ageLaps <= 200) {
+      f1TelemetryState.tyresAgeLaps = ageLaps;
+    }
+    if (visComp === 16 || visComp === 19 || visComp === 20) {
+      f1TelemetryState.visualTyreCompound = 'SOFT';
+      f1TelemetryState.visualTyreLabelPt = 'Macio';
+    } else if (visComp === 17 || visComp === 21) {
+      f1TelemetryState.visualTyreCompound = 'MEDIUM';
+      f1TelemetryState.visualTyreLabelPt = 'Médio';
+    } else if (visComp === 18 || visComp === 22) {
+      f1TelemetryState.visualTyreCompound = 'HARD';
+      f1TelemetryState.visualTyreLabelPt = 'Duro';
+    } else if (visComp === 7) {
+      f1TelemetryState.visualTyreCompound = 'INTER';
+      f1TelemetryState.visualTyreLabelPt = 'Intermédio';
+    } else if (visComp === 8 || visComp === 15) {
+      f1TelemetryState.visualTyreCompound = 'WET';
+      f1TelemetryState.visualTyreLabelPt = 'Chuva';
+    }
+
+    const ersJoules = msg.readFloatLE(base + ersOffset);
+    const deployMode = msg.readUInt8(base + ersOffset + 4);
+    if (deployMode <= 3) {
+      f1TelemetryState.ersDeployMode = deployMode;
+    }
+    if (
+      Number.isFinite(ersJoules) &&
+      ersJoules >= 0 &&
+      ersJoules <= 4500000
+    ) {
+      const pct = Math.round(
+        Math.max(0, Math.min(100, (ersJoules / 4000000.0) * 100))
+      );
+      f1TelemetryState.ersBatteryPct = pct;
+
+      // Reset de travas ERS quando a bateria normaliza
+      if (pct >= 35) f1TelemetryState.warnedLowErs = false;
+      if (pct <= 82) f1TelemetryState.warnedFullErs = false;
+
+      if (
+        !isF1SessionInTerminalState(f1TelemetryState) &&
+        f1TelemetryState.alertsEnabled &&
+        f1TelemetryState.currentLap >= 1 &&
+        f1TelemetryState.pitStatus === 0 &&
+        nowMs - f1TelemetryState.lastErsAlertAtMs > 45000 &&
+        nowMs - f1TelemetryState.lastAlertAtMs > 6000
+      ) {
+        // Alerta Proativo ERS 1: Bateria crítica (< 18% em modo alto Hotlap/Ultrapassagem ou <= 14% geral, incluindo 0% legítimo)
+        if (
+          pct >= 0 &&
+          ((pct < 18 && deployMode >= 2) || pct <= 14) &&
+          !f1TelemetryState.warnedLowErs
+        ) {
+          f1TelemetryState.warnedLowErs = true;
+          f1TelemetryState.lastErsAlertAtMs = nowMs;
+          f1TelemetryState.lastAlertAtMs = nowMs;
+          const lowErsCall = pickRadioVariant('proactive_ers_low', [
+            `Bateria em ${pct}%, passa para modo Médio para teres defesa na reta.`,
+            `Atenção à energia, ERS em ${pct}%. Desliga o modo alto e recupera nas travagens.`,
+            `Carga baixa, ${pct}% de bateria. Baixa para Médio agora para recuperar carga.`,
+          ]);
+          enqueueF1VoiceAlert(lowErsCall, deployMode >= 2 ? 2 : 1, nowMs);
+        } else {
+          const hasFreshLapForErs = isF1PacketCategoryFresh('lap', nowMs);
+          const hasFreshTelemetryForErs = isF1PacketCategoryFresh(
+            'carTelemetry',
+            nowMs
+          );
+          const chasingAhead =
+            hasFreshLapForErs &&
+            f1TelemetryState.position > 1 &&
+            f1TelemetryState.gapToCarAheadSec > 0.15 &&
+            f1TelemetryState.gapToCarAheadSec < 1.8;
+          if (
+            // Alerta Proativo ERS 2: Bateria cheia (> 92% em perseguição confirmada a < 1.8s ou >= 98% em velocidade de reta confirmada)
+            !f1TelemetryState.warnedFullErs &&
+            deployMode <= 1 &&
+            ((pct > 92 && chasingAhead) ||
+              (pct >= 98 &&
+                hasFreshTelemetryForErs &&
+                f1TelemetryState.speedKmh > 170))
+          ) {
+            f1TelemetryState.warnedFullErs = true;
+            f1TelemetryState.lastErsAlertAtMs = nowMs;
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            const gapTxt = chasingAhead
+              ? ` Carro da frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos.`
+              : '';
+            const fullErsCall = pickRadioVariant('proactive_ers_full', [
+              `Bateria a ${pct}%.${gapTxt} Usa o modo Ultrapassagem para fechar o espaço.`,
+              `ERS com ${pct}% de carga.${gapTxt} Ativa Ultrapassagem na reta para atacar.`,
+              `Temos ${pct}% de bateria disponível.${gapTxt} Abre o modo Ultrapassagem na saída de curva.`,
+            ]);
+            enqueueF1VoiceAlert(fullErsCall, 1, nowMs);
+          }
+        }
+      }
+    }
+
+    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
+      f1TelemetryState,
+      nowMs
+    );
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // ==========================================================================
+  // PACKET ID 8 = Final Classification Packet (Stride obrigatório 46B: 2025=1042B, 2026=1134B)
+  // ==========================================================================
+  if (packetId === 8) {
+    const recordBase =
+      30 + header.playerCarIndex * F1_FINAL_CLASSIFICATION_STRIDE_BYTES;
+    if (recordBase + F1_FINAL_CLASSIFICATION_STRIDE_BYTES > msg.length) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    const position = msg.readUInt8(recordBase + 0);
+    const numLaps = msg.readUInt8(recordBase + 1);
+    const gridPosition = msg.readUInt8(recordBase + 2);
+    const points = msg.readUInt8(recordBase + 3);
+    const numPitStops = msg.readUInt8(recordBase + 4);
+    const resultStatus = msg.readUInt8(recordBase + 5);
+    const resultReason = msg.readUInt8(recordBase + 6);
+    const bestLapTimeMs = msg.readUInt32LE(recordBase + 7);
+    const totalRaceTimeSec = msg.readDoubleLE(recordBase + 11);
+    const penaltiesTimeSec = msg.readUInt8(recordBase + 19);
+    const numPenalties = msg.readUInt8(recordBase + 20);
+    const numTyreStints = msg.readUInt8(recordBase + 21);
+
+    if (
+      position > formatSpec.maxCars ||
+      gridPosition > formatSpec.maxCars ||
+      resultStatus > 7 ||
+      resultReason > 15 ||
+      numTyreStints > 8 ||
+      !Number.isFinite(totalRaceTimeSec) ||
+      totalRaceTimeSec < 0
+    ) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    const stintCount = Math.min(8, numTyreStints);
+    const tyreStintsActual: number[] = [];
+    const tyreStintsVisual: number[] = [];
+    const tyreStintsEndLaps: number[] = [];
+
+    for (let s = 0; s < stintCount; s++) {
+      tyreStintsActual.push(msg.readUInt8(recordBase + 22 + s));
+      tyreStintsVisual.push(msg.readUInt8(recordBase + 30 + s));
+      tyreStintsEndLaps.push(msg.readUInt8(recordBase + 38 + s));
+    }
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[8] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[8] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[8] = nowMs;
+    f1TelemetryState.hasFinalClassificationPacket = true;
+    f1TelemetryState.lastFinalClassificationPacketAtMs = nowMs;
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    const effectiveStatus =
+      resultStatus >= 3 ? resultStatus : F1PlayerResultStatus.FINISHED;
+
+    if (position > 0) {
+      f1TelemetryState.position = position;
+      f1TelemetryState.candidatePosition = position;
+    }
+    if (gridPosition > 0) {
+      f1TelemetryState.gridPosition = gridPosition;
+    }
+    if (numLaps > 0) {
+      f1TelemetryState.currentLap = numLaps;
+    }
+    f1TelemetryState.numPitStops = numPitStops;
+    f1TelemetryState.penaltiesSec = penaltiesTimeSec;
+    f1TelemetryState.playerResultStatus = effectiveStatus;
+
+    const officialSummary: F1FinalClassificationSummary = {
+      sessionUID: f1TelemetryState.sessionUID,
+      packetFormat,
+      recordedAtMs: nowMs,
+      isOfficial: true,
+      position,
+      gridPosition,
+      numLaps,
+      points,
+      numPitStops,
+      resultStatus: effectiveStatus,
+      resultStatusLabelPt: getF1ResultStatusLabelPt(effectiveStatus),
+      resultReason,
+      resultReasonLabelPt: getF1ResultReasonLabelPt(resultReason),
+      bestLapTimeMs,
+      bestLapTimeFormatted: formatF1LapTimeMs(bestLapTimeMs),
+      totalRaceTimeSec: Number(totalRaceTimeSec.toFixed(3)),
+      penaltiesTimeSec,
+      numPenalties,
+      numTyreStints: stintCount,
+      tyreStintsVisual,
+      tyreStintsActual,
+      tyreStintsEndLaps,
+    };
+
+    f1TelemetryState.finalClassification = officialSummary;
+    f1TelemetryState.lastCompletedRaceSummary = officialSummary;
+
+    transitionF1SessionLifecycle('PLAYER_FINISHED', {
+      nowMs,
+      reason: 'packet_8_final_classification',
+      resultStatus: effectiveStatus,
+      isRaceWinner:
+        position === 1 && effectiveStatus === F1PlayerResultStatus.FINISHED,
+      emitTerminalCallout: true,
+      provisionalSummary: officialSummary,
+    });
+
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // ==========================================================================
+  // PACKET ID 10 = Car Damage Packet (46 bytes por carro: Desgaste/Dano/Blisters nos 4 Pneus, Travões, Asas, Fundo, Difusor, Sidepods, DRS/ERS Fault, Caixa e Motor)
+  // ==========================================================================
+  if (packetId === 10) {
+    const layout10 = resolveCarPacketBase(
+      [0, 1, 2, 3, 4],
+      formatSpec.carDamagePacket.minStride,
+      formatSpec.carDamagePacket.maxStride,
+      formatSpec.carDamagePacket.officialStride
+    );
+    if (!layout10) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+    const { base, stride } = layout10;
+    const isFull46Stride = stride >= F1_CAR_DAMAGE_OFFICIAL_STRIDE_BYTES;
+    const wingOffset = isFull46Stride
+      ? 28
+      : formatSpec.carDamagePacket.wingDamageOffset;
+
+    if (
+      (isFull46Stride &&
+        base + F1_CAR_DAMAGE_OFFICIAL_STRIDE_BYTES > msg.length) ||
+      (!isFull46Stride && base + wingOffset + 4 > msg.length)
+    ) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // Offset 0..15: m_tyresWear[4] (float[4]: RL=0, RR=4, FL=8, FR=12)
+    const wRL = msg.readFloatLE(base + 0);
+    const wRR = msg.readFloatLE(base + 4);
+    const wFL = msg.readFloatLE(base + 8);
+    const wFR = msg.readFloatLE(base + 12);
+
+    if (
+      !Number.isFinite(wRL) ||
+      !Number.isFinite(wRR) ||
+      !Number.isFinite(wFL) ||
+      !Number.isFinite(wFR) ||
+      wRL < 0 ||
+      wRL > 100 ||
+      wRR < 0 ||
+      wRR > 100 ||
+      wFL < 0 ||
+      wFL > 100 ||
+      wFR < 0 ||
+      wFR > 100
+    ) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    const flWing = msg.readUInt8(base + wingOffset);
+    const frWing = msg.readUInt8(base + wingOffset + 1);
+    const rWing = msg.readUInt8(base + wingOffset + 2);
+    const floorDmg = msg.readUInt8(base + wingOffset + 3);
+
+    if (flWing > 100 || frWing > 100 || rWing > 100 || floorDmg > 100) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    let tdRL = 0;
+    let tdRR = 0;
+    let tdFL = 0;
+    let tdFR = 0;
+    let bdRL = 0;
+    let bdRR = 0;
+    let bdFL = 0;
+    let bdFR = 0;
+    let tbRL = 0;
+    let tbRR = 0;
+    let tbFL = 0;
+    let tbFR = 0;
+    let diffuserDmg = 0;
+    let sidepodDmg = 0;
+    let drsFlt = 0;
+    let ersFlt = 0;
+    let gearBoxDmg = 0;
+    let engineDmg = 0;
+    let mguhWear = 0;
+    let esWear = 0;
+    let ceWear = 0;
+    let iceWear = 0;
+    let mgukWear = 0;
+    let tcWear = 0;
+    let engBlown = 0;
+    let engSeized = 0;
+
+    if (isFull46Stride) {
+      tdRL = msg.readUInt8(base + 16);
+      tdRR = msg.readUInt8(base + 17);
+      tdFL = msg.readUInt8(base + 18);
+      tdFR = msg.readUInt8(base + 19);
+      bdRL = msg.readUInt8(base + 20);
+      bdRR = msg.readUInt8(base + 21);
+      bdFL = msg.readUInt8(base + 22);
+      bdFR = msg.readUInt8(base + 23);
+      tbRL = msg.readUInt8(base + 24);
+      tbRR = msg.readUInt8(base + 25);
+      tbFL = msg.readUInt8(base + 26);
+      tbFR = msg.readUInt8(base + 27);
+      diffuserDmg = msg.readUInt8(base + 32);
+      sidepodDmg = msg.readUInt8(base + 33);
+      drsFlt = msg.readUInt8(base + 34);
+      ersFlt = msg.readUInt8(base + 35);
+      gearBoxDmg = msg.readUInt8(base + 36);
+      engineDmg = msg.readUInt8(base + 37);
+      mguhWear = msg.readUInt8(base + 38);
+      esWear = msg.readUInt8(base + 39);
+      ceWear = msg.readUInt8(base + 40);
+      iceWear = msg.readUInt8(base + 41);
+      mgukWear = msg.readUInt8(base + 42);
+      tcWear = msg.readUInt8(base + 43);
+      engBlown = msg.readUInt8(base + 44);
+      engSeized = msg.readUInt8(base + 45);
+
+      if (
+        tdRL > 100 ||
+        tdRR > 100 ||
+        tdFL > 100 ||
+        tdFR > 100 ||
+        bdRL > 100 ||
+        bdRR > 100 ||
+        bdFL > 100 ||
+        bdFR > 100 ||
+        tbRL > 100 ||
+        tbRR > 100 ||
+        tbFL > 100 ||
+        tbFR > 100 ||
+        diffuserDmg > 100 ||
+        sidepodDmg > 100 ||
+        drsFlt > 1 ||
+        ersFlt > 1 ||
+        gearBoxDmg > 100 ||
+        engineDmg > 100 ||
+        mguhWear > 100 ||
+        esWear > 100 ||
+        ceWear > 100 ||
+        iceWear > 100 ||
+        mgukWear > 100 ||
+        tcWear > 100 ||
+        engBlown > 1 ||
+        engSeized > 1
+      ) {
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+    }
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[10] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[10] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[10] = nowMs;
+    f1TelemetryState.hasCarDamagePacket = true;
+    f1TelemetryState.lastCarDamagePacketAtMs = nowMs;
+
+    if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+      transitionF1SessionLifecycle('ACTIVE', {
+        nowMs,
+        reason: 'packet_10_damage',
+      });
+    }
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    const rl = Math.round(wRL);
+    const rr = Math.round(wRR);
+    const fl = Math.round(wFL);
+    const fr = Math.round(wFR);
+    f1TelemetryState.tyresWear = { rl, rr, fl, fr };
+
+    const entries: Array<{ wear: number; label: string }> = [
+      { wear: fl, label: 'dianteiro esquerdo' },
+      { wear: fr, label: 'dianteiro direito' },
+      { wear: rl, label: 'traseiro esquerdo' },
+      { wear: rr, label: 'traseiro direito' },
+    ];
+    entries.sort((a, b) => b.wear - a.wear);
+    const maxWear = entries[0].wear;
+    const maxLabel = entries[0].label;
+    f1TelemetryState.maxTyreWear = maxWear;
+    f1TelemetryState.mostWornTyreLabelPt = maxLabel;
+
+    // Se trocou pneus na box (desgaste voltou abaixo de 15%), repõe avisos de 50% e 70%
+    if (maxWear < 15) {
+      f1TelemetryState.warnedTyreWear50 = false;
+      f1TelemetryState.warnedTyreWear70 = false;
+    } else if (
+      !isF1SessionInTerminalState(f1TelemetryState) &&
+      f1TelemetryState.alertsEnabled &&
+      f1TelemetryState.currentLap >= 1 &&
+      f1TelemetryState.pitStatus === 0
+    ) {
+      if (maxWear >= 70 && !f1TelemetryState.warnedTyreWear70) {
+        f1TelemetryState.warnedTyreWear70 = true;
+        f1TelemetryState.warnedTyreWear50 = true;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          `Pneus no limite, ${maxWear}% no ${maxLabel}! Janela de box urgente nesta volta.`,
+          3,
+          nowMs
+        );
+      } else if (
+        maxWear >= 50 &&
+        maxWear < 70 &&
+        !f1TelemetryState.warnedTyreWear50
+      ) {
+        f1TelemetryState.warnedTyreWear50 = true;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          `Desgaste em ${maxWear}% no ${maxLabel}. Suaviza a tração na saída de curva.`,
+          2,
+          nowMs
+        );
+      }
+    }
+
+    f1TelemetryState.tyresDamage = {
+      rl: tdRL,
+      rr: tdRR,
+      fl: tdFL,
+      fr: tdFR,
+    };
+    f1TelemetryState.brakesDamage = {
+      rl: bdRL,
+      rr: bdRR,
+      fl: bdFL,
+      fr: bdFR,
+    };
+    f1TelemetryState.tyreBlisters = {
+      rl: tbRL,
+      rr: tbRR,
+      fl: tbFL,
+      fr: tbFR,
+    };
+    f1TelemetryState.frontLeftWingDamage = flWing;
+    f1TelemetryState.frontRightWingDamage = frWing;
+    f1TelemetryState.rearWingDamage = rWing;
+    f1TelemetryState.floorDamage = floorDmg;
+    f1TelemetryState.diffuserDamage = diffuserDmg;
+    f1TelemetryState.sidepodDamage = sidepodDmg;
+    f1TelemetryState.drsFault = drsFlt;
+    f1TelemetryState.ersFault = ersFlt;
+    f1TelemetryState.gearBoxDamage = gearBoxDmg;
+    f1TelemetryState.engineDamage = engineDmg;
+    f1TelemetryState.engineMGUHWear = mguhWear;
+    f1TelemetryState.engineESWear = esWear;
+    f1TelemetryState.engineCEWear = ceWear;
+    f1TelemetryState.engineICEWear = iceWear;
+    f1TelemetryState.engineMGUKWear = mgukWear;
+    f1TelemetryState.engineTCWear = tcWear;
+    f1TelemetryState.engineBlown = engBlown;
+    f1TelemetryState.engineSeized = engSeized;
+
+    const currentSnapshot: F1CarDamageSnapshot = {
+      sessionUID: f1TelemetryState.sessionUID,
+      playerCarIndex: header.playerCarIndex,
+      overallFrameIdentifier: header.overallFrameIdentifier,
+      frameIdentifier: header.frameIdentifier,
+      recordedAtMs: nowMs,
+      tyresWear: { rl, rr, fl, fr },
+      tyresDamage: { rl: tdRL, rr: tdRR, fl: tdFL, fr: tdFR },
+      brakesDamage: { rl: bdRL, rr: bdRR, fl: bdFL, fr: bdFR },
+      tyreBlisters: { rl: tbRL, rr: tbRR, fl: tbFL, fr: tbFR },
+      frontLeftWingDamage: flWing,
+      frontRightWingDamage: frWing,
+      rearWingDamage: rWing,
+      floorDamage: floorDmg,
+      diffuserDamage: diffuserDmg,
+      sidepodDamage: sidepodDmg,
+      drsFault: drsFlt,
+      ersFault: ersFlt,
+      gearBoxDamage: gearBoxDmg,
+      engineDamage: engineDmg,
+      engineMGUHWear: mguhWear,
+      engineESWear: esWear,
+      engineCEWear: ceWear,
+      engineICEWear: iceWear,
+      engineMGUKWear: mgukWear,
+      engineTCWear: tcWear,
+      engineBlown: engBlown,
+      engineSeized: engSeized,
+    };
+    f1TelemetryState.lastDamageSnapshot = currentSnapshot;
+
+    const maxTyreDmg = Math.max(tdRL, tdRR, tdFL, tdFR);
+    const maxBrakeDmg = Math.max(bdRL, bdRR, bdFL, bdFR);
+    const baseSnap =
+      f1TelemetryState.pendingCollisionInspection?.baselineDamageSnapshot ??
+      null;
+
+    const monitoredComponents: Array<{
+      key: string;
+      curr: number;
+      prev: number;
+      labelPt: string;
+    }> = [
+      {
+        key: 'frontLeftWing',
+        curr: flWing,
+        prev: baseSnap ? baseSnap.frontLeftWingDamage : 0,
+        labelPt: 'na asa dianteira esquerda',
+      },
+      {
+        key: 'frontRightWing',
+        curr: frWing,
+        prev: baseSnap ? baseSnap.frontRightWingDamage : 0,
+        labelPt: 'na asa dianteira direita',
+      },
+      {
+        key: 'rearWing',
+        curr: rWing,
+        prev: baseSnap ? baseSnap.rearWingDamage : 0,
+        labelPt: 'na asa traseira',
+      },
+      {
+        key: 'floor',
+        curr: floorDmg,
+        prev: baseSnap ? baseSnap.floorDamage : 0,
+        labelPt: 'no fundo plano',
+      },
+      {
+        key: 'diffuser',
+        curr: diffuserDmg,
+        prev: baseSnap ? baseSnap.diffuserDamage : 0,
+        labelPt: 'no difusor',
+      },
+      {
+        key: 'sidepod',
+        curr: sidepodDmg,
+        prev: baseSnap ? baseSnap.sidepodDamage : 0,
+        labelPt: 'no flanco lateral',
+      },
+      {
+        key: 'gearBox',
+        curr: gearBoxDmg,
+        prev: baseSnap ? baseSnap.gearBoxDamage : 0,
+        labelPt: 'na caixa de velocidades',
+      },
+      {
+        key: 'engine',
+        curr: engineDmg,
+        prev: baseSnap ? baseSnap.engineDamage : 0,
+        labelPt: 'no motor',
+      },
+      {
+        key: 'tyresDamage',
+        curr: maxTyreDmg,
+        prev: baseSnap
+          ? Math.max(
+              baseSnap.tyresDamage.rl,
+              baseSnap.tyresDamage.rr,
+              baseSnap.tyresDamage.fl,
+              baseSnap.tyresDamage.fr
+            )
+          : 0,
+        labelPt: 'estrutural nos pneus',
+      },
+      {
+        key: 'brakesDamage',
+        curr: maxBrakeDmg,
+        prev: baseSnap
+          ? Math.max(
+              baseSnap.brakesDamage.rl,
+              baseSnap.brakesDamage.rr,
+              baseSnap.brakesDamage.fl,
+              baseSnap.brakesDamage.fr
+            )
+          : 0,
+        labelPt: 'nos travões',
+      },
+    ];
+
+    // Reposição de histerese quando um componente é reparado na box (< 10%)
+    for (const comp of monitoredComponents) {
+      if (comp.curr < 10) {
+        f1TelemetryState.lastWarnedDamageByComponent[comp.key] = 0;
+        f1TelemetryState.lastWarnedDamageAtMsByComponent[comp.key] = 0;
+      }
+    }
+    const maxFrontWing = Math.max(flWing, frWing);
+    if (maxFrontWing < 10) {
+      f1TelemetryState.lastWarnedFrontWingDamage = 0;
+    }
+    if (rWing < 10) {
+      f1TelemetryState.lastWarnedRearWingDamage = 0;
+    }
+    if (engBlown === 0) {
+      f1TelemetryState.lastWarnedDamageByComponent['engineBlown'] = 0;
+    }
+    if (engSeized === 0) {
+      f1TelemetryState.lastWarnedDamageByComponent['engineSeized'] = 0;
+    }
+    if (drsFlt === 0) {
+      f1TelemetryState.lastWarnedDamageByComponent['drsFault'] = 0;
+    }
+    if (ersFlt === 0) {
+      f1TelemetryState.lastWarnedDamageByComponent['ersFault'] = 0;
+    }
+
+    // ========================================================================
+    // FASE 2 — Resolução de inspeção pós-colisão (COLL + Packet 10 válido e posterior)
+    // ========================================================================
+    let resolvedCollisionOnThisPacket = false;
+    const pendingColl = f1TelemetryState.pendingCollisionInspection;
+
+    if (
+      pendingColl &&
+      (pendingColl.inspectionState === 'WAITING_POST_DAMAGE' ||
+        pendingColl.inspectionState === 'STAGE1_ANNOUNCED_WAITING_PACKET_10' ||
+        pendingColl.inspectionState === 'PENDING_PACKET_10')
+    ) {
+      const isSameSession =
+        pendingColl.sessionUID === f1TelemetryState.sessionUID;
+      const isSameCar =
+        pendingColl.playerCarIndex === header.playerCarIndex;
+      const isFreshDamage = isF1PacketCategoryFresh('carDamage', nowMs);
+      const isNewerFrame =
+        compareUint32FrameOrder(
+          header.overallFrameIdentifier,
+          pendingColl.collisionFrameIdentifier
+        ) === 'newer';
+
+      if (!isSameSession || !isSameCar) {
+        f1TelemetryState.pendingCollisionInspection = null;
+      } else if (isFreshDamage && isNewerFrame) {
+        resolvedCollisionOnThisPacket = true;
+        for (const entry of collisionDedupTable) {
+          if (entry.incidentId === pendingColl.incidentId) {
+            entry.resolved = true;
+          }
+        }
+
+        // Remove qualquer aviso intermédio de espera ainda presente na fila antes de emitir o diagnóstico real
+        f1TelemetryState.pendingVoiceAlerts =
+          f1TelemetryState.pendingVoiceAlerts.filter(
+            (a) => a.category !== 'collision_contact'
+          );
+
+        // Sincroniza histerese para todos os componentes com dano atual
+        for (const comp of monitoredComponents) {
+          if (comp.curr > 0) {
+            f1TelemetryState.lastWarnedDamageByComponent[comp.key] = comp.curr;
+            f1TelemetryState.lastWarnedDamageAtMsByComponent[comp.key] = nowMs;
+          }
+        }
+        if (maxFrontWing > 0) {
+          f1TelemetryState.lastWarnedFrontWingDamage = maxFrontWing;
+        }
+        if (rWing > 0) {
+          f1TelemetryState.lastWarnedRearWingDamage = rWing;
+        }
+        if (engBlown === 1) {
+          f1TelemetryState.lastWarnedDamageByComponent['engineBlown'] = 1;
+        }
+        if (engSeized === 1) {
+          f1TelemetryState.lastWarnedDamageByComponent['engineSeized'] = 1;
+        }
+        if (drsFlt === 1) {
+          f1TelemetryState.lastWarnedDamageByComponent['drsFault'] = 1;
+        }
+        if (ersFlt === 1) {
+          f1TelemetryState.lastWarnedDamageByComponent['ersFault'] = 1;
+        }
+
+        let resolutionText = '';
+        let resolutionPriority: F1AlertPriority = 2;
+
+        if (engBlown === 1 || engSeized === 1) {
+          resolutionText =
+            'Falha crítica no motor confirmada! Encosta o carro em segurança.';
+          resolutionPriority = 3;
+        } else if (pendingColl.baselineDamageSnapshot !== null) {
+          const increased = monitoredComponents
+            .filter((c) => c.curr > c.prev)
+            .sort((a, b) => {
+              if (b.curr !== a.curr) return b.curr - a.curr;
+              return b.curr - b.prev - (a.curr - a.prev);
+            });
+
+          const newDrsFault =
+            drsFlt === 1 && pendingColl.baselineDamageSnapshot.drsFault === 0;
+          const newErsFault =
+            ersFlt === 1 && pendingColl.baselineDamageSnapshot.ersFault === 0;
+
+          if (increased.length === 0 && !newDrsFault && !newErsFault) {
+            resolutionText =
+              'Contacto confirmado. Não deteto aumento de danos no carro, podes manter o ritmo.';
+            resolutionPriority = 1;
+          } else if (increased.length > 0) {
+            const top = increased[0];
+            if (top.curr >= 55) {
+              resolutionText = `Dano crítico de ${top.curr}% ${top.labelPt}. Recomendo parar na box nesta volta.`;
+              resolutionPriority = 3;
+            } else if (top.curr >= 25) {
+              resolutionText = `Temos ${top.curr}% de dano ${top.labelPt}. Vamos avaliar a entrada na box.`;
+              resolutionPriority = 2;
+            } else {
+              resolutionText = `Temos ${top.curr}% de dano ${top.labelPt}. Mantém o controlo.`;
+              resolutionPriority = 2;
+            }
+          } else if (newDrsFault) {
+            resolutionText =
+              'Avaria no DRS confirmada após o contacto! O sistema ficou indisponível.';
+            resolutionPriority = 2;
+          } else if (newErsFault) {
+            resolutionText =
+              'Avaria no sistema ERS confirmada após o contacto! Atenção à perda de potência elétrica.';
+            resolutionPriority = 2;
+          }
+        } else {
+          // Sem baseline válida anterior à colisão: apresentar apenas valores absolutos confirmados, sem inventar deltas
+          const sortedCurrent = [...monitoredComponents].sort(
+            (a, b) => b.curr - a.curr
+          );
+          const topCurrent = sortedCurrent[0];
+          if (topCurrent && topCurrent.curr > 0) {
+            resolutionPriority = topCurrent.curr >= 55 ? 3 : 2;
+            resolutionText = `Depois do contacto, a telemetria confirma ${topCurrent.curr}% de dano ${topCurrent.labelPt}.`;
+          } else if (drsFlt === 1) {
+            resolutionPriority = 2;
+            resolutionText =
+              'Depois do contacto, a telemetria confirma avaria no sistema DRS.';
+          } else if (ersFlt === 1) {
+            resolutionPriority = 2;
+            resolutionText =
+              'Depois do contacto, a telemetria confirma avaria no sistema ERS.';
+          } else {
+            resolutionPriority = 1;
+            resolutionText =
+              'Depois do contacto, a telemetria confirma 0% de danos estruturais ou mecânicos.';
+          }
+        }
+
+        pendingColl.inspectionState = 'RESOLVED';
+        pendingColl.resolutionSummaryPt = resolutionText;
+        f1TelemetryState.lastResolvedCollisionInspection = { ...pendingColl };
+        f1TelemetryState.pendingCollisionInspection = null;
+
+        if (
+          !isF1SessionInTerminalState(f1TelemetryState) &&
+          f1TelemetryState.alertsEnabled &&
+          resolutionText
+        ) {
+          f1TelemetryState.lastAlertAtMs = nowMs;
+          enqueueF1VoiceAlert(resolutionText, resolutionPriority, nowMs, {
+            category: 'collision_damage',
+          });
+        }
+      }
+    }
+
+    // ========================================================================
+    // Monitorização contínua de danos e falhas sem colisão (com histerese +15% e cooldown 10s por componente)
+    // ========================================================================
+    if (
+      !resolvedCollisionOnThisPacket &&
+      !isF1SessionInTerminalState(f1TelemetryState) &&
+      f1TelemetryState.alertsEnabled
+    ) {
+      if (
+        engBlown === 1 &&
+        !f1TelemetryState.lastWarnedDamageByComponent['engineBlown']
+      ) {
+        f1TelemetryState.lastWarnedDamageByComponent['engineBlown'] = 1;
+        f1TelemetryState.lastWarnedDamageAtMsByComponent['engineBlown'] = nowMs;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Falha crítica no motor confirmada! Encosta o carro em segurança.',
+          3,
+          nowMs,
+          { category: 'damage' }
+        );
+      } else if (
+        engSeized === 1 &&
+        !f1TelemetryState.lastWarnedDamageByComponent['engineSeized']
+      ) {
+        f1TelemetryState.lastWarnedDamageByComponent['engineSeized'] = 1;
+        f1TelemetryState.lastWarnedDamageAtMsByComponent['engineSeized'] =
+          nowMs;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Falha crítica no motor confirmada! Encosta o carro em segurança.',
+          3,
+          nowMs,
+          { category: 'damage' }
+        );
+      } else if (
+        drsFlt === 1 &&
+        !f1TelemetryState.lastWarnedDamageByComponent['drsFault']
+      ) {
+        f1TelemetryState.lastWarnedDamageByComponent['drsFault'] = 1;
+        f1TelemetryState.lastWarnedDamageAtMsByComponent['drsFault'] = nowMs;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Avaria no DRS! O sistema ficou indisponível.',
+          2,
+          nowMs,
+          { category: 'damage' }
+        );
+      } else if (
+        ersFlt === 1 &&
+        !f1TelemetryState.lastWarnedDamageByComponent['ersFault']
+      ) {
+        f1TelemetryState.lastWarnedDamageByComponent['ersFault'] = 1;
+        f1TelemetryState.lastWarnedDamageAtMsByComponent['ersFault'] = nowMs;
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        enqueueF1VoiceAlert(
+          'Avaria no sistema ERS! Atenção à perda de potência elétrica.',
+          2,
+          nowMs,
+          { category: 'damage' }
+        );
+      } else if (f1TelemetryState.pitStatus === 0) {
+        const sortedBySeverity = [...monitoredComponents].sort(
+          (a, b) => b.curr - a.curr
+        );
+        for (const comp of sortedBySeverity) {
+          if (comp.curr < 25) continue;
+          const prevWarned =
+            f1TelemetryState.lastWarnedDamageByComponent[comp.key] || 0;
+          const prevWarnedAt =
+            f1TelemetryState.lastWarnedDamageAtMsByComponent[comp.key] || 0;
+          const crossedHysteresis =
+            comp.curr - prevWarned >= 15 ||
+            (comp.curr >= 55 && prevWarned < 55);
+          const cooldownElapsed =
+            prevWarnedAt === 0 || nowMs - prevWarnedAt >= 10000;
+
+          if (crossedHysteresis && cooldownElapsed) {
+            f1TelemetryState.lastWarnedDamageByComponent[comp.key] = comp.curr;
+            f1TelemetryState.lastWarnedDamageAtMsByComponent[comp.key] = nowMs;
+            if (
+              comp.key === 'frontLeftWing' ||
+              comp.key === 'frontRightWing'
+            ) {
+              f1TelemetryState.lastWarnedFrontWingDamage = maxFrontWing;
+            } else if (comp.key === 'rearWing') {
+              f1TelemetryState.lastWarnedRearWingDamage = rWing;
+            }
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            if (comp.curr >= 55) {
+              enqueueF1VoiceAlert(
+                `Dano crítico de ${comp.curr}% ${comp.labelPt}. Recomendo parar na box nesta volta.`,
+                3,
+                nowMs,
+                { category: 'damage' }
+              );
+            } else {
+              enqueueF1VoiceAlert(
+                `Temos ${comp.curr}% de dano ${comp.labelPt}. Vamos avaliar a entrada na box.`,
+                2,
+                nowMs,
+                { category: 'damage' }
+              );
+            }
+            break;
+          }
+        }
+      }
+    }
+
+    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
+      f1TelemetryState,
+      nowMs
+    );
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // ==========================================================================
+  // PACKET ID 2 = Lap Data Packet (suporta formatos validados 2023, 2024, 2025 e 2026)
+  // ==========================================================================
+  if (packetId === 2) {
+    let headerSize = f1TelemetryState.lockedHeaderSize;
+    let carStride = f1TelemetryState.lockedCarStride;
+    let posOffset = f1TelemetryState.lockedPosOffset;
+    let playerCarIdx = header.playerCarIndex;
+
+    if (headerSize < 0 || carStride < 0 || posOffset < 0) {
+      const layout = detectLapDataLayout(msg, formatSpec);
+      if (!layout) {
+        if (!f1TelemetryState.hasLoggedLapPacket) {
+          f1TelemetryState.hasLoggedLapPacket = true;
+          console.log(
+            `[STARK F1 UDP] Pacote LapData (ID=2) recebido (Tam=${msg.length}B, Formato=${packetFormat}). Aguardando saída dos carros para travar grelha...`
+          );
+        }
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
+      headerSize = layout.headerSize;
+      carStride = layout.carStride;
+      posOffset = layout.posOffset;
+      playerCarIdx = header.playerCarIndex;
+
+      f1TelemetryState.lockedHeaderSize = headerSize;
+      f1TelemetryState.lockedCarStride = carStride;
+      f1TelemetryState.lockedPosOffset = posOffset;
+      console.log(
+        `[STARK F1 UDP] Grelha LapData (ID=2) TRAVADA com sucesso! (Tam=${msg.length}B, Carros=${layout.numCars}, Header=${headerSize}, Stride=${carStride}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
+      );
+    }
+
+    const carBaseOffset = headerSize + playerCarIdx * carStride;
+    if (carBaseOffset + posOffset + 2 >= msg.length) {
+      return {
+        accepted: false,
+        reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    const carPos = msg.readUInt8(carBaseOffset + posOffset);
+    const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
+    const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
+
+    if (carPos < 1 || carPos > formatSpec.maxCars || pitStat > 3) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    f1TelemetryState.lastPacketAtMs = nowMs;
+    f1TelemetryState.packetFormat = packetFormat;
+    f1TelemetryState.gameYear = header.gameYear || 25;
+    f1TelemetryState.sessionTime = header.sessionTime;
+    f1TelemetryState.frameIdentifier = header.frameIdentifier;
+    f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+    f1TelemetryState.playerCarIndex = header.playerCarIndex;
+    f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+    f1TelemetryState.lastOverallFrameByPacketId[2] =
+      header.overallFrameIdentifier;
+    f1TelemetryState.lastFrameByPacketId[2] = header.frameIdentifier;
+    f1TelemetryState.packetReceivedAtMs[2] = nowMs;
+    f1TelemetryState.hasLapPacket = true;
+    f1TelemetryState.lastLapPacketAtMs = nowMs;
+
+    if (!f1TelemetryState.hasLoggedConnection) {
+      f1TelemetryState.hasLoggedConnection = true;
+      console.log(
+        `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
+      );
+    }
+
+    // Extrai m_numPitStops (posOffset + 3), m_gridPosition (posOffset + 11)
+    // e m_resultStatus (posOffset + 13) segundo o layout oficial LapData
+    if (carBaseOffset + posOffset + 3 < msg.length) {
+      const stops = msg.readUInt8(carBaseOffset + posOffset + 3);
+      if (stops <= 25) {
+        f1TelemetryState.numPitStops = stops;
+      }
+    }
+
+    const parsedGridPos =
+      carBaseOffset + posOffset + 11 < msg.length
+        ? msg.readUInt8(carBaseOffset + posOffset + 11)
+        : 0;
+    if (parsedGridPos >= 1 && parsedGridPos <= formatSpec.maxCars) {
+      f1TelemetryState.gridPosition = parsedGridPos;
+    }
+
+    const rawResultStatus =
+      carBaseOffset + posOffset + 13 < msg.length
+        ? msg.readUInt8(carBaseOffset + posOffset + 13)
+        : 0;
+    const parsedResultStatus =
+      rawResultStatus >= 1 && rawResultStatus <= 7 ? rawResultStatus : 0;
+
+    // Se o jogador terminou a corrida (3=Finished, 4=DNF, 5=DSQ, 6=NotClassified, 7=Retired),
+    // atualiza posição/volta finais, transita imediatamente para PLAYER_FINISHED, limpa a fila tática
+    // e interrompe antes de gerar qualquer alerta tático!
+    if (
+      parsedResultStatus >= F1PlayerResultStatus.FINISHED &&
+      parsedResultStatus <= F1PlayerResultStatus.RETIRED
+    ) {
+      f1TelemetryState.position = carPos;
+      f1TelemetryState.candidatePosition = carPos;
+      f1TelemetryState.candidatePositionSinceMs = nowMs;
+      f1TelemetryState.currentLap = lapNum;
+      f1TelemetryState.pitStatus = pitStat;
+      transitionF1SessionLifecycle('PLAYER_FINISHED', {
+        nowMs,
+        reason: `packet_2_result_status_${parsedResultStatus}`,
+        resultStatus: parsedResultStatus,
+        isRaceWinner:
+          parsedResultStatus === F1PlayerResultStatus.FINISHED && carPos === 1,
+        emitTerminalCallout: true,
+      });
+      return {
+        accepted: true,
+        reason: 'none',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // Se a sessão já está em PLAYER_FINISHED ou SESSION_ENDED (ex: via Packet 3 RCWN/SEND ou Packet 8),
+    // ignora qualquer lógica tática subsequente
+    if (isF1SessionInTerminalState(f1TelemetryState)) {
+      return {
+        accepted: true,
+        reason: 'none',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    if (parsedResultStatus > 0) {
+      f1TelemetryState.playerResultStatus = parsedResultStatus;
+    }
+    if (
+      parsedResultStatus === F1PlayerResultStatus.ACTIVE ||
+      parsedResultStatus === 0
+    ) {
+      f1TelemetryState.lastPlayerActiveAtMs = nowMs;
+      if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
+        transitionF1SessionLifecycle('ACTIVE', {
+          nowMs,
+          reason: 'packet_2_active',
+        });
+      }
+    }
+
+    // 1. Lê Delta para o carro da frente (em segundos)
+    if (posOffset >= 18 && carBaseOffset + posOffset - 16 <= msg.length) {
+      const deltaMs = msg.readUInt16LE(carBaseOffset + posOffset - 18);
+      const deltaMin = msg.readUInt8(carBaseOffset + posOffset - 16);
+      if (carPos > 1 && deltaMin === 0 && deltaMs > 40 && deltaMs < 45000) {
+        f1TelemetryState.gapToCarAheadSec = Number((deltaMs / 1000).toFixed(1));
+      } else if (carPos === 1) {
+        f1TelemetryState.gapToCarAheadSec = 0;
+      }
+    }
+
+    // 2. Lê Delta para o carro imediatamente atrás (carPos + 1) varrendo a grelha LapData em memória (< 0.05ms)
+    if (
+      posOffset >= 18 &&
+      carPos >= 1 &&
+      carPos < formatSpec.maxCars &&
+      carStride >= 40
+    ) {
+      const maxCarsInPacket = Math.min(
+        formatSpec.maxCars,
+        Math.floor((msg.length - headerSize) / carStride)
+      );
+      let foundBehindGap = 0;
+      for (let c = 0; c < maxCarsInPacket; c++) {
+        const cBase = headerSize + c * carStride;
+        if (cBase + posOffset >= msg.length) break;
+        const cPos = msg.readUInt8(cBase + posOffset);
+        if (cPos === carPos + 1) {
+          const behindDeltaMs = msg.readUInt16LE(cBase + posOffset - 18);
+          const behindDeltaMin = msg.readUInt8(cBase + posOffset - 16);
+          if (
+            behindDeltaMin === 0 &&
+            behindDeltaMs > 40 &&
+            behindDeltaMs < 45000
+          ) {
+            foundBehindGap = Number((behindDeltaMs / 1000).toFixed(1));
+          }
+          break;
+        }
+      }
+      f1TelemetryState.gapToCarBehindSec = foundBehindGap;
+    }
+
+    // Inicializa baseline de ritmo se ainda estiver zerada na volta atual
+    if (
+      f1TelemetryState.lastLapGapAheadSec === 0 &&
+      f1TelemetryState.gapToCarAheadSec > 0
+    ) {
+      f1TelemetryState.lastLapGapAheadSec = f1TelemetryState.gapToCarAheadSec;
+    }
+    if (
+      f1TelemetryState.lastLapGapBehindSec === 0 &&
+      f1TelemetryState.gapToCarBehindSec > 0
+    ) {
+      f1TelemetryState.lastLapGapBehindSec = f1TelemetryState.gapToCarBehindSec;
+    }
+
+    const prevLap = f1TelemetryState.currentLap;
+    const prevPit = f1TelemetryState.pitStatus;
+
+    // Se mudou de volta (avançou), repõe o estado de volta inválida para detetar transição 0 -> 1 na nova volta
+    if (lapNum !== prevLap) {
+      f1TelemetryState.currentLapInvalid = 0;
+    }
+
+    // Extração completa de campos de penalização do Packet 2 (LapData):
+    // +5: m_currentLapInvalid, +6: m_penalties, +7: m_totalWarnings, +8: m_cornerCuttingWarnings,
+    // +9: m_numUnservedDriveThroughPens, +10: m_numUnservedStopGoPens, +19: m_pitStopShouldServePen
+    if (carBaseOffset + posOffset + 10 < msg.length) {
+      const lapInv = msg.readUInt8(carBaseOffset + posOffset + 5);
+      const penSec = msg.readUInt8(carBaseOffset + posOffset + 6);
+      const totWarn = msg.readUInt8(carBaseOffset + posOffset + 7);
+      const cornerWarn = msg.readUInt8(carBaseOffset + posOffset + 8);
+      const unservedDT = msg.readUInt8(carBaseOffset + posOffset + 9);
+      const unservedSG = msg.readUInt8(carBaseOffset + posOffset + 10);
+      const shouldServePen =
+        carBaseOffset + posOffset + 19 < msg.length
+          ? msg.readUInt8(carBaseOffset + posOffset + 19)
+          : 0;
+
+      const prevLapInv = f1TelemetryState.currentLapInvalid;
+      const prevPenSec = f1TelemetryState.penaltiesSec;
+      const prevTotWarn = f1TelemetryState.totalWarnings;
+      const prevCornerWarn = f1TelemetryState.cornerWarnings;
+      const prevUnservedDT = f1TelemetryState.unservedDriveThroughPens;
+      const prevUnservedSG = f1TelemetryState.unservedStopGoPens;
+
+      if (lapInv === 0 || lapInv === 1) {
+        f1TelemetryState.currentLapInvalid = lapInv;
+      }
+      if (penSec <= 120) {
+        f1TelemetryState.penaltiesSec = penSec;
+      }
+      if (totWarn <= 50) {
+        f1TelemetryState.totalWarnings = totWarn;
+      }
+      if (cornerWarn <= 50) {
+        f1TelemetryState.cornerWarnings = cornerWarn;
+      }
+      if (unservedDT <= 20) {
+        f1TelemetryState.unservedDriveThroughPens = unservedDT;
+      }
+      if (unservedSG <= 20) {
+        f1TelemetryState.unservedStopGoPens = unservedSG;
+      }
+      if (shouldServePen === 0 || shouldServePen === 1) {
+        f1TelemetryState.pitStopShouldServePen = shouldServePen;
+      }
+
+      if (f1TelemetryState.position > 0) {
+        // 1. Transição de Drive Through pendente (aumento ou cumprimento confirmado na box)
+        if (unservedDT <= 20 && unservedDT > prevUnservedDT) {
+          if (
+            f1TelemetryState.alertsEnabled &&
+            nowMs - lastPenaDriveThroughAtMs > 3000
+          ) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              'Penalização de passagem pela via das boxes pendente. Temos de cumprir na box.',
+              3,
+              nowMs,
+              { category: 'penalty' }
+            );
+          }
+        } else if (
+          unservedDT <= 20 &&
+          unservedDT < prevUnservedDT &&
+          (pitStat !== 0 || prevPit !== 0) &&
+          nowMs - f1TelemetryState.lastDriveThroughServedAtMs > 4000
+        ) {
+          f1TelemetryState.lastDriveThroughServedAtMs = nowMs;
+          if (f1TelemetryState.alertsEnabled) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              'Passagem pela via das boxes cumprida. Podes retomar o ritmo normal.',
+              2,
+              nowMs,
+              { category: 'penalty_served' }
+            );
+          }
+        }
+
+        // 2. Transição de Stop & Go pendente (aumento ou cumprimento confirmado na box)
+        if (unservedSG <= 20 && unservedSG > prevUnservedSG) {
+          if (
+            f1TelemetryState.alertsEnabled &&
+            nowMs - lastPenaStopGoAtMs > 3000
+          ) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              'Penalização de Stop and Go confirmada. Prepara a paragem para cumprir.',
+              3,
+              nowMs,
+              { category: 'penalty' }
+            );
+          }
+        } else if (
+          unservedSG <= 20 &&
+          unservedSG < prevUnservedSG &&
+          (pitStat !== 0 || prevPit !== 0) &&
+          nowMs - f1TelemetryState.lastStopGoServedAtMs > 4000
+        ) {
+          f1TelemetryState.lastStopGoServedAtMs = nowMs;
+          if (f1TelemetryState.alertsEnabled) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              'Penalização de Stop and Go cumprida. Saída limpa, foca no aquecimento dos pneus.',
+              2,
+              nowMs,
+              { category: 'penalty_served' }
+            );
+          }
+        }
+
+        // 3. Aumento de penalização acumulada em segundos (m_penalties)
+        if (penSec <= 120 && penSec > prevPenSec) {
+          const deltaPen = penSec - prevPenSec;
+          if (
+            f1TelemetryState.alertsEnabled &&
+            nowMs - lastPenaTimePenaltyAtMs > 3000
+          ) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              `Penalização de ${deltaPen} segundos aplicada! Total acumulado: ${penSec} segundos.`,
+              3,
+              nowMs,
+              { category: 'penalty' }
+            );
+          }
+        }
+
+        // 4. Transição 0 -> 1 de volta atual invalidada (m_currentLapInvalid) deduplicada por (sessionUID, lapNum)
+        if (lapInv === 1 && prevLapInv === 0) {
+          const lapInvKey = `${f1TelemetryState.sessionUID}:${lapNum}`;
+          if (!invalidatedLapDedupSet.has(lapInvKey)) {
+            invalidatedLapDedupSet.add(lapInvKey);
+            if (f1TelemetryState.alertsEnabled) {
+              f1TelemetryState.lastAlertAtMs = nowMs;
+              enqueueF1VoiceAlert('Volta atual invalidada.', 1, nowMs, {
+                category: 'lap_invalid',
+              });
+            }
+          }
+        }
+
+        // 5. Aumento de avisos de limites de pista (m_cornerCuttingWarnings) ou avisos totais (m_totalWarnings)
+        if (cornerWarn <= 50 && cornerWarn > prevCornerWarn) {
+          if (
+            f1TelemetryState.alertsEnabled &&
+            nowMs - lastPenaWarningAtMs > 3000
+          ) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              `Aviso de limites de pista, ${cornerWarn} no total. Mantém o carro dentro das linhas brancas.`,
+              2,
+              nowMs,
+              { category: 'warning' }
+            );
+          }
+        } else if (totWarn <= 50 && totWarn > prevTotWarn) {
+          if (
+            f1TelemetryState.alertsEnabled &&
+            nowMs - lastPenaWarningAtMs > 3000
+          ) {
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            enqueueF1VoiceAlert(
+              `Aviso oficial registado, ${totWarn} no total.`,
+              1,
+              nowMs,
+              { category: 'warning' }
+            );
+          }
+        }
+      }
+    }
+
+    // Se a volta recuou sem Flashback e com sessionUID == 0n, reinicia a sessão;
+    // quando ocorre um Flashback (com ou sem recuo de volta), reconcilia posição, baseline de ritmo e lastLapSummaryLap
+    if (
+      prevLap >= 1 &&
+      lapNum < prevLap &&
+      !flashbackDetected &&
+      activeSessionUidBigInt === 0n
+    ) {
+      resetF1SessionTelemetryState();
+      sessionResetTriggered = true;
+      f1TelemetryState.lastPacketAtMs = nowMs;
+      f1TelemetryState.packetFormat = packetFormat;
+      f1TelemetryState.lockedPacketFormat = packetFormat;
+      f1TelemetryState.playerCarIndex = header.playerCarIndex;
+      f1TelemetryState.lastOverallFrameByPacketId[2] =
+        header.overallFrameIdentifier;
+      f1TelemetryState.lastFrameByPacketId[2] = header.frameIdentifier;
+      f1TelemetryState.packetReceivedAtMs[2] = nowMs;
+      f1TelemetryState.hasLapPacket = true;
+      f1TelemetryState.lastLapPacketAtMs = nowMs;
+      transitionF1SessionLifecycle('ACTIVE', {
+        nowMs,
+        reason: 'packet_2_lap_reset',
+      });
+    } else if (flashbackDetected) {
+      f1TelemetryState.candidatePosition = carPos;
+      f1TelemetryState.candidatePositionSinceMs = nowMs;
+      f1TelemetryState.position = carPos;
+      if (f1TelemetryState.lastLapSummaryLap > lapNum) {
+        f1TelemetryState.lastLapSummaryLap = lapNum > 0 ? lapNum : 1;
+      }
+      f1TelemetryState.lastLapGapAheadSec = f1TelemetryState.gapToCarAheadSec;
+      f1TelemetryState.lastLapGapBehindSec = f1TelemetryState.gapToCarBehindSec;
+      f1TelemetryState.paceDeltaAheadSec = 0;
+      f1TelemetryState.paceDeltaBehindSec = 0;
+    }
+
+    // Atualiza tendência de ritmo (paceDeltaAheadSec / paceDeltaBehindSec) a cada virada de volta
+    if (!flashbackDetected && prevLap >= 1 && lapNum === prevLap + 1) {
+      if (
+        f1TelemetryState.lastLapGapAheadSec > 0 &&
+        f1TelemetryState.gapToCarAheadSec > 0
+      ) {
+        f1TelemetryState.paceDeltaAheadSec = Number(
+          (
+            f1TelemetryState.lastLapGapAheadSec -
+            f1TelemetryState.gapToCarAheadSec
+          ).toFixed(2)
+        );
+      } else {
+        f1TelemetryState.paceDeltaAheadSec = 0;
+      }
+      f1TelemetryState.lastLapGapAheadSec = f1TelemetryState.gapToCarAheadSec;
+
+      if (
+        f1TelemetryState.lastLapGapBehindSec > 0 &&
+        f1TelemetryState.gapToCarBehindSec > 0
+      ) {
+        f1TelemetryState.paceDeltaBehindSec = Number(
+          (
+            f1TelemetryState.gapToCarBehindSec -
+            f1TelemetryState.lastLapGapBehindSec
+          ).toFixed(2)
+        );
+      } else {
+        f1TelemetryState.paceDeltaBehindSec = 0;
+      }
+      f1TelemetryState.lastLapGapBehindSec = f1TelemetryState.gapToCarBehindSec;
+    }
+
+    f1TelemetryState.currentLap = lapNum;
+    f1TelemetryState.pitStatus = pitStat;
+    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
+      f1TelemetryState,
+      nowMs
+    );
+
+    // Define a posição inicial imediatamente ao entrar na pista e inicializa lastLapSummaryLap de forma coerente
+    if (f1TelemetryState.position === 0) {
+      f1TelemetryState.position = carPos;
+      f1TelemetryState.candidatePosition = carPos;
+      f1TelemetryState.candidatePositionSinceMs = nowMs;
+      f1TelemetryState.lastLapSummaryLap = lapNum > 0 ? lapNum : 1;
+      maxLapSummarizedInSession = lapNum > 0 ? lapNum : 1;
+      console.log(
+        `[STARK F1 PISTA] Posicao Inicial: P${carPos} | Volta: ${lapNum}`
+      );
+      if (f1TelemetryState.alertsEnabled) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        const lapInitTxt =
+          lapNum >= 1 ? ` na volta ${lapNum}` : ' na grelha de partida';
+        enqueueF1VoiceAlert(
+          `Rádio ligado, P${carPos}${lapInitTxt}. Tudo pronto, foco no arranque.`,
+          3,
+          nowMs
+        );
+      }
+      return {
+        accepted: true,
+        reason: 'none',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // Se a sessão começou na grelha (lapNum === 0) e passou para a volta 1, garante baseline de resumo na volta 1
+    if (f1TelemetryState.lastLapSummaryLap <= 0 && lapNum >= 1) {
+      f1TelemetryState.lastLapSummaryLap = lapNum;
+    }
+
+    // Aviso de Entrada/Saída da Box (Pit Stop) com verificação de penalizações pendentes — Prioridade CRÍTICA (3)
+    if (f1TelemetryState.alertsEnabled && pitStat !== prevPit) {
+      if ((pitStat === 1 || pitStat === 2) && prevPit === 0) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        const hasPendingPenaltyForPit =
+          f1TelemetryState.pitStopShouldServePen === 1 ||
+          f1TelemetryState.unservedDriveThroughPens > 0 ||
+          f1TelemetryState.unservedStopGoPens > 0;
+        if (hasPendingPenaltyForPit) {
+          enqueueF1VoiceAlert(
+            'Box nesta volta. Temos penalização pendente para cumprir na paragem.',
+            3,
+            nowMs,
+            { category: 'pit' }
+          );
+        } else {
+          enqueueF1VoiceAlert(
+            'Box, box. Atenção ao limitador na entrada do pit lane.',
+            3,
+            nowMs,
+            { category: 'pit' }
+          );
+        }
+      } else if (pitStat === 0 && (prevPit === 1 || prevPit === 2)) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        const stillHasUnservedPenalty =
+          f1TelemetryState.unservedDriveThroughPens > 0 ||
+          f1TelemetryState.unservedStopGoPens > 0;
+        if (stillHasUnservedPenalty) {
+          enqueueF1VoiceAlert(
+            `Saída da box em P${carPos}. Atenção: a penalização continua por cumprir.`,
+            3,
+            nowMs,
+            { category: 'pit' }
+          );
+        } else {
+          enqueueF1VoiceAlert(
+            `Saída da box limpa, P${carPos} na pista. Aquece os pneus nas primeiras travagens.`,
+            3,
+            nowMs,
+            { category: 'pit' }
+          );
+        }
+      }
+    }
+
+    // Aviso Proativo 1: Ataque na janela de 1.0s (< 1.0s do carro da frente, Cooldown de 45s) — Prioridade NORMAL (1)
+    if (
+      f1TelemetryState.alertsEnabled &&
+      carPos > 1 &&
+      lapNum >= 2 &&
+      pitStat === 0 &&
+      f1TelemetryState.gapToCarAheadSec >= 0.15 &&
+      f1TelemetryState.gapToCarAheadSec < 1.0 &&
+      nowMs - f1TelemetryState.lastDrsAlertAtMs > 45000 &&
+      nowMs - f1TelemetryState.lastAlertAtMs > 6000
+    ) {
+      f1TelemetryState.lastDrsAlertAtMs = nowMs;
+      f1TelemetryState.lastAlertAtMs = nowMs;
+      const gapStr = f1TelemetryState.gapToCarAheadSec
+        .toFixed(1)
+        .replace('.', ',');
+      const drsState = resolveF1DrsContextState(nowMs);
+      const attackCall =
+        drsState === 'active'
+          ? pickRadioVariant('proactive_drs_attack_active', [
+              `Estás a ${gapStr} segundos do P${carPos - 1}. DRS ativo, aproveita a reta.`,
+              `Menos de um segundo para o P${carPos - 1}, ${gapStr}s. DRS aberto, aproveita a reta.`,
+            ])
+          : drsState === 'available'
+          ? pickRadioVariant('proactive_drs_attack_available', [
+              `Estás a ${gapStr} segundos do P${carPos - 1}. DRS disponível nesta zona, prepara o ataque.`,
+              `Menos de um segundo para o P${carPos - 1}, ${gapStr}s. Prepara o ataque com DRS.`,
+            ])
+          : pickRadioVariant('proactive_drs_attack_none', [
+              `Estás a ${gapStr} segundos do P${carPos - 1}. Prepara o ataque na reta.`,
+              `Menos de um segundo para o P${carPos - 1}, ${gapStr}s. Sai colado da curva para atacar.`,
+              `Zona de ataque ao P${carPos - 1}, a ${gapStr} segundos. Aproveita o cone de aspiração.`,
+            ]);
+      enqueueF1VoiceAlert(attackCall, 1, nowMs);
+    }
+
+    // Aviso Proativo 2: Defesa contra perseguidor (< 1.0s do carro de trás, Cooldown de 45s) — Prioridade ALTA (2)
+    if (
+      f1TelemetryState.alertsEnabled &&
+      lapNum >= 2 &&
+      pitStat === 0 &&
+      f1TelemetryState.gapToCarBehindSec >= 0.15 &&
+      f1TelemetryState.gapToCarBehindSec < 1.0 &&
+      nowMs - f1TelemetryState.lastDrsDefenseAlertAtMs > 45000 &&
+      nowMs - f1TelemetryState.lastAlertAtMs > 6000
+    ) {
+      f1TelemetryState.lastDrsDefenseAlertAtMs = nowMs;
+      f1TelemetryState.lastAlertAtMs = nowMs;
+      const behindStr = f1TelemetryState.gapToCarBehindSec
+        .toFixed(1)
+        .replace('.', ',');
+      const hasFreshStatusForDef = isF1PacketCategoryFresh('carStatus', nowMs);
+      const defendVariants = [
+        `Atenção aos espelhos, o P${carPos + 1} está a ${behindStr} segundos. Defende a linha interna.`,
+        hasFreshStatusForDef
+          ? `Pressão atrás a ${behindStr} segundos. Guarda bateria para defender na reta.`
+          : `Pressão atrás a ${behindStr} segundos. Prepara a defesa na saída de curva.`,
+        `Perseguidor a ${behindStr} segundos. Fecha a trajetória interna na travagem.`,
+      ];
+      const defendCall = pickRadioVariant(
+        'proactive_drs_defend',
+        defendVariants
+      );
+      enqueueF1VoiceAlert(defendCall, 2, nowMs);
+    }
+
+    // Aviso de abertura de nova volta filtrado (apenas com variação relevante, janela de ataque/defesa, marco de corrida ou intervalo >= 3 voltas)
+    if (
+      f1TelemetryState.alertsEnabled &&
+      !flashbackDetected &&
+      prevLap >= 1 &&
+      lapNum === prevLap + 1 &&
+      pitStat === 0 &&
+      nowMs - f1TelemetryState.lastAlertAtMs > 7000
+    ) {
+      if (f1TelemetryState.lastLapSummaryLap <= 0) {
+        f1TelemetryState.lastLapSummaryLap = prevLap;
+      }
+      const hasSignificantGapDelta =
+        Math.abs(f1TelemetryState.paceDeltaAheadSec) >= 0.3 ||
+        Math.abs(f1TelemetryState.paceDeltaBehindSec) >= 0.3;
+      const inAttackOrDefenseWindow =
+        (carPos > 1 &&
+          f1TelemetryState.gapToCarAheadSec >= 0.15 &&
+          f1TelemetryState.gapToCarAheadSec <= 1.2) ||
+        (f1TelemetryState.gapToCarBehindSec >= 0.15 &&
+          f1TelemetryState.gapToCarBehindSec <= 1.2);
+      const hasFreshSessionForLaps =
+        isF1PacketCategoryFresh('session', nowMs) &&
+        f1TelemetryState.totalLaps > 0;
+      const remainingLaps = hasFreshSessionForLaps
+        ? f1TelemetryState.totalLaps - lapNum
+        : -1;
+      const alreadySummarizedBeforeFlashback =
+        lapNum <= maxLapSummarizedInSession;
+      const isRaceMilestone =
+        !alreadySummarizedBeforeFlashback &&
+        hasFreshSessionForLaps &&
+        (remainingLaps === 5 ||
+          remainingLaps === 3 ||
+          lapNum === f1TelemetryState.totalLaps);
+      const isPeriodicSummaryDue =
+        !alreadySummarizedBeforeFlashback &&
+        lapNum - f1TelemetryState.lastLapSummaryLap >= 3;
+
+      if (
+        hasSignificantGapDelta ||
+        inAttackOrDefenseWindow ||
+        isRaceMilestone ||
+        isPeriodicSummaryDue
+      ) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        f1TelemetryState.lastLapSummaryLap = lapNum;
+        if (lapNum > maxLapSummarizedInSession) {
+          maxLapSummarizedInSession = lapNum;
+        }
+        const gapLapTxt =
+          carPos > 1 &&
+          f1TelemetryState.gapToCarAheadSec > 0.1 &&
+          f1TelemetryState.gapToCarAheadSec < 20
+            ? ` Frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')}s.`
+            : '';
+        const trendTxt =
+          carPos > 1 && Math.abs(f1TelemetryState.paceDeltaAheadSec) >= 0.15
+            ? f1TelemetryState.paceDeltaAheadSec > 0
+              ? ` Ganhámos ${f1TelemetryState.paceDeltaAheadSec.toFixed(1).replace('.', ',')}s na última volta.`
+              : ` Perdemos ${Math.abs(f1TelemetryState.paceDeltaAheadSec).toFixed(1).replace('.', ',')}s na última volta.`
+            : ' Ritmo constante.';
+
+        if (isRaceMilestone && lapNum === f1TelemetryState.totalLaps) {
+          enqueueF1VoiceAlert(
+            `Última volta, P${carPos}.${gapLapTxt} Mantém o foco até à bandeira.`,
+            1,
+            nowMs
+          );
+        } else if (
+          isRaceMilestone &&
+          (remainingLaps === 5 || remainingLaps === 3)
+        ) {
+          enqueueF1VoiceAlert(
+            `Volta ${lapNum}, faltam ${remainingLaps} voltas, P${carPos}.${gapLapTxt}${trendTxt}`,
+            1,
+            nowMs
+          );
+        } else {
+          enqueueF1VoiceAlert(
+            `Volta ${lapNum}, P${carPos}.${gapLapTxt}${trendTxt}`,
+            1,
+            nowMs
+          );
+        }
+      }
+    }
+
+    // Sincronização de posição em contexto de box e pit lane:
+    // Em permanência (pitStat === 1 ou 2) ou em transições de entrada/saída (pitStat !== prevPit),
+    // atualiza silenciosamente position e candidatePosition para que alterações ocorridas no pit lane
+    // não sobrevivam como candidatos pendentes para depois da saída da box.
+    if (pitStat !== 0 || prevPit !== 0) {
+      f1TelemetryState.position = carPos;
+      f1TelemetryState.candidatePosition = carPos;
+      f1TelemetryState.candidatePositionSinceMs = nowMs;
+      return {
+        accepted: true,
+        reason: 'none',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // Estabilizador rápido (1.0s): Confirma a mudança real de posição em pista
+    if (carPos !== f1TelemetryState.candidatePosition) {
+      f1TelemetryState.candidatePosition = carPos;
+      f1TelemetryState.candidatePositionSinceMs = nowMs;
+      return {
+        accepted: true,
+        reason: 'none',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    if (
+      carPos !== f1TelemetryState.position &&
+      nowMs - f1TelemetryState.candidatePositionSinceMs >= 1000
+    ) {
+      const prevPos = f1TelemetryState.position;
+      f1TelemetryState.position = carPos;
+
+      console.log(
+        `[STARK F1 PISTA] Posicao Confirmada: P${prevPos} -> P${carPos} | Volta: ${lapNum}`
+      );
+
+      if (
+        f1TelemetryState.alertsEnabled &&
+        nowMs - f1TelemetryState.lastAlertAtMs > 2500
+      ) {
+        f1TelemetryState.lastAlertAtMs = nowMs;
+        if (carPos > prevPos) {
+          enqueueF1VoiceAlert(
+            pickF1PositionLossCallout(prevPos, carPos, lapNum, nowMs),
+            2,
+            nowMs
+          );
+        } else if (carPos < prevPos) {
+          enqueueF1VoiceAlert(
+            pickF1OvertakeCallout(
+              prevPos,
+              carPos,
+              lapNum,
+              f1TelemetryState.gapToCarAheadSec,
+              nowMs
+            ),
+            2,
+            nowMs
+          );
+        }
+      }
+    }
+
+    return {
+      accepted: true,
+      reason: 'none',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged,
+      formatChanged,
+      flashbackDetected,
+    };
+  }
+
+  // Outros Packet IDs válidos (0, 4, 5, 9, 11, 12, 13, 14, 15): regista frame e cabeçalho sem falha
+  f1TelemetryState.lastPacketAtMs = nowMs;
+  f1TelemetryState.packetFormat = packetFormat;
+  f1TelemetryState.gameYear = header.gameYear || 25;
+  f1TelemetryState.sessionTime = header.sessionTime;
+  f1TelemetryState.frameIdentifier = header.frameIdentifier;
+  f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
+  f1TelemetryState.playerCarIndex = header.playerCarIndex;
+  f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
+  f1TelemetryState.lastOverallFrameByPacketId[packetId] =
+    header.overallFrameIdentifier;
+  f1TelemetryState.lastFrameByPacketId[packetId] = header.frameIdentifier;
+  f1TelemetryState.packetReceivedAtMs[packetId] = nowMs;
+
+  return {
+    accepted: true,
+    reason: 'none',
+    packetId,
+    packetFormat,
+    sessionUID: f1TelemetryState.sessionUID,
+    sessionResetTriggered,
+    playerCarChanged,
+    formatChanged,
+    flashbackDetected,
+  };
 }
 
 let activeF1UdpSocket: dgram.Socket | null = null;
@@ -571,823 +5811,7 @@ export function startF1UdpTelemetryListener(
     activeF1UdpSocket = udpSocket;
 
     udpSocket.on('message', (msg: Buffer) => {
-      if (msg.length < 29) return;
-      const packetFormat = msg.readUInt16LE(0);
-      if (packetFormat < 2020 || packetFormat > 2035) return;
-
-      const gameYear = msg.readUInt8(2);
-      const packetId = msg.readUInt8(6);
-
-      const nowPacketMs = Date.now();
-      // Se ficou mais de 20 segundos sem pacotes (saiu para o menu/lobby), reseta o estado de sessão para a próxima corrida!
-      if (
-        f1TelemetryState.lastPacketAtMs > 0 &&
-        nowPacketMs - f1TelemetryState.lastPacketAtMs > 20000
-      ) {
-        resetF1SessionTelemetryState();
-      }
-      f1TelemetryState.lastPacketAtMs = nowPacketMs;
-      f1TelemetryState.packetFormat = packetFormat;
-      f1TelemetryState.gameYear = gameYear || 25;
-
-      if (!f1TelemetryState.hasLoggedConnection) {
-        f1TelemetryState.hasLoggedConnection = true;
-        console.log(
-          `[STARK F1 UDP] Conectado! Recebendo pacotes do F1 na porta 20777 (Formato UDP: ${packetFormat})`
-        );
-      }
-
-      // Packet ID 1 = Session Packet (Weather, Track/Air Temp, Total Laps, Safety Car status)
-      if (packetId === 1 && msg.length >= 49) {
-        const sHeader =
-          f1TelemetryState.lockedHeaderSize >= 24 &&
-          f1TelemetryState.lockedHeaderSize <= 32
-            ? f1TelemetryState.lockedHeaderSize
-            : 29;
-        if (sHeader + 4 <= msg.length) {
-          const weather = msg.readUInt8(sHeader);
-          const trackTemp = msg.readInt8(sHeader + 1);
-          const airTemp = msg.readInt8(sHeader + 2);
-          const totLaps = msg.readUInt8(sHeader + 3);
-          if (weather <= 5) f1TelemetryState.weatherStatus = weather;
-          if (trackTemp >= -10 && trackTemp <= 85) {
-            f1TelemetryState.trackTempC = trackTemp;
-          }
-          if (airTemp >= -10 && airTemp <= 65) {
-            f1TelemetryState.airTempC = airTemp;
-          }
-          if (totLaps >= 1 && totLaps <= 200) {
-            f1TelemetryState.totalLaps = totLaps;
-          }
-        }
-        const scStatus = msg.readUInt8(48);
-        if (
-          scStatus !== f1TelemetryState.safetyCarStatus &&
-          f1TelemetryState.safetyCarStatus !== 0 &&
-          f1TelemetryState.alertsEnabled
-        ) {
-          if (scStatus === 1) {
-            enqueueF1VoiceAlert(
-              'Safety Car na pista! Reduz o ritmo e confirma se aproveitamos a janela de box.',
-              3
-            );
-          } else if (scStatus === 2) {
-            enqueueF1VoiceAlert(
-              'Safety Car Virtual ativado! Mantém o delta positivo e poupa pneus.',
-              3
-            );
-          } else if (scStatus === 3) {
-            enqueueF1VoiceAlert(
-              'Bandeira vermelha! Sessão interrompida, recolhe para o pit lane com cuidado.',
-              3
-            );
-          }
-        }
-        f1TelemetryState.safetyCarStatus = scStatus;
-        f1TelemetryState.urgencyLevel =
-          evaluateF1EngineerUrgency(f1TelemetryState);
-        return;
-      }
-
-      // Helper seguro de resolução de Stride para pacotes por carro (22 carros F1 23-25 ou 24 carros Expansão 2026)
-      const resolveCarPacketBase = (
-        trailCandidates: number[],
-        minStride: number,
-        maxStride: number
-      ): { base: number; stride: number; numCars: number } | null => {
-        const headerLen =
-          f1TelemetryState.lockedHeaderSize >= 24 &&
-          f1TelemetryState.lockedHeaderSize <= 32
-            ? f1TelemetryState.lockedHeaderSize
-            : 29;
-        if (msg.length <= headerLen + 20 * minStride) return null;
-        const carCounts = packetFormat >= 2026 ? [24, 22] : [22, 24];
-        for (const nCars of carCounts) {
-          for (const trail of trailCandidates) {
-            const rem = msg.length - headerLen - trail;
-            if (rem > 0 && rem % nCars === 0) {
-              const s = rem / nCars;
-              if (s >= minStride && s <= maxStride) {
-                const rawIdx =
-                  headerLen >= 2 && msg.readUInt8(headerLen - 2) < nCars
-                    ? msg.readUInt8(headerLen - 2)
-                    : msg.length > 27 && msg.readUInt8(27) < nCars
-                    ? msg.readUInt8(27)
-                    : 0;
-                const base = headerLen + rawIdx * s;
-                if (base + s <= msg.length) {
-                  return { base, stride: s, numCars: nCars };
-                }
-              }
-            }
-          }
-        }
-        const fallbackCars = packetFormat >= 2026 ? 24 : 22;
-        const fallbackStride = Math.floor(
-          (msg.length - headerLen) / fallbackCars
-        );
-        if (fallbackStride >= minStride && fallbackStride <= maxStride) {
-          const pIdx =
-            msg.length > 27 && msg.readUInt8(27) < fallbackCars
-              ? msg.readUInt8(27)
-              : 0;
-          const base = headerLen + pIdx * fallbackStride;
-          if (base + fallbackStride <= msg.length) {
-            return { base, stride: fallbackStride, numCars: fallbackCars };
-          }
-        }
-        return null;
-      };
-
-      // Packet ID 6 = Car Telemetry Packet (Velocidade, Marcha, RPM, DRS Ativo, Temperaturas de Pneus e Motor)
-      if (packetId === 6 && msg.length >= 29 + 20 * 50) {
-        const layout6 = resolveCarPacketBase([3, 0, 1, 2, 4], 52, 72);
-        if (!layout6) return;
-        const { base } = layout6;
-
-        // Offset 0: m_speed (uint16)
-        if (base + 2 <= msg.length) {
-          const spd = msg.readUInt16LE(base);
-          if (spd >= 0 && spd <= 420) {
-            f1TelemetryState.speedKmh = spd;
-          }
-        }
-        // Offset 15: m_gear (int8), Offset 16: m_engineRPM (uint16), Offset 18: m_drs (uint8)
-        if (base + 19 <= msg.length) {
-          const gear = msg.readInt8(base + 15);
-          const rpm = msg.readUInt16LE(base + 16);
-          const drs = msg.readUInt8(base + 18);
-          if (gear >= -1 && gear <= 8) f1TelemetryState.gear = gear;
-          if (rpm >= 0 && rpm <= 18000) f1TelemetryState.engineRpm = rpm;
-          if (drs === 0 || drs === 1) f1TelemetryState.drsActive = drs === 1;
-        }
-        // Offset 30..33: m_tyresSurfaceTemperature[4] (uint8[4]: RL, RR, FL, FR)
-        // Offset 34..37: m_tyresInnerTemperature[4] (uint8[4]: RL, RR, FL, FR)
-        // Offset 38..39: m_engineTemperature (uint16)
-        if (base + 40 <= msg.length) {
-          const sRL = msg.readUInt8(base + 30);
-          const sRR = msg.readUInt8(base + 31);
-          const sFL = msg.readUInt8(base + 32);
-          const sFR = msg.readUInt8(base + 33);
-          if (sRL >= 15 && sRL <= 220 && sFL >= 15 && sFL <= 220) {
-            f1TelemetryState.tyresSurfaceTempC = {
-              rl: sRL,
-              rr: sRR,
-              fl: sFL,
-              fr: sFR,
-            };
-          }
-          const iRL = msg.readUInt8(base + 34);
-          const iRR = msg.readUInt8(base + 35);
-          const iFL = msg.readUInt8(base + 36);
-          const iFR = msg.readUInt8(base + 37);
-          if (iRL >= 15 && iRL <= 230 && iFL >= 15 && iFL <= 230) {
-            f1TelemetryState.tyresInnerTempC = {
-              rl: iRL,
-              rr: iRR,
-              fl: iFL,
-              fr: iFR,
-            };
-          }
-          const engTemp = msg.readUInt16LE(base + 38);
-          if (engTemp >= 30 && engTemp <= 190) {
-            f1TelemetryState.engineTempC = engTemp;
-          }
-        }
-        f1TelemetryState.urgencyLevel =
-          evaluateF1EngineerUrgency(f1TelemetryState);
-        return;
-      }
-
-      // Packet ID 7 = Car Status Packet (Combustível em Voltas, Bateria ERS %, Modo ERS, Composto de Pneu, Idade, DRS Permitido)
-      if (packetId === 7 && msg.length >= 29 + 20 * 45) {
-        const layout7 = resolveCarPacketBase([0, 1, 2, 3, 4], 45, 68);
-        if (!layout7) return;
-        const { base, stride } = layout7;
-        const nowMs = Date.now();
-
-        // Offset 2: m_fuelMix (uint8), Offset 5: m_fuelInTank (float), Offset 13: m_fuelRemainingLaps (float)
-        if (base + 17 <= msg.length) {
-          const mix = msg.readUInt8(base + 2);
-          const fuelKg = msg.readFloatLE(base + 5);
-          const fuelLaps = msg.readFloatLE(base + 13);
-          if (mix <= 3) f1TelemetryState.fuelMix = mix;
-          if (Number.isFinite(fuelKg) && fuelKg >= 0 && fuelKg <= 160) {
-            f1TelemetryState.fuelInTankKg = Number(fuelKg.toFixed(1));
-          }
-          if (Number.isFinite(fuelLaps) && fuelLaps >= -30 && fuelLaps <= 150) {
-            f1TelemetryState.fuelRemainingLaps = Number(fuelLaps.toFixed(2));
-
-            // Alerta CRÍTICO (3): Combustível abaixo de 0.4 voltas (com trava anti-spam)
-            if (fuelLaps > 0.85) {
-              f1TelemetryState.warnedLowFuel = false;
-            } else if (
-              fuelLaps < 0.4 &&
-              fuelLaps > -10 &&
-              !f1TelemetryState.warnedLowFuel &&
-              f1TelemetryState.currentLap >= 1 &&
-              f1TelemetryState.pitStatus === 0 &&
-              f1TelemetryState.alertsEnabled
-            ) {
-              f1TelemetryState.warnedLowFuel = true;
-              f1TelemetryState.lastAlertAtMs = nowMs;
-              const fuelStr = fuelLaps.toFixed(1).replace('.', ',');
-              enqueueF1VoiceAlert(
-                pickRadioVariant('proactive_fuel_low', [
-                  `Combustível no limite, margem de ${fuelStr} voltas! Faz Lift and Coast nas travagens agora.`,
-                  `Alerta de combustível, ${fuelStr} voltas de margem! Tira o pé antes da freada para poupar.`,
-                ]),
-                3
-              );
-            }
-          }
-        }
-
-        // Offset 22: m_drsAllowed (uint8), Offset 26: m_visualTyreCompound (uint8), Offset 27: m_tyresAgeLaps (uint8)
-        if (base + 28 <= msg.length) {
-          const drsAll = msg.readUInt8(base + 22);
-          const visComp = msg.readUInt8(base + 26);
-          const ageLaps = msg.readUInt8(base + 27);
-          if (drsAll === 0 || drsAll === 1) {
-            f1TelemetryState.drsAllowed = drsAll === 1;
-          }
-          if (ageLaps <= 200) {
-            f1TelemetryState.tyresAgeLaps = ageLaps;
-          }
-          if (visComp === 16 || visComp === 19 || visComp === 20) {
-            f1TelemetryState.visualTyreCompound = 'SOFT';
-            f1TelemetryState.visualTyreLabelPt = 'Macio';
-          } else if (visComp === 17 || visComp === 21) {
-            f1TelemetryState.visualTyreCompound = 'MEDIUM';
-            f1TelemetryState.visualTyreLabelPt = 'Médio';
-          } else if (visComp === 18 || visComp === 22) {
-            f1TelemetryState.visualTyreCompound = 'HARD';
-            f1TelemetryState.visualTyreLabelPt = 'Duro';
-          } else if (visComp === 7) {
-            f1TelemetryState.visualTyreCompound = 'INTER';
-            f1TelemetryState.visualTyreLabelPt = 'Intermediário';
-          } else if (visComp === 8 || visComp === 15) {
-            f1TelemetryState.visualTyreCompound = 'WET';
-            f1TelemetryState.visualTyreLabelPt = 'Chuva';
-          }
-        }
-
-        // Offset ERS: 37 nos pacotes F1 23/24/25 (stride >= 55) ou 29 no F1 22 (stride < 55)
-        const ersOffset = stride >= 55 ? 37 : 29;
-        if (base + ersOffset + 5 <= msg.length) {
-          const ersJoules = msg.readFloatLE(base + ersOffset);
-          const deployMode = msg.readUInt8(base + ersOffset + 4);
-          if (deployMode <= 3) {
-            f1TelemetryState.ersDeployMode = deployMode;
-          }
-          if (
-            Number.isFinite(ersJoules) &&
-            ersJoules >= 0 &&
-            ersJoules <= 4500000
-          ) {
-            const pct = Math.round(
-              Math.max(0, Math.min(100, (ersJoules / 4000000.0) * 100))
-            );
-            f1TelemetryState.ersBatteryPct = pct;
-
-            // Reset de travas ERS quando a bateria normaliza
-            if (pct >= 35) f1TelemetryState.warnedLowErs = false;
-            if (pct <= 82) f1TelemetryState.warnedFullErs = false;
-
-            if (
-              f1TelemetryState.alertsEnabled &&
-              f1TelemetryState.currentLap >= 1 &&
-              f1TelemetryState.pitStatus === 0 &&
-              nowMs - f1TelemetryState.lastErsAlertAtMs > 45000 &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 6000
-            ) {
-              // Alerta Proativo ERS 1: Bateria crítica (< 18% em modo alto Hotlap/Ultrapassagem ou <= 14% geral)
-              if (
-                pct > 0 &&
-                ((pct < 18 && deployMode >= 2) || pct <= 14) &&
-                !f1TelemetryState.warnedLowErs
-              ) {
-                f1TelemetryState.warnedLowErs = true;
-                f1TelemetryState.lastErsAlertAtMs = nowMs;
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                const lowErsCall = pickRadioVariant('proactive_ers_low', [
-                  `Bateria em ${pct}%, volta para modo Médio para não ficares sem defesa na reta!`,
-                  `Atenção à energia, ERS crítico em ${pct}%. Desliga o modo alto e recupera nas travagens.`,
-                  `Carga baixa, apenas ${pct}% de bateria. Baixa para Médio agora para recuperar carga!`,
-                ]);
-                enqueueF1VoiceAlert(lowErsCall, deployMode >= 2 ? 2 : 1);
-              } else if (
-                // Alerta Proativo ERS 2: Bateria cheia (> 92% em perseguição a < 1.8s ou >= 98% em velocidade de reta)
-                !f1TelemetryState.warnedFullErs &&
-                deployMode <= 1 &&
-                ((pct > 92 &&
-                  f1TelemetryState.position > 1 &&
-                  f1TelemetryState.gapToCarAheadSec > 0.15 &&
-                  f1TelemetryState.gapToCarAheadSec < 1.8) ||
-                  (pct >= 98 && f1TelemetryState.speedKmh > 170))
-              ) {
-                f1TelemetryState.warnedFullErs = true;
-                f1TelemetryState.lastErsAlertAtMs = nowMs;
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                const chasingAhead =
-                  f1TelemetryState.position > 1 &&
-                  f1TelemetryState.gapToCarAheadSec > 0.15 &&
-                  f1TelemetryState.gapToCarAheadSec < 1.8;
-                const gapTxt = chasingAhead
-                  ? ` Carro da frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')} segundos.`
-                  : '';
-                const fullErsCall = pickRadioVariant('proactive_ers_full', [
-                  `Bateria cheia em ${pct}%!${gapTxt} Queima energia em Ultrapassagem para fechar o gap!`,
-                  `ERS em ${pct}% de carga!${gapTxt} Usa o botão de Ultrapassagem na reta para atacar!`,
-                  `Temos ${pct}% de bateria disponível!${gapTxt} Abre o modo Ultrapassagem na saída de curva!`,
-                ]);
-                enqueueF1VoiceAlert(fullErsCall, 1);
-              }
-            }
-          }
-        }
-        f1TelemetryState.urgencyLevel =
-          evaluateF1EngineerUrgency(f1TelemetryState);
-        return;
-      }
-
-      // Packet ID 10 = Car Damage Packet (Desgaste % dos 4 Pneus RL, RR, FL, FR e Danos nas Asas e Assoalho)
-      if (packetId === 10 && msg.length >= 29 + 20 * 38) {
-        const layout10 = resolveCarPacketBase([0, 1, 2, 3, 4], 38, 60);
-        if (!layout10) return;
-        const { base, stride } = layout10;
-        const nowMs = Date.now();
-
-        // Offset 0..15: m_tyresWear[4] (float[4]: RL=0, RR=4, FL=8, FR=12)
-        if (base + 16 <= msg.length) {
-          const wRL = msg.readFloatLE(base + 0);
-          const wRR = msg.readFloatLE(base + 4);
-          const wFL = msg.readFloatLE(base + 8);
-          const wFR = msg.readFloatLE(base + 12);
-
-          if (
-            Number.isFinite(wRL) &&
-            Number.isFinite(wRR) &&
-            Number.isFinite(wFL) &&
-            Number.isFinite(wFR) &&
-            wRL >= 0 &&
-            wRL <= 100 &&
-            wFL >= 0 &&
-            wFL <= 100
-          ) {
-            const rl = Math.round(wRL);
-            const rr = Math.round(wRR);
-            const fl = Math.round(wFL);
-            const fr = Math.round(wFR);
-            f1TelemetryState.tyresWear = { rl, rr, fl, fr };
-
-            const entries: Array<{ wear: number; label: string }> = [
-              { wear: fl, label: 'dianteiro esquerdo' },
-              { wear: fr, label: 'dianteiro direito' },
-              { wear: rl, label: 'traseiro esquerdo' },
-              { wear: rr, label: 'traseiro direito' },
-            ];
-            entries.sort((a, b) => b.wear - a.wear);
-            const maxWear = entries[0].wear;
-            const maxLabel = entries[0].label;
-            f1TelemetryState.maxTyreWear = maxWear;
-            f1TelemetryState.mostWornTyreLabelPt = maxLabel;
-
-            // Se trocou pneus no box (desgaste voltou abaixo de 15%), reseta avisos de 50% e 70%
-            if (maxWear < 15) {
-              f1TelemetryState.warnedTyreWear50 = false;
-              f1TelemetryState.warnedTyreWear70 = false;
-            } else if (
-              f1TelemetryState.alertsEnabled &&
-              f1TelemetryState.currentLap >= 1 &&
-              f1TelemetryState.pitStatus === 0
-            ) {
-              if (maxWear >= 70 && !f1TelemetryState.warnedTyreWear70) {
-                f1TelemetryState.warnedTyreWear70 = true;
-                f1TelemetryState.warnedTyreWear50 = true;
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  `Pneus no limite! ${maxWear}% no ${maxLabel}, janela de box urgente nesta volta!`,
-                  3
-                );
-              } else if (
-                maxWear >= 50 &&
-                maxWear < 70 &&
-                !f1TelemetryState.warnedTyreWear50
-              ) {
-                f1TelemetryState.warnedTyreWear50 = true;
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  `Chegamos a ${maxWear}% no ${maxLabel}. Suaviza a tração na saída de curva.`,
-                  2
-                );
-              }
-            }
-          }
-        }
-
-        // Offset de Danos de Asa: No F1 24/25 (stride >= 46, com m_tyreBlisters[4]), fica no byte 28; no F1 23 (stride 42), no byte 24
-        const wingOffset = stride >= 46 ? 28 : 24;
-        if (base + wingOffset + 4 <= msg.length) {
-          const flWing = msg.readUInt8(base + wingOffset);
-          const frWing = msg.readUInt8(base + wingOffset + 1);
-          const rWing = msg.readUInt8(base + wingOffset + 2);
-          const floorDmg = msg.readUInt8(base + wingOffset + 3);
-
-          if (
-            flWing <= 100 &&
-            frWing <= 100 &&
-            rWing <= 100 &&
-            floorDmg <= 100
-          ) {
-            f1TelemetryState.frontLeftWingDamage = flWing;
-            f1TelemetryState.frontRightWingDamage = frWing;
-            f1TelemetryState.rearWingDamage = rWing;
-            f1TelemetryState.floorDamage = floorDmg;
-
-            const maxFrontWing = Math.max(flWing, frWing);
-            if (maxFrontWing < 10) {
-              f1TelemetryState.lastWarnedFrontWingDamage = 0;
-            }
-            if (rWing < 10) {
-              f1TelemetryState.lastWarnedRearWingDamage = 0;
-            }
-
-            if (
-              f1TelemetryState.alertsEnabled &&
-              f1TelemetryState.pitStatus === 0
-            ) {
-              if (
-                maxFrontWing >= 25 &&
-                maxFrontWing - f1TelemetryState.lastWarnedFrontWingDamage >= 15
-              ) {
-                f1TelemetryState.lastWarnedFrontWingDamage = maxFrontWing;
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                const sideTxt =
-                  flWing > frWing
-                    ? 'na asa dianteira esquerda'
-                    : frWing > flWing
-                    ? 'na asa dianteira direita'
-                    : 'na asa dianteira';
-                enqueueF1VoiceAlert(
-                  `Dano ${sideTxt} em ${maxFrontWing}%! Perda de frente nas curvas, confirma se entramos na box.`,
-                  3
-                );
-              } else if (
-                rWing >= 25 &&
-                rWing - f1TelemetryState.lastWarnedRearWingDamage >= 15
-              ) {
-                f1TelemetryState.lastWarnedRearWingDamage = rWing;
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  `Dano severo na asa traseira em ${rWing}%! Cuidado com a traseira solta na travagem!`,
-                  3
-                );
-              }
-            }
-          }
-        }
-        f1TelemetryState.urgencyLevel =
-          evaluateF1EngineerUrgency(f1TelemetryState);
-        return;
-      }
-
-      // EXCLUSIVAMENTE Packet ID 2 = Lap Data Packet (suporta 22 carros F1 23-25 e 24 carros Formato 2026)
-      if (packetId === 2 && msg.length >= 29 + 20 * 40) {
-        let headerSize = f1TelemetryState.lockedHeaderSize;
-        let carStride = f1TelemetryState.lockedCarStride;
-        let posOffset = f1TelemetryState.lockedPosOffset;
-        let playerCarIdx = msg.readUInt8(27) <= 23 ? msg.readUInt8(27) : 0;
-
-        if (headerSize < 0 || carStride < 0 || posOffset < 0) {
-          const layout = detectLapDataLayout(msg, packetFormat);
-          if (!layout) {
-            if (!f1TelemetryState.hasLoggedLapPacket) {
-              f1TelemetryState.hasLoggedLapPacket = true;
-              console.log(
-                `[STARK F1 UDP] Pacote LapData (ID=2) recebido (Tam=${msg.length}B, Formato=${packetFormat}). Aguardando saída dos carros para travar grelha...`
-              );
-            }
-            return;
-          }
-          headerSize = layout.headerSize;
-          carStride = layout.carStride;
-          posOffset = layout.posOffset;
-          playerCarIdx = layout.playerCarIdx;
-
-          f1TelemetryState.lockedHeaderSize = headerSize;
-          f1TelemetryState.lockedCarStride = carStride;
-          f1TelemetryState.lockedPosOffset = posOffset;
-          console.log(
-            `[STARK F1 UDP] Grelha LapData (ID=2) TRAVADA com sucesso! (Tam=${msg.length}B, Carros=${layout.numCars}, Header=${headerSize}, Stride=${carStride}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
-          );
-        } else if (headerSize >= 2 && msg.readUInt8(headerSize - 2) <= 23) {
-          playerCarIdx = msg.readUInt8(headerSize - 2);
-        }
-
-        const carBaseOffset = headerSize + playerCarIdx * carStride;
-        if (carBaseOffset + posOffset + 2 < msg.length) {
-          const carPos = msg.readUInt8(carBaseOffset + posOffset);
-          const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
-          const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
-
-          // 1. Lê Delta para o carro da frente (em segundos)
-          if (posOffset >= 18 && carBaseOffset + posOffset - 16 <= msg.length) {
-            const deltaMs = msg.readUInt16LE(carBaseOffset + posOffset - 18);
-            const deltaMin = msg.readUInt8(carBaseOffset + posOffset - 16);
-            if (carPos > 1 && deltaMin === 0 && deltaMs > 40 && deltaMs < 45000) {
-              f1TelemetryState.gapToCarAheadSec = Number(
-                (deltaMs / 1000).toFixed(1)
-              );
-            } else if (carPos === 1) {
-              f1TelemetryState.gapToCarAheadSec = 0;
-            }
-          }
-
-          // 2. Lê Delta para o carro imediatamente atrás (carPos + 1) varrendo a grelha LapData em memória (< 0.05ms)
-          if (posOffset >= 18 && carPos >= 1 && carPos < 24 && carStride >= 40) {
-            const maxCarsInPacket = Math.min(
-              24,
-              Math.floor((msg.length - headerSize) / carStride)
-            );
-            let foundBehindGap = 0;
-            for (let c = 0; c < maxCarsInPacket; c++) {
-              const cBase = headerSize + c * carStride;
-              if (cBase + posOffset >= msg.length) break;
-              const cPos = msg.readUInt8(cBase + posOffset);
-              if (cPos === carPos + 1) {
-                const behindDeltaMs = msg.readUInt16LE(cBase + posOffset - 18);
-                const behindDeltaMin = msg.readUInt8(cBase + posOffset - 16);
-                if (
-                  behindDeltaMin === 0 &&
-                  behindDeltaMs > 40 &&
-                  behindDeltaMs < 45000
-                ) {
-                  foundBehindGap = Number((behindDeltaMs / 1000).toFixed(1));
-                }
-                break;
-              }
-            }
-            f1TelemetryState.gapToCarBehindSec = foundBehindGap;
-          }
-
-          // Inicializa baseline de ritmo se ainda estiver zerada na volta atual
-          if (
-            f1TelemetryState.lastLapGapAheadSec === 0 &&
-            f1TelemetryState.gapToCarAheadSec > 0
-          ) {
-            f1TelemetryState.lastLapGapAheadSec =
-              f1TelemetryState.gapToCarAheadSec;
-          }
-          if (
-            f1TelemetryState.lastLapGapBehindSec === 0 &&
-            f1TelemetryState.gapToCarBehindSec > 0
-          ) {
-            f1TelemetryState.lastLapGapBehindSec =
-              f1TelemetryState.gapToCarBehindSec;
-          }
-
-          if (carBaseOffset + posOffset + 8 < msg.length) {
-            const penSec = msg.readUInt8(carBaseOffset + posOffset + 6);
-            const cornerWarn = msg.readUInt8(carBaseOffset + posOffset + 8);
-            const nowPenMs = Date.now();
-            if (
-              penSec <= 60 &&
-              penSec > f1TelemetryState.penaltiesSec &&
-              f1TelemetryState.position > 0 &&
-              f1TelemetryState.alertsEnabled &&
-              nowPenMs - f1TelemetryState.lastAlertAtMs > 4000
-            ) {
-              f1TelemetryState.lastAlertAtMs = nowPenMs;
-              enqueueF1VoiceAlert(
-                `Punição de ${penSec} segundos aplicada! Cabeça fria, puxa o ritmo para abrir essa vantagem na pista!`,
-                3
-              );
-            } else if (
-              cornerWarn <= 15 &&
-              cornerWarn > f1TelemetryState.cornerWarnings &&
-              f1TelemetryState.position > 0 &&
-              f1TelemetryState.alertsEnabled &&
-              nowPenMs - f1TelemetryState.lastAlertAtMs > 5000
-            ) {
-              f1TelemetryState.lastAlertAtMs = nowPenMs;
-              enqueueF1VoiceAlert(
-                `Aviso de limites de pista! Mantém o carro dentro das linhas brancas para evitar punição.`,
-                2
-              );
-            }
-            if (penSec <= 60) f1TelemetryState.penaltiesSec = penSec;
-            if (cornerWarn <= 15) f1TelemetryState.cornerWarnings = cornerWarn;
-          }
-
-          if (carPos >= 1 && carPos <= 24 && pitStat <= 3) {
-            const nowMs = Date.now();
-            const prevLap = f1TelemetryState.currentLap;
-            const prevPit = f1TelemetryState.pitStatus;
-
-            // Se a volta atual recuou (ex: reiniciou a corrida ou iniciou nova sessão a partir do menu), reseta travas e posição!
-            if (prevLap >= 1 && lapNum < prevLap) {
-              resetF1SessionTelemetryState();
-            }
-
-            // Atualiza tendência de ritmo (paceDeltaAheadSec / paceDeltaBehindSec) a cada virada de volta
-            if (prevLap >= 1 && lapNum === prevLap + 1) {
-              if (
-                f1TelemetryState.lastLapGapAheadSec > 0 &&
-                f1TelemetryState.gapToCarAheadSec > 0
-              ) {
-                f1TelemetryState.paceDeltaAheadSec = Number(
-                  (
-                    f1TelemetryState.lastLapGapAheadSec -
-                    f1TelemetryState.gapToCarAheadSec
-                  ).toFixed(2)
-                );
-              } else {
-                f1TelemetryState.paceDeltaAheadSec = 0;
-              }
-              f1TelemetryState.lastLapGapAheadSec =
-                f1TelemetryState.gapToCarAheadSec;
-
-              if (
-                f1TelemetryState.lastLapGapBehindSec > 0 &&
-                f1TelemetryState.gapToCarBehindSec > 0
-              ) {
-                f1TelemetryState.paceDeltaBehindSec = Number(
-                  (
-                    f1TelemetryState.gapToCarBehindSec -
-                    f1TelemetryState.lastLapGapBehindSec
-                  ).toFixed(2)
-                );
-              } else {
-                f1TelemetryState.paceDeltaBehindSec = 0;
-              }
-              f1TelemetryState.lastLapGapBehindSec =
-                f1TelemetryState.gapToCarBehindSec;
-            }
-
-            f1TelemetryState.currentLap = lapNum;
-            f1TelemetryState.pitStatus = pitStat;
-            f1TelemetryState.urgencyLevel =
-              evaluateF1EngineerUrgency(f1TelemetryState);
-
-            // Define a posição inicial imediatamente ao entrar na pista e avisa no rádio
-            if (f1TelemetryState.position === 0) {
-              f1TelemetryState.position = carPos;
-              f1TelemetryState.candidatePosition = carPos;
-              f1TelemetryState.candidatePositionSinceMs = nowMs;
-              console.log(
-                `[STARK F1 PISTA] Posicao Inicial: P${carPos} | Volta: ${lapNum}`
-              );
-              if (f1TelemetryState.alertsEnabled) {
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                const lapInitTxt =
-                  lapNum >= 1 ? ` na volta ${lapNum}` : ' no grid de largada';
-                enqueueF1VoiceAlert(
-                  `Rádio conectado! Estamos em P${carPos}${lapInitTxt}. Tudo pronto, foco na largada!`,
-                  3
-                );
-              }
-              return;
-            }
-
-            // Aviso de Entrada/Saída do Box (Pit Stop) — Prioridade CRÍTICA (3)
-            if (
-              f1TelemetryState.alertsEnabled &&
-              pitStat !== prevPit &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 4000
-            ) {
-              if (pitStat === 1 && prevPit === 0) {
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  'Box, box! Atenção ao limitador na linha do pit lane!',
-                  3
-                );
-              } else if (pitStat === 0 && (prevPit === 1 || prevPit === 2)) {
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                enqueueF1VoiceAlert(
-                  `Saída do box limpa, P${carPos} na pista. Aquece os pneus nas primeiras travagens!`,
-                  3
-                );
-              }
-            }
-
-            // Aviso Proativo 1: Ataque na janela de DRS (< 1.0s do carro da frente, Cooldown de 45s) — Prioridade NORMAL (1)
-            if (
-              f1TelemetryState.alertsEnabled &&
-              carPos > 1 &&
-              lapNum >= 2 &&
-              pitStat === 0 &&
-              f1TelemetryState.gapToCarAheadSec >= 0.15 &&
-              f1TelemetryState.gapToCarAheadSec < 1.0 &&
-              nowMs - f1TelemetryState.lastDrsAlertAtMs > 45000 &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 6000
-            ) {
-              f1TelemetryState.lastDrsAlertAtMs = nowMs;
-              f1TelemetryState.lastAlertAtMs = nowMs;
-              const gapStr = f1TelemetryState.gapToCarAheadSec
-                .toFixed(1)
-                .replace('.', ',');
-              const attackCall = pickRadioVariant('proactive_drs_attack', [
-                `Entraste no DRS do P${carPos - 1}, a ${gapStr} segundos! Prepara o bote na reta!`,
-                `Menos de um segundo para o P${carPos - 1}, ${gapStr} de gap! DRS disponível, vai buscar!`,
-                `Colado no P${carPos - 1} a ${gapStr} segundos! Sai colado da curva e usa o DRS!`,
-              ]);
-              enqueueF1VoiceAlert(attackCall, 1);
-            }
-
-            // Aviso Proativo 2: Defesa contra perseguidor na janela de DRS (< 1.0s do carro de trás, Cooldown de 45s) — Prioridade ALTA (2)
-            if (
-              f1TelemetryState.alertsEnabled &&
-              lapNum >= 2 &&
-              pitStat === 0 &&
-              f1TelemetryState.gapToCarBehindSec >= 0.15 &&
-              f1TelemetryState.gapToCarBehindSec < 1.0 &&
-              nowMs - f1TelemetryState.lastDrsDefenseAlertAtMs > 45000 &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 6000
-            ) {
-              f1TelemetryState.lastDrsDefenseAlertAtMs = nowMs;
-              f1TelemetryState.lastAlertAtMs = nowMs;
-              const behindStr = f1TelemetryState.gapToCarBehindSec
-                .toFixed(1)
-                .replace('.', ',');
-              const defendCall = pickRadioVariant('proactive_drs_defend', [
-                `Atenção aos espelhos! O P${carPos + 1} entrou no teu DRS a ${behindStr} segundos. Defende por dentro!`,
-                `Pressão atrás a ${behindStr} segundos com DRS! Guarda bateria para defender na reta!`,
-                `Perseguidor a ${behindStr} segundos na zona de DRS! Fecha a porta na travagem!`,
-              ]);
-              enqueueF1VoiceAlert(defendCall, 2);
-            }
-
-            // Aviso de abertura de nova volta (se não houve alerta de posição nos últimos 7s) — Prioridade NORMAL (1)
-            if (
-              f1TelemetryState.alertsEnabled &&
-              prevLap >= 1 &&
-              lapNum === prevLap + 1 &&
-              nowMs - f1TelemetryState.lastAlertAtMs > 7000
-            ) {
-              f1TelemetryState.lastAlertAtMs = nowMs;
-              const gapLapTxt =
-                carPos > 1 &&
-                f1TelemetryState.gapToCarAheadSec > 0.1 &&
-                f1TelemetryState.gapToCarAheadSec < 20
-                  ? ` Frente a ${f1TelemetryState.gapToCarAheadSec.toFixed(1).replace('.', ',')}s.`
-                  : '';
-              const trendTxt =
-                carPos > 1 && Math.abs(f1TelemetryState.paceDeltaAheadSec) >= 0.15
-                  ? f1TelemetryState.paceDeltaAheadSec > 0
-                    ? ` Tiraste ${f1TelemetryState.paceDeltaAheadSec.toFixed(1).replace('.', ',')}s na última volta!`
-                    : ` Perdemos ${Math.abs(f1TelemetryState.paceDeltaAheadSec).toFixed(1).replace('.', ',')}s na última volta.`
-                  : ' Ritmo sólido!';
-              enqueueF1VoiceAlert(
-                `Volta ${lapNum}, P${carPos}.${gapLapTxt}${trendTxt}`,
-                1
-              );
-            }
-
-            // Estabilizador rápido (1.0s): Confirma a mudança real de posição na pista sem atrasar o aviso de ultrapassagem
-            if (carPos !== f1TelemetryState.candidatePosition) {
-              f1TelemetryState.candidatePosition = carPos;
-              f1TelemetryState.candidatePositionSinceMs = nowMs;
-              return;
-            }
-
-            if (
-              carPos !== f1TelemetryState.position &&
-              nowMs - f1TelemetryState.candidatePositionSinceMs >= 1000
-            ) {
-              const prevPos = f1TelemetryState.position;
-              f1TelemetryState.position = carPos;
-
-              console.log(
-                `[STARK F1 PISTA] Posicao Confirmada: P${prevPos} -> P${carPos} | Volta: ${lapNum}`
-              );
-
-              if (
-                f1TelemetryState.alertsEnabled &&
-                nowMs - f1TelemetryState.lastAlertAtMs > 2500
-              ) {
-                f1TelemetryState.lastAlertAtMs = nowMs;
-                if (carPos > prevPos) {
-                  enqueueF1VoiceAlert(
-                    pickF1PositionLossCallout(prevPos, carPos, lapNum),
-                    2
-                  );
-                } else if (carPos < prevPos) {
-                  enqueueF1VoiceAlert(
-                    pickF1OvertakeCallout(
-                      prevPos,
-                      carPos,
-                      lapNum,
-                      f1TelemetryState.gapToCarAheadSec
-                    ),
-                    2
-                  );
-                }
-              }
-            }
-          }
-        }
-      }
+      processF1UdpPacketBuffer(msg, Date.now());
     });
 
     udpSocket.on('error', (err) => {
@@ -1424,84 +5848,373 @@ function formatSecPt(sec: number): string {
   return (Math.round(sec * 10) / 10).toFixed(1).replace('.', ',');
 }
 
-function buildPaceTrendPhraseAhead(paceDeltaSec: number, gapAheadSec: number): string {
+function buildPaceTrendPhraseAhead(
+  paceDeltaSec: number,
+  gapAheadSec: number
+): string {
   if (gapAheadSec <= 0.05 || Math.abs(paceDeltaSec) < 0.12) {
     return 'Ritmo equivalente ao dele.';
   }
   if (paceDeltaSec > 0) {
     const lapsToCatch =
       gapAheadSec > 0.4 && paceDeltaSec >= 0.2
-        ? `, apanha-lo em cerca de ${Math.max(1, Math.min(12, Math.ceil(gapAheadSec / paceDeltaSec)))} voltas`
+        ? `, apanhá-lo em cerca de ${Math.max(1, Math.min(12, Math.ceil(gapAheadSec / paceDeltaSec)))} voltas`
         : '';
     return `Estás a tirar ${formatSecPt(paceDeltaSec)} segundos por volta${lapsToCatch}.`;
   }
   return `Ele abriu ${formatSecPt(Math.abs(paceDeltaSec))} segundos na última volta.`;
 }
 
-export function matchF1RadioLocalQuery(
-  userMessage: string,
-  sanitizeFn: (text: string) => string
-): F1RadioLocalInterceptResult | null {
-  const f1Recent =
-    f1TelemetryState.lastPacketAtMs > 0 &&
-    Date.now() - f1TelemetryState.lastPacketAtMs < 30000;
-
-  // Se o F1 25 estiver fechado (sem pacotes recentes) ou o modo engenheiro desativado, nunca intercepta comandos do utilizador!
-  if (!f1Recent || !f1TelemetryState.raceEngineerMode) {
-    return null;
+function buildPostRaceFullSummaryReply(
+  summary: F1FinalClassificationSummary
+): string {
+  if (
+    summary.resultStatus === F1PlayerResultStatus.FINISHED ||
+    (summary.position > 0 && summary.resultStatus <= 3)
+  ) {
+    const gridClause =
+      summary.gridPosition > 0
+        ? ` (arrancámos de P${summary.gridPosition})`
+        : '';
+    const lapsClause = `Completámos ${summary.numLaps} ${summary.numLaps === 1 ? 'volta' : 'voltas'} com ${summary.numPitStops} ${summary.numPitStops === 1 ? 'paragem' : 'paragens'} na box.`;
+    const bestLapClause = summary.bestLapTimeFormatted
+      ? ` Melhor volta em ${summary.bestLapTimeFormatted}.`
+      : '';
+    const pointsClause = summary.isOfficial
+      ? ` Somámos ${summary.points} ${summary.points === 1 ? 'ponto' : 'pontos'}.`
+      : '';
+    const penaltiesClause =
+      summary.penaltiesTimeSec > 0
+        ? ` Penalizações totais: ${summary.penaltiesTimeSec}s.`
+        : '';
+    return `A corrida terminou. Fechámos em P${summary.position}${gridClause}. ${lapsClause}${bestLapClause}${pointsClause}${penaltiesClause}`;
   }
 
-  const urgency = evaluateF1EngineerUrgency(f1TelemetryState);
-  f1TelemetryState.urgencyLevel = urgency;
+  const reasonClause =
+    summary.isOfficial && summary.resultReason > 0
+      ? ` (${summary.resultReasonLabelPt})`
+      : '';
+  const gridPart =
+    summary.gridPosition > 0
+      ? `, tendo partido de P${summary.gridPosition}`
+      : '';
+  return `A corrida terminou com estado: ${summary.resultStatusLabelPt}${reasonClause}, após ${summary.numLaps} ${summary.numLaps === 1 ? 'volta concluída' : 'voltas concluídas'}${gridPart}.`;
+}
+
+export function matchF1RadioLocalQuery(
+  userMessage: string,
+  sanitizeFn: (text: string) => string = (t) => t,
+  nowMs = Date.now()
+): F1RadioLocalInterceptResult | null {
+  evaluateF1TerminalSessionFallback(nowMs);
+  evaluateF1PendingCollisionInspection(nowMs);
+
+  const hasAnyPacketEver =
+    f1TelemetryState.lastPacketAtMs > 0 ||
+    f1TelemetryState.hasSessionPacket ||
+    f1TelemetryState.hasLapPacket ||
+    f1TelemetryState.hasEventPacket ||
+    f1TelemetryState.hasFinalClassificationPacket ||
+    f1TelemetryState.hasCarTelemetryPacket ||
+    f1TelemetryState.hasCarStatusPacket ||
+    f1TelemetryState.hasCarDamagePacket ||
+    f1TelemetryState.lastCompletedRaceSummary !== null;
+
+  // Se o F1 25 nunca enviou pacotes ou o modo engenheiro está desativado, nunca intercepta comandos do utilizador!
+  if (!hasAnyPacketEver || !f1TelemetryState.raceEngineerMode) {
+    return null;
+  }
 
   const normMsg = String(userMessage || '')
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase();
+  const cleanTrimmed = normMsg
+    .replace(/[?!.,;:]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Perguntas específicas de pós-corrida / resultado final
+  const isAskingPostRaceResult =
+    /\b(como\s+correu\s+a\s+corrida|em\s+que\s+lugar\s+ficamos|em\s+que\s+posicao\s+ficamos|qual\s+foi\s+o\s+resultado|resultado\s+final|resultado\s+da\s+corrida|classificacao\s+final|resumo\s+final)\b/.test(
+      normMsg
+    );
+  const isAskingPostRaceLapsDone =
+    /\b(quantas\s+voltas\s+(?:fiz|fizemos|completei|completamos))\b/.test(
+      normMsg
+    );
+  const isAskingPostRacePoints =
+    /\b(quantos\s+pontos\s+(?:ganhei|ganhamos|fiz|fizemos|marcamos|marquei|tivemos)|pontos\s+na\s+corrida|pontuamos)\b/.test(
+      normMsg
+    );
+  const isAskingPostRaceBestLap =
+    /\b(qual\s+foi\s+(?:a\s+)?(?:minha\s+|nossa\s+)?melhor\s+volta|melhor\s+volta\s+da\s+corrida|tempo\s+da\s+melhor\s+volta|volta\s+mais\s+rapida)\b/.test(
+      normMsg
+    );
+  const isAskingPostRacePitStops =
+    /\b(quantas\s+paragens\s+(?:fiz|fizemos|na\s+box)|quantos\s+pit\s*stops\s+(?:fiz|fizemos)|paragens\s+na\s+box\s+fiz)\b/.test(
+      normMsg
+    );
+  const isExplicitPostRaceQuery =
+    isAskingPostRaceResult ||
+    isAskingPostRaceLapsDone ||
+    isAskingPostRacePoints ||
+    isAskingPostRaceBestLap ||
+    isAskingPostRacePitStops;
+
+  // Se já passaram mais de 30s sem nenhum pacote UDP (e não é uma consulta explícita recente ao resumo pós-corrida),
+  // considera o jogo fechado para não colidir com perguntas gerais (ex: meteorologia da cidade)
+  const postRaceSummaryRef =
+    f1TelemetryState.finalClassification ||
+    f1TelemetryState.lastCompletedRaceSummary;
+  const hasRecentPostRaceSummary =
+    postRaceSummaryRef !== null &&
+    nowMs - postRaceSummaryRef.recordedAtMs < 300000;
+
+  if (
+    f1TelemetryState.lastPacketAtMs > 0 &&
+    nowMs - f1TelemetryState.lastPacketAtMs >= 30000 &&
+    !(isExplicitPostRaceQuery && hasRecentPostRaceSummary)
+  ) {
+    return null;
+  }
+
+  const urgency = evaluateF1EngineerUrgency(f1TelemetryState, nowMs);
+  f1TelemetryState.urgencyLevel = urgency;
 
   const isAskingGapAhead =
-    /\b(diferenca\s+para\s+o\s+(?:carro\s+)?da\s+frente|gap\s+(?:para\s+o\s+)?(?:da\s+)?frente|distancia\s+para\s+o\s+(?:carro\s+)?da\s+frente|quanto\s+falta\s+para\s+o\s+da\s+frente|carro\s+da\s+frente|quem\s+(?:esta|vai)\s+a\s+frente|estou\s+a\s+(?:ganhar|tirar|fechar)\s+tempo|fechar\s+o\s+gap)\b/.test(
+    /\b(diferenca\s+para\s+o\s+(?:carro\s+)?da\s+frente|gap\s+(?:para\s+o\s+)?(?:da\s+)?frente|distancia\s+para\s+o\s+(?:carro\s+)?da\s+frente|quanto\s+falta\s+para\s+o\s+da\s+frente|carro\s+da\s+frente|quem\s+(?:esta|vai)\s+a\s+frente|estou\s+a\s+(?:ganhar|tirar|fechar)\s+tempo|fechar\s+o\s+gap|e\s+a\s+frente)\b/.test(
       normMsg
-    );
+    ) || /^(?:o\s+)?gap(?:\s+da\s+frente|\s+frente)?$/.test(cleanTrimmed);
   const isAskingGapBehind =
-    /\b(diferenca\s+para\s+o\s+(?:carro\s+)?de\s+tras|gap\s+(?:para\s+o\s+)?(?:de\s+)?tras|distancia\s+para\s+o\s+(?:carro\s+)?de\s+tras|quem\s+vem\s+atras|carro\s+de\s+tras|como\s+esta\s+o\s+de\s+tras|ataca\s+atras|perseguidor)\b/.test(
+    /\b(diferenca\s+para\s+o\s+(?:carro\s+)?de\s+tras|gap\s+(?:para\s+o\s+)?(?:de\s+)?tras|gap\s+atras|distancia\s+para\s+o\s+(?:carro\s+)?de\s+tras|quem\s+vem\s+atras|carro\s+de\s+tras|como\s+esta\s+o\s+de\s+tras|ataca\s+atras|perseguidor)\b/.test(
       normMsg
-    );
+    ) || /^(?:e\s+)?atras$/.test(cleanTrimmed);
   const isAskingBothGaps =
     /\b(quais\s+sao\s+os\s+gaps|diferenca\s+frente\s+e\s+tras|gaps\s+da\s+corrida|intervalos\s+na\s+pista|distancias\s+na\s+pista)\b/.test(
       normMsg
-    );
+    ) || /^gaps$/.test(cleanTrimmed);
   const isAskingPitStrategy =
-    /\b(devo\s+parar(?:\s+na\s+box|\s+no\s+box)?|janela\s+de\s+box|quando\s+paramos|hora\s+de\s+box|entro\s+n[ao]\s+box|estrategia\s+de\s+box|parar\s+n[ao]\s+box|paragem\s+n[ao]\s+box|box\s+agora|trocar\s+pneus)\b/.test(
+    /\b(devo\s+parar(?:\s+na\s+box|\s+no\s+box)?|janela\s+de\s+box|quando\s+paramos|hora\s+de\s+box|entro\s+n[ao]\s+box|estrategia\s+de\s+box|parar\s+n[ao]\s+box|paragem\s+n[ao]\s+box|box\s+agora|trocar\s+pneus|paramos\s+agora)\b/.test(
       normMsg
-    );
+    ) || /^(?:na\s+)?box$/.test(cleanTrimmed);
   const isAskingTrackOrWeather =
-    /\b(como\s+esta\s+a\s+pista|como\s+esta\s+o\s+tempo|vai\s+chover|temperatura\s+da\s+pista|condicoes\s+da\s+pista|meteorologia|clima\s+na\s+pista|estado\s+da\s+pista)\b/.test(
+    /\b(como\s+esta\s+a\s+pista|como\s+esta\s+o\s+tempo|vai\s+chover|temos\s+chuva|vem\s+chuva|ha\s+chuva|temperatura\s+da\s+pista|condicoes\s+da\s+pista|meteorologia|clima\s+na\s+pista|estado\s+da\s+pista)\b/.test(
       normMsg
-    );
+    ) || /^(?:chuva|meteorologia|pista)$/.test(cleanTrimmed);
   const isAskingErsRecommendation =
     /\b(que\s+modo\s+de\s+(?:bateria|ers|energia)|qual\s+modo\s+de\s+(?:bateria|ers|energia)|posso\s+usar\s+(?:ultrapassagem|overtake)|uso\s+(?:ultrapassagem|overtake)|como\s+gerir\s+a\s+bateria|modo\s+de\s+ers|recomendacao\s+de\s+ers)\b/.test(
       normMsg
     );
   const isAskingTyres =
-    /\b(estado\s+dos\s+pneus|como\s+estao\s+os\s+pneus|desgaste\s+dos\s+pneus|temperatura\s+dos\s+pneus|vida\s+dos\s+pneus|meus\s+pneus|relatorio\s+de\s+pneus)\b/.test(
+    /\b(estado\s+dos\s+pneus|como\s+estao\s+os\s+pneus|desgaste\s+dos\s+pneus|temperatura\s+dos\s+pneus|vida\s+dos\s+pneus|meus\s+pneus|relatorio\s+de\s+pneus|os\s+pneus)\b/.test(
       normMsg
-    );
+    ) || /^pneus?$/.test(cleanTrimmed);
   const isAskingFuelOrErs =
-    /\b(quanto\s+combustivel|como\s+esta\s+o\s+combustivel|combustivel\s+e\s+bateria|como\s+esta\s+a\s+bateria|carga\s+da\s+bateria|bateria\s+ers|quanto\s+temos\s+de\s+(?:combustivel|bateria|ers)|voltas?\s+de\s+combustivel)\b/.test(
+    /\b(quanto\s+combustivel|como\s+esta\s+o\s+combustivel|combustivel\s+e\s+bateria|como\s+esta\s+a\s+bateria|carga\s+da\s+bateria|bateria\s+ers|quanto\s+temos\s+de\s+(?:combustivel|bateria|ers)|voltas?\s+de\s+combustivel|nivel\s+de\s+(?:combustivel|bateria|ers))\b/.test(
       normMsg
-    );
+    ) || /^(?:combustivel|bateria|ers|energia)$/.test(cleanTrimmed);
   const isAskingCarDamageReport =
-    /\b(relatorio\s+do\s+carro|estado\s+do\s+carro|algum\s+dano|temos\s+dano|dano\s+no\s+carro|dano\s+na\s+asa|como\s+esta\s+o\s+carro|integridade\s+do\s+carro)\b/.test(
+    /\b(relatorio\s+do\s+carro|estado\s+do\s+carro|algum\s+dano|temos\s+danos?|tivemos\s+danos?|danos?\s+no\s+carro|danos?\s+na\s+asa|danos?\s+n[ao]\s+(?:toque|colisao|impacto)|como\s+esta\s+o\s+carro|como\s+ficou\s+o\s+carro|integridade\s+do\s+carro|como\s+estao?\s+(?:a\s+asa|as\s+asas|o\s+fundo|o\s+difusor|os\s+flancos|os\s+sidepods|a\s+caixa\s+de\s+velocidades|o\s+motor|os\s+travoes|as\s+bolhas)|dano\s+n[ao]s?\s+(?:asa|asas|fundo|difusor|flancos|sidepods|caixa|motor|travoes)|bolhas\s+nos\s+pneus)\b/.test(
       normMsg
-    );
+    ) || /^(?:danos?|asas?|fundo|difusor|flancos|sidepods|caixa|motor|travoes|bolhas)$/.test(cleanTrimmed);
+  const isAskingPenalties =
+    /\b(temos\s+penaliza(?:cao|coes)|alguma\s+penaliza(?:cao|coes)|tenho\s+penaliza(?:cao|coes)|quantas\s+penaliza(?:coes|cao)|estado\s+das\s+penaliza(?:coes|cao)|quantos\s+avisos|avisos\s+de\s+(?:limites|pista))\b/.test(
+      normMsg
+    ) || /^(?:penaliza(?:cao|coes)|avisos?)$/.test(cleanTrimmed);
+  const isAskingLapsRemaining =
+    /\b(quantas\s+voltas\s+faltam|faltam\s+quantas\s+voltas|em\s+que\s+volta\s+(?:estamos|estou|vamos)|qual\s+(?:e\s+)?a\s+volta(?:\s+atual)?|volta\s+atual|voltas\s+para\s+o\s+fim|voltas\s+restantes|quantas\s+voltas\s+para\s+acabar)\b/.test(
+      normMsg
+    ) || /^voltas?$/.test(cleanTrimmed);
   const isAskingRaceSituation =
-    /\b(situacao\s+da\s+corrida|resumo\s+da\s+corrida|minha\s+posicao|em\s+que\s+posicao|que\s+posicao\s+(?:eu\s+)?(?:estou|to|vou)|qual\s+(?:e\s+)?(?:a\s+)?minha\s+posicao|em\s+que\s+lugar\s+(?:eu\s+)?(?:estou|to|vou)|qual\s+(?:e\s+)?(?:o\s+)?meu\s+lugar|posicao\s+na\s+corrida)\b/.test(
+    /\b(como\s+esta\s+a\s+corrida|situacao\s+da\s+corrida|resumo\s+da\s+corrida|minha\s+posicao|em\s+que\s+posicao|que\s+posicao\s+(?:eu\s+)?(?:estou|to|vou)|qual\s+(?:e\s+)?(?:a\s+)?minha\s+posicao|em\s+que\s+lugar\s+(?:eu\s+)?(?:estou|to|vou)|qual\s+(?:e\s+)?(?:o\s+)?meu\s+lugar|posicao\s+na\s+corrida)\b/.test(
       normMsg
-    );
+    ) || /^(?:posicao|corrida)$/.test(cleanTrimmed);
 
-  // 1. GAPS (Frente / Trás / Ambos)
+  const isTerminalState = isF1SessionInTerminalState(f1TelemetryState);
+
+  // ==========================================================================
+  // 0. RESPOSTAS PÓS-CORRIDA E PROTEÇÃO DE FIM DE SESSÃO (FASE F1.3-A.2)
+  // ==========================================================================
+  if (isExplicitPostRaceQuery || isTerminalState) {
+    const summary =
+      f1TelemetryState.finalClassification ||
+      f1TelemetryState.lastCompletedRaceSummary ||
+      (isTerminalState ? buildProvisionalF1RaceSummary(nowMs) : null);
+
+    if (isAskingPostRacePoints && summary) {
+      if (summary.isOfficial) {
+        const ptsReply =
+          summary.points > 0
+            ? `Terminámos em P${summary.position} e somámos ${summary.points} ${summary.points === 1 ? 'ponto' : 'pontos'} na classificação oficial.`
+            : `Terminámos ${summary.resultStatus >= 4 ? `com ${summary.resultStatusLabelPt}` : `em P${summary.position}`}, fora da zona de pontuação, com zero pontos.`;
+        return {
+          reply: sanitizeFn(ptsReply),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      return {
+        reply: sanitizeFn(
+          `A corrida terminou (${summary.resultStatus >= 4 ? summary.resultStatusLabelPt : `P${summary.position}`}). Ainda a aguardar a tabela oficial de classificação para confirmar os pontos.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (isAskingPostRaceBestLap && summary) {
+      if (summary.bestLapTimeMs > 0 && summary.bestLapTimeFormatted) {
+        return {
+          reply: sanitizeFn(
+            `A tua melhor volta na corrida foi ${summary.bestLapTimeFormatted}, ao longo de ${summary.numLaps} ${summary.numLaps === 1 ? 'volta concluída' : 'voltas concluídas'}.`
+          ),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      return {
+        reply: sanitizeFn(
+          'A corrida já terminou, mas ainda não recebi o tempo oficial da melhor volta no pacote de classificação final.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (isAskingPostRacePitStops && summary) {
+      return {
+        reply: sanitizeFn(
+          `Fizemos ${summary.numPitStops} ${summary.numPitStops === 1 ? 'paragem' : 'paragens'} na box ao longo de ${summary.numLaps} ${summary.numLaps === 1 ? 'volta' : 'voltas'}.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (isAskingPostRaceLapsDone && summary) {
+      const finishClause =
+        summary.resultStatus === F1PlayerResultStatus.FINISHED &&
+        summary.position > 0
+          ? `, terminando em P${summary.position}`
+          : ` (${summary.resultStatusLabelPt})`;
+      return {
+        reply: sanitizeFn(
+          `Completámos ${summary.numLaps} ${summary.numLaps === 1 ? 'volta' : 'voltas'} na corrida${finishClause}.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (isAskingPostRaceResult && summary) {
+      return {
+        reply: sanitizeFn(buildPostRaceFullSummaryReply(summary)),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    // Quando a corrida já terminou (PLAYER_FINISHED ou SESSION_ENDED), NUNCA responder a perguntas
+    // de corrida ativa como se o carro ainda estivesse em competição!
+    if (isTerminalState && summary) {
+      const finishRef =
+        summary.resultStatus === F1PlayerResultStatus.FINISHED &&
+        summary.position > 0
+          ? `Fechámos em P${summary.position}`
+          : `Estado final: ${summary.resultStatusLabelPt}`;
+
+      if (isAskingLapsRemaining) {
+        return {
+          reply: sanitizeFn(
+            `A corrida já terminou, não faltam voltas. Completámos ${summary.numLaps} ${summary.numLaps === 1 ? 'volta' : 'voltas'}. ${finishRef}.`
+          ),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      if (isAskingPitStrategy) {
+        return {
+          reply: sanitizeFn(
+            `A corrida já terminou, a janela de box está encerrada. Fizemos ${summary.numPitStops} ${summary.numPitStops === 1 ? 'paragem' : 'paragens'} na box. ${finishRef}.`
+          ),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      if (isAskingTyres) {
+        const stintsTxt =
+          summary.numTyreStints > 0
+            ? ` Utilizámos ${summary.numTyreStints} ${summary.numTyreStints === 1 ? 'stint de pneus' : 'stints de pneus'} ao longo de ${summary.numLaps} voltas.`
+            : '';
+        return {
+          reply: sanitizeFn(
+            `A corrida já terminou, o carro já não está em regime de corrida.${stintsTxt} ${finishRef}.`
+          ),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      if (isAskingFuelOrErs || isAskingErsRecommendation) {
+        return {
+          reply: sanitizeFn(
+            `A corrida já terminou, já não precisamos de gerir combustível nem bateria ERS. ${finishRef}.`
+          ),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      if (isAskingGapAhead || isAskingGapBehind || isAskingBothGaps) {
+        return {
+          reply: sanitizeFn(
+            `A corrida já terminou, os intervalos em pista estão encerrados. ${finishRef}.`
+          ),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+      if (
+        isAskingRaceSituation ||
+        isAskingCarDamageReport ||
+        isAskingPenalties
+      ) {
+        return {
+          reply: sanitizeFn(buildPostRaceFullSummaryReply(summary)),
+          functionCalls: [],
+          searchSources: [],
+        };
+      }
+    }
+  }
+
+  const hasFreshLap = isF1PacketCategoryFresh('lap', nowMs);
+  const hasFreshSession = isF1PacketCategoryFresh('session', nowMs);
+  const hasFreshTelemetry = isF1PacketCategoryFresh('carTelemetry', nowMs);
+  const hasFreshStatus = isF1PacketCategoryFresh('carStatus', nowMs);
+  const hasFreshDamage = isF1PacketCategoryFresh('carDamage', nowMs);
+  const drsState = resolveF1DrsContextState(nowMs);
+
+  // 1. GAPS (Frente / Trás / Ambos) — requer Packet 2 (lap) recebido e atual
   if (isAskingGapAhead || isAskingGapBehind || isAskingBothGaps) {
+    if (!f1TelemetryState.hasLapPacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi o pacote de voltas e intervalos da telemetria UDP.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshLap) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de posição e intervalos estão desatualizados. A aguardar telemetria atual da pista.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const pos = f1TelemetryState.position;
     const gapAhead = f1TelemetryState.gapToCarAheadSec;
     const gapBehind = f1TelemetryState.gapToCarBehindSec;
@@ -1516,27 +6229,37 @@ export function matchF1RadioLocalQuery(
           'Sem pressão atrás, pista limpa nos espelhos. Foca na frente.',
           'Margem tranquila atrás, ninguém na nossa janela. Olha só para a frente.',
         ]);
-        return { reply: sanitizeFn(cleanBehind), functionCalls: [], searchSources: [] };
+        return {
+          reply: sanitizeFn(cleanBehind),
+          functionCalls: [],
+          searchSources: [],
+        };
       }
       const bStr = formatSecPt(gapBehind);
       if (gapBehind <= 1.0) {
         const defendLines = [
-          `Atenção! O P${pos + 1} está a ${bStr} segundos, dentro do teu DRS. Protege por dentro e guarda bateria!`,
-          `Perseguidor colado a ${bStr} segundos com DRS ativo! Usa Ultrapassagem na saída de curva para defender.`,
-          `Cuidado nos espelhos, ${bStr} segundos para o carro de trás. Fecha a trajetória interna na travagem!`,
+          `Atenção, o P${pos + 1} está a ${bStr} segundos. Protege a linha interna.`,
+          hasFreshStatus
+            ? `Perseguidor colado a ${bStr} segundos. Usa a bateria na saída de curva para defender.`
+            : `Perseguidor colado a ${bStr} segundos. Prepara a defesa na saída de curva.`,
+          `Pressão nos espelhos, ${bStr} segundos para o carro de trás. Fecha a trajetória interna na travagem.`,
         ];
         return {
-          reply: sanitizeFn(pickRadioVariant('gap_behind_defend', defendLines)),
+          reply: sanitizeFn(
+            pickRadioVariant('gap_behind_defend', defendLines)
+          ),
           functionCalls: [],
           searchSources: [],
         };
       }
       const calmBehindLines = [
-        `O P${pos + 1} vem a ${bStr} segundos atrás, fora da zona de DRS. Sem ameaça imediata.`,
+        `O P${pos + 1} vem a ${bStr} segundos atrás, fora da zona de ataque. Sem ameaça imediata.`,
         `Gap para trás em ${bStr} segundos. Margem segura, mantém a tua linha.`,
       ];
       return {
-        reply: sanitizeFn(pickRadioVariant('gap_behind_calm', calmBehindLines)),
+        reply: sanitizeFn(
+          pickRadioVariant('gap_behind_calm', calmBehindLines)
+        ),
         functionCalls: [],
         searchSources: [],
       };
@@ -1545,8 +6268,8 @@ export function matchF1RadioLocalQuery(
     if (isAskingGapAhead && !isAskingGapBehind) {
       if (pos === 1 || gapAhead <= 0.05) {
         const p1Lines = [
-          `Estás em P1, pista limpa pela frente!${gapBehind > 0.1 ? ` O P2 vem a ${formatSecPt(gapBehind)} segundos.` : ''}`,
-          `Liderança da corrida, ar limpo!${gapBehind > 0.1 ? ` Tens ${formatSecPt(gapBehind)} segundos de margem para o P2.` : ''}`,
+          `Estás em P1, pista limpa pela frente.${gapBehind > 0.1 ? ` O P2 vem a ${formatSecPt(gapBehind)} segundos.` : ''}`,
+          `Liderança da corrida, ar limpo.${gapBehind > 0.1 ? ` Tens ${formatSecPt(gapBehind)} segundos de margem para o P2.` : ''}`,
         ];
         return {
           reply: sanitizeFn(pickRadioVariant('gap_ahead_p1', p1Lines)),
@@ -1556,13 +6279,24 @@ export function matchF1RadioLocalQuery(
       }
       const aStr = formatSecPt(gapAhead);
       if (gapAhead <= 1.2) {
-        const pushAheadLines = [
-          `P${pos - 1} a apenas ${aStr} segundos! Estás no DRS dele, prepara a saída e ataca!`,
-          `Gap em ${aStr} segundos para o P${pos - 1}. Zona de ataque, queima bateria na reta!`,
-          `Colado no P${pos - 1}, ${aStr} segundos. ${trendPhrase} Vai buscar!`,
-        ];
+        const pushReply =
+          drsState === 'active'
+            ? pickRadioVariant('gap_ahead_push_active', [
+                `P${pos - 1} a apenas ${aStr} segundos. DRS aberto, aproveita a reta.`,
+                `Gap em ${aStr} segundos para o P${pos - 1}. DRS ativo, mantém a pressão na reta.`,
+              ])
+            : drsState === 'available'
+            ? pickRadioVariant('gap_ahead_push_available', [
+                `P${pos - 1} a apenas ${aStr} segundos. DRS disponível nesta zona, prepara o ataque.`,
+                `Gap em ${aStr} segundos para o P${pos - 1}. Prepara o ataque com DRS.`,
+              ])
+            : pickRadioVariant('gap_ahead_push_none', [
+                `P${pos - 1} a apenas ${aStr} segundos. Prepara a saída de curva para atacar.`,
+                `Gap em ${aStr} segundos para o P${pos - 1}. Zona de ataque,${hasFreshStatus && f1TelemetryState.ersBatteryPct >= 25 ? ' usa a bateria na reta.' : ' aproveita o cone de aspiração.'}`,
+                `Colado ao P${pos - 1}, a ${aStr} segundos. ${trendPhrase}`,
+              ]);
         return {
-          reply: sanitizeFn(pickRadioVariant('gap_ahead_push', pushAheadLines)),
+          reply: sanitizeFn(pushReply),
           functionCalls: [],
           searchSources: [],
         };
@@ -1572,7 +6306,9 @@ export function matchF1RadioLocalQuery(
         `Gap para a frente em ${aStr} segundos. ${trendPhrase} Mantém a consistência.`,
       ];
       return {
-        reply: sanitizeFn(pickRadioVariant('gap_ahead_normal', normalAheadLines)),
+        reply: sanitizeFn(
+          pickRadioVariant('gap_ahead_normal', normalAheadLines)
+        ),
         functionCalls: [],
         searchSources: [],
       };
@@ -1586,7 +6322,7 @@ export function matchF1RadioLocalQuery(
     const behindPart =
       gapBehind > 0.05
         ? gapBehind <= 1.0
-          ? ` Cuidado atrás: ${formatSecPt(gapBehind)}s no DRS!`
+          ? ` Atenção atrás: ${formatSecPt(gapBehind)}s.`
           : ` Trás a ${formatSecPt(gapBehind)}s.`
         : ' Sem pressão atrás.';
     return {
@@ -1596,25 +6332,68 @@ export function matchF1RadioLocalQuery(
     };
   }
 
-  // 2. RECOMENDAÇÃO DE PARAGEM NA BOX / ESTRATÉGIA
+  // 2. RECOMENDAÇÃO DE PARAGEM NA BOX / ESTRATÉGIA — requer Packet 10 (carDamage) recebido e atual
   if (isAskingPitStrategy) {
-    const maxWingDmg = Math.max(
+    if (!f1TelemetryState.hasCarDamagePacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi os dados de desgaste dos pneus e danos para avaliar a janela de box.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshDamage) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de desgaste e danos estão desatualizados. A aguardar telemetria atual para avaliar a paragem na box.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const hasPendingBoxPenalty =
+      hasFreshLap &&
+      (f1TelemetryState.unservedDriveThroughPens > 0 ||
+        f1TelemetryState.unservedStopGoPens > 0 ||
+        f1TelemetryState.pitStopShouldServePen === 1);
+    if (hasPendingBoxPenalty) {
+      return {
+        reply: sanitizeFn(
+          'Box nesta volta. Temos penalização pendente para cumprir na paragem.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const maxStructuralDmg = Math.max(
       f1TelemetryState.frontLeftWingDamage,
       f1TelemetryState.frontRightWingDamage,
-      f1TelemetryState.rearWingDamage
+      f1TelemetryState.rearWingDamage,
+      f1TelemetryState.floorDamage,
+      f1TelemetryState.diffuserDamage,
+      f1TelemetryState.sidepodDamage
     );
     const wear = f1TelemetryState.maxTyreWear;
-    const sc = f1TelemetryState.safetyCarStatus;
+    const sc = hasFreshSession ? f1TelemetryState.safetyCarStatus : 0;
+    const compoundLabel =
+      hasFreshStatus && f1TelemetryState.visualTyreLabelPt
+        ? f1TelemetryState.visualTyreLabelPt
+        : 'atual';
+    const wornLabel =
+      f1TelemetryState.mostWornTyreLabelPt || 'pneu mais exigido';
 
-    if (maxWingDmg >= 25 || wear >= 65) {
+    if (maxStructuralDmg >= 25 || wear >= 65) {
       const reason =
-        maxWingDmg >= 25
-          ? `dano de ${maxWingDmg}% na asa`
-          : `${wear}% de desgaste no ${f1TelemetryState.mostWornTyreLabelPt}`;
+        maxStructuralDmg >= 25
+          ? `dano estrutural de ${maxStructuralDmg}%`
+          : `${wear}% de desgaste no ${wornLabel}`;
       const boxNowLines = [
-        `Box nesta volta, box, box! Temos ${reason}, vamos pôr borracha nova agora.`,
-        `Janela aberta, entra na box nesta volta! Com ${reason}, já estamos a perder tempo na pista.`,
-        `Afirmativo, box nesta volta! Equipa pronta no pit lane para resolver esse ${reason}.`,
+        `Box nesta volta, box, box! Temos ${reason}, vamos parar na box agora.`,
+        `Janela aberta, entra na box nesta volta! Com ${reason}, precisamos de intervenção na box.`,
+        `Afirmativo, box nesta volta. Equipa pronta no pit lane para resolver esse ${reason}.`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('pit_box_now', boxNowLines)),
@@ -1623,10 +6402,14 @@ export function matchF1RadioLocalQuery(
       };
     }
 
-    if (sc >= 1 && wear >= 35) {
+    if (
+      (sc === F1SafetyCarStatus.FULL_SAFETY_CAR ||
+        sc === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) &&
+      wear >= 35
+    ) {
       const scBoxLines = [
-        `Safety Car ativo e pneus em ${wear}%! Excelente oportunidade, box nesta volta para paragem barata!`,
-        `Aproveita o Safety Car! Box, box nesta volta para trocar o ${f1TelemetryState.visualTyreLabelPt} com perda mínima.`,
+        `Safety Car ativo e pneus em ${wear}%. Boa oportunidade, box nesta volta para paragem rápida.`,
+        `Aproveita o Safety Car. Box nesta volta para trocar o pneu ${compoundLabel} com perda mínima.`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('pit_box_sc', scBoxLines)),
@@ -1638,7 +6421,7 @@ export function matchF1RadioLocalQuery(
     if (wear >= 45) {
       const soonLines = [
         `Aguenta mais duas ou três voltas. Pneus em ${wear}%, janela de box abre em breve.`,
-        `Fica na pista por agora, desgaste em ${wear}%. Prepara o in-lap quando chegarmos aos 65%.`,
+        `Fica na pista por agora, desgaste em ${wear}%. Prepara a paragem quando chegarmos aos 65%.`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('pit_box_soon', soonLines)),
@@ -1648,8 +6431,8 @@ export function matchF1RadioLocalQuery(
     }
 
     const stayOutLines = [
-      `Fica na pista! Pneu ${f1TelemetryState.visualTyreLabelPt} só com ${wear}% de desgaste, ritmo forte.`,
-      `Negativo para box, janela fechada. Borracha em ${wear}% e aerodinâmica limpa, continua a puxar!`,
+      `Fica na pista. Pneu ${compoundLabel} só com ${wear}% de desgaste, ritmo forte.`,
+      `Negativo para box, janela fechada. Borracha em ${wear}% e estrutura limpa, mantém o ritmo.`,
     ];
     return {
       reply: sanitizeFn(pickRadioVariant('pit_stay_out', stayOutLines)),
@@ -1658,8 +6441,27 @@ export function matchF1RadioLocalQuery(
     };
   }
 
-  // 3. ESTADO DA PISTA / TEMPO / METEOROLOGIA
+  // 3. ESTADO DA PISTA / TEMPO / METEOROLOGIA — requer Packet 1 (session) recebido e atual
   if (isAskingTrackOrWeather) {
+    if (!f1TelemetryState.hasSessionPacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi o pacote de sessão com a meteorologia e temperaturas da pista.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshSession) {
+      return {
+        reply: sanitizeFn(
+          'Os dados meteorológicos e de temperatura da pista estão desatualizados. A aguardar atualização da sessão.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const weatherLabels = [
       'céu limpo e pista seca',
       'poucas nuvens e pista seca',
@@ -1673,16 +6475,18 @@ export function matchF1RadioLocalQuery(
     const tTrack = f1TelemetryState.trackTempC;
     const tAir = f1TelemetryState.airTempC;
     const isWetWeather = f1TelemetryState.weatherStatus >= 3;
-    const compoundAdvice = isWetWeather
+    const compoundAdvice = !hasFreshStatus
+      ? ''
+      : isWetWeather
       ? f1TelemetryState.visualTyreCompound === 'INTER' ||
         f1TelemetryState.visualTyreCompound === 'WET'
-        ? 'Estás no composto de chuva correto.'
-        : 'Atenção à aderência, considera box para Intermediários!'
-      : 'Aderência ideal para pneu slick.';
+        ? ' Estás no composto de chuva correto.'
+        : ' Atenção à aderência, considera box para Intermédios.'
+      : ' Aderência ideal para pneu slick.';
 
     const weatherLines = [
-      `Temos ${wLabel}. Asfalto a ${tTrack} graus, ar a ${tAir}. ${compoundAdvice}`,
-      `Condição atual: ${wLabel}, pista em ${tTrack} graus. ${compoundAdvice}`,
+      `Temos ${wLabel}. Asfalto a ${tTrack} graus, ar a ${tAir}.${compoundAdvice}`,
+      `Condição atual: ${wLabel}, pista em ${tTrack} graus.${compoundAdvice}`,
     ];
     return {
       reply: sanitizeFn(pickRadioVariant('weather_report', weatherLines)),
@@ -1691,11 +6495,30 @@ export function matchF1RadioLocalQuery(
     };
   }
 
-  // 4. MODO DE ERS RECOMENDADO
+  // 4. MODO DE ERS RECOMENDADO — requer Packet 7 (carStatus) recebido e atual
   if (isAskingErsRecommendation) {
+    if (!f1TelemetryState.hasCarStatusPacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi o pacote de estado do carro com o nível da bateria ERS.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshStatus) {
+      return {
+        reply: sanitizeFn(
+          'Os dados da bateria ERS estão desatualizados. A aguardar telemetria atual do carro.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const pct = f1TelemetryState.ersBatteryPct;
-    const gapA = f1TelemetryState.gapToCarAheadSec;
-    const gapB = f1TelemetryState.gapToCarBehindSec;
+    const gapA = hasFreshLap ? f1TelemetryState.gapToCarAheadSec : 0;
+    const gapB = hasFreshLap ? f1TelemetryState.gapToCarBehindSec : 0;
 
     if (pct < 20) {
       const lowLines = [
@@ -1710,7 +6533,7 @@ export function matchF1RadioLocalQuery(
     }
     if (gapB > 0.05 && gapB <= 1.0) {
       const defLines = [
-        `Tens ${pct}% de bateria e carro atrás no DRS a ${formatSecPt(gapB)}s. Usa Ultrapassagem só na saída para as retas!`,
+        `Tens ${pct}% de bateria e carro atrás a ${formatSecPt(gapB)}s. Usa Ultrapassagem só na saída para as retas.`,
         `Modo defesa: guarda esses ${pct}% de ERS para cortar o ataque dele na reta principal.`,
       ];
       return {
@@ -1720,12 +6543,16 @@ export function matchF1RadioLocalQuery(
       };
     }
     if (
-      (f1TelemetryState.position > 1 && gapA > 0.05 && gapA <= 1.6 && pct >= 40) ||
+      (hasFreshLap &&
+        f1TelemetryState.position > 1 &&
+        gapA > 0.05 &&
+        gapA <= 1.6 &&
+        pct >= 40) ||
       pct >= 85
     ) {
       const attackLines = [
-        `Bateria forte em ${pct}%! Abre modo Ultrapassagem nas retas para atacar a frente!`,
-        `Tens ${pct}% de carga sobrando. Podes usar Hotlap ou Ultrapassagem para baixar o tempo de volta!`,
+        `Bateria forte em ${pct}%. Abre o modo Ultrapassagem nas retas para atacar a frente.`,
+        `Tens ${pct}% de bateria disponível. Podes usar Hotlap ou Ultrapassagem para ganhar tempo.`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('ers_advice_attack', attackLines)),
@@ -1734,18 +6561,46 @@ export function matchF1RadioLocalQuery(
       };
     }
     const balancedLines = [
-      `Bateria equilibrada em ${pct}%. Mantém no modo Médio e guarda um pico para o DRS.`,
+      `Bateria equilibrada em ${pct}%. Mantém no modo Médio e guarda reserva para as retas.`,
       `Carga estável em ${pct}%. Modo Médio é o ideal neste momento da corrida.`,
     ];
     return {
-      reply: sanitizeFn(pickRadioVariant('ers_advice_balanced', balancedLines)),
+      reply: sanitizeFn(
+        pickRadioVariant('ers_advice_balanced', balancedLines)
+      ),
       functionCalls: [],
       searchSources: [],
     };
   }
 
-  // 5. ESTADO DOS PNEUS (Curto, natural e adaptado à urgência)
+  // 5. ESTADO DOS PNEUS — requer Packet 6 (temperaturas) e Packet 7 (composto/idade) recebidos e atuais
   if (isAskingTyres) {
+    if (
+      !f1TelemetryState.hasCarTelemetryPacket ||
+      !f1TelemetryState.hasCarStatusPacket
+    ) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi os pacotes de telemetria dos pneus com composto e temperaturas. A aguardar dados do carro.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (
+      !hasFreshTelemetry ||
+      !hasFreshStatus ||
+      (f1TelemetryState.hasCarDamagePacket && !hasFreshDamage)
+    ) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de telemetria dos pneus estão desatualizados. A aguardar novos pacotes UDP.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const avgInnerTemp = Math.round(
       (f1TelemetryState.tyresInnerTempC.fl +
         f1TelemetryState.tyresInnerTempC.fr +
@@ -1753,15 +6608,29 @@ export function matchF1RadioLocalQuery(
         f1TelemetryState.tyresInnerTempC.rr) /
         4
     );
-    const comp = f1TelemetryState.visualTyreLabelPt;
+    const comp = f1TelemetryState.visualTyreLabelPt || 'Pneu';
     const age = f1TelemetryState.tyresAgeLaps;
+
+    if (!f1TelemetryState.hasCarDamagePacket) {
+      const ageTxtOnly =
+        age > 0 ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}` : '';
+      return {
+        reply: sanitizeFn(
+          `${comp}${ageTxtOnly} a ${avgInnerTemp} graus. A aguardar leitura do pacote de desgaste.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const maxW = f1TelemetryState.maxTyreWear;
-    const wornWheel = f1TelemetryState.mostWornTyreLabelPt;
+    const wornWheel =
+      f1TelemetryState.mostWornTyreLabelPt || 'dianteiro esquerdo';
 
     if (maxW >= 65 || urgency === 'critical') {
       const critTyreLines = [
         `Alerta nos pneus: ${maxW}% no ${wornWheel} a ${avgInnerTemp} graus. Janela de box aberta, evita os corretores!`,
-        `${comp} no limite com ${maxW}% no ${wornWheel}. Cuida da tração e prepara entrada no box!`,
+        `${comp} no limite com ${maxW}% no ${wornWheel}. Cuida da tração e prepara a entrada na box.`,
         `Desgaste crítico de ${maxW}% no ${wornWheel}, temperatura em ${avgInnerTemp} graus. Hora de parar!`,
       ];
       return {
@@ -1774,8 +6643,8 @@ export function matchF1RadioLocalQuery(
     if (urgency === 'push' || urgency === 'defend') {
       const actionHint =
         urgency === 'defend'
-          ? 'Tens aderência para defender na travagem!'
-          : 'Borracha pronta para atacar!';
+          ? 'Tens aderência para defender na travagem.'
+          : 'Borracha pronta para atacar.';
       const battleTyreLines = [
         `${comp} a ${avgInnerTemp} graus, máximo de ${maxW}% no ${wornWheel}. ${actionHint}`,
         `Pneus na janela ideal a ${avgInnerTemp} graus, apenas ${maxW}% no ${wornWheel}. ${actionHint}`,
@@ -1787,9 +6656,10 @@ export function matchF1RadioLocalQuery(
       };
     }
 
-    const ageTxt = age > 0 ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}` : '';
+    const ageTxt =
+      age > 0 ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}` : '';
     const calmTyreLines = [
-      `Copiado. ${comp}${ageTxt} a ${avgInnerTemp} graus, tudo no verde. O mais exigido é o ${wornWheel} em ${maxW}%.`,
+      `${comp}${ageTxt} a ${avgInnerTemp} graus, tudo controlado. O mais exigido é o ${wornWheel} em ${maxW}%.`,
       `${comp}${ageTxt} estável a ${avgInnerTemp} graus. Desgaste controlado em ${maxW}% no ${wornWheel}, ritmo sólido.`,
       `Temperaturas ótimas em ${avgInnerTemp} graus. Máximo de ${maxW}% no ${wornWheel}, podes manter este ritmo.`,
     ];
@@ -1800,14 +6670,32 @@ export function matchF1RadioLocalQuery(
     };
   }
 
-  // 6. COMBUSTÍVEL E BATERIA ERS (Curto, direto e modulado por urgência)
+  // 6. COMBUSTÍVEL E BATERIA ERS — requer Packet 7 (carStatus) recebido e atual
   if (isAskingFuelOrErs) {
+    if (!f1TelemetryState.hasCarStatusPacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi o pacote de estado do carro com os dados de combustível e bateria ERS.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshStatus) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de combustível e bateria ERS estão desatualizados. A aguardar telemetria atual do carro.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const lapsVal = f1TelemetryState.fuelRemainingLaps;
     const signPrefix = lapsVal >= 0 ? 'mais ' : 'menos ';
     const lapsStr = Math.abs(lapsVal).toFixed(1).replace('.', ',');
     const deployNames = ['Desativado', 'Médio', 'Hotlap', 'Ultrapassagem'];
-    const deployLabel =
-      deployNames[f1TelemetryState.ersDeployMode] || 'Médio';
+    const deployLabel = deployNames[f1TelemetryState.ersDeployMode] || 'Médio';
     const pct = f1TelemetryState.ersBatteryPct;
 
     if (lapsVal < 0.4 || pct < 18) {
@@ -1817,7 +6705,7 @@ export function matchF1RadioLocalQuery(
           : 'Baixa o ERS para Médio para recuperar carga!';
       const critFuelLines = [
         `Atenção: combustível em ${signPrefix}${lapsStr} voltas e ERS em ${pct}%. ${critAction}`,
-        `Margem apertada! Tanque em ${signPrefix}${lapsStr} voltas, bateria a ${pct}% no modo ${deployLabel}. ${critAction}`,
+        `Margem apertada! Depósito em ${signPrefix}${lapsStr} voltas, bateria a ${pct}% no modo ${deployLabel}. ${critAction}`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('fuel_ers_crit', critFuelLines)),
@@ -1828,14 +6716,14 @@ export function matchF1RadioLocalQuery(
 
     const battleHint =
       urgency === 'push'
-        ? 'Podes queimar bateria para atacar!'
+        ? 'Tens reserva de bateria para atacar.'
         : urgency === 'defend'
-        ? 'Usa a bateria para defender nas retas!'
-        : 'Tudo saudável para puxar.';
+        ? 'Usa a bateria para defender nas retas.'
+        : 'Tudo equilibrado, mantém o ritmo.';
 
     const normalFuelLines = [
-      `Margem positiva de ${signPrefix}${lapsStr} voltas no tanque. ERS em ${pct}% no modo ${deployLabel}. ${battleHint}`,
-      `Combustível tranquilo, ${signPrefix}${lapsStr} voltas. Bateria a ${pct}% em ${deployLabel}. ${battleHint}`,
+      `Margem positiva de ${signPrefix}${lapsStr} voltas no depósito. ERS em ${pct}% no modo ${deployLabel}. ${battleHint}`,
+      `Combustível controlado, ${signPrefix}${lapsStr} voltas. Bateria a ${pct}% em ${deployLabel}. ${battleHint}`,
     ];
     return {
       reply: sanitizeFn(pickRadioVariant('fuel_ers_normal', normalFuelLines)),
@@ -1844,18 +6732,103 @@ export function matchF1RadioLocalQuery(
     };
   }
 
-  // 7. RELATÓRIO DE DANOS E ESTADO DO CARRO
+  // 7. RELATÓRIO DE DANOS E ESTADO DO CARRO — requer Packet 10 (carDamage) recebido e atual
   if (isAskingCarDamageReport) {
+    if (f1TelemetryState.pendingCollisionInspection) {
+      return {
+        reply: sanitizeFn(
+          'Contacto confirmado. Ainda estou a aguardar dados atualizados para verificar os danos.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (
+      f1TelemetryState.lastResolvedCollisionInspection?.inspectionState ===
+        'TIMED_OUT' &&
+      (!f1TelemetryState.hasCarDamagePacket ||
+        f1TelemetryState.lastCarDamagePacketAtMs <
+          f1TelemetryState.lastResolvedCollisionInspection.collisionAtMs)
+    ) {
+      return {
+        reply: sanitizeFn(
+          'Não consegui confirmar os danos. A telemetria do carro ainda não foi atualizada.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!f1TelemetryState.hasCarDamagePacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi o pacote de danos e integridade estrutural do carro.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshDamage) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de integridade e danos do carro estão desatualizados.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
     const flW = f1TelemetryState.frontLeftWingDamage;
     const frW = f1TelemetryState.frontRightWingDamage;
     const rW = f1TelemetryState.rearWingDamage;
     const flr = f1TelemetryState.floorDamage;
-    const maxDmg = Math.max(flW, frW, rW, flr);
+    const diff = f1TelemetryState.diffuserDamage;
+    const side = f1TelemetryState.sidepodDamage;
+    const gbox = f1TelemetryState.gearBoxDamage;
+    const engD = f1TelemetryState.engineDamage;
+    const drsF = f1TelemetryState.drsFault;
+    const ersF = f1TelemetryState.ersFault;
+    const engB = f1TelemetryState.engineBlown;
+    const engS = f1TelemetryState.engineSeized;
+    const maxTyreDmg = Math.max(
+      f1TelemetryState.tyresDamage.rl,
+      f1TelemetryState.tyresDamage.rr,
+      f1TelemetryState.tyresDamage.fl,
+      f1TelemetryState.tyresDamage.fr
+    );
+    const maxBrakeDmg = Math.max(
+      f1TelemetryState.brakesDamage.rl,
+      f1TelemetryState.brakesDamage.rr,
+      f1TelemetryState.brakesDamage.fl,
+      f1TelemetryState.brakesDamage.fr
+    );
+    const maxBlister = Math.max(
+      f1TelemetryState.tyreBlisters.rl,
+      f1TelemetryState.tyreBlisters.rr,
+      f1TelemetryState.tyreBlisters.fl,
+      f1TelemetryState.tyreBlisters.fr
+    );
 
-    if (maxDmg === 0) {
+    const maxDmg = Math.max(
+      flW,
+      frW,
+      rW,
+      flr,
+      diff,
+      side,
+      gbox,
+      engD,
+      maxTyreDmg,
+      maxBrakeDmg
+    );
+    const hasBinaryFault = drsF === 1 || ersF === 1 || engB === 1 || engS === 1;
+    const motorClause = hasFreshTelemetry
+      ? `, motor a ${f1TelemetryState.engineTempC} graus`
+      : '';
+
+    if (maxDmg === 0 && !hasBinaryFault && maxBlister === 0) {
       const cleanCarLines = [
-        `Carro 100% limpo, zero danos nas asas. Pneus em ${f1TelemetryState.maxTyreWear}%, motor a ${f1TelemetryState.engineTempC} graus.`,
-        `Aerodinâmica intacta e motor saudável a ${f1TelemetryState.engineTempC} graus. Desgaste máximo em ${f1TelemetryState.maxTyreWear}%, podes atacar.`,
+        `Carro 100% limpo, zero danos estruturais ou mecânicos. Pneus em ${f1TelemetryState.maxTyreWear}%${motorClause}.`,
+        `Estrutura e mecânica intactas${motorClause}. Desgaste máximo em ${f1TelemetryState.maxTyreWear}%, podes atacar.`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('damage_clean', cleanCarLines)),
@@ -1865,19 +6838,34 @@ export function matchF1RadioLocalQuery(
     }
 
     const parts: string[] = [];
-    if (flW > 0) parts.push(`asa esquerda ${flW}%`);
-    if (frW > 0) parts.push(`asa direita ${frW}%`);
+    if (engB === 1 || engS === 1) parts.push('falha terminal no motor');
+    if (flW > 0) parts.push(`asa dianteira esquerda ${flW}%`);
+    if (frW > 0) parts.push(`asa dianteira direita ${frW}%`);
     if (rW > 0) parts.push(`asa traseira ${rW}%`);
-    if (flr > 0) parts.push(`assoalho ${flr}%`);
+    if (flr > 0) parts.push(`fundo plano ${flr}%`);
+    if (diff > 0) parts.push(`difusor ${diff}%`);
+    if (side > 0) parts.push(`flanco lateral ${side}%`);
+    if (gbox > 0) parts.push(`caixa de velocidades ${gbox}%`);
+    if (engD > 0) parts.push(`motor ${engD}%`);
+    if (maxTyreDmg > 0) parts.push(`dano estrutural nos pneus ${maxTyreDmg}%`);
+    if (maxBrakeDmg > 0) parts.push(`travões ${maxBrakeDmg}%`);
+    if (maxBlister > 0) parts.push(`bolhas nos pneus ${maxBlister}%`);
+    if (drsF === 1) parts.push('avaria no DRS');
+    if (ersF === 1) parts.push('avaria no ERS');
+
     const dmgSummary = parts.join(', ');
     const actionAdvice =
-      maxDmg >= 25
-        ? 'Perda forte de downforce, recomendo box nesta volta!'
-        : 'Dano leve, dá para manter na pista.';
+      engB === 1 || engS === 1
+        ? 'Falha crítica confirmada, encosta o carro em segurança!'
+        : maxDmg >= 55
+        ? 'Dano crítico registado, recomendo parar na box nesta volta!'
+        : maxDmg >= 25 || hasBinaryFault
+        ? 'Vamos avaliar a entrada na box.'
+        : 'Dano ligeiro, dá para manter na pista.';
 
     const damagedLines = [
-      `Temos dano: ${dmgSummary}. ${actionAdvice}`,
-      `Alerta aerodinâmico: ${dmgSummary}. Pneus em ${f1TelemetryState.maxTyreWear}%. ${actionAdvice}`,
+      `Registo de danos: ${dmgSummary}. ${actionAdvice}`,
+      `Relatório estrutural e mecânico: ${dmgSummary}. Pneus em ${f1TelemetryState.maxTyreWear}%. ${actionAdvice}`,
     ];
     return {
       reply: sanitizeFn(pickRadioVariant('damage_report', damagedLines)),
@@ -1886,9 +6874,203 @@ export function matchF1RadioLocalQuery(
     };
   }
 
-  // 8. SITUAÇÃO DA CORRIDA / POSIÇÃO (Modulada por urgência com gaps frente e trás)
+  // 7B. ESTADO DE PENALIZAÇÕES E AVISOS — requer Packet 2 (lap) ou Packet 3 (PENA)
+  if (isAskingPenalties) {
+    if (!f1TelemetryState.hasLapPacket && !f1TelemetryState.lastPenaltyRecord) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi dados de penalizações ou avisos da telemetria UDP.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (f1TelemetryState.hasLapPacket && !hasFreshLap) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de penalizações e avisos da volta atual estão desatualizados.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const penSec = f1TelemetryState.penaltiesSec;
+    const dtPens = f1TelemetryState.unservedDriveThroughPens;
+    const sgPens = f1TelemetryState.unservedStopGoPens;
+    const cornerW = f1TelemetryState.cornerWarnings;
+    const totW = f1TelemetryState.totalWarnings;
+    const lastRec = f1TelemetryState.lastPenaltyRecord;
+
+    if (
+      penSec === 0 &&
+      dtPens === 0 &&
+      sgPens === 0 &&
+      cornerW === 0 &&
+      totW === 0
+    ) {
+      return {
+        reply: sanitizeFn(
+          'Não temos qualquer penalização nem avisos registados na direção de corrida.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const penItems: string[] = [];
+    if (dtPens > 0) {
+      penItems.push(
+        `${dtPens} ${dtPens === 1 ? 'passagem pela via das boxes pendente' : 'passagens pela via das boxes pendentes'}`
+      );
+    }
+    if (sgPens > 0) {
+      penItems.push(
+        `${sgPens} ${sgPens === 1 ? 'Stop and Go pendente' : 'Stop and Go pendentes'}`
+      );
+    }
+    if (penSec > 0) {
+      penItems.push(`${penSec} segundos de penalização acumulada`);
+    }
+    if (cornerW > 0) {
+      penItems.push(
+        `${cornerW} ${cornerW === 1 ? 'aviso de limites de pista' : 'avisos de limites de pista'}`
+      );
+    }
+    if (totW > 0) {
+      penItems.push(`${totW} ${totW === 1 ? 'aviso oficial no total' : 'avisos oficiais no total'}`);
+    }
+    if (lastRec) {
+      if (lastRec.penaltyType === 8 && lastRec.infringementType === 18) {
+        penItems.push(
+          'último registo: Temporizador por permanência excessiva parado'
+        );
+      } else if (lastRec.penaltyType === 9 && lastRec.infringementType === 19) {
+        penItems.push('último registo: Infração do regulamento de pneus');
+      } else if (
+        lastRec.penaltyType === 16 &&
+        lastRec.infringementType === 41
+      ) {
+        penItems.push('último registo: Abandono confirmado por falha mecânica');
+      } else if (
+        lastRec.penaltyType === 16 &&
+        lastRec.infringementType === 42
+      ) {
+        penItems.push(
+          'último registo: Abandono confirmado devido a danos terminais'
+        );
+      } else if (
+        lastRec.penaltyType === 17 &&
+        lastRec.infringementType === 44
+      ) {
+        penItems.push('último registo: Temporizador de bandeira preta ativo');
+      } else {
+        penItems.push(
+          `último registo: ${lastRec.penaltyTypeLabelPt} por ${lastRec.infringementTypeLabelPt}`
+        );
+      }
+    }
+
+    return {
+      reply: sanitizeFn(`Registo da direção de corrida: ${penItems.join(', ')}.`),
+      functionCalls: [],
+      searchSources: [],
+    };
+  }
+
+  // 8. VOLTA ATUAL E VOLTAS RESTANTES — usa currentLap (Packet 2) e totalLaps (Packet 1)
+  if (isAskingLapsRemaining) {
+    if (!f1TelemetryState.hasLapPacket) {
+      return {
+        reply: sanitizeFn(
+          'Ainda não recebi o pacote de voltas da telemetria UDP para confirmar a volta atual.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (!hasFreshLap) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de volta atual estão desatualizados. A aguardar telemetria atual da pista.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const curLap = f1TelemetryState.currentLap;
+    const pos = f1TelemetryState.position;
+    const posTxt = pos > 0 ? `, em P${pos}` : '';
+
+    if (!f1TelemetryState.hasSessionPacket || f1TelemetryState.totalLaps <= 0) {
+      const noTotalReply =
+        curLap >= 1
+          ? `Estamos na volta ${curLap}${posTxt}. Ainda não recebi o total de voltas do pacote de sessão.`
+          : `Estamos na grelha de partida${posTxt}. Ainda não recebi o total de voltas do pacote de sessão.`;
+      return {
+        reply: sanitizeFn(noTotalReply),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (!hasFreshSession) {
+      return {
+        reply: sanitizeFn(
+          `Estamos na volta ${curLap}${posTxt}, mas os dados da sessão com o total de voltas estão desatualizados.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const total = f1TelemetryState.totalLaps;
+    const remaining = Math.max(0, total - curLap);
+
+    if (curLap >= total) {
+      return {
+        reply: sanitizeFn(
+          `Estamos na última volta, volta ${curLap} de ${total}${posTxt}.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+    if (remaining === 1) {
+      return {
+        reply: sanitizeFn(
+          `Volta ${curLap} de ${total}${posTxt}. Falta apenas uma volta depois desta.`
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    const lapsLines = [
+      `Volta ${curLap} de ${total}${posTxt}. Faltam ${remaining} voltas para o fim.`,
+      `Estamos na volta ${curLap} de ${total}${posTxt}, com ${remaining} voltas restantes.`,
+    ];
+    return {
+      reply: sanitizeFn(pickRadioVariant('laps_remaining', lapsLines)),
+      functionCalls: [],
+      searchSources: [],
+    };
+  }
+
+  // 9. SITUAÇÃO DA CORRIDA / POSIÇÃO — requer Packet 2 (lap) recebido e atual
   if (isAskingRaceSituation) {
-    if (f1TelemetryState.position > 0) {
+    if (f1TelemetryState.hasLapPacket && !hasFreshLap) {
+      return {
+        reply: sanitizeFn(
+          'Os dados de posição e volta estão desatualizados. A aguardar telemetria atual da corrida.'
+        ),
+        functionCalls: [],
+        searchSources: [],
+      };
+    }
+
+    if (hasFreshLap && f1TelemetryState.position > 0) {
       const pos = f1TelemetryState.position;
       const lap = f1TelemetryState.currentLap;
       const lapTxt = lap >= 1 ? ` na volta ${lap}` : '';
@@ -1897,10 +7079,10 @@ export function matchF1RadioLocalQuery(
       const wear = f1TelemetryState.maxTyreWear;
       const ers = f1TelemetryState.ersBatteryPct;
 
-      if (urgency === 'critical') {
+      if (urgency === 'critical' && (hasFreshDamage || hasFreshStatus)) {
         const critSitLines = [
-          `P${pos}${lapTxt}, atenção máxima! Pneus em ${wear}%, combustível para ${formatSecPt(f1TelemetryState.fuelRemainingLaps)} voltas. Avalia box agora!`,
-          `Estamos em P${pos}${lapTxt} sob alerta crítico! Desgaste em ${wear}% e ERS a ${ers}%. Foco na sobrevivência do carro!`,
+          `P${pos}${lapTxt}, atenção máxima!${hasFreshDamage ? ` Pneus em ${wear}%.` : ''}${hasFreshStatus ? ` Combustível para ${formatSecPt(f1TelemetryState.fuelRemainingLaps)} voltas.` : ''} Avalia box agora!`,
+          `Estamos em P${pos}${lapTxt} sob alerta crítico!${hasFreshDamage ? ` Desgaste em ${wear}%.` : ''}${hasFreshStatus ? ` ERS a ${ers}%.` : ''} Foco na gestão do carro!`,
         ];
         return {
           reply: sanitizeFn(pickRadioVariant('sit_critical', critSitLines)),
@@ -1911,8 +7093,8 @@ export function matchF1RadioLocalQuery(
 
       if (urgency === 'defend') {
         const defSitLines = [
-          `P${pos}${lapTxt}! Pressão atrás a ${formatSecPt(gapB)} segundos no DRS. Tens ${ers}% de bateria, defende a linha interna!`,
-          `Estás em P${pos}${lapTxt} sob ataque! Carro de trás a ${formatSecPt(gapB)}s. Pneus em ${wear}%, usa o ERS na saída de curva!`,
+          `P${pos}${lapTxt}, pressão atrás a ${formatSecPt(gapB)} segundos.${hasFreshStatus ? ` Tens ${ers}% de bateria,` : ''} defende a linha interna.`,
+          `Estás em P${pos}${lapTxt} sob ataque, carro de trás a ${formatSecPt(gapB)}s.${hasFreshDamage ? ` Pneus em ${wear}%,` : ''} fecha a trajetória na travagem.`,
         ];
         return {
           reply: sanitizeFn(pickRadioVariant('sit_defend', defSitLines)),
@@ -1923,8 +7105,8 @@ export function matchF1RadioLocalQuery(
 
       if (urgency === 'push') {
         const pushSitLines = [
-          `P${pos}${lapTxt}, colado no P${pos - 1} a ${formatSecPt(gapA)} segundos! Pneus em ${wear}% e ${ers}% de bateria, vai para cima!`,
-          `Modo ataque em P${pos}${lapTxt}! Só ${formatSecPt(gapA)}s para o carro da frente. Queima ERS na reta para passar!`,
+          `P${pos}${lapTxt}, colado ao P${pos - 1} a ${formatSecPt(gapA)} segundos.${hasFreshDamage ? ` Pneus em ${wear}%` : ''}${hasFreshStatus ? ` e ${ers}% de bateria,` : ''} prepara o ataque.`,
+          `Zona de ataque em P${pos}${lapTxt}, a ${formatSecPt(gapA)}s do carro da frente. Aproveita a reta para passar.`,
         ];
         return {
           reply: sanitizeFn(pickRadioVariant('sit_push', pushSitLines)),
@@ -1939,9 +7121,15 @@ export function matchF1RadioLocalQuery(
           : ' Pista limpa na frente.';
       const behindTxt =
         gapB > 0.1 && gapB < 30 ? ` Trás a ${formatSecPt(gapB)}s.` : '';
+      const extraStatusTxt =
+        hasFreshStatus &&
+        hasFreshDamage &&
+        f1TelemetryState.visualTyreLabelPt
+          ? ` ${f1TelemetryState.visualTyreLabelPt} em ${wear}% e bateria a ${ers}%.`
+          : '';
       const calmSitLines = [
-        `Copiado, P${pos}${lapTxt}.${aheadTxt}${behindTxt} ${f1TelemetryState.visualTyreLabelPt} em ${wear}% e bateria a ${ers}%.`,
-        `Estás em P${pos}${lapTxt}, corrida controlada.${aheadTxt}${behindTxt} Pneus com ${wear}% e ERS em ${ers}%.`,
+        `P${pos}${lapTxt}, ritmo estável.${aheadTxt}${behindTxt}${extraStatusTxt}`,
+        `Estás em P${pos}${lapTxt}, corrida controlada.${aheadTxt}${behindTxt}${extraStatusTxt}`,
       ];
       return {
         reply: sanitizeFn(pickRadioVariant('sit_calm', calmSitLines)),
@@ -1951,7 +7139,7 @@ export function matchF1RadioLocalQuery(
     }
 
     const replyFallbackSit = sanitizeFn(
-      'Conferindo a posição no HUD da pista agora.'
+      'A verificar a posição no HUD da pista agora.'
     );
     return {
       reply: replyFallbackSit,
@@ -1960,7 +7148,7 @@ export function matchF1RadioLocalQuery(
           name: 'analisarTelaWindows',
           args: {
             pergunta:
-              'Olhe exclusivamente para o HUD da corrida na tela (ex: POS 1/20, P3, Volta) e responda como um Engenheiro de Corrida de Fórmula 1 direto ao ponto em qual posição da corrida e em qual volta o piloto está neste momento.',
+              'Olhe exclusivamente para o HUD da corrida no ecrã (ex: POS 1/20, P3, Volta) e responda como um Engenheiro de Corrida de Fórmula 1 direto ao ponto em que posição da corrida e em que volta o piloto está neste momento.',
           },
         },
       ],

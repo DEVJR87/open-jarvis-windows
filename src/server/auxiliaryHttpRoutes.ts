@@ -2,7 +2,11 @@ import type express from 'express';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import { f1TelemetryState } from './f1TelemetryEngine';
+import {
+  f1TelemetryState,
+  popNextValidF1VoiceAlert,
+  registerF1TerminalTtsPrewarmHook,
+} from './f1TelemetryEngine';
 import {
   getGenClient,
   formatGeminiErrorDiagnostic,
@@ -76,6 +80,15 @@ try { Start-Process -FilePath 'msedge.exe' -ArgumentList $u } catch { Start-Proc
 export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
   app: express.Express
 ): void {
+  // Pré-aquece o comunicado terminal de fim de corrida em background no cache RAM de TTS neural (Section 3.6)
+  registerF1TerminalTtsPrewarmHook((terminalText: string) => {
+    getOrSynthesizeFreeNeuralMp3(terminalText, 'edge_antonio_neural').catch(
+      () => {
+        // Ignora silenciosamente erros de rede no pré-aquecimento em background
+      }
+    );
+  });
+
   // Endpoint de Saudação Automática Inicial com Hora Humana + Temperatura Local Real
   app.get('/api/jarvis/greeting', async (_req, res) => {
     const now = new Date();
@@ -110,11 +123,11 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
     const usedMemPct = Math.round(((totalMem - freeMem) / totalMem) * 100);
-    const f1Active = Date.now() - f1TelemetryState.lastPacketAtMs < 12000;
-    const nextAlertItem =
-      f1TelemetryState.pendingVoiceAlerts.length > 0
-        ? f1TelemetryState.pendingVoiceAlerts.shift()
-        : null;
+    const nowMs = Date.now();
+    const f1Active =
+      f1TelemetryState.lastPacketAtMs > 0 &&
+      nowMs - f1TelemetryState.lastPacketAtMs < 12000;
+    const nextAlertItem = popNextValidF1VoiceAlert(nowMs);
 
     res.json({
       cpuPct: getCpuDeltaPct(),
@@ -122,9 +135,14 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
       totalRamGb: Math.round(totalMem / (1024 ** 3)),
       platform: process.platform,
       isNativeWindows: process.platform === 'win32',
+      f1Active,
+      f1SessionState: f1TelemetryState.sessionLifecycleState,
+      f1SessionUID: f1TelemetryState.sessionUID,
+      f1QueueEpoch: f1TelemetryState.radioQueueEpoch,
       f1Telemetry: f1Active
         ? {
             active: true,
+            sessionState: f1TelemetryState.sessionLifecycleState,
             position: f1TelemetryState.position,
             currentLap: f1TelemetryState.currentLap,
             speedKmh: f1TelemetryState.speedKmh,
@@ -139,6 +157,9 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
             tyresWear: f1TelemetryState.tyresWear,
             maxTyreWear: f1TelemetryState.maxTyreWear,
             mostWornTyreLabelPt: f1TelemetryState.mostWornTyreLabelPt,
+            tyresDamage: f1TelemetryState.tyresDamage,
+            brakesDamage: f1TelemetryState.brakesDamage,
+            tyreBlisters: f1TelemetryState.tyreBlisters,
             tyresSurfaceTempC: f1TelemetryState.tyresSurfaceTempC,
             tyresInnerTempC: f1TelemetryState.tyresInnerTempC,
             fuelInTankKg: f1TelemetryState.fuelInTankKg,
@@ -150,11 +171,42 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
             frontRightWingDamage: f1TelemetryState.frontRightWingDamage,
             rearWingDamage: f1TelemetryState.rearWingDamage,
             floorDamage: f1TelemetryState.floorDamage,
+            diffuserDamage: f1TelemetryState.diffuserDamage,
+            sidepodDamage: f1TelemetryState.sidepodDamage,
+            drsFault: f1TelemetryState.drsFault,
+            ersFault: f1TelemetryState.ersFault,
+            gearBoxDamage: f1TelemetryState.gearBoxDamage,
+            engineDamage: f1TelemetryState.engineDamage,
+            engineBlown: f1TelemetryState.engineBlown,
+            engineSeized: f1TelemetryState.engineSeized,
+            penaltiesSec: f1TelemetryState.penaltiesSec,
+            cornerWarnings: f1TelemetryState.cornerWarnings,
+            totalWarnings: f1TelemetryState.totalWarnings,
+            currentLapInvalid: f1TelemetryState.currentLapInvalid,
+            unservedDriveThroughPens:
+              f1TelemetryState.unservedDriveThroughPens,
+            unservedStopGoPens: f1TelemetryState.unservedStopGoPens,
+            pitStopShouldServePen: f1TelemetryState.pitStopShouldServePen,
+            lastPenaltyRecord: f1TelemetryState.lastPenaltyRecord,
             alertsEnabled: f1TelemetryState.alertsEnabled,
           }
         : null,
       f1VoiceAlert: nextAlertItem ? nextAlertItem.text : null,
       f1VoiceAlertPriority: nextAlertItem ? nextAlertItem.priority : null,
+      f1VoiceAlertCreatedAtMs: nextAlertItem ? nextAlertItem.createdAtMs : null,
+      f1VoiceAlertIsTerminal: nextAlertItem
+        ? Boolean(nextAlertItem.isTerminalSummary)
+        : false,
+      f1VoiceAlertSource: nextAlertItem
+        ? nextAlertItem.source ||
+          (nextAlertItem.isTerminalSummary ? 'f1_terminal' : 'f1_tactical')
+        : null,
+      f1VoiceAlertCategory: nextAlertItem
+        ? nextAlertItem.category ||
+          (nextAlertItem.isTerminalSummary ? 'terminal_summary' : 'tactical')
+        : null,
+      f1VoiceAlertSessionUID: nextAlertItem ? nextAlertItem.sessionUID : null,
+      f1VoiceAlertQueueEpoch: nextAlertItem ? nextAlertItem.queueEpoch : null,
     });
   });
 
