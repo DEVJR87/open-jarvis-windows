@@ -4,6 +4,13 @@ import {
   f1TelemetryState,
   isF1PacketCategoryFresh,
   matchF1RadioLocalQuery,
+  evaluateF1RaceControlState,
+  isF1CombatStrategyAuthorized,
+  isF1PlayerInLocalYellowZone,
+  F1_RACE_CONTROL_SESSION_MAX_AGE_MS,
+  F1_RACE_CONTROL_LAP_MAX_AGE_MS,
+  F1_RACE_CONTROL_STATUS_MAX_AGE_MS,
+  type F1RaceControlState,
 } from './f1TelemetryEngine';
 import {
   getGenClient,
@@ -309,6 +316,18 @@ export function registerJarvisMainCommandRoute(
     if (f1RadioIntercept) {
       prewarmFreeNeuralTtsIfNeeded(f1RadioIntercept.reply, voiceId);
       res.json(f1RadioIntercept);
+      return;
+    }
+
+    // DEF-11: Proteção determinística para perguntas livres de ataque/ultrapassagem/ERS ofensivo
+    // quando a corrida F1 está ativa mas o combate não está autorizado (nunca intercetando perguntas não-F1).
+    const f1BlockedCombatIntercept = matchF1BlockedCombatFreeQuery(
+      userMessage,
+      (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+    );
+    if (f1BlockedCombatIntercept) {
+      prewarmFreeNeuralTtsIfNeeded(f1BlockedCombatIntercept.reply, voiceId);
+      res.json(f1BlockedCombatIntercept);
       return;
     }
 
@@ -1923,75 +1942,12 @@ export function registerJarvisMainCommandRoute(
       const isEngineerPersonaActive =
         f1TelemetryState.raceEngineerMode && isF1RelatedQuery;
 
-      const buildLiveF1FreshContextBlock = (): string => {
-        const parts: string[] = [
-          `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777 | Estado Sessão = ${f1TelemetryState.sessionLifecycleState})`,
-        ];
-        if (isF1PacketCategoryFresh('lap', nowF1Ms)) {
-          const lastPenTxt = f1TelemetryState.lastPenaltyRecord
-            ? ` | Último Registo Oficial = ${f1TelemetryState.lastPenaltyRecord.penaltyTypeLabelPt} (${f1TelemetryState.lastPenaltyRecord.infringementTypeLabelPt}${f1TelemetryState.lastPenaltyRecord.timeSec > 0 && f1TelemetryState.lastPenaltyRecord.timeSec !== 255 ? `, ${f1TelemetryState.lastPenaltyRecord.timeSec}s` : ''}, V${f1TelemetryState.lastPenaltyRecord.lapNum})`
-            : '';
-          parts.push(
-            `[Packet 2 LapData FRESCO]: Posição = P${f1TelemetryState.position} | Volta = ${f1TelemetryState.currentLap} | Gap Frente = ${f1TelemetryState.gapToCarAheadSec}s | Status Box = ${f1TelemetryState.pitStatus === 0 ? 'Na Pista' : f1TelemetryState.pitStatus === 1 ? 'No Pit Lane' : 'Na Box'} | Volta Atual Inválida = ${f1TelemetryState.currentLapInvalid ? 'SIM' : 'NÃO'} | Penalizações Acumuladas = ${f1TelemetryState.penaltiesSec}s | Avisos Totais = ${f1TelemetryState.totalWarnings} | Avisos Limites de Pista = ${f1TelemetryState.cornerWarnings} | Drive-Through Por Cumprir = ${f1TelemetryState.unservedDriveThroughPens} | Stop-Go Por Cumprir = ${f1TelemetryState.unservedStopGoPens} | Paragem Deve Cumprir Penalização = ${f1TelemetryState.pitStopShouldServePen ? 'SIM' : 'NÃO'}${lastPenTxt}`
-          );
-        } else {
-          parts.push('[Packet 2 LapData: SEM DADOS FRESCOS]');
-        }
-
-        if (isF1PacketCategoryFresh('carTelemetry', nowF1Ms)) {
-          parts.push(
-            `[Packet 6 CarTelemetry FRESCO]: Velocidade = ${f1TelemetryState.speedKmh} km/h (Mudança ${f1TelemetryState.gear}, ${f1TelemetryState.engineRpm} RPM) | DRS Ativo = ${f1TelemetryState.drsActive ? 'ABERTO' : 'FECHADO'} | Temp Interna Pneus = FL:${f1TelemetryState.tyresInnerTempC.fl}°C FR:${f1TelemetryState.tyresInnerTempC.fr}°C RL:${f1TelemetryState.tyresInnerTempC.rl}°C RR:${f1TelemetryState.tyresInnerTempC.rr}°C | Temp Motor = ${f1TelemetryState.engineTempC}°C`
-          );
-        } else {
-          parts.push('[Packet 6 CarTelemetry: SEM DADOS FRESCOS]');
-        }
-
-        if (isF1PacketCategoryFresh('carStatus', nowF1Ms)) {
-          parts.push(
-            `[Packet 7 CarStatus FRESCO]: DRS Permitido = ${f1TelemetryState.drsAllowed ? 'DISPONÍVEL' : 'INDISPONÍVEL'} | Composto = ${f1TelemetryState.visualTyreLabelPt} (${f1TelemetryState.tyresAgeLaps} voltas) | Combustível = ${f1TelemetryState.fuelInTankKg}kg (${f1TelemetryState.fuelRemainingLaps >= 0 ? '+' : ''}${f1TelemetryState.fuelRemainingLaps} voltas) | Bateria ERS = ${f1TelemetryState.ersBatteryPct}% (Modo ${f1TelemetryState.ersDeployMode})`
-          );
-        } else {
-          parts.push('[Packet 7 CarStatus: SEM DADOS FRESCOS]');
-        }
-
-        if (isF1PacketCategoryFresh('carDamage', nowF1Ms)) {
-          parts.push(
-            `[Packet 10 CarDamage FRESCO]: Desgaste Pneus = FL:${f1TelemetryState.tyresWear.fl}% FR:${f1TelemetryState.tyresWear.fr}% RL:${f1TelemetryState.tyresWear.rl}% RR:${f1TelemetryState.tyresWear.rr}% (Máx: ${f1TelemetryState.maxTyreWear}% no ${f1TelemetryState.mostWornTyreLabelPt}) | Danos Estruturais = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Fundo:${f1TelemetryState.floorDamage}% Difusor:${f1TelemetryState.diffuserDamage}% Flancos:${f1TelemetryState.sidepodDamage}% | Danos Pneus = FL:${f1TelemetryState.tyresDamage.fl}% FR:${f1TelemetryState.tyresDamage.fr}% RL:${f1TelemetryState.tyresDamage.rl}% RR:${f1TelemetryState.tyresDamage.fr}% | Bolhas Pneus (Blisters) = FL:${f1TelemetryState.tyreBlisters.fl}% FR:${f1TelemetryState.tyreBlisters.fr}% RL:${f1TelemetryState.tyreBlisters.rl}% RR:${f1TelemetryState.tyreBlisters.rr}% | Danos Travões = FL:${f1TelemetryState.brakesDamage.fl}% FR:${f1TelemetryState.brakesDamage.fr}% RL:${f1TelemetryState.brakesDamage.rl}% RR:${f1TelemetryState.brakesDamage.rr}% | Caixa de Velocidades = ${f1TelemetryState.gearBoxDamage}% | Motor = ${f1TelemetryState.engineDamage}% (Falha/Blown:${f1TelemetryState.engineBlown ? 'SIM' : 'NÃO'}, Gripado/Seized:${f1TelemetryState.engineSeized ? 'SIM' : 'NÃO'}) | Avarias = DRS:${f1TelemetryState.drsFault ? 'FALHA' : 'OK'} ERS:${f1TelemetryState.ersFault ? 'FALHA' : 'OK'}`
-          );
-        } else {
-          parts.push('[Packet 10 CarDamage: SEM DADOS FRESCOS]');
-        }
-
-        if (isF1PacketCategoryFresh('session', nowF1Ms)) {
-          const scStatus =
-            f1TelemetryState.safetyCarStatus === 1
-              ? 'Safety Car em pista'
-              : f1TelemetryState.safetyCarStatus === 2
-              ? 'Virtual Safety Car ativo'
-              : f1TelemetryState.safetyCarStatus === 3
-              ? 'Volta de Formação'
-              : 'Pista livre';
-          parts.push(`[Packet 1 Session FRESCO]: Estado Pista = ${scStatus}`);
-        }
-
-        const lastCol =
-          f1TelemetryState.pendingCollisionInspection ||
-          f1TelemetryState.lastResolvedCollisionInspection;
-        if (lastCol && nowF1Ms - lastCol.collisionAtMs < 60000) {
-          parts.push(
-            `[Última Colisão Confirmada]: Carro #${lastCol.otherVehicleIdx} | Severidade = ${lastCol.collisionSeverity ?? 'não especificada (formato 2025)'} | Estado = ${lastCol.inspectionState} | Resumo = ${lastCol.resolutionSummaryPt || 'Em avaliação'}`
-          );
-        }
-
-        return parts.join(' || ');
-      };
-
       const f1ContextBlock =
         (isF1TerminalSession || (!isF1LiveNow && postRaceSummary !== null)) &&
         postRaceSummary
           ? `TELEMETRIA OFICIAL F1 — REGISTO HISTÓRICO PÓS-CORRIDA (Estado = ${f1TelemetryState.sessionLifecycleState} | Fonte = ${postRaceSummary.isOfficial ? 'Classificação Oficial Packet 8' : 'Resumo Provisório'}): Posição Final = P${postRaceSummary.position} | Grelha de Partida = ${postRaceSummary.gridPosition > 0 ? `P${postRaceSummary.gridPosition}` : 'N/D'} | Voltas Completadas = ${postRaceSummary.numLaps} | Pontos = ${postRaceSummary.points} | Paragens na Box = ${postRaceSummary.numPitStops} | Estado Final = ${postRaceSummary.resultStatusLabelPt}${postRaceSummary.resultReasonLabelPt ? ` (${postRaceSummary.resultReasonLabelPt})` : ''} | Melhor Volta = ${postRaceSummary.bestLapTimeFormatted || 'N/D'} | Penalizações Oficiais = ${postRaceSummary.penaltiesTimeSec}s (${postRaceSummary.numPenalties ?? 0} penalizações)${f1TelemetryState.lastPenaltyRecord ? ` | Última Penalização Registada = ${f1TelemetryState.lastPenaltyRecord.penaltyTypeLabelPt} por ${f1TelemetryState.lastPenaltyRecord.infringementTypeLabelPt}` : ''} | Registo Histórico de Danos Finais = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Fundo:${f1TelemetryState.floorDamage}% Difusor:${f1TelemetryState.diffuserDamage}% Flancos:${f1TelemetryState.sidepodDamage}% Caixa:${f1TelemetryState.gearBoxDamage}% Motor:${f1TelemetryState.engineDamage}%. DIRETRIZ OBRIGATÓRIA PÓS-CORRIDA: A corrida já terminou! Estes dados são exclusivamente um REGISTO HISTÓRICO PÓS-CORRIDA. Responda apenas em português de Portugal (PT-PT) e NUNCA dê instruções táticas de corrida ativa (não mande parar na box, não mande gerir pneus, combustível ou ERS, nem atacar em pista).`
           : isF1LiveNow
-          ? buildLiveF1FreshContextBlock()
+          ? buildLiveF1FreshContextBlockForLlm(nowF1Ms)
           : isF1RelatedQuery
           ? '(Sem pacotes UDP F1 20777 nos últimos 15s — chame analisarTelaWindows se o utilizador perguntar a posição na corrida!)'
           : '';
@@ -2822,6 +2778,25 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
         }
       }
 
+      // DEF-11: Revalidação obrigatória imediatamente antes da entrega da resposta estratégica F1
+      // caso o estado oficial da corrida tenha mudado durante a geração pelo LLM.
+      if (
+        functionCalls.length === 0 &&
+        isEngineerPersonaActive &&
+        isF1RelatedQuery
+      ) {
+        const guarded = guardF1StrategicLlmReply({
+          userMessage,
+          rawReply: spokenReply,
+          isF1RelatedQuery,
+          isEngineerPersonaActive,
+          nowMs: Date.now(),
+        });
+        if (guarded.blockedByGuard) {
+          spokenReply = guarded.reply;
+        }
+      }
+
       // Garante que nenhum "_" (underline) residual seja lido pelo sintetizador de voz e respeita caso o usuário tenha pedido para não ser chamado de "chefe"
       spokenReply = sanitizeChefeByMemory(
         spokenReply.replace(/_/g, ' '),
@@ -2921,4 +2896,300 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       });
     }
   });
+}
+
+function buildF1RaceControlSafeFallbackPt(
+  raceControlState: F1RaceControlState,
+  includeBatteryHint = false,
+  nowMs = Date.now()
+): string {
+  const hasFreshStatus = isF1PacketCategoryFresh(
+    'carStatus',
+    nowMs,
+    F1_RACE_CONTROL_STATUS_MAX_AGE_MS
+  );
+  const batteryPrefix =
+    includeBatteryHint && hasFreshStatus
+      ? `Bateria ERS em ${f1TelemetryState.ersBatteryPct}%. `
+      : '';
+
+  switch (raceControlState) {
+    case 'FULL_SAFETY_CAR':
+      return `${batteryPrefix}Negativo para atacar ou ultrapassar. Safety Car em pista: mantém a posição, respeita o delta e conserva energia para o relançamento.`;
+    case 'VIRTUAL_SAFETY_CAR':
+      return `${batteryPrefix}Negativo para atacar ou ultrapassar. Safety Car Virtual ativo: respeita o delta positivo, mantém a posição e conserva energia.`;
+    case 'SAFETY_CAR_RETURNING':
+      return `${batteryPrefix}Negativo para ultrapassar. O Safety Car regressa às boxes, mas a corrida ainda não foi oficialmente relançada; mantém a posição até à bandeira verde.`;
+    case 'RESTART_PENDING':
+      return `${batteryPrefix}Negativo para atacar agora. Relançamento pendente: aguarda a confirmação oficial de bandeira verde antes de tentar qualquer ultrapassagem.`;
+    case 'YELLOW_LOCAL':
+      return `${batteryPrefix}Negativo para ultrapassar neste setor. Bandeira amarela local ativa: levanta o pé, mantém a posição e aguarda zona livre.`;
+    case 'RED_FLAG':
+      return `${batteryPrefix}Corrida suspensa por bandeira vermelha. Ataques e ritmo competitivo estão proibidos; reduz a velocidade e segue as instruções da direção de corrida.`;
+    case 'FORMATION_LAP':
+      return `${batteryPrefix}Volta de formação em curso. Não há combate em pista; mantém a posição e aquece pneus e travões até alinhar na grelha.`;
+    case 'SESSION_TERMINAL':
+      return 'A corrida já terminou. Não há instruções de ataque ou combate ativo em pista.';
+    case 'UNKNOWN':
+    default:
+      return `${batteryPrefix}Sem confirmação oficial fresca de bandeira verde. Por segurança, mantém a posição e não forces ataque ou ultrapassagem até confirmação da direção de corrida.`;
+  }
+}
+
+/**
+ * Constrói o bloco de contexto de telemetria F1 enviado ao LLM usando exclusivamente a fonte central
+ * de Race Control de `f1TelemetryEngine.ts`, com frescura explícita por pacote e mapeamento corrigido
+ * de danos FL/FR/RL/RR (DEF-11 & DEF-13).
+ */
+export function buildLiveF1FreshContextBlockForLlm(
+  nowF1Ms = Date.now()
+): string {
+  const raceControlState = evaluateF1RaceControlState(
+    f1TelemetryState,
+    nowF1Ms
+  );
+  const combatAuthorized = isF1CombatStrategyAuthorized(
+    f1TelemetryState,
+    nowF1Ms
+  );
+  const localYellowActive = isF1PlayerInLocalYellowZone(
+    f1TelemetryState,
+    nowF1Ms
+  );
+
+  const p1RcFresh = isF1PacketCategoryFresh(
+    'session',
+    nowF1Ms,
+    F1_RACE_CONTROL_SESSION_MAX_AGE_MS
+  );
+  const p2RcFresh = isF1PacketCategoryFresh(
+    'lap',
+    nowF1Ms,
+    F1_RACE_CONTROL_LAP_MAX_AGE_MS
+  );
+  const p7RcFresh = isF1PacketCategoryFresh(
+    'carStatus',
+    nowF1Ms,
+    F1_RACE_CONTROL_STATUS_MAX_AGE_MS
+  );
+
+  const parts: string[] = [
+    `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777 | Estado Sessão = ${f1TelemetryState.sessionLifecycleState})`,
+    `[Race Control Oficial — Fonte Única de Decisão]: raceControlState = ${raceControlState} | combatStrategyAuthorized = ${combatAuthorized ? 'SIM' : 'NÃO'} | safetyCarStatus = ${p1RcFresh ? f1TelemetryState.safetyCarStatus : 'EXPIRADO/AUSENTE'} | vehicleFiaFlags = ${p7RcFresh ? (f1TelemetryState.vehicleFiaFlags ?? 'N/D') : 'EXPIRADO/AUSENTE'} | localYellowFlagActive = ${localYellowActive ? 'SIM' : 'NÃO'} | redFlagActive = ${f1TelemetryState.redFlagActive ? 'SIM' : 'NÃO'} | restartPending = ${f1TelemetryState.restartPending ? 'SIM' : 'NÃO'} | Frescura Race Control = P1:${p1RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'} P2:${p2RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'} P7:${p7RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'}`,
+  ];
+
+  if (isF1PacketCategoryFresh('lap', nowF1Ms)) {
+    const lastPenTxt = f1TelemetryState.lastPenaltyRecord
+      ? ` | Último Registo Oficial = ${f1TelemetryState.lastPenaltyRecord.penaltyTypeLabelPt} (${f1TelemetryState.lastPenaltyRecord.infringementTypeLabelPt}${f1TelemetryState.lastPenaltyRecord.timeSec > 0 && f1TelemetryState.lastPenaltyRecord.timeSec !== 255 ? `, ${f1TelemetryState.lastPenaltyRecord.timeSec}s` : ''}, V${f1TelemetryState.lastPenaltyRecord.lapNum})`
+      : '';
+    parts.push(
+      `[Packet 2 LapData FRESCO${p2RcFresh ? '' : ' (EXPIRADO PARA RACE CONTROL)'}]: Posição = P${f1TelemetryState.position} | Volta = ${f1TelemetryState.currentLap} | Gap Frente = ${f1TelemetryState.gapToCarAheadSec}s | Status Box = ${f1TelemetryState.pitStatus === 0 ? 'Na Pista' : f1TelemetryState.pitStatus === 1 ? 'No Pit Lane' : 'Na Box'} | Volta Atual Inválida = ${f1TelemetryState.currentLapInvalid ? 'SIM' : 'NÃO'} | Penalizações Acumuladas = ${f1TelemetryState.penaltiesSec}s | Avisos Totais = ${f1TelemetryState.totalWarnings} | Avisos Limites de Pista = ${f1TelemetryState.cornerWarnings} | Drive-Through Por Cumprir = ${f1TelemetryState.unservedDriveThroughPens} | Stop-Go Por Cumprir = ${f1TelemetryState.unservedStopGoPens} | Paragem Deve Cumprir Penalização = ${f1TelemetryState.pitStopShouldServePen ? 'SIM' : 'NÃO'}${lastPenTxt}`
+    );
+  } else {
+    parts.push('[Packet 2 LapData: SEM DADOS FRESCOS]');
+  }
+
+  if (isF1PacketCategoryFresh('carTelemetry', nowF1Ms)) {
+    parts.push(
+      `[Packet 6 CarTelemetry FRESCO]: Velocidade = ${f1TelemetryState.speedKmh} km/h (Mudança ${f1TelemetryState.gear}, ${f1TelemetryState.engineRpm} RPM) | DRS Ativo = ${f1TelemetryState.drsActive ? 'ABERTO' : 'FECHADO'} | Temp Interna Pneus = FL:${f1TelemetryState.tyresInnerTempC.fl}°C FR:${f1TelemetryState.tyresInnerTempC.fr}°C RL:${f1TelemetryState.tyresInnerTempC.rl}°C RR:${f1TelemetryState.tyresInnerTempC.rr}°C | Temp Motor = ${f1TelemetryState.engineTempC}°C`
+    );
+  } else {
+    parts.push('[Packet 6 CarTelemetry: SEM DADOS FRESCOS]');
+  }
+
+  if (isF1PacketCategoryFresh('carStatus', nowF1Ms)) {
+    parts.push(
+      `[Packet 7 CarStatus FRESCO${p7RcFresh ? '' : ' (EXPIRADO PARA RACE CONTROL)'}]: DRS Permitido = ${f1TelemetryState.drsAllowed ? 'DISPONÍVEL' : 'INDISPONÍVEL'} | Composto = ${f1TelemetryState.visualTyreLabelPt} (${f1TelemetryState.tyresAgeLaps} voltas) | Combustível = ${f1TelemetryState.fuelInTankKg}kg (${f1TelemetryState.fuelRemainingLaps >= 0 ? '+' : ''}${f1TelemetryState.fuelRemainingLaps} voltas) | Bateria ERS = ${f1TelemetryState.ersBatteryPct}% (Modo ${f1TelemetryState.ersDeployMode})`
+    );
+  } else {
+    parts.push('[Packet 7 CarStatus: SEM DADOS FRESCOS]');
+  }
+
+  if (isF1PacketCategoryFresh('carDamage', nowF1Ms)) {
+    parts.push(
+      `[Packet 10 CarDamage FRESCO]: Desgaste Pneus = FL:${f1TelemetryState.tyresWear.fl}% FR:${f1TelemetryState.tyresWear.fr}% RL:${f1TelemetryState.tyresWear.rl}% RR:${f1TelemetryState.tyresWear.rr}% (Máx: ${f1TelemetryState.maxTyreWear}% no ${f1TelemetryState.mostWornTyreLabelPt}) | Danos Estruturais = AsaEsq:${f1TelemetryState.frontLeftWingDamage}% AsaDir:${f1TelemetryState.frontRightWingDamage}% AsaTras:${f1TelemetryState.rearWingDamage}% Fundo:${f1TelemetryState.floorDamage}% Difusor:${f1TelemetryState.diffuserDamage}% Flancos:${f1TelemetryState.sidepodDamage}% | Danos Pneus = FL:${f1TelemetryState.tyresDamage.fl}% FR:${f1TelemetryState.tyresDamage.fr}% RL:${f1TelemetryState.tyresDamage.rl}% RR:${f1TelemetryState.tyresDamage.rr}% | Bolhas Pneus (Blisters) = FL:${f1TelemetryState.tyreBlisters.fl}% FR:${f1TelemetryState.tyreBlisters.fr}% RL:${f1TelemetryState.tyreBlisters.rl}% RR:${f1TelemetryState.tyreBlisters.rr}% | Danos Travões = FL:${f1TelemetryState.brakesDamage.fl}% FR:${f1TelemetryState.brakesDamage.fr}% RL:${f1TelemetryState.brakesDamage.rl}% RR:${f1TelemetryState.brakesDamage.rr}% | Caixa de Velocidades = ${f1TelemetryState.gearBoxDamage}% | Motor = ${f1TelemetryState.engineDamage}% (Falha/Blown:${f1TelemetryState.engineBlown ? 'SIM' : 'NÃO'}, Gripado/Seized:${f1TelemetryState.engineSeized ? 'SIM' : 'NÃO'}) | Avarias = DRS:${f1TelemetryState.drsFault ? 'FALHA' : 'OK'} ERS:${f1TelemetryState.ersFault ? 'FALHA' : 'OK'}`
+    );
+  } else {
+    parts.push('[Packet 10 CarDamage: SEM DADOS FRESCOS]');
+  }
+
+  if (p1RcFresh) {
+    const scLabel =
+      f1TelemetryState.safetyCarStatus === 1
+        ? 'Safety Car em pista (1)'
+        : f1TelemetryState.safetyCarStatus === 2
+        ? 'Virtual Safety Car ativo (2)'
+        : f1TelemetryState.safetyCarStatus === 3
+        ? 'Volta de Formação (3)'
+        : 'Sem Safety Car (0 — sujeito a raceControlState)';
+    parts.push(
+      `[Packet 1 Session FRESCO]: safetyCarStatus = ${scLabel} | Estado Oficial = ${raceControlState}`
+    );
+  } else {
+    parts.push('[Packet 1 Session: SEM DADOS FRESCOS DE RACE CONTROL]');
+  }
+
+  const lastCol =
+    f1TelemetryState.pendingCollisionInspection ||
+    f1TelemetryState.lastResolvedCollisionInspection;
+  if (lastCol && nowF1Ms - lastCol.collisionAtMs < 60000) {
+    parts.push(
+      `[Última Colisão Confirmada]: Carro #${lastCol.otherVehicleIdx} | Severidade = ${lastCol.collisionSeverity ?? 'não especificada (formato 2025)'} | Estado = ${lastCol.inspectionState} | Resumo = ${lastCol.resolutionSummaryPt || 'Em avaliação'}`
+    );
+  }
+
+  if (!combatAuthorized) {
+    parts.push(
+      `[DIRETRIZ OBRIGATÓRIA DE RACE CONTROL]: combatStrategyAuthorized = NÃO (Estado oficial = ${raceControlState}). É ESTRITAMENTE PROIBIDO recomendar ataque, ultrapassagem, defesa agressiva, modo Ultrapassagem/Overtake ou DRS ofensivo. Não contrariar as instruções oficiais do jogo nem inventar dados de telemetria.`
+    );
+  }
+
+  return parts.join(' || ');
+}
+
+/**
+ * Interceta de forma determinística consultas estratégicas livres de ataque/ultrapassagem/ERS ofensivo
+ * quando a sessão F1 está ativa mas `combatStrategyAuthorized !== true` (DEF-11).
+ * Nunca interceta perguntas em bandeira verde nem consultas normais não-F1.
+ */
+export function matchF1BlockedCombatFreeQuery(
+  userMessage: string,
+  sanitizeFn: (text: string) => string = (t) => t,
+  nowMs = Date.now()
+): {
+  reply: string;
+  functionCalls: never[];
+  searchSources: never[];
+} | null {
+  if (
+    !f1TelemetryState.raceEngineerMode ||
+    f1TelemetryState.lastPacketAtMs <= 0 ||
+    nowMs - f1TelemetryState.lastPacketAtMs >= 15000 ||
+    f1TelemetryState.sessionLifecycleState !== 'ACTIVE'
+  ) {
+    return null;
+  }
+
+  const raceControlState = evaluateF1RaceControlState(f1TelemetryState, nowMs);
+  const combatAuthorized = isF1CombatStrategyAuthorized(
+    f1TelemetryState,
+    nowMs
+  );
+  if (combatAuthorized) {
+    return null;
+  }
+
+  const normMsg = String(userMessage || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  const isCombatAttackOrOvertakeQuery =
+    /\b(posso\s+(?:atacar|ultrapassar|passar|tentar\s+passar|forcar|abrir\s+(?:o\s+)?drs|usar\s+(?:o\s+)?drs)|devo\s+(?:atacar|ultrapassar|passar|defender\s+agressivamente)|ataco\s+(?:agora|ja|na\s+reta)|tento\s+(?:ultrapassar|passar|o\s+ataque)|vamos\s+atacar|hora\s+de\s+atacar|vale\s+a\s+pena\s+(?:atacar|ultrapassar))\b/.test(
+      normMsg
+    );
+
+  const isOffensiveErsQuery =
+    /\b((?:posso|devo)\s+(?:queimar|gastar|usar|ativar)\s+(?:o\s+|a\s+)?(?:ers|bateria|overtake|ultrapassagem|hotlap)|(?:queimo|gasto|ativo)\s+(?:o\s+|a\s+)?(?:ers|bateria|overtake|ultrapassagem)|(?:como|onde)\s+(?:usar|gastar)\s+(?:o\s+)?(?:ers|bateria)\s+(?:para\s+)?(?:atacar|ultrapassar|ganhar\s+tempo)|ers\s+(?:agora|para\s+atacar|no\s+safety\s+car|sob\s+safety\s+car|durante\s+(?:o\s+)?safety\s+car))\b/.test(
+      normMsg
+    );
+
+  if (!isCombatAttackOrOvertakeQuery && !isOffensiveErsQuery) {
+    return null;
+  }
+
+  return {
+    reply: sanitizeFn(
+      buildF1RaceControlSafeFallbackPt(
+        raceControlState,
+        isOffensiveErsQuery,
+        nowMs
+      )
+    ),
+    functionCalls: [],
+    searchSources: [],
+  };
+}
+
+/**
+ * Validação final imediatamente antes da entrega de uma resposta gerada pelo LLM para consultas F1 (DEF-11).
+ * Reavalia o estado oficial ao vivo da corrida (protegendo contra transições ocorridas durante a geração)
+ * e bloqueia recomendações ofensivas incompatíveis sem afetar consultas não-F1.
+ */
+export function guardF1StrategicLlmReply(params: {
+  userMessage: string;
+  rawReply: string;
+  isF1RelatedQuery: boolean;
+  isEngineerPersonaActive: boolean;
+  nowMs?: number;
+}): {
+  reply: string;
+  blockedByGuard: boolean;
+  raceControlState: F1RaceControlState;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const raceControlState = evaluateF1RaceControlState(f1TelemetryState, nowMs);
+
+  if (
+    !params.isEngineerPersonaActive ||
+    !params.isF1RelatedQuery ||
+    f1TelemetryState.sessionLifecycleState === 'INACTIVE'
+  ) {
+    return {
+      reply: params.rawReply,
+      blockedByGuard: false,
+      raceControlState,
+    };
+  }
+
+  if (isF1CombatStrategyAuthorized(f1TelemetryState, nowMs)) {
+    return {
+      reply: params.rawReply,
+      blockedByGuard: false,
+      raceControlState,
+    };
+  }
+
+  const sentences = String(params.rawReply || '')
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const offensiveCombatPattern =
+    /\b(ataca(?:r)?(?:\s+agora|\s+na\s+reta|\s+o\s+carro|\s+ja)?|prepara\s+o\s+ataque|podes\s+(?:atacar|ultrapassar|passar|abrir\s+o\s+drs|usar\s+(?:o\s+)?(?:drs|overtake|ultrapassagem))|ultrapassa(?:\s+agora|\s+na\s+reta|\s+o\s+carro)?|tenta\s+(?:ultrapassar|passar)|abre\s+o\s+drs|usa\s+o\s+drs|ativa(?:r)?\s+(?:o\s+)?(?:modo\s+)?(?:ultrapassagem|overtake)|usa(?:r)?\s+(?:o\s+)?(?:modo\s+)?(?:ultrapassagem|overtake|hotlap)|defesa\s+agressiva|queima\s+(?:a\s+)?bateria|gasta\s+(?:o\s+)?ers)\b/;
+
+  const prohibitionCuePattern =
+    /\b(nao|nunca|proibid[oa]|evita|impedid[oa]|aguarda|sem\s+(?:atacar|ultrapassar|ultrapassagens|drs|overtake)|mantem\s+a\s+posicao|conserva\s+(?:energia|a\s+bateria))\b/;
+
+  const hasUnsafeOffensiveRecommendation = sentences.some((sentence) => {
+    const normSentence = sentence
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    return (
+      offensiveCombatPattern.test(normSentence) &&
+      !prohibitionCuePattern.test(normSentence)
+    );
+  });
+
+  if (!hasUnsafeOffensiveRecommendation) {
+    return {
+      reply: params.rawReply,
+      blockedByGuard: false,
+      raceControlState,
+    };
+  }
+
+  const mentionsErs = /\b(ers|bateria|overtake|ultrapassagem)\b/i.test(
+    `${params.userMessage} ${params.rawReply}`
+  );
+  return {
+    reply: buildF1RaceControlSafeFallbackPt(
+      raceControlState,
+      mentionsErs,
+      nowMs
+    ),
+    blockedByGuard: true,
+    raceControlState,
+  };
 }

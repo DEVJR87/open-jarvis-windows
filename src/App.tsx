@@ -651,6 +651,11 @@ export default function App() {
   const lastF1SessionUidRef = useRef<string>('');
   const lastF1QueueEpochRef = useRef<number>(0);
   const lastF1SessionStateRef = useRef<string>('INACTIVE');
+  // DEF-06: Cliente React fail-closed — inicia bloqueado até receber snapshot válido com combatStrategyAuthorized === true
+  const lastF1CombatAuthorizedRef = useRef<boolean>(false);
+  const lastF1CombatAuthUpdatedAtMsRef = useRef<number>(0);
+  const f1TelemetryPollSeqRef = useRef<number>(0);
+  const lastAppliedF1TelemetryPollSeqRef = useRef<number>(0);
 
   const recordF1AlertLifecycle = useCallback(
     (
@@ -703,14 +708,41 @@ export default function App() {
       ) {
         return false;
       }
-      // Comunicado terminal nunca expira pelo TTL tático de 10 segundos!
+      // Comunicado terminal nunca expira pelo TTL tático de 10 segundos.
+      // C1.3.1: Se a sessão regressou a ACTIVE após Flashback (queueEpoch avançou e estado não é terminal),
+      // invalida alertas terminais de épocas anteriores. Preserva bypass apenas quando a sessão continua terminal.
       if (isTerminalItem) {
+        const isSessionStillTerminal =
+          lastF1SessionStateRef.current === 'PLAYER_FINISHED' ||
+          lastF1SessionStateRef.current === 'SESSION_ENDED';
+        if (
+          !isSessionStillTerminal &&
+          item.queueEpoch !== lastF1QueueEpochRef.current
+        ) {
+          return false;
+        }
         return true;
       }
       // TTL máximo de 10 segundos apenas para comunicações táticas F1
       if (nowMs - item.createdAtMs > 10000) return false;
       // Invalida alertas táticos de épocas anteriores da fila
       if (item.queueEpoch !== lastF1QueueEpochRef.current) {
+        return false;
+      }
+      // DEF-06: Invalida alertas de combate ofensivo/defensivo quando a estratégia de combate não está autorizada
+      // ou quando a última confirmação do servidor expirou (> 5000 ms sem atualização válida)
+      const isCombatItem =
+        item.category === 'combat_attack' ||
+        item.category === 'combat_defend' ||
+        item.category === 'combat_ers' ||
+        item.category === 'combat_drs';
+      const isCombatAuthFresh =
+        lastF1CombatAuthUpdatedAtMsRef.current > 0 &&
+        nowMs - lastF1CombatAuthUpdatedAtMsRef.current <= 5000;
+      if (
+        isCombatItem &&
+        (!lastF1CombatAuthorizedRef.current || !isCombatAuthFresh)
+      ) {
         return false;
       }
       // Quando a sessão está em estado terminal, apenas o comunicado final é válido
@@ -829,7 +861,9 @@ export default function App() {
           item.source === 'f1_tactical' || item.source === 'f1_terminal'
       );
 
-      // Se entrar comunicado terminal, descarta qualquer alerta tático residual
+      // Se entrar comunicado terminal, descarta qualquer alerta tático residual.
+      // Alertas desportivos de prioridade 1 (ex.: lap_invalid, warning) coexistem com prioridades 2 e 3,
+      // sendo ordenados por prioridade decrescente (3 > 2 > 1) e descartados apenas em overflow (> 4).
       if (isTerminal) {
         for (const oldItem of f1Items) {
           if (!oldItem.isTerminal && oldItem.source !== 'f1_terminal') {
@@ -844,21 +878,6 @@ export default function App() {
         f1Items = f1Items.filter(
           (item) => Boolean(item.isTerminal) || item.source === 'f1_terminal'
         );
-      } else if (candidate.priority >= 2) {
-        // Se entrar prioridade 2 ou 3, remove alertas F1 de prioridade 1
-        for (const oldItem of f1Items) {
-          if (oldItem.priority < 2 && !oldItem.isTerminal) {
-            recordF1AlertLifecycle(
-              oldItem.text,
-              oldItem.source,
-              'discarded',
-              'superseded_by_higher_priority'
-            );
-          }
-        }
-        f1Items = f1Items.filter(
-          (item) => item.priority >= 2 || Boolean(item.isTerminal)
-        );
       }
 
       f1Items.push(candidate);
@@ -870,8 +889,8 @@ export default function App() {
         return a.createdAtMs - b.createdAtMs;
       });
 
-      if (f1Items.length > 3) {
-        const dropped = f1Items.slice(3);
+      if (f1Items.length > 4) {
+        const dropped = f1Items.slice(4);
         for (const d of dropped) {
           recordF1AlertLifecycle(
             d.text,
@@ -880,7 +899,7 @@ export default function App() {
             'queue_capacity_overflow'
           );
         }
-        f1Items = f1Items.slice(0, 3);
+        f1Items = f1Items.slice(0, 4);
       }
 
       // Preserva alarmes do sistema na frente da fila
@@ -929,23 +948,50 @@ export default function App() {
     [recordF1AlertLifecycle]
   );
 
-  // Cancelamento seletivo da fala tática F1 quando a sessão entra em estado terminal,
-  // quando f1QueueEpoch aumenta ou quando f1SessionUID muda (Secção 4).
+  // Cancelamento seletivo da fala F1 quando a sessão entra em estado terminal,
+  // quando f1QueueEpoch aumenta (incluindo Flashback que desfaz estado terminal),
+  // quando f1SessionUID muda ou quando a estratégia de combate fica neutralizada.
   const cancelActiveF1TacticalSpeechIfObsolete = useCallback(
     (reason: string) => {
       const currentMeta = activeSpeechMetaRef.current;
       if (!isJarvisSpeakingRef.current || !currentMeta) {
         return false;
       }
-      // NUNCA cancelar 'assistant', 'system_timer' ou 'f1_terminal'
-      if (currentMeta.source !== 'f1_tactical') {
+      // NUNCA cancelar 'assistant' ou 'system_timer'
+      if (
+        currentMeta.source !== 'f1_tactical' &&
+        currentMeta.source !== 'f1_terminal'
+      ) {
         return false;
+      }
+
+      const isTerminalActive =
+        Boolean(currentMeta.isTerminal) || currentMeta.source === 'f1_terminal';
+      if (isTerminalActive) {
+        const isSessionStillTerminal =
+          lastF1SessionStateRef.current === 'PLAYER_FINISHED' ||
+          lastF1SessionStateRef.current === 'SESSION_ENDED';
+        const shouldCancelTerminal =
+          reason === 'session_uid_changed' ||
+          (reason === 'queue_epoch_increased' && !isSessionStillTerminal);
+        if (!shouldCancelTerminal) {
+          return false;
+        }
+      } else if (reason === 'combat_neutralized') {
+        const isCombatActive =
+          currentMeta.category === 'combat_attack' ||
+          currentMeta.category === 'combat_defend' ||
+          currentMeta.category === 'combat_ers' ||
+          currentMeta.category === 'combat_drs';
+        if (!isCombatActive) {
+          return false;
+        }
       }
 
       speechGenerationIdRef.current += 1;
       recordF1AlertLifecycle(
-        lastSpokenJarvisTextRef.current || '(f1_tactical)',
-        'f1_tactical',
+        lastSpokenJarvisTextRef.current || `(${currentMeta.source})`,
+        currentMeta.source,
         'discarded',
         `active_speech_cancelled:${reason}`
       );
@@ -2834,10 +2880,18 @@ export default function App() {
       isFetchingTelemetryRef.current = true;
       let nextPollDelayMs = 2500;
 
+      const pollSeq = ++f1TelemetryPollSeqRef.current;
+
       try {
         const res = await jarvisFetch('/api/jarvis/telemetry');
         if (res.ok) {
           const data = await res.json();
+          // DEF-06: Descarta respostas HTTP atrasadas ou recebidas fora de ordem
+          if (pollSeq < lastAppliedF1TelemetryPollSeqRef.current) {
+            return;
+          }
+          lastAppliedF1TelemetryPollSeqRef.current = pollSeq;
+
           setTelemetry((prev) => ({
             ...prev,
             cpu: typeof data.cpuPct === 'number' ? data.cpuPct : null,
@@ -2876,6 +2930,34 @@ export default function App() {
             lastF1SessionStateRef.current = data.f1SessionState;
           }
 
+          // DEF-06: Autorização fail-closed estrita baseada exclusivamente em `combatStrategyAuthorized === true`
+          // de um snapshot ativo, coerente e da sessão correta (sem fallback por `safetyCarStatus === 0`).
+          const snapshotSessionUid =
+            typeof data.f1Telemetry?.sessionUID === 'string'
+              ? data.f1Telemetry.sessionUID
+              : typeof data.f1SessionUID === 'string'
+              ? data.f1SessionUID
+              : '';
+          const topSessionUid =
+            typeof data.f1SessionUID === 'string' ? data.f1SessionUID : '';
+          const sessionCoherent =
+            !snapshotSessionUid ||
+            !topSessionUid ||
+            snapshotSessionUid === topSessionUid;
+          const snapshotFresh =
+            typeof data.f1Telemetry?.freshness?.nowMs === 'number'
+              ? Math.abs(nowPollMs - data.f1Telemetry.freshness.nowMs) <= 10000
+              : true;
+          const explicitCombatAuthorized =
+            Boolean(data.f1Active) &&
+            sessionCoherent &&
+            snapshotFresh &&
+            data.f1Telemetry?.combatStrategyAuthorized === true;
+          lastF1CombatAuthorizedRef.current = explicitCombatAuthorized;
+          lastF1CombatAuthUpdatedAtMsRef.current = explicitCombatAuthorized
+            ? nowPollMs
+            : 0;
+
           const currentSessionUid = lastF1SessionUidRef.current;
           const currentQueueEpoch = lastF1QueueEpochRef.current;
           const currentSessionState = lastF1SessionStateRef.current;
@@ -2911,6 +2993,8 @@ export default function App() {
               ? 'queue_epoch_increased'
               : `terminal_state_${currentSessionState}`;
             cancelActiveF1TacticalSpeechIfObsolete(cancelReason);
+          } else if (!lastF1CombatAuthorizedRef.current) {
+            cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
           }
 
           reconcileClientVoiceAlertsQueue(nowPollMs);
@@ -3010,6 +3094,11 @@ export default function App() {
             }
           }
         } else if (res.status === 401 || res.status === 403) {
+          // DEF-06: Falha de autenticação revoga autorização de combate e cancela locuções ofensivas obsoletas
+          lastF1CombatAuthorizedRef.current = false;
+          lastF1CombatAuthUpdatedAtMsRef.current = 0;
+          cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
+          reconcileClientVoiceAlertsQueue(Date.now());
           setTelemetry((prev) => ({
             ...prev,
             cpu: null,
@@ -3019,6 +3108,11 @@ export default function App() {
           }));
           setF1Telemetry(null);
         } else {
+          // DEF-06: Falha HTTP revoga autorização de combate e purga fila ofensiva local
+          lastF1CombatAuthorizedRef.current = false;
+          lastF1CombatAuthUpdatedAtMsRef.current = 0;
+          cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
+          reconcileClientVoiceAlertsQueue(Date.now());
           setTelemetry((prev) => ({
             ...prev,
             cpu: null,
@@ -3029,6 +3123,11 @@ export default function App() {
           setF1Telemetry(null);
         }
       } catch {
+        // DEF-06: Perda de ligação ao servidor revoga autorização de combate (fail-closed)
+        lastF1CombatAuthorizedRef.current = false;
+        lastF1CombatAuthUpdatedAtMsRef.current = 0;
+        cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
+        reconcileClientVoiceAlertsQueue(Date.now());
         setTelemetry((prev) => ({
           ...prev,
           cpu: null,
