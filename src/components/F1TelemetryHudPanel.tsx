@@ -1,10 +1,19 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { jarvisFetch } from '../services/jarvisAuthFetch';
+import {
+  F1TrackMapPanel,
+  F1TrackMapClientSnapshot,
+  F1ClientCarMotion,
+  F1ClientOpponent,
+} from './F1TrackMapPanel';
+
+export type { F1TrackMapClientSnapshot };
 
 export interface F1ClientTelemetryData {
   active: boolean;
   position: number;
   currentLap: number;
+  totalLaps?: number | null;
   speedKmh: number;
   gear: number;
   engineRpm: number;
@@ -29,6 +38,14 @@ export interface F1ClientTelemetryData {
   rearWingDamage: number;
   floorDamage: number;
   alertsEnabled: boolean;
+  // Campos opcionais F1.4-A1 já expostos por GET /api/jarvis/telemetry
+  sessionUID?: string;
+  playerCarIndex?: number | null;
+  trackId?: number | null;
+  trackLength?: number | null;
+  pitStatus?: number | null;
+  playerMotion?: F1ClientCarMotion | null;
+  opponents?: F1ClientOpponent[];
 }
 
 export type F1OverlayModeId = 'compact' | 'race' | 'engineer';
@@ -55,6 +72,7 @@ interface F1OverlayStatusSnapshot {
 
 interface F1TelemetryHudPanelProps {
   f1Telemetry: F1ClientTelemetryData | null;
+  trackMap?: F1TrackMapClientSnapshot | null;
   f1HudPinned: boolean;
   hudTheme?: 'cyan' | 'gold' | 'crimson' | 'emerald';
   ecoMode?: boolean;
@@ -63,6 +81,7 @@ interface F1TelemetryHudPanelProps {
 
 export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
   f1Telemetry,
+  trackMap = null,
   f1HudPinned,
   hudTheme = 'cyan',
   ecoMode = false,
@@ -751,6 +770,14 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
           </div>
         </div>
       </div>
+
+      {/* LIVE TRACK MAP REAL DO CIRCUITO (FASE F1.4-C1 — F1 25 UDP 2026 — 24 CARROS) */}
+      <F1TrackMapPanel
+        trackMap={trackMap}
+        f1Telemetry={f1Telemetry}
+        hudTheme={hudTheme}
+        ecoMode={ecoMode}
+      />
     </div>
   );
 };

@@ -2,7 +2,14 @@ import { spawn, ChildProcess } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { f1TelemetryState } from './f1TelemetryEngine';
+import {
+  buildF1TelemetryApiSnapshot,
+  f1TelemetryState,
+} from './f1TelemetryEngine';
+import {
+  buildF1TrackMapSnapshot,
+  F1TrackMapSource,
+} from './f1TrackMapEngine';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -49,6 +56,51 @@ export interface F1OverlayStatus {
   lastUpdatedAtMs: number;
 }
 
+export interface F1OverlayTrackMapCar {
+  i: number; // carIdx 0..23
+  p: boolean; // isPlayer
+  a: string; // abreviatura do piloto (máx. 3 chars)
+  c: string; // cor #RRGGBB (liveryColours -> teamId -> fallback)
+  pos: number; // posição na corrida (0 se indisponível)
+  x: number; // worldPositionX arredondado a 1 casa decimal
+  z: number; // worldPositionZ arredondado a 1 casa decimal
+  pit: boolean; // em pit lane
+  out: boolean; // DNF / DSQ / Retirado
+}
+
+export interface F1OverlayTrackMapMeta {
+  available: boolean;
+  fresh: boolean;
+  source: F1TrackMapSource;
+  closed: boolean;
+  coveragePct: number;
+  trackId: number | null;
+  trackName: string;
+  confirmedLaps: number;
+  activeCars: number;
+  observedBuckets: number;
+  totalBuckets: number;
+}
+
+export interface F1OverlayTrackMapGeometryMessage {
+  type: 'trackMapGeometry';
+  available: boolean;
+  fresh: boolean;
+  sessionUID: string;
+  trackId: number | null;
+  trackName: string;
+  trackLength: number | null;
+  source: F1TrackMapSource;
+  closed: boolean;
+  coverage: number;
+  observedBuckets: number;
+  totalBuckets: number;
+  confirmedLaps: number;
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number } | null;
+  startPoint: [number, number] | null;
+  segments: Array<Array<[number, number]>>;
+}
+
 export interface F1OverlayTelemetryReadOnlySnapshot {
   type: 'telemetry';
   active: boolean;
@@ -89,6 +141,9 @@ export interface F1OverlayTelemetryReadOnlySnapshot {
   penaltiesSec: number;
   cornerWarnings: number;
   lastRadioText: string;
+  // Campos leves F1.4-C1 para atualização dos carros no Live Track Map (sem reenviar geometria)
+  cars: F1OverlayTrackMapCar[];
+  mapMeta: F1OverlayTrackMapMeta;
 }
 
 const ALLOWED_MODES = new Set<F1OverlayMode>(['compact', 'race', 'engineer']);
@@ -114,7 +169,154 @@ const DEFAULT_OVERLAY_CONFIG: F1OverlayConfig = {
 
 const MAX_CONSECUTIVE_FAILURES = 3;
 const TELEMETRY_PUSH_INTERVAL_MS = 200; // 5 Hz (leve para CPU/GPU)
-const MAX_STDIN_LINE_BYTES = 4096;
+const TRACK_MAP_GEOMETRY_MIN_INTERVAL_MS = 600; // Máx ~1.6 Hz em construção; 0 Hz quando estático
+const MAX_STDIN_LINE_BYTES = 262144; // 256 KB: suporta circuitos até 6000 buckets com margem folgada
+const OVERLAY_MAX_CARS_2026 = 24;
+
+const OVERLAY_TRACK_NAMES_PT: Record<number, string> = {
+  0: 'Melbourne',
+  1: 'Paul Ricard',
+  2: 'Xangai',
+  3: 'Sakhir (Bahrein)',
+  4: 'Barcelona',
+  5: 'Monaco',
+  6: 'Montreal',
+  7: 'Silverstone',
+  8: 'Hockenheim',
+  9: 'Hungaroring',
+  10: 'Spa-Francorchamps',
+  11: 'Monza',
+  12: 'Singapura',
+  13: 'Suzuka',
+  14: 'Abu Dhabi',
+  15: 'Austin (COTA)',
+  16: 'Interlagos',
+  17: 'Spielberg (Austria)',
+  18: 'Sochi',
+  19: 'Cidade do Mexico',
+  20: 'Baku',
+  21: 'Sakhir Curto',
+  22: 'Silverstone Curto',
+  23: 'Austin Curto',
+  24: 'Suzuka Curto',
+  25: 'Hanoi',
+  26: 'Zandvoort',
+  27: 'Imola',
+  28: 'Portimao',
+  29: 'Jeddah',
+  30: 'Miami',
+  31: 'Las Vegas',
+  32: 'Losail (Catar)',
+  39: 'Silverstone (Inverso)',
+  40: 'Spielberg (Inverso)',
+  41: 'Zandvoort (Inverso)',
+};
+
+const OVERLAY_TEAM_COLORS_HEX: Record<number, string> = {
+  0: '#27F4D2',
+  1: '#E8002D',
+  2: '#3671C6',
+  3: '#64C4FF',
+  4: '#229971',
+  5: '#FF87BC',
+  6: '#6692FF',
+  7: '#B6BABD',
+  8: '#FF8000',
+  9: '#52E252',
+  41: '#CBD5E1',
+  104: '#00F3FF',
+  255: '#94A3B8',
+};
+
+function resolveOverlayTrackName(trackId: number | null | undefined): string {
+  if (typeof trackId !== 'number' || !Number.isFinite(trackId) || trackId < 0) {
+    return 'CIRCUITO INDISPONIVEL';
+  }
+  const id = Math.trunc(trackId);
+  return OVERLAY_TRACK_NAMES_PT[id] || `Circuito #${id}`;
+}
+
+function overlayRgbToHex(r: number, g: number, b: number): string {
+  const cr = Math.min(255, Math.max(0, Math.round(r)));
+  const cg = Math.min(255, Math.max(0, Math.round(g)));
+  const cb = Math.min(255, Math.max(0, Math.round(b)));
+  return (
+    '#' +
+    cr.toString(16).padStart(2, '0').toUpperCase() +
+    cg.toString(16).padStart(2, '0').toUpperCase() +
+    cb.toString(16).padStart(2, '0').toUpperCase()
+  );
+}
+
+function resolveOverlayCarColorHex(
+  liveryColours: Array<{ r: number; g: number; b: number }> | null | undefined,
+  teamId: number | null | undefined,
+  isPlayer: boolean
+): string {
+  if (Array.isArray(liveryColours) && liveryColours.length > 0) {
+    for (const col of liveryColours) {
+      if (
+        col &&
+        Number.isFinite(col.r) &&
+        Number.isFinite(col.g) &&
+        Number.isFinite(col.b)
+      ) {
+        const lum = 0.2126 * col.r + 0.7152 * col.g + 0.0722 * col.b;
+        if (lum >= 48) {
+          return overlayRgbToHex(col.r, col.g, col.b);
+        }
+      }
+    }
+  }
+  if (
+    typeof teamId === 'number' &&
+    Number.isFinite(teamId) &&
+    OVERLAY_TEAM_COLORS_HEX[teamId]
+  ) {
+    return OVERLAY_TEAM_COLORS_HEX[teamId];
+  }
+  return isPlayer ? '#00F3FF' : '#94A3B8';
+}
+
+function sanitizeOverlayCarAbbr(
+  abbr: string | null | undefined,
+  name: string | null | undefined,
+  carPos: number | null | undefined,
+  carIdx: number,
+  isPlayer: boolean
+): string {
+  const cleanAbbr = String(abbr || '')
+    .replace(/[^A-Za-z0-9]/g, '')
+    .toUpperCase()
+    .slice(0, 3);
+  if (cleanAbbr.length >= 2) return cleanAbbr;
+
+  const lastWord = String(name || '')
+    .trim()
+    .split(/\s+/)
+    .pop();
+  if (lastWord) {
+    const derived = lastWord
+      .replace(/[^A-Za-z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 3);
+    if (derived.length >= 2) return derived;
+  }
+
+  if (isPlayer) return 'EU';
+  if (typeof carPos === 'number' && carPos >= 1 && carPos <= 24) {
+    return `P${carPos}`;
+  }
+  return `C${carIdx + 1}`;
+}
+
+function round1(v: number): number {
+  return Math.round(v * 10) / 10;
+}
+
+function round2(v: number): number {
+  return Math.round(v * 100) / 100;
+}
 
 function clampNumber(val: unknown, min: number, max: number, fallback: number): number {
   const num = typeof val === 'number' ? val : Number(val);
@@ -164,6 +366,222 @@ export function sanitizeF1OverlayConfigPatch(
 }
 
 /**
+ * Constrói lista deduplicada dos até 24 carros ativos para o Live Track Map da Overlay WPF.
+ * 100% SOMENTE-LEITURA — reutiliza `buildF1TelemetryApiSnapshot(nowMs)`.
+ */
+export function buildReadOnlyF1OverlayActiveCars(
+  nowMs = Date.now()
+): F1OverlayTrackMapCar[] {
+  const isLive =
+    f1TelemetryState.lastPacketAtMs > 0 &&
+    nowMs - f1TelemetryState.lastPacketAtMs < 12000;
+  if (!isLive) return [];
+
+  const apiSnap = buildF1TelemetryApiSnapshot(nowMs, f1TelemetryState);
+  const byCarIdx = new Map<number, F1OverlayTrackMapCar>();
+  const resolvedPlayerIdx =
+    apiSnap.playerMotion &&
+    Number.isInteger(apiSnap.playerMotion.carIdx) &&
+    apiSnap.playerMotion.carIdx >= 0 &&
+    apiSnap.playerMotion.carIdx < OVERLAY_MAX_CARS_2026
+      ? apiSnap.playerMotion.carIdx
+      : typeof apiSnap.playerCarIndex === 'number' &&
+        apiSnap.playerCarIndex >= 0 &&
+        apiSnap.playerCarIndex < OVERLAY_MAX_CARS_2026
+      ? apiSnap.playerCarIndex
+      : null;
+
+  for (const opp of apiSnap.opponents) {
+    if (!opp || !Number.isInteger(opp.carIdx)) continue;
+    if (opp.carIdx < 0 || opp.carIdx >= OVERLAY_MAX_CARS_2026) continue;
+    if (opp.resultStatus === 0 || opp.resultStatus === 1) continue;
+
+    const isPlayer =
+      Boolean(opp.isPlayer) ||
+      (resolvedPlayerIdx !== null && opp.carIdx === resolvedPlayerIdx);
+
+    const isEmptySlot =
+      !isPlayer &&
+      (opp.teamId === 65535 || opp.teamId === null) &&
+      (opp.raceNumber === 0 || opp.raceNumber === null) &&
+      (opp.carPosition === null || opp.carPosition <= 0) &&
+      (!opp.name || opp.name.trim().length === 0) &&
+      (!opp.abbreviation || opp.abbreviation.trim().length === 0);
+    if (isEmptySlot) continue;
+
+    if (
+      !opp.motionAvailable ||
+      typeof opp.worldPositionX !== 'number' ||
+      typeof opp.worldPositionZ !== 'number' ||
+      !Number.isFinite(opp.worldPositionX) ||
+      !Number.isFinite(opp.worldPositionZ)
+    ) {
+      continue;
+    }
+
+    const isOut =
+      opp.resultStatus === 4 ||
+      opp.resultStatus === 5 ||
+      opp.resultStatus === 6 ||
+      opp.resultStatus === 7;
+
+    byCarIdx.set(opp.carIdx, {
+      i: opp.carIdx,
+      p: isPlayer,
+      a: sanitizeOverlayCarAbbr(
+        opp.abbreviation,
+        opp.name,
+        opp.carPosition,
+        opp.carIdx,
+        isPlayer
+      ),
+      c: resolveOverlayCarColorHex(opp.liveryColours, opp.teamId, isPlayer),
+      pos: typeof opp.carPosition === 'number' && opp.carPosition > 0 ? opp.carPosition : 0,
+      x: round1(opp.worldPositionX),
+      z: round1(opp.worldPositionZ),
+      pit: typeof opp.pitStatus === 'number' && opp.pitStatus !== 0,
+      out: isOut,
+    });
+  }
+
+  // Reconcilia playerMotion sem nunca duplicar o jogador
+  if (
+    apiSnap.playerMotion &&
+    Number.isFinite(apiSnap.playerMotion.worldPositionX) &&
+    Number.isFinite(apiSnap.playerMotion.worldPositionZ)
+  ) {
+    const pIdx =
+      Number.isInteger(apiSnap.playerMotion.carIdx) &&
+      apiSnap.playerMotion.carIdx >= 0 &&
+      apiSnap.playerMotion.carIdx < OVERLAY_MAX_CARS_2026
+        ? apiSnap.playerMotion.carIdx
+        : resolvedPlayerIdx !== null
+        ? resolvedPlayerIdx
+        : 0;
+    const existing = byCarIdx.get(pIdx);
+    if (existing) {
+      byCarIdx.set(pIdx, {
+        ...existing,
+        p: true,
+        x: round1(apiSnap.playerMotion.worldPositionX),
+        z: round1(apiSnap.playerMotion.worldPositionZ),
+        pos: existing.pos > 0 ? existing.pos : apiSnap.position || 0,
+        pit:
+          existing.pit ||
+          (typeof apiSnap.pitStatus === 'number' && apiSnap.pitStatus !== 0),
+      });
+    } else {
+      for (const [k, rec] of byCarIdx.entries()) {
+        if (rec.p && k !== pIdx) {
+          byCarIdx.set(k, { ...rec, p: false });
+        }
+      }
+      byCarIdx.set(pIdx, {
+        i: pIdx,
+        p: true,
+        a: sanitizeOverlayCarAbbr(null, null, apiSnap.position, pIdx, true),
+        c: '#00F3FF',
+        pos: apiSnap.position || 0,
+        x: round1(apiSnap.playerMotion.worldPositionX),
+        z: round1(apiSnap.playerMotion.worldPositionZ),
+        pit: typeof apiSnap.pitStatus === 'number' && apiSnap.pitStatus !== 0,
+        out: false,
+      });
+    }
+  }
+
+  const cars = Array.from(byCarIdx.values());
+  cars.sort((a, b) => {
+    if (a.p !== b.p) return a.p ? 1 : -1;
+    if (a.out !== b.out) return a.out ? -1 : 1;
+    const pa = a.pos > 0 ? a.pos : 99;
+    const pb = b.pos > 0 ? b.pos : 99;
+    if (pa !== pb) return pb - pa;
+    return a.i - b.i;
+  });
+  return cars.slice(0, OVERLAY_MAX_CARS_2026);
+}
+
+/**
+ * Constrói mensagem dedicada de geometria do circuito (`type: 'trackMapGeometry'`)
+ * em modo 100% SOMENTE-LEITURA para envio separado pelo pipe stdin apenas quando
+ * a geometria realmente muda (evita reconstrução em ticks de velocidade/RPM).
+ */
+export function buildReadOnlyF1OverlayTrackMapGeometryMessage(
+  nowMs = Date.now()
+): F1OverlayTrackMapGeometryMessage {
+  const snap = buildF1TrackMapSnapshot(nowMs, f1TelemetryState);
+  const compactSegments: Array<Array<[number, number]>> = [];
+  let startPoint: [number, number] | null = null;
+  let bestStartDist = Infinity;
+
+  for (const seg of snap.segments) {
+    if (!Array.isArray(seg) || seg.length === 0) continue;
+    const outSeg: Array<[number, number]> = [];
+    for (const pt of seg) {
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.z)) continue;
+      const rx = round1(pt.x);
+      const rz = round1(pt.z);
+      outSeg.push([rx, rz]);
+      if (
+        Number.isFinite(pt.lapDistanceM) &&
+        pt.lapDistanceM >= 0 &&
+        pt.lapDistanceM <= 15 &&
+        pt.lapDistanceM < bestStartDist
+      ) {
+        bestStartDist = pt.lapDistanceM;
+        startPoint = [rx, rz];
+      }
+    }
+    if (outSeg.length > 0) {
+      compactSegments.push(outSeg);
+    }
+  }
+
+  const effectiveTrackId = snap.trackId ?? f1TelemetryState.trackId ?? null;
+
+  return {
+    type: 'trackMapGeometry',
+    available: Boolean(snap.available && compactSegments.length > 0),
+    fresh: Boolean(snap.freshness.fresh),
+    sessionUID: String(f1TelemetryState.sessionUID || ''),
+    trackId: effectiveTrackId,
+    trackName: resolveOverlayTrackName(effectiveTrackId),
+    trackLength:
+      typeof snap.trackLength === 'number' && Number.isFinite(snap.trackLength)
+        ? Math.round(snap.trackLength)
+        : null,
+    source: snap.source,
+    closed: Boolean(snap.closed),
+    coverage: Number((snap.coverage || 0).toFixed(3)),
+    observedBuckets: snap.observedBuckets,
+    totalBuckets: snap.totalBuckets,
+    confirmedLaps: snap.freshness.confirmedLaps,
+    bounds: snap.bounds
+      ? {
+          minX: round2(snap.bounds.minX),
+          maxX: round2(snap.bounds.maxX),
+          minZ: round2(snap.bounds.minZ),
+          maxZ: round2(snap.bounds.maxZ),
+        }
+      : null,
+    startPoint,
+    segments: compactSegments,
+  };
+}
+
+export function computeOverlayTrackMapGeometrySignature(
+  msg: F1OverlayTrackMapGeometryMessage
+): { full: string; structural: string } {
+  const bKey = msg.bounds
+    ? `${msg.bounds.minX},${msg.bounds.maxX},${msg.bounds.minZ},${msg.bounds.maxZ}`
+    : 'none';
+  const structural = `${msg.sessionUID}|${msg.trackId ?? 'n'}|${msg.available ? 1 : 0}|${msg.fresh ? 1 : 0}|${msg.source}|${msg.closed ? 1 : 0}`;
+  const full = `${structural}|${msg.observedBuckets}|${msg.totalBuckets}|${msg.confirmedLaps}|${msg.segments.length}|${bKey}`;
+  return { full, structural };
+}
+
+/**
  * Constrói um snapshot 100% SOMENTE-LEITURA de `f1TelemetryState`.
  * NUNCA altera `f1TelemetryState` e NUNCA consome (`shift()`) `pendingVoiceAlerts`.
  */
@@ -173,6 +591,9 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
   const isLive =
     f1TelemetryState.lastPacketAtMs > 0 &&
     nowMs - f1TelemetryState.lastPacketAtMs < 12000;
+  const cars = isLive ? buildReadOnlyF1OverlayActiveCars(nowMs) : [];
+  const mapSnap = buildF1TrackMapSnapshot(nowMs, f1TelemetryState);
+  const effectiveTrackId = mapSnap.trackId ?? f1TelemetryState.trackId ?? null;
 
   return {
     type: 'telemetry',
@@ -239,6 +660,20 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     lastRadioText: isLive
       ? String(f1TelemetryState.lastEnqueuedAlertText || '').slice(0, 140)
       : '',
+    cars,
+    mapMeta: {
+      available: Boolean(mapSnap.available),
+      fresh: Boolean(mapSnap.freshness.fresh),
+      source: mapSnap.source,
+      closed: Boolean(mapSnap.closed),
+      coveragePct: Math.min(100, Math.max(0, Math.round((mapSnap.coverage || 0) * 100))),
+      trackId: effectiveTrackId,
+      trackName: resolveOverlayTrackName(effectiveTrackId),
+      confirmedLaps: mapSnap.freshness.confirmedLaps,
+      activeCars: cars.length,
+      observedBuckets: mapSnap.observedBuckets,
+      totalBuckets: mapSnap.totalBuckets,
+    },
   };
 }
 
@@ -1085,6 +1520,9 @@ export class StarkF1OverlayManager {
   private readyWatchdogTimer: NodeJS.Timeout | null = null;
   private telemetryTimer: NodeJS.Timeout | null = null;
   private lastPushedTelemetryJson = '';
+  private lastPushedTrackMapFullSig = '';
+  private lastPushedTrackMapStructSig = '';
+  private lastPushedTrackMapAtMs = 0;
   private consecutiveFailures = 0;
   private circuitTripped = false;
   private lastError: string | null = null;
@@ -1234,6 +1672,7 @@ export class StarkF1OverlayManager {
       this.startWorker();
     } else {
       this.sendConfigToWorker();
+      this.pushTrackMapGeometryNow(true);
       this.pushTelemetryNow(true);
     }
 
@@ -1312,6 +1751,33 @@ export class StarkF1OverlayManager {
     });
   }
 
+  public pushTrackMapGeometryNow(force = false): void {
+    if (!this.psProc || this.psProc.killed || !this.config.enabled) {
+      return;
+    }
+    const nowMs = Date.now();
+    const geomMsg = buildReadOnlyF1OverlayTrackMapGeometryMessage(nowMs);
+    const sig = computeOverlayTrackMapGeometrySignature(geomMsg);
+
+    if (!force && sig.full === this.lastPushedTrackMapFullSig) {
+      return;
+    }
+
+    const isStructuralChange =
+      force || sig.structural !== this.lastPushedTrackMapStructSig;
+    if (
+      !isStructuralChange &&
+      nowMs - this.lastPushedTrackMapAtMs < TRACK_MAP_GEOMETRY_MIN_INTERVAL_MS
+    ) {
+      return;
+    }
+
+    this.lastPushedTrackMapFullSig = sig.full;
+    this.lastPushedTrackMapStructSig = sig.structural;
+    this.lastPushedTrackMapAtMs = nowMs;
+    this.sendLineToWorker(geomMsg as unknown as Record<string, unknown>);
+  }
+
   public pushTelemetryNow(force = false): void {
     if (!this.psProc || this.psProc.killed || !this.config.enabled) {
       return;
@@ -1328,6 +1794,7 @@ export class StarkF1OverlayManager {
   private startTelemetryLoop(): void {
     this.stopTelemetryLoop();
     this.telemetryTimer = setInterval(() => {
+      this.pushTrackMapGeometryNow(false);
       this.pushTelemetryNow(false);
     }, TELEMETRY_PUSH_INTERVAL_MS);
     this.telemetryTimer.unref?.();
@@ -1339,6 +1806,9 @@ export class StarkF1OverlayManager {
       this.telemetryTimer = null;
     }
     this.lastPushedTelemetryJson = '';
+    this.lastPushedTrackMapFullSig = '';
+    this.lastPushedTrackMapStructSig = '';
+    this.lastPushedTrackMapAtMs = 0;
   }
 
   private startWorker(): void {
@@ -1400,6 +1870,7 @@ export class StarkF1OverlayManager {
             this.clearReadyWatchdog();
             this.lastUpdatedAtMs = Date.now();
             this.sendConfigToWorker();
+            this.pushTrackMapGeometryNow(true);
             this.pushTelemetryNow(true);
             this.startTelemetryLoop();
           } else if (line.startsWith('POS:')) {
@@ -1419,6 +1890,11 @@ export class StarkF1OverlayManager {
               sanitizeOverlayDiagnosticMessage(rawWorkerErr) ||
               'Erro reportado pelo motor WPF da Overlay F1.';
             this.lastUpdatedAtMs = Date.now();
+          } else if (line.startsWith('DIAG:')) {
+            const rawDiag = sanitizeOverlayDiagnosticMessage(line.slice(5).trim());
+            if (rawDiag) {
+              console.warn(`[STARK F1 OVERLAY DIAG] ${rawDiag}`);
+            }
           }
         }
       });

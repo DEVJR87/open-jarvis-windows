@@ -276,6 +276,36 @@ $xamlStr = @"
         </Border>
       </Grid>
 
+      <!-- LINHA 3B: LIVE TRACK MAP REAL DO CIRCUITO (F1.4-C1 - VISIVEL EM RACE & ENGINEER, COLAPSADO EM COMPACT) -->
+      <Border x:Name="TrackMapPanel" Visibility="Visible" CornerRadius="6" Background="#020712" BorderBrush="#3800F3FF" BorderThickness="1" Padding="8,6" Margin="0,6,0,0">
+        <StackPanel>
+          <Grid Margin="0,0,0,5">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="*" />
+              <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+            <StackPanel Orientation="Horizontal" Grid.Column="0" VerticalAlignment="Center">
+              <TextBlock x:Name="TrackMapTitleText" Text="LIVE TRACK MAP" FontFamily="Consolas, Lucida Console, Segoe UI" FontSize="10.5" FontWeight="Bold" Foreground="#00F3FF" VerticalAlignment="Center" />
+              <TextBlock x:Name="TrackMapSepText" Text=" &#xB7; " FontFamily="Consolas, Lucida Console, Segoe UI" FontSize="10.5" FontWeight="Bold" Foreground="#64748B" VerticalAlignment="Center" />
+              <TextBlock x:Name="TrackMapCircuitText" Text="CIRCUITO INDISPON&#xCD;VEL" FontFamily="Consolas, Lucida Console, Segoe UI" FontSize="10.5" FontWeight="Bold" Foreground="#F0FDFF" VerticalAlignment="Center" />
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Grid.Column="1" VerticalAlignment="Center">
+              <TextBlock x:Name="TrackMapMetaText" Text="0% &#xB7; 0/24 CARROS" FontFamily="Consolas, Lucida Console, Segoe UI" FontSize="10" FontWeight="Bold" Foreground="#A5F3FC" VerticalAlignment="Center" Margin="0,0,7,0" />
+              <Border x:Name="TrackMapStatusBadge" CornerRadius="4" Background="#1400F3FF" BorderBrush="#4400F3FF" BorderThickness="1" Padding="6,1.5">
+                <TextBlock x:Name="TrackMapStatusText" Text="SEM GEOMETRIA" FontFamily="Consolas, Lucida Console, Segoe UI" FontSize="9.5" FontWeight="Bold" Foreground="#FBBF24" />
+              </Border>
+            </StackPanel>
+          </Grid>
+          <Border x:Name="TrackMapCanvasFrame" CornerRadius="5" Background="#030B17" BorderBrush="#2800F3FF" BorderThickness="1" Width="602" Height="144" ClipToBounds="True">
+            <Grid Width="600" Height="142">
+              <Canvas x:Name="TrackGeometryCanvas" Width="600" Height="142" ClipToBounds="True" IsHitTestVisible="False" />
+              <Canvas x:Name="TrackCarsCanvas" Width="600" Height="142" ClipToBounds="True" IsHitTestVisible="False" />
+              <TextBlock x:Name="TrackMapEmptyText" Text="AGUARDANDO GEOMETRIA REAL DO CIRCUITO (F1 25 UDP 2026)" FontFamily="Consolas, Lucida Console, Segoe UI" FontSize="10" FontWeight="Bold" Foreground="#64748B" HorizontalAlignment="Center" VerticalAlignment="Center" Visibility="Visible" />
+            </Grid>
+          </Border>
+        </StackPanel>
+      </Border>
+
       <!-- LINHA 4: PAINEL ENGINEER (MAPA GRAFICO TOP-DOWN PROFISSIONAL DO MONOLUGAR F1 + DIAGNOSTICO DE PNEUS, DANOS & RADIO) -->
       <Border x:Name="EngineerPanel" Visibility="Collapsed" CornerRadius="6" Background="#020712" BorderBrush="#3800F3FF" BorderThickness="1" Padding="10,8" Margin="0,6,0,0">
         <Grid>
@@ -544,15 +574,184 @@ $engTrackCard = $window.FindName("EngTrackCard")
 $engTrackText = $window.FindName("EngTrackText")
 $engRadioText = $window.FindName("EngRadioText")
 
+# Elementos do Live Track Map (F1.4-C1 - Geometria Real + Pool de 24 Carros)
+$trackMapPanel = $window.FindName("TrackMapPanel")
+$trackMapTitleText = $window.FindName("TrackMapTitleText")
+$trackMapCircuitText = $window.FindName("TrackMapCircuitText")
+$trackMapMetaText = $window.FindName("TrackMapMetaText")
+$trackMapStatusBadge = $window.FindName("TrackMapStatusBadge")
+$trackMapStatusText = $window.FindName("TrackMapStatusText")
+$trackMapCanvasFrame = $window.FindName("TrackMapCanvasFrame")
+$trackGeometryCanvas = $window.FindName("TrackGeometryCanvas")
+$trackCarsCanvas = $window.FindName("TrackCarsCanvas")
+$trackMapEmptyText = $window.FindName("TrackMapEmptyText")
+
 $brushConv = New-Object System.Windows.Media.BrushConverter
 $brushCache = @{}
 function ToBrush([string]$hex) {
+  if ([string]::IsNullOrWhiteSpace($hex)) { $hex = "#94A3B8" }
   if (-not $brushCache.ContainsKey($hex)) {
-    $b = [System.Windows.Media.Brush]$brushConv.ConvertFromString($hex)
-    if ($b.CanFreeze) { $b.Freeze() }
-    $brushCache[$hex] = $b
+    try {
+      $b = [System.Windows.Media.Brush]$brushConv.ConvertFromString($hex)
+      if ($b.CanFreeze) { $b.Freeze() }
+      $brushCache[$hex] = $b
+    } catch {
+      return ToBrush("#94A3B8")
+    }
   }
   return $brushCache[$hex]
+}
+
+# Helper seguro para ler propriedades tanto de Dictionary<string,object> (JavaScriptSerializer)
+# como Hashtable, IDictionary generico e PSCustomObject (ConvertFrom-Json) no Windows PowerShell 5.1.
+# - Prioriza ContainsKey quando disponivel (evita falha de explicit interface implementation em Dictionary.Contains).
+# - Preserva valores booleanos $false e numericos 0 / 0.0.
+# - Utiliza retorno nao enumerado (virgula unaria ,$val) para arrays/listas, impedindo array unrolling
+#   do pipeline PowerShell 5.1 quando segments tem 1 unico segmento ou cars tem 1 unico carro.
+function GetJsonProp($obj, [string]$key, $defaultVal = $null) {
+  if ($null -eq $obj -or [string]::IsNullOrEmpty($key)) {
+    if ($defaultVal -is [System.Array] -or ($defaultVal -is [System.Collections.ICollection] -and $defaultVal -isnot [System.Collections.IDictionary])) {
+      return ,$defaultVal
+    }
+    return $defaultVal
+  }
+  if ($obj -is [string] -or $obj -is [ValueType] -or $obj -is [System.Array]) {
+    if ($defaultVal -is [System.Array] -or ($defaultVal -is [System.Collections.ICollection] -and $defaultVal -isnot [System.Collections.IDictionary])) {
+      return ,$defaultVal
+    }
+    return $defaultVal
+  }
+
+  $found = $false
+  $val = $null
+
+  if ($obj -is [System.Collections.IDictionary]) {
+    if ($null -ne $obj.PSObject.Methods["ContainsKey"]) {
+      $found = [bool]$obj.ContainsKey($key)
+    } else {
+      $found = [bool]([System.Collections.IDictionary]$obj).Contains($key)
+    }
+    if ($found) {
+      $val = ([System.Collections.IDictionary]$obj)[$key]
+    }
+  } else {
+    $psProps = $obj.PSObject.Properties
+    if ($null -ne $psProps) {
+      $p = $psProps[$key]
+      if ($null -ne $p) {
+        $found = $true
+        $val = $p.Value
+      }
+    }
+  }
+
+  if (-not $found -or $null -eq $val) {
+    if ($defaultVal -is [System.Array] -or ($defaultVal -is [System.Collections.ICollection] -and $defaultVal -isnot [System.Collections.IDictionary])) {
+      return ,$defaultVal
+    }
+    return $defaultVal
+  }
+
+  if ($val -is [System.Array] -or ($val -is [System.Collections.ICollection] -and $val -isnot [System.Collections.IDictionary])) {
+    return ,$val
+  }
+  return $val
+}
+
+# Diagnostico controlado, sanitizado e nao fatal (com deduplicacao e rate limiting) para IPC / Live Track Map.
+# Utiliza prefixo DIAG: (nunca ERR:) para nao acionar o disjuntor fatal do motor Node.js.
+$script:diagLastByKeyMs = @{}
+$script:diagLastGlobalMs = [int64]0
+$script:diagDedupIntervalMs = [int64]10000
+$script:diagGlobalMinIntervalMs = [int64]1500
+
+function ReportTrackMapDiagnostic([string]$msgType, [string]$funcName, $errRecord) {
+  try {
+    $nowMs = [int64][DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    if (($nowMs - $script:diagLastGlobalMs) -lt $script:diagGlobalMinIntervalMs) {
+      return
+    }
+    $safeType = if ([string]::IsNullOrWhiteSpace($msgType)) { "unknown" } else { ($msgType -replace '[^a-zA-Z0-9_-]', '') }
+    $safeFunc = if ([string]::IsNullOrWhiteSpace($funcName)) { "unknown" } else { ($funcName -replace '[^a-zA-Z0-9_-]', '') }
+    $rawErr = if ($null -ne $errRecord -and $null -ne $errRecord.Exception) {
+      [string]$errRecord.Exception.Message
+    } elseif ($null -ne $errRecord) {
+      [string]$errRecord
+    } else {
+      "Erro desconhecido"
+    }
+    $cleanErr = $rawErr -replace '[\r\n\t]+', ' '
+    $cleanErr = $cleanErr -replace '(?i)(api[_-]?key|token|secret|password|bearer|authorization)\s*[:=]\s*\S+', '$1=[REDACTED]'
+    $cleanErr = $cleanErr -replace '[A-Za-z]:\\[^\s:;]+', '[PATH]'
+    $cleanErr = $cleanErr.Trim()
+    if ($cleanErr.Length -gt 140) {
+      $cleanErr = $cleanErr.Substring(0, 140)
+    }
+    $dedupKey = "$safeType|$safeFunc|$cleanErr"
+    if ($script:diagLastByKeyMs.ContainsKey($dedupKey)) {
+      $prevMs = [int64]$script:diagLastByKeyMs[$dedupKey]
+      if (($nowMs - $prevMs) -lt $script:diagDedupIntervalMs) {
+        return
+      }
+    }
+    if ($script:diagLastByKeyMs.Count -ge 64) {
+      $script:diagLastByKeyMs.Clear()
+    }
+    $script:diagLastByKeyMs[$dedupKey] = $nowMs
+    $script:diagLastGlobalMs = $nowMs
+    [Console]::Out.WriteLine("DIAG:TRACK_MAP:$safeType`:$safeFunc`:$cleanErr")
+    [Console]::Out.Flush()
+  } catch {}
+}
+
+# Estado do Live Track Map (F1.4-C1)
+$script:trackCanvasW = 600.0
+$script:trackCanvasH = 142.0
+$script:trackCanvasPad = 14.0
+$script:trackTransform = $null
+$script:trackMapAvailable = $false
+$script:trackMapFresh = $false
+$script:trackPolylinesMain = New-Object System.Collections.Generic.List[System.Windows.Shapes.Shape]
+$script:trackPolylinesCasing = New-Object System.Collections.Generic.List[System.Windows.Shapes.Shape]
+$script:trackStartLineShape = $null
+$script:lastTrackCars = @()
+
+# Pool pre-alocado de 24 marcadores de carros (ZERO alocacao de objetos WPF por tick)
+$script:carSlots = New-Object System.Collections.Generic.List[object]
+for ($ci = 0; $ci -lt 24; $ci++) {
+  $halo = New-Object System.Windows.Shapes.Ellipse
+  $halo.Width = 15.0
+  $halo.Height = 15.0
+  $halo.StrokeThickness = 1.4
+  $halo.Fill = [System.Windows.Media.Brushes]::Transparent
+  $halo.Stroke = ToBrush("#FFFFFF")
+  $halo.Visibility = [System.Windows.Visibility]::Collapsed
+  [void]$trackCarsCanvas.Children.Add($halo)
+
+  $dot = New-Object System.Windows.Shapes.Ellipse
+  $dot.Width = 7.0
+  $dot.Height = 7.0
+  $dot.StrokeThickness = 1.1
+  $dot.Fill = ToBrush("#94A3B8")
+  $dot.Stroke = ToBrush("#020712")
+  $dot.Visibility = [System.Windows.Visibility]::Collapsed
+  [void]$trackCarsCanvas.Children.Add($dot)
+
+  $lbl = New-Object System.Windows.Controls.TextBlock
+  $lbl.FontFamily = New-Object System.Windows.Media.FontFamily("Consolas, Lucida Console, Segoe UI")
+  $lbl.FontSize = 8.5
+  $lbl.FontWeight = [System.Windows.FontWeights]::Bold
+  $lbl.Foreground = ToBrush("#E2E8F0")
+  $lbl.Background = ToBrush("#B0020712")
+  $lbl.Padding = New-Object System.Windows.Thickness(2, 0, 2, 0)
+  $lbl.Visibility = [System.Windows.Visibility]::Collapsed
+  [void]$trackCarsCanvas.Children.Add($lbl)
+
+  $script:carSlots.Add(@{
+    Halo = $halo
+    Dot = $dot
+    Label = $lbl
+  })
 }
 
 $script:isLocked = $true
@@ -657,7 +856,7 @@ $psReader.Runspace = $stdinRunspace
         Start-Sleep -Milliseconds 120
         continue
       }
-      if ($line.Length -gt 0 -and $line.Length -le 4096) {
+      if ($line.Length -gt 0 -and $line.Length -le 262144) {
         $inQueue.Enqueue($line)
         if ($line -eq "CMD:EXIT") {
           break
@@ -673,6 +872,7 @@ $asyncHandle = $psReader.BeginInvoke()
 $jsonSerializer = $null
 try {
   $jsonSerializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+  $jsonSerializer.MaxJsonLength = 262144
 } catch {}
 
 # Harmonizacao completa dos 4 temas STARK OS (Stark Cyan, Mark 85 Gold, Crimson F1, Emerald Stealth)
@@ -837,6 +1037,32 @@ function ApplyTheme([string]$rawThemeName, [double]$opacityVal) {
   $engTrackText.Foreground = ToBrush($textStrongHex)
   $engRadioText.Foreground = ToBrush($accentHex)
 
+  # Painel Live Track Map sincronizado com os 4 temas STARK OS
+  if ($null -ne $trackMapPanel) {
+    $trackMapPanel.Background = ToBrush($cardBgHex)
+    $trackMapPanel.BorderBrush = ToBrush($borderCardHex)
+    $trackMapTitleText.Foreground = ToBrush($primaryHex)
+    $trackMapCircuitText.Foreground = ToBrush($textStrongHex)
+    $trackMapMetaText.Foreground = ToBrush($textMutedHex)
+    $trackMapStatusBadge.Background = ToBrush($headerBgHex)
+    $trackMapStatusBadge.BorderBrush = ToBrush($borderCardHex)
+    $trackMapCanvasFrame.Background = ToBrush($elevatedBgHex)
+    $trackMapCanvasFrame.BorderBrush = ToBrush($borderCardHex)
+    $trackStrokeBrush = if ($script:trackMapFresh) { ToBrush($primaryHex) } else { ToBrush($borderStrongHex) }
+    $trackCasingBrush = ToBrush($borderCardHex)
+    foreach ($pl in $script:trackPolylinesMain) {
+      if ($null -ne $pl) {
+        if ($pl -is [System.Windows.Shapes.Ellipse]) { $pl.Fill = $trackStrokeBrush } else { $pl.Stroke = $trackStrokeBrush }
+      }
+    }
+    foreach ($cp in $script:trackPolylinesCasing) {
+      if ($null -ne $cp) { $cp.Stroke = $trackCasingBrush }
+    }
+    if ($null -ne $script:trackStartLineShape) {
+      $script:trackStartLineShape.Fill = ToBrush($accentHex)
+    }
+  }
+
   # Se a telemetria ainda nao estiver ativa, sincroniza imediatamente todas as cores de placeholder com o novo tema
   if (-not $script:telemetryActive) {
     $udpLed.Fill = ToBrush($accentHex)
@@ -852,6 +1078,325 @@ function ApplyTheme([string]$rawThemeName, [double]$opacityVal) {
     $fuelLapsText.Foreground = ToBrush($textStrongHex)
     $aeroText.Foreground = ToBrush($accentHex)
     $engAeroStatusTitle.Foreground = ToBrush($accentHex)
+  }
+}
+
+# Funcoes do Live Track Map (F1.4-C1): transformacao 1:1 identica ao React/SVG,
+# renderizacao isolada de segmentos (nunca liga lacunas) e atualizacao in-place dos 24 carros.
+function ComputeTrackTransform($boundsObj, $segmentsArr, [double]$trackLen, [bool]$closedFlag, [double]$coverageVal) {
+  $minX = [double]::PositiveInfinity
+  $maxX = [double]::NegativeInfinity
+  $minZ = [double]::PositiveInfinity
+  $maxZ = [double]::NegativeInfinity
+
+  if ($null -ne $boundsObj) {
+    $bMinX = [double](GetJsonProp $boundsObj "minX" ([double]::NaN))
+    $bMaxX = [double](GetJsonProp $boundsObj "maxX" ([double]::NaN))
+    $bMinZ = [double](GetJsonProp $boundsObj "minZ" ([double]::NaN))
+    $bMaxZ = [double](GetJsonProp $boundsObj "maxZ" ([double]::NaN))
+    if ((-not [double]::IsNaN($bMinX)) -and (-not [double]::IsNaN($bMaxX)) -and (-not [double]::IsNaN($bMinZ)) -and (-not [double]::IsNaN($bMaxZ)) -and ($bMaxX -ge $bMinX) -and ($bMaxZ -ge $bMinZ)) {
+      $minX = $bMinX; $maxX = $bMaxX; $minZ = $bMinZ; $maxZ = $bMaxZ
+    }
+  }
+
+  if ([double]::IsInfinity($minX) -and $null -ne $segmentsArr) {
+    foreach ($seg in $segmentsArr) {
+      if ($null -eq $seg -or (-not ($seg -is [System.Array] -or $seg -is [System.Collections.IList]))) { continue }
+      foreach ($pt in $seg) {
+        if ($null -eq $pt -or (-not ($pt -is [System.Array] -or $pt -is [System.Collections.IList])) -or $pt.Count -lt 2) { continue }
+        $px = [double]$pt[0]; $pz = [double]$pt[1]
+        if ([double]::IsNaN($px) -or [double]::IsInfinity($px) -or [double]::IsNaN($pz) -or [double]::IsInfinity($pz)) { continue }
+        if ($px -lt $minX) { $minX = $px }
+        if ($px -gt $maxX) { $maxX = $px }
+        if ($pz -lt $minZ) { $minZ = $pz }
+        if ($pz -gt $maxZ) { $maxZ = $pz }
+      }
+    }
+  }
+
+  if ([double]::IsInfinity($minX) -or [double]::IsInfinity($maxX) -or [double]::IsInfinity($minZ) -or [double]::IsInfinity($maxZ)) {
+    return $null
+  }
+
+  $rawSpanX = [Math]::Max(0.0, $maxX - $minX)
+  $rawSpanZ = [Math]::Max(0.0, $maxZ - $minZ)
+  $isEarly = (-not $closedFlag) -and ($coverageVal -lt 0.35)
+  $minSpan = 20.0
+  if ($isEarly) {
+    if ($trackLen -gt 0) {
+      $minSpan = [Math]::Max(20.0, [Math]::Min(200.0, $trackLen * 0.06))
+    } else {
+      $minSpan = 50.0
+    }
+  }
+
+  $safeSpanX = [Math]::Max($rawSpanX, $minSpan)
+  $safeSpanZ = [Math]::Max($rawSpanZ, $minSpan)
+  $innerW = [Math]::Max(1.0, $script:trackCanvasW - ($script:trackCanvasPad * 2.0))
+  $innerH = [Math]::Max(1.0, $script:trackCanvasH - ($script:trackCanvasPad * 2.0))
+  $scale = [Math]::Min($innerW / $safeSpanX, $innerH / $safeSpanZ)
+  if ([double]::IsNaN($scale) -or [double]::IsInfinity($scale) -or $scale -le 0.0) {
+    return $null
+  }
+
+  return @{
+    CenterX = ($minX + $maxX) / 2.0
+    CenterZ = ($minZ + $maxZ) / 2.0
+    Scale = $scale
+  }
+}
+
+function HideAllTrackMapCars() {
+  for ($i = 0; $i -lt $script:carSlots.Count; $i++) {
+    $slot = $script:carSlots[$i]
+    $slot.Halo.Visibility = [System.Windows.Visibility]::Collapsed
+    $slot.Dot.Visibility = [System.Windows.Visibility]::Collapsed
+    $slot.Label.Visibility = [System.Windows.Visibility]::Collapsed
+  }
+}
+
+function UpdateTrackMapStatusUI([bool]$available, [bool]$fresh, [string]$source, [bool]$closed, [int]$covPct, [string]$trackName, [int]$activeCars, [bool]$telemetryActiveFlag) {
+  if (-not [string]::IsNullOrWhiteSpace($trackName)) {
+    $trackMapCircuitText.Text = $trackName.ToUpperInvariant()
+  }
+  $trackMapMetaText.Text = "$covPct% $SYM_DOT $activeCars/24 CARROS"
+
+  if ((-not $telemetryActiveFlag) -and (-not $available)) {
+    $trackMapStatusText.Text = "SESS" + $SYM_A_TILDE + "O INATIVA"
+    $trackMapStatusText.Foreground = ToBrush("#94A3B8")
+  } elseif (-not $available) {
+    $trackMapStatusText.Text = "SEM GEOMETRIA"
+    $trackMapStatusText.Foreground = ToBrush("#FBBF24")
+  } elseif (-not $fresh) {
+    $trackMapStatusText.Text = "DESATUALIZADO"
+    $trackMapStatusText.Foreground = ToBrush("#FBBF24")
+  } elseif ($closed -and ($source -eq "player_confirmed")) {
+    $trackMapStatusText.Text = "CIRCUITO FECHADO"
+    $trackMapStatusText.Foreground = ToBrush("#34D399")
+  } elseif ($source -eq "player_confirmed") {
+    $trackMapStatusText.Text = "CONFIRMADO (PARCIAL)"
+    $trackMapStatusText.Foreground = ToBrush($script:themePrimaryHex)
+  } else {
+    $trackMapStatusText.Text = "EM CONSTRU" + $SYM_C_CED + $SYM_A_TILDE + "O"
+    $trackMapStatusText.Foreground = ToBrush("#FBBF24")
+  }
+}
+
+function UpdateTrackMapCars($carsArr) {
+  if ($null -eq $script:trackTransform -or $null -eq $carsArr) {
+    HideAllTrackMapCars
+    return
+  }
+  $cx = [double]$script:trackTransform.CenterX
+  $cz = [double]$script:trackTransform.CenterZ
+  $sc = [double]$script:trackTransform.Scale
+  $halfW = $script:trackCanvasW / 2.0
+  $halfH = $script:trackCanvasH / 2.0
+
+  $usedCount = 0
+  foreach ($car in $carsArr) {
+    if ($usedCount -ge 24) { break }
+    $wx = [double](GetJsonProp $car "x" ([double]::NaN))
+    $wz = [double](GetJsonProp $car "z" ([double]::NaN))
+    if ([double]::IsNaN($wx) -or [double]::IsInfinity($wx) -or [double]::IsNaN($wz) -or [double]::IsInfinity($wz)) { continue }
+
+    $sx = $halfW + ($wx - $cx) * $sc
+    $sy = $halfH + ($wz - $cz) * $sc
+    if ([double]::IsNaN($sx) -or [double]::IsNaN($sy)) { continue }
+
+    $isPlayer = [bool](GetJsonProp $car "p" $false)
+    $isPit = [bool](GetJsonProp $car "pit" $false)
+    $isOut = [bool](GetJsonProp $car "out" $false)
+    $abbr = [string](GetJsonProp $car "a" "")
+    $colHex = [string](GetJsonProp $car "c" "#94A3B8")
+
+    $slot = $script:carSlots[$usedCount]
+    $usedCount++
+
+    $dotSize = if ($isPlayer) { 9.5 } else { 6.5 }
+    $slot.Dot.Width = $dotSize
+    $slot.Dot.Height = $dotSize
+    $slot.Dot.Fill = ToBrush($colHex)
+    $slot.Dot.Stroke = if ($isPlayer) { ToBrush("#FFFFFF") } elseif ($isPit) { ToBrush("#FBBF24") } else { ToBrush("#020712") }
+    $slot.Dot.StrokeThickness = if ($isPlayer) { 1.7 } elseif ($isPit) { 1.4 } else { 1.0 }
+    $slot.Dot.Opacity = if ($isOut) { 0.32 } elseif ($isPit) { 0.78 } else { 1.0 }
+    [System.Windows.Controls.Canvas]::SetLeft($slot.Dot, $sx - ($dotSize / 2.0))
+    [System.Windows.Controls.Canvas]::SetTop($slot.Dot, $sy - ($dotSize / 2.0))
+    $zOrder = if ($isPlayer) { 60 } elseif ($isOut) { 5 } else { 20 }
+    [System.Windows.Controls.Panel]::SetZIndex($slot.Dot, $zOrder)
+    $slot.Dot.Visibility = [System.Windows.Visibility]::Visible
+
+    if ($isPlayer) {
+      [System.Windows.Controls.Canvas]::SetLeft($slot.Halo, $sx - 7.5)
+      [System.Windows.Controls.Canvas]::SetTop($slot.Halo, $sy - 7.5)
+      [System.Windows.Controls.Panel]::SetZIndex($slot.Halo, 59)
+      $slot.Halo.Stroke = ToBrush("#FFFFFF")
+      $slot.Halo.Visibility = [System.Windows.Visibility]::Visible
+    } else {
+      $slot.Halo.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+
+    if ((-not $isOut) -and ($abbr.Length -gt 0)) {
+      $slot.Label.Text = if ($isPit) { "$abbr PIT" } else { $abbr }
+      $slot.Label.Foreground = if ($isPlayer) { ToBrush("#FFFFFF") } else { ToBrush("#E2E8F0") }
+      $slot.Label.FontSize = if ($isPlayer) { 9.0 } else { 8.0 }
+      [System.Windows.Controls.Canvas]::SetLeft($slot.Label, $sx + ($dotSize / 2.0) + 2.5)
+      [System.Windows.Controls.Canvas]::SetTop($slot.Label, $sy - 6.0)
+      [System.Windows.Controls.Panel]::SetZIndex($slot.Label, ($zOrder + 1))
+      $slot.Label.Visibility = [System.Windows.Visibility]::Visible
+    } else {
+      $slot.Label.Visibility = [System.Windows.Visibility]::Collapsed
+    }
+  }
+
+  for ($j = $usedCount; $j -lt $script:carSlots.Count; $j++) {
+    $slot = $script:carSlots[$j]
+    $slot.Halo.Visibility = [System.Windows.Visibility]::Collapsed
+    $slot.Dot.Visibility = [System.Windows.Visibility]::Collapsed
+    $slot.Label.Visibility = [System.Windows.Visibility]::Collapsed
+  }
+}
+
+function RenderTrackMapGeometry($msg) {
+  $trackGeometryCanvas.Children.Clear()
+  $script:trackPolylinesMain.Clear()
+  $script:trackPolylinesCasing.Clear()
+  $script:trackStartLineShape = $null
+
+  $available = [bool](GetJsonProp $msg "available" $false)
+  $fresh = [bool](GetJsonProp $msg "fresh" $false)
+  $closedFlag = [bool](GetJsonProp $msg "closed" $false)
+  $source = [string](GetJsonProp $msg "source" "none")
+  $coverageVal = [double](GetJsonProp $msg "coverage" 0.0)
+  $trackLen = [double](GetJsonProp $msg "trackLength" 0.0)
+  $trackName = [string](GetJsonProp $msg "trackName" "CIRCUITO INDISPONIVEL")
+  $boundsObj = GetJsonProp $msg "bounds" $null
+  $segmentsArr = GetJsonProp $msg "segments" $null
+  $startPt = GetJsonProp $msg "startPoint" $null
+
+  $script:trackMapAvailable = $available
+  $script:trackMapFresh = $fresh
+
+  $covPct = [int][Math]::Min(100, [Math]::Max(0, [Math]::Round($coverageVal * 100.0)))
+  $carCount = if ($null -ne $script:lastTrackCars -and ($script:lastTrackCars -is [System.Array] -or $script:lastTrackCars -is [System.Collections.ICollection])) { [int]$script:lastTrackCars.Count } else { 0 }
+  UpdateTrackMapStatusUI $available $fresh $source $closedFlag $covPct $trackName $carCount $script:telemetryActive
+
+  $validSegments = New-Object System.Collections.Generic.List[object]
+  if ($null -ne $segmentsArr -and ($segmentsArr -is [System.Array] -or $segmentsArr -is [System.Collections.IList])) {
+    foreach ($seg in $segmentsArr) {
+      if ($null -ne $seg -and ($seg -is [System.Array] -or $seg -is [System.Collections.IList]) -and $seg.Count -gt 0) {
+        [void]$validSegments.Add($seg)
+      }
+    }
+  }
+
+  if ((-not $available) -or ($validSegments.Count -eq 0)) {
+    $script:trackTransform = $null
+    $trackMapEmptyText.Visibility = [System.Windows.Visibility]::Visible
+    HideAllTrackMapCars
+    return
+  }
+
+  $tf = ComputeTrackTransform $boundsObj $validSegments $trackLen $closedFlag $coverageVal
+  if ($null -eq $tf) {
+    $script:trackTransform = $null
+    $trackMapEmptyText.Visibility = [System.Windows.Visibility]::Visible
+    HideAllTrackMapCars
+    return
+  }
+
+  $script:trackTransform = $tf
+  $trackMapEmptyText.Visibility = [System.Windows.Visibility]::Collapsed
+
+  $cx = [double]$tf.CenterX
+  $cz = [double]$tf.CenterZ
+  $sc = [double]$tf.Scale
+  $halfW = $script:trackCanvasW / 2.0
+  $halfH = $script:trackCanvasH / 2.0
+
+  $casingBrush = ToBrush($script:themeCardBorderHex)
+  $mainBrush = if ($fresh) { ToBrush($script:themePrimaryHex) } else { ToBrush($script:themeTextMutedHex) }
+
+  # Fecha visualmente o loop APENAS se closed -and existir exatamente 1 segmento continuo e extremos reais <= 40m
+  $canCloseSingleLoop = $closedFlag -and ($validSegments.Count -eq 1) -and ($validSegments[0].Count -ge 3)
+
+  for ($sIdx = 0; $sIdx -lt $validSegments.Count; $sIdx++) {
+    $seg = $validSegments[$sIdx]
+    $pts = New-Object System.Windows.Media.PointCollection
+    $firstWx = 0.0; $firstWz = 0.0; $lastWx = 0.0; $lastWz = 0.0; $hasFirst = $false
+
+    foreach ($pt in $seg) {
+      if ($null -eq $pt -or (-not ($pt -is [System.Array] -or $pt -is [System.Collections.IList])) -or $pt.Count -lt 2) { continue }
+      $wx = [double]$pt[0]; $wz = [double]$pt[1]
+      if ([double]::IsNaN($wx) -or [double]::IsInfinity($wx) -or [double]::IsNaN($wz) -or [double]::IsInfinity($wz)) { continue }
+      if (-not $hasFirst) { $firstWx = $wx; $firstWz = $wz; $hasFirst = $true }
+      $lastWx = $wx; $lastWz = $wz
+      $sx = $halfW + ($wx - $cx) * $sc
+      $sy = $halfH + ($wz - $cz) * $sc
+      $pts.Add((New-Object System.Windows.Point($sx, $sy)))
+    }
+
+    if ($pts.Count -eq 0) { continue }
+
+    if ($pts.Count -eq 1) {
+      $singleDot = New-Object System.Windows.Shapes.Ellipse
+      $singleDot.Width = 4.0; $singleDot.Height = 4.0
+      $singleDot.Fill = $mainBrush
+      [System.Windows.Controls.Canvas]::SetLeft($singleDot, $pts[0].X - 2.0)
+      [System.Windows.Controls.Canvas]::SetTop($singleDot, $pts[0].Y - 2.0)
+      [void]$trackGeometryCanvas.Children.Add($singleDot)
+      $script:trackPolylinesMain.Add($singleDot)
+      continue
+    }
+
+    if ($canCloseSingleLoop -and ($sIdx -eq 0)) {
+      $endGap = [Math]::Sqrt([Math]::Pow($lastWx - $firstWx, 2) + [Math]::Pow($lastWz - $firstWz, 2))
+      if ($endGap -le 40.0) {
+        $pts.Add($pts[0])
+      }
+    }
+
+    $casing = New-Object System.Windows.Shapes.Polyline
+    $casing.Points = $pts
+    $casing.Stroke = $casingBrush
+    $casing.StrokeThickness = 6.0
+    $casing.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $casing.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $casing.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    [void]$trackGeometryCanvas.Children.Add($casing)
+    $script:trackPolylinesCasing.Add($casing)
+
+    $line = New-Object System.Windows.Shapes.Polyline
+    $line.Points = $pts
+    $line.Stroke = $mainBrush
+    $line.StrokeThickness = 2.2
+    $line.StrokeLineJoin = [System.Windows.Media.PenLineJoin]::Round
+    $line.StrokeStartLineCap = [System.Windows.Media.PenLineCap]::Round
+    $line.StrokeEndLineCap = [System.Windows.Media.PenLineCap]::Round
+    [void]$trackGeometryCanvas.Children.Add($line)
+    $script:trackPolylinesMain.Add($line)
+  }
+
+  # Marca discreta da linha de meta quando existe ponto real observado proximo de 0 m
+  if ($null -ne $startPt -and ($startPt -is [System.Array] -or $startPt -is [System.Collections.IList]) -and $startPt.Count -ge 2) {
+    $stx = [double]$startPt[0]; $stz = [double]$startPt[1]
+    if ((-not [double]::IsNaN($stx)) -and (-not [double]::IsNaN($stz))) {
+      $ssx = $halfW + ($stx - $cx) * $sc
+      $ssy = $halfH + ($stz - $cz) * $sc
+      $sfMark = New-Object System.Windows.Shapes.Ellipse
+      $sfMark.Width = 7.0; $sfMark.Height = 7.0
+      $sfMark.Fill = ToBrush($script:themeAccentHex)
+      $sfMark.Stroke = ToBrush("#FFFFFF")
+      $sfMark.StrokeThickness = 1.0
+      [System.Windows.Controls.Canvas]::SetLeft($sfMark, $ssx - 3.5)
+      [System.Windows.Controls.Canvas]::SetTop($sfMark, $ssy - 3.5)
+      [void]$trackGeometryCanvas.Children.Add($sfMark)
+      $script:trackStartLineShape = $sfMark
+    }
+  }
+
+  if ($script:telemetryActive -and $null -ne $script:lastTrackCars -and $script:lastTrackCars.Count -gt 0) {
+    UpdateTrackMapCars $script:lastTrackCars
   }
 }
 
@@ -941,16 +1486,22 @@ $timer.Add_Tick({
       $window.Close()
       return
     }
+    $msgType = "ipc_raw"
     try {
       $msg = $null
-      if ($null -ne $jsonSerializer) {
-        $msg = $jsonSerializer.DeserializeObject($rawLine)
-      } else {
-        $psObj = $rawLine | ConvertFrom-Json
-        $msg = @{}
-        foreach ($prop in $psObj.PSObject.Properties) {
-          $msg[$prop.Name] = $prop.Value
+      try {
+        if ($null -ne $jsonSerializer) {
+          $msg = $jsonSerializer.DeserializeObject($rawLine)
+        } else {
+          $psObj = $rawLine | ConvertFrom-Json
+          $msg = @{}
+          foreach ($prop in $psObj.PSObject.Properties) {
+            $msg[$prop.Name] = $prop.Value
+          }
         }
+      } catch {
+        ReportTrackMapDiagnostic "ipc_raw" "DeserializeObject" $_
+        continue
       }
       if ($null -eq $msg) { continue }
       $msgType = [string]$msg["type"]
@@ -975,12 +1526,15 @@ $timer.Add_Tick({
 
         if ($mode -eq "compact") {
           $racePanel.Visibility = [System.Windows.Visibility]::Collapsed
+          $trackMapPanel.Visibility = [System.Windows.Visibility]::Collapsed
           $engineerPanel.Visibility = [System.Windows.Visibility]::Collapsed
         } elseif ($mode -eq "engineer") {
           $racePanel.Visibility = [System.Windows.Visibility]::Visible
+          $trackMapPanel.Visibility = [System.Windows.Visibility]::Visible
           $engineerPanel.Visibility = [System.Windows.Visibility]::Visible
         } else {
           $racePanel.Visibility = [System.Windows.Visibility]::Visible
+          $trackMapPanel.Visibility = [System.Windows.Visibility]::Visible
           $engineerPanel.Visibility = [System.Windows.Visibility]::Collapsed
         }
 
@@ -1006,6 +1560,12 @@ $timer.Add_Tick({
           $window.Opacity = 0.0
         } else {
           $window.Opacity = 1.0
+        }
+      } elseif ($msgType -eq "trackMapGeometry") {
+        try {
+          RenderTrackMapGeometry $msg
+        } catch {
+          ReportTrackMapDiagnostic "trackMapGeometry" "RenderTrackMapGeometry" $_
         }
       } elseif ($msgType -eq "telemetry") {
         $active = [bool]$msg["active"]
@@ -1075,6 +1635,16 @@ $timer.Add_Tick({
           $engInnerMotorText.Text = "N" + $SYM_U_ACUTE + "CLEO: FL --$($SYM_DEG)C | FR --$($SYM_DEG)C | RL --$($SYM_DEG)C | RR --$($SYM_DEG)C $SYM_DOT MOTOR: --$($SYM_DEG)C (--)"
           $engTrackText.Text = "PISTA: --$($SYM_DEG)C $SYM_DOT AR: --$($SYM_DEG)C $SYM_DOT CLIMA: $WORD_INDISPONIVEL $SYM_DOT PENAL: -- $SYM_DOT AVISOS: --"
           $engRadioText.Text = "${WORD_RADIO}: Aguardando pacotes UDP do F1 25 na porta 20777 (Estado: $WORD_INDISPONIVEL)"
+          $script:lastTrackCars = @()
+          try {
+            HideAllTrackMapCars
+            $mMeta = GetJsonProp $msg "mapMeta" $null
+            if ($null -ne $mMeta) {
+              UpdateTrackMapStatusUI ([bool](GetJsonProp $mMeta "available" $false)) ([bool](GetJsonProp $mMeta "fresh" $false)) ([string](GetJsonProp $mMeta "source" "none")) ([bool](GetJsonProp $mMeta "closed" $false)) ([int](GetJsonProp $mMeta "coveragePct" 0)) ([string](GetJsonProp $mMeta "trackName" "CIRCUITO INDISPONIVEL")) 0 $false
+            }
+          } catch {
+            ReportTrackMapDiagnostic "telemetry" "UpdateTrackMapStatusUI" $_
+          }
         } else {
           # TELEMETRIA REAL F1 25 ATIVA (PORTA UDP 20777)
           $udpLed.Fill = ToBrush("#34D399")
@@ -1225,9 +1795,38 @@ $timer.Add_Tick({
           $engInnerMotorText.Text = "N" + $SYM_U_ACUTE + "CLEO: FL $($iFl)$($SYM_DEG)C | FR $($iFr)$($SYM_DEG)C | RL $($iRl)$($SYM_DEG)C | RR $($iRr)$($SYM_DEG)C $SYM_DOT MOTOR: $($engTemp)$($SYM_DEG)C ($engStatusLbl)"
           $engTrackText.Text = "PISTA: $($trkTemp)$($SYM_DEG)C $SYM_DOT AR: $($airTemp)$($SYM_DEG)C $SYM_DOT CLIMA: $wLbl $SYM_DOT PENAL: $($penSec)s $SYM_DOT AVISOS: $warnCnt"
           $engRadioText.Text = if ($radioTxt) { "${WORD_RADIO}: $radioTxt" } else { "${WORD_RADIO}: Telemetria UDP 20777 sincronizada em tempo real." }
+
+          # Atualiza apenas posicoes dos carros no Live Track Map (sem reconstruir geometria do circuito)
+          try {
+            $carsArr = GetJsonProp $msg "cars" $null
+            $script:lastTrackCars = @()
+            if ($null -ne $carsArr) {
+              if ($carsArr -is [System.Array]) {
+                $script:lastTrackCars = $carsArr
+              } elseif ($carsArr -is [System.Collections.IList]) {
+                $script:lastTrackCars = @($carsArr)
+              } else {
+                $script:lastTrackCars = @($carsArr)
+              }
+            }
+            UpdateTrackMapCars $script:lastTrackCars
+          } catch {
+            ReportTrackMapDiagnostic "telemetry" "UpdateTrackMapCars" $_
+          }
+          try {
+            $mMeta = GetJsonProp $msg "mapMeta" $null
+            if ($null -ne $mMeta) {
+              $activeCarsCnt = if ($null -ne $script:lastTrackCars -and ($script:lastTrackCars -is [System.Array] -or $script:lastTrackCars -is [System.Collections.ICollection])) { [int]$script:lastTrackCars.Count } else { 0 }
+              UpdateTrackMapStatusUI ([bool](GetJsonProp $mMeta "available" $false)) ([bool](GetJsonProp $mMeta "fresh" $false)) ([string](GetJsonProp $mMeta "source" "none")) ([bool](GetJsonProp $mMeta "closed" $false)) ([int](GetJsonProp $mMeta "coveragePct" 0)) ([string](GetJsonProp $mMeta "trackName" "CIRCUITO INDISPONIVEL")) ([int](GetJsonProp $mMeta "activeCars" $activeCarsCnt)) $true
+            }
+          } catch {
+            ReportTrackMapDiagnostic "telemetry" "UpdateTrackMapStatusUI" $_
+          }
         }
       }
-    } catch {}
+    } catch {
+      ReportTrackMapDiagnostic $msgType "DispatcherTimerTick" $_
+    }
   }
 })
 $timer.Start()

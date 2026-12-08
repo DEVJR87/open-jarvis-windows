@@ -66,6 +66,7 @@ import {
 import {
   F1TelemetryHudPanel,
   F1ClientTelemetryData,
+  F1TrackMapClientSnapshot,
 } from './components/F1TelemetryHudPanel';
 import {
   hasWakeWordPhonetic,
@@ -526,6 +527,8 @@ export default function App() {
   deletedPcItemIdsRef.current = deletedPcItemIds;
   const [f1Telemetry, setF1Telemetry] =
     useState<F1ClientTelemetryData | null>(null);
+  const [f1TrackMap, setF1TrackMap] =
+    useState<F1TrackMapClientSnapshot | null>(null);
   const [pendingConfirmation, setPendingConfirmation] = useState<{
     confirmToken: string;
     operation: string;
@@ -2850,6 +2853,12 @@ export default function App() {
               return prevF1 === null ? null : null;
             }
             return data.f1Telemetry;
+          });
+          setF1TrackMap((prevMap) => {
+            if (!data.trackMap) {
+              return prevMap === null ? null : null;
+            }
+            return data.trackMap as F1TrackMapClientSnapshot;
           });
 
           const nowPollMs = Date.now();
@@ -6392,6 +6401,7 @@ export default function App() {
               {/* PAINEL HOLOGRÁFICO DE TELEMETRIA F1 25 (Exibido no HUD quando o F1 25 está ativo ou fixado) */}
               <F1TelemetryHudPanel
                 f1Telemetry={f1Telemetry}
+                trackMap={f1TrackMap}
                 f1HudPinned={f1HudPinned}
                 hudTheme={hudTheme}
                 ecoMode={ecoMode}
