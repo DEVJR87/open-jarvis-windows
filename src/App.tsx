@@ -67,6 +67,7 @@ import {
   F1TelemetryHudPanel,
   F1ClientTelemetryData,
   F1TrackMapClientSnapshot,
+  type F1OverlayStatusSnapshot,
 } from './components/F1TelemetryHudPanel';
 import {
   hasWakeWordPhonetic,
@@ -78,6 +79,151 @@ import {
   useJarvisMicrophone,
   normalizeVoiceCommandPreservingTrailingWakeWord,
 } from './voice/useJarvisMicrophone';
+
+export interface LocalF1OverlayConfirmationOutcome {
+  ok: boolean;
+  timedOut?: boolean;
+  httpStatus?: number;
+  status?: Partial<F1OverlayStatusSnapshot> | null;
+}
+
+export interface LocalF1OverlayConfirmationResult {
+  reply: string;
+  logLevel: 'INFO' | 'WARN';
+  logDetail: string;
+}
+
+/**
+ * HOTFIX 01-B (Correção 01): Gera confirmação verbal rigorosamente verdadeira
+ * para os ramos locais de telemetria F1, reutilizando os contratos do HOTFIX 01
+ * (`lifecycleState`, `ready`, `requestedRevision`, `appliedRevision`, `appliedConfig`, `lastError`).
+ */
+export function buildLocalF1OverlayConfirmationMessage(
+  intent: 'show' | 'hide',
+  outcome: LocalF1OverlayConfirmationOutcome
+): LocalF1OverlayConfirmationResult {
+  if (outcome.timedOut) {
+    return intent === 'hide'
+      ? {
+          reply:
+            'Não foi possível confirmar o encerramento da overlay F1 dentro do tempo limite, chefe.',
+          logLevel: 'WARN',
+          logDetail:
+            'Timeout HTTP ao confirmar encerramento da STARK F1 OVERLAY.',
+        }
+      : {
+          reply:
+            'Painel interno aberto no HUD, mas não foi possível confirmar o arranque da overlay nativa dentro do tempo limite, chefe.',
+          logLevel: 'WARN',
+          logDetail:
+            'Timeout HTTP ao aguardar confirmação da STARK F1 OVERLAY.',
+        };
+  }
+
+  if (!outcome.ok) {
+    return intent === 'hide'
+      ? {
+          reply:
+            'Painel interno recolhido, mas não foi possível confirmar o encerramento da overlay nativa devido a falha de comunicação com o servidor, chefe.',
+          logLevel: 'WARN',
+          logDetail: `Falha HTTP (${outcome.httpStatus ?? 'rede'}) ao encerrar STARK F1 OVERLAY.`,
+        }
+      : {
+          reply:
+            'Painel interno aberto no HUD, mas não foi possível confirmar a operação da overlay nativa devido a falha de comunicação com o servidor, chefe.',
+          logLevel: 'WARN',
+          logDetail: `Falha HTTP (${outcome.httpStatus ?? 'rede'}) ao configurar STARK F1 OVERLAY.`,
+        };
+  }
+
+  const st = outcome.status ?? null;
+
+  if (intent === 'hide') {
+    if (st?.running) {
+      return {
+        reply:
+          'Pedido de encerramento enviado para a overlay F1; a janela nativa ainda está a encerrar, chefe.',
+        logLevel: 'INFO',
+        logDetail:
+          'Pedido de encerramento enviado à STARK F1 OVERLAY (processo ainda em curso).',
+      };
+    }
+    return {
+      reply: 'Telemetria F1 25 recolhida e overlay desativada, chefe.',
+      logLevel: 'INFO',
+      logDetail:
+        'Painel interno e STARK F1 OVERLAY encerrados e confirmados (STOPPED).',
+    };
+  }
+
+  // intent === 'show'
+  if (st && st.supported === false) {
+    return {
+      reply:
+        'Painel interno de telemetria F1 25 aberto no HUD; a overlay nativa requer Windows 11, chefe.',
+      logLevel: 'WARN',
+      logDetail:
+        'Painel interno aberto; overlay nativa indisponível fora de Windows 11.',
+    };
+  }
+
+  if (!st || st.lifecycleState === 'ERROR') {
+    const errSuffix = st?.lastError ? ` Motivo: ${st.lastError}` : '';
+    return {
+      reply: `Painel interno de telemetria F1 25 aberto no HUD, mas a janela nativa da overlay não conseguiu arrancar, chefe.${errSuffix}`,
+      logLevel: 'WARN',
+      logDetail: `Falha no arranque da STARK F1 OVERLAY (ERROR${st?.lastError ? `: ${st.lastError}` : ''}).`,
+    };
+  }
+
+  if (st.lifecycleState === 'STOPPED' || st.config?.enabled === false) {
+    return {
+      reply:
+        'Painel interno aberto no HUD, mas a overlay nativa permanece parada e não está ativa, chefe.',
+      logLevel: 'WARN',
+      logDetail:
+        'STARK F1 OVERLAY permanece em STOPPED após pedido de abertura.',
+    };
+  }
+
+  if (st.lifecycleState === 'STARTING' || !st.ready) {
+    return {
+      reply:
+        'Comando recebido, chefe. Painel interno aberto e overlay nativa F1 25 a iniciar; aguardo confirmação READY da janela.',
+      logLevel: 'INFO',
+      logDetail:
+        'Comando recebido; STARK F1 OVERLAY em STARTING (a aguardar sinal READY).',
+    };
+  }
+
+  // lifecycleState === 'READY' || 'ACTIVE' com ready === true
+  const hasRevisionPending =
+    typeof st.requestedRevision === 'number' &&
+    typeof st.appliedRevision === 'number' &&
+    st.appliedRevision < st.requestedRevision;
+  const hasAppliedEvidence =
+    !hasRevisionPending &&
+    (st.appliedConfig !== null && st.appliedConfig !== undefined
+      ? true
+      : typeof st.requestedRevision !== 'number' ||
+        typeof st.appliedRevision !== 'number');
+
+  if (!hasAppliedEvidence) {
+    return {
+      reply:
+        'Overlay nativa F1 25 operacional e configuração solicitada; aguardo confirmação de aplicação da revisão atual, chefe.',
+      logLevel: 'INFO',
+      logDetail: `STARK F1 OVERLAY READY mas revisão aplicada (${st.appliedRevision ?? 0}) < solicitada (${st.requestedRevision ?? 0}).`,
+    };
+  }
+
+  return {
+    reply:
+      'Telemetria de pista F1 25 ativa e confirmada no HUD e na overlay nativa, chefe!',
+    logLevel: 'INFO',
+    logDetail: `STARK F1 OVERLAY confirmada (${st.lifecycleState}, rev=${st.appliedRevision ?? 0}).`,
+  };
+}
 
 const STORAGE_KEY_CATALOG = 'stark_hud_catalog_real_v4';
 const STORAGE_KEY_MEMORIES = 'stark_hud_evolutionary_memory_v1';
@@ -3925,26 +4071,61 @@ export default function App() {
         setHudVisible(true);
         setF1HudPinned(true);
         setOnDemandWing('none');
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 4500);
         jarvisFetch('/api/jarvis/f1-overlay/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({
             enabled: true,
             theme: hudThemeRef.current,
             ecoMode: ecoModeRef.current,
           }),
         })
-          .then(() => setF1OverlaySyncTick((t) => t + 1))
-          .catch(() => {});
-        appendLog(
-          'INFO',
-          'HUD.F1_TELEMETRY("SHOW")',
-          'Painel Holográfico e STARK F1 OVERLAY V1 de Telemetria F1 25 exibidos.',
-          1
-        );
-        replyAndRecord(
-          'Telemetria de pista F1 25 projetada no HUD e na overlay! Pneus, combustível, bateria ERS e aerodinâmica visíveis.'
-        );
+          .then(async (resp) => {
+            window.clearTimeout(timeoutId);
+            let statusPayload: Partial<F1OverlayStatusSnapshot> | null = null;
+            if (resp.ok) {
+              try {
+                const json = (await resp.json()) as {
+                  status?: Partial<F1OverlayStatusSnapshot>;
+                };
+                statusPayload = json?.status ?? null;
+              } catch {
+                statusPayload = null;
+              }
+            }
+            setF1OverlaySyncTick((t) => t + 1);
+            const outcome = buildLocalF1OverlayConfirmationMessage('show', {
+              ok: resp.ok,
+              httpStatus: resp.status,
+              status: statusPayload,
+            });
+            appendLog(
+              outcome.logLevel,
+              'HUD.F1_TELEMETRY("SHOW")',
+              outcome.logDetail,
+              1
+            );
+            replyAndRecord(outcome.reply);
+          })
+          .catch((err: unknown) => {
+            window.clearTimeout(timeoutId);
+            const isTimeout =
+              err instanceof DOMException && err.name === 'AbortError';
+            const outcome = buildLocalF1OverlayConfirmationMessage('show', {
+              ok: false,
+              timedOut: isTimeout,
+            });
+            appendLog(
+              outcome.logLevel,
+              'HUD.F1_TELEMETRY("SHOW")',
+              outcome.logDetail,
+              1
+            );
+            replyAndRecord(outcome.reply);
+          });
         return true;
       }
 
@@ -3955,20 +4136,57 @@ export default function App() {
         )
       ) {
         setF1HudPinned(false);
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 4500);
         jarvisFetch('/api/jarvis/f1-overlay/config', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
           body: JSON.stringify({ enabled: false }),
         })
-          .then(() => setF1OverlaySyncTick((t) => t + 1))
-          .catch(() => {});
-        appendLog(
-          'INFO',
-          'HUD.F1_TELEMETRY("HIDE")',
-          'Painel e STARK F1 OVERLAY V1 de Telemetria F1 recolhidos.',
-          1
-        );
-        replyAndRecord('Telemetria F1 25 recolhida.');
+          .then(async (resp) => {
+            window.clearTimeout(timeoutId);
+            let statusPayload: Partial<F1OverlayStatusSnapshot> | null = null;
+            if (resp.ok) {
+              try {
+                const json = (await resp.json()) as {
+                  status?: Partial<F1OverlayStatusSnapshot>;
+                };
+                statusPayload = json?.status ?? null;
+              } catch {
+                statusPayload = null;
+              }
+            }
+            setF1OverlaySyncTick((t) => t + 1);
+            const outcome = buildLocalF1OverlayConfirmationMessage('hide', {
+              ok: resp.ok,
+              httpStatus: resp.status,
+              status: statusPayload,
+            });
+            appendLog(
+              outcome.logLevel,
+              'HUD.F1_TELEMETRY("HIDE")',
+              outcome.logDetail,
+              1
+            );
+            replyAndRecord(outcome.reply);
+          })
+          .catch((err: unknown) => {
+            window.clearTimeout(timeoutId);
+            const isTimeout =
+              err instanceof DOMException && err.name === 'AbortError';
+            const outcome = buildLocalF1OverlayConfirmationMessage('hide', {
+              ok: false,
+              timedOut: isTimeout,
+            });
+            appendLog(
+              outcome.logLevel,
+              'HUD.F1_TELEMETRY("HIDE")',
+              outcome.logDetail,
+              1
+            );
+            replyAndRecord(outcome.reply);
+          });
         return true;
       }
 
@@ -6479,22 +6697,40 @@ export default function App() {
               />
             </div>
 
-            <div className="col-span-1 lg:col-span-6 h-full min-h-0 flex flex-col items-center justify-center relative">
+            <div
+              className={`col-span-1 lg:col-span-6 h-full min-h-0 flex flex-col items-center relative ${
+                f1Telemetry?.active || f1HudPinned
+                  ? 'justify-start gap-1.5'
+                  : 'justify-center'
+              }`}
+            >
               <div
                 data-jarvis-mic-trigger="true"
-                className="flex-1 min-h-0 flex items-center justify-center w-full"
+                className={
+                  f1Telemetry?.active || f1HudPinned
+                    ? 'relative z-10 shrink-0 h-[112px] sm:h-[132px] xl:h-[146px] w-full flex items-center justify-center overflow-hidden transition-all duration-300'
+                    : 'flex-1 min-h-0 flex items-center justify-center w-full'
+                }
               >
-                <StarkAudioReactorCanvas
-                  voiceState={voiceState}
-                  analyserRef={analyserRef}
-                  micActive={micStreamActive}
-                  realTtsAudioActive={realTtsAudioActive}
-                  ecoMode={ecoMode}
-                  stealthMode={false}
-                  hudTheme={hudTheme}
-                  onVolumeChange={handleVolumeLevelUpdate}
-                  onClickCore={handleToggleCoreListening}
-                />
+                <div
+                  className={
+                    f1Telemetry?.active || f1HudPinned
+                      ? 'origin-center scale-[0.36] sm:scale-[0.35] xl:scale-[0.33] transition-transform duration-300 ease-out flex items-center justify-center'
+                      : 'flex items-center justify-center'
+                  }
+                >
+                  <StarkAudioReactorCanvas
+                    voiceState={voiceState}
+                    analyserRef={analyserRef}
+                    micActive={micStreamActive}
+                    realTtsAudioActive={realTtsAudioActive}
+                    ecoMode={ecoMode}
+                    stealthMode={false}
+                    hudTheme={hudTheme}
+                    onVolumeChange={handleVolumeLevelUpdate}
+                    onClickCore={handleToggleCoreListening}
+                  />
+                </div>
               </div>
 
               {/* PAINEL HOLOGRÁFICO DE TELEMETRIA F1 25 (Exibido no HUD quando o F1 25 está ativo ou fixado) */}
