@@ -1,15 +1,20 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 
 // ============================================================================
-// FASE F1.4-C1 — LIVE TRACK MAP (COMPONENTE VISUAL REACT + SVG)
+// FASE F1.4-C2 — STARK PIT WALL · LIVE TRACK MAP (COMPONENTE VISUAL REACT + SVG)
 // Âmbito exclusivo: F1 25 · UDP Format 2026 · 24 Carros
 // - Consome exclusivamente geometria real produzida pela F1.4-A2.2 (`trackMap`)
 //   e posições reais dos carros (`playerMotion` + `opponents[]`).
 // - Zero bibliotecas gráficas externas, zero chamadas HTTP extra, zero polígonos
 //   inventados, zero união artificial entre segmentos disjuntos.
+// - Enquadramento automático com rotação estável (0°/90°) apenas na camada de
+//   apresentação, preservação rigorosa de proporção 1:1 e gestão de etiquetas
+//   por prioridade sem nunca alterar a posição real dos marcadores.
 // ============================================================================
 
 export type F1TrackMapTheme = 'cyan' | 'gold' | 'crimson' | 'emerald';
+export type F1TrackMapVariant = 'compact' | 'race' | 'engineer';
+export type F1TrackMapRotationDeg = 0 | 90;
 
 export interface F1TrackMapClientPoint {
   x: number;
@@ -108,6 +113,8 @@ export interface F1ClientOpponent {
 export interface F1TrackMapTelemetryInput {
   active?: boolean;
   sessionUID?: string | null;
+  sessionType?: number | null;
+  sessionState?: string | null;
   playerCarIndex?: number | null;
   trackId?: number | null;
   trackLength?: number | null;
@@ -131,6 +138,9 @@ export interface F1TrackMapTransform {
   safeSpanX: number;
   safeSpanZ: number;
   scale: number;
+  baseScale: number;
+  zoom: number;
+  rotationDeg: F1TrackMapRotationDeg;
   viewportWidth: number;
   viewportHeight: number;
   padding: number;
@@ -172,22 +182,53 @@ export interface F1TrackMapActiveCar {
   resultStatus: number | null;
 }
 
+export interface F1TrackMapLabelPlacement {
+  carIdx: number;
+  visible: boolean;
+  priority: number;
+  text: string;
+  anchorX: number;
+  anchorY: number;
+  boxX: number;
+  boxY: number;
+  boxW: number;
+  boxH: number;
+  markerX: number;
+  markerY: number;
+  showLeaderLine: boolean;
+}
+
 export interface F1TrackMapThemePalette {
   trackCasing: string;
   trackLine: string;
   trackLineDim: string;
   gridStroke: string;
+  stageBg: string;
   startFinishStroke: string;
   playerRing: string;
   playerFill: string;
+  labelBg: string;
+  labelPlayerBg: string;
+  labelBorder: string;
   badgeBg: string;
   badgeBorder: string;
   accentHex: string;
   primaryHex: string;
 }
 
+export interface F1SessionLapFormatResult {
+  sessionKind: 'RACE' | 'SPRINT' | 'QUALIFYING' | 'PRACTICE' | 'TIME_TRIAL' | 'UNKNOWN';
+  sessionShortCode: string | null;
+  sessionLabelPt: string;
+  lapText: string;
+  compactLapText: string;
+  usesFixedTotalLaps: boolean;
+}
+
 export const F1_TRACK_MAP_MAX_CARS = 24;
 export const F1_TRACK_MAP_CLOSURE_VISUAL_MAX_GAP_M = 40;
+export const F1_TRACK_MAP_ROTATION_GAIN_THRESHOLD = 1.18;
+export const F1_TRACK_MAP_ZOOM_STEPS = [0.85, 1.0, 1.15, 1.3] as const;
 
 const F1_TRACK_NAMES_PT: Record<number, string> = {
   0: 'Melbourne',
@@ -246,52 +287,68 @@ const F1_TEAM_COLORS_HEX: Record<number, string> = {
 
 const THEME_PALETTES: Record<F1TrackMapTheme, F1TrackMapThemePalette> = {
   cyan: {
-    trackCasing: 'rgba(0, 243, 255, 0.22)',
+    trackCasing: 'rgba(0, 243, 255, 0.20)',
     trackLine: '#00F3FF',
     trackLineDim: 'rgba(0, 243, 255, 0.42)',
-    gridStroke: 'rgba(0, 243, 255, 0.08)',
+    gridStroke: 'rgba(0, 243, 255, 0.07)',
+    stageBg: '#020712',
     startFinishStroke: '#FF9900',
     playerRing: '#FFFFFF',
     playerFill: '#00F3FF',
+    labelBg: 'rgba(2, 7, 18, 0.88)',
+    labelPlayerBg: 'rgba(0, 42, 58, 0.94)',
+    labelBorder: 'rgba(0, 243, 255, 0.42)',
     badgeBg: 'rgba(0, 243, 255, 0.12)',
     badgeBorder: 'rgba(0, 243, 255, 0.38)',
     accentHex: '#FF9900',
     primaryHex: '#00F3FF',
   },
   gold: {
-    trackCasing: 'rgba(251, 191, 36, 0.24)',
+    trackCasing: 'rgba(251, 191, 36, 0.22)',
     trackLine: '#FBBF24',
     trackLineDim: 'rgba(251, 191, 36, 0.44)',
-    gridStroke: 'rgba(251, 191, 36, 0.09)',
+    gridStroke: 'rgba(251, 191, 36, 0.08)',
+    stageBg: '#0D0802',
     startFinishStroke: '#00E5FF',
     playerRing: '#FFFBEB',
     playerFill: '#FBBF24',
+    labelBg: 'rgba(17, 11, 4, 0.90)',
+    labelPlayerBg: 'rgba(54, 34, 6, 0.95)',
+    labelBorder: 'rgba(251, 191, 36, 0.48)',
     badgeBg: 'rgba(251, 191, 36, 0.14)',
     badgeBorder: 'rgba(251, 191, 36, 0.40)',
     accentHex: '#00E5FF',
     primaryHex: '#FBBF24',
   },
   crimson: {
-    trackCasing: 'rgba(248, 113, 113, 0.24)',
+    trackCasing: 'rgba(248, 113, 113, 0.22)',
     trackLine: '#F87171',
     trackLineDim: 'rgba(248, 113, 113, 0.44)',
-    gridStroke: 'rgba(248, 113, 113, 0.09)',
+    gridStroke: 'rgba(248, 113, 113, 0.08)',
+    stageBg: '#0F0306',
     startFinishStroke: '#FBBF24',
     playerRing: '#FFF1F2',
     playerFill: '#F87171',
+    labelBg: 'rgba(19, 4, 7, 0.90)',
+    labelPlayerBg: 'rgba(64, 12, 20, 0.95)',
+    labelBorder: 'rgba(248, 113, 113, 0.48)',
     badgeBg: 'rgba(248, 113, 113, 0.14)',
     badgeBorder: 'rgba(248, 113, 113, 0.40)',
     accentHex: '#FBBF24',
     primaryHex: '#F87171',
   },
   emerald: {
-    trackCasing: 'rgba(52, 211, 153, 0.22)',
+    trackCasing: 'rgba(52, 211, 153, 0.20)',
     trackLine: '#34D399',
     trackLineDim: 'rgba(52, 211, 153, 0.44)',
-    gridStroke: 'rgba(52, 211, 153, 0.08)',
+    gridStroke: 'rgba(52, 211, 153, 0.07)',
+    stageBg: '#020E0A',
     startFinishStroke: '#38BDF8',
     playerRing: '#ECFDF5',
     playerFill: '#34D399',
+    labelBg: 'rgba(3, 18, 13, 0.90)',
+    labelPlayerBg: 'rgba(6, 46, 33, 0.95)',
+    labelBorder: 'rgba(52, 211, 153, 0.48)',
     badgeBg: 'rgba(52, 211, 153, 0.14)',
     badgeBorder: 'rgba(52, 211, 153, 0.40)',
     accentHex: '#38BDF8',
@@ -311,6 +368,133 @@ export function resolveF1TrackNamePt(trackId: number | null | undefined): string
   }
   const intId = Math.trunc(trackId);
   return F1_TRACK_NAMES_PT[intId] || `Circuito #${intId}`;
+}
+
+/**
+ * Classificação semântica de sessão e formatação honesta de voltas (Correção Visual C2):
+ * - Corrida/Sprint (15, 16, 17): `VOLTA 8/18` quando totalLaps > 0.
+ * - Qualificação (5..14): `Q1 · VOLTA 3` (NUNCA `VOLTA 3/2`, nem limita volta ao nominal totalLaps).
+ * - Treinos (1..4): `TL1 · VOLTA 7`.
+ * - Contra-relógio (18): `CR · VOLTA 4`.
+ */
+export function formatF1SessionLapLabel(params: {
+  sessionType?: number | null;
+  currentLap?: number | null;
+  totalLaps?: number | null;
+  active?: boolean;
+}): F1SessionLapFormatResult {
+  const { sessionType = null, currentLap = null, totalLaps = null, active = true } = params;
+  const st =
+    typeof sessionType === 'number' && Number.isFinite(sessionType)
+      ? Math.trunc(sessionType)
+      : null;
+  const cur =
+    typeof currentLap === 'number' && Number.isFinite(currentLap) && currentLap > 0
+      ? Math.trunc(currentLap)
+      : null;
+  const tot =
+    typeof totalLaps === 'number' && Number.isFinite(totalLaps) && totalLaps > 0
+      ? Math.trunc(totalLaps)
+      : null;
+
+  let sessionKind: F1SessionLapFormatResult['sessionKind'] = 'UNKNOWN';
+  let sessionShortCode: string | null = null;
+  let sessionLabelPt = 'Sessão';
+
+  if (st !== null && st >= 1 && st <= 4) {
+    sessionKind = 'PRACTICE';
+    sessionShortCode =
+      st === 1 ? 'TL1' : st === 2 ? 'TL2' : st === 3 ? 'TL3' : 'TL';
+    sessionLabelPt =
+      st === 1
+        ? 'Treino Livre 1'
+        : st === 2
+        ? 'Treino Livre 2'
+        : st === 3
+        ? 'Treino Livre 3'
+        : 'Treino Curto';
+  } else if (st !== null && st >= 5 && st <= 14) {
+    sessionKind = 'QUALIFYING';
+    sessionShortCode =
+      st === 5
+        ? 'Q1'
+        : st === 6
+        ? 'Q2'
+        : st === 7
+        ? 'Q3'
+        : st === 8
+        ? 'QUAL'
+        : st === 9
+        ? 'OSQ'
+        : st === 10
+        ? 'SQ1'
+        : st === 11
+        ? 'SQ2'
+        : st === 12
+        ? 'SQ3'
+        : st === 13
+        ? 'SQ'
+        : 'OSQ';
+    sessionLabelPt =
+      st >= 10 ? `Sprint Qualificação (${sessionShortCode})` : `Qualificação (${sessionShortCode})`;
+  } else if (st === 16) {
+    sessionKind = 'SPRINT';
+    sessionShortCode = 'SPRINT';
+    sessionLabelPt = 'Corrida Sprint';
+  } else if (st === 15 || st === 17) {
+    sessionKind = 'RACE';
+    sessionShortCode = 'CORRIDA';
+    sessionLabelPt = 'Corrida';
+  } else if (st === 18) {
+    sessionKind = 'TIME_TRIAL';
+    sessionShortCode = 'CR';
+    sessionLabelPt = 'Contra-relógio';
+  }
+
+  if (!active || cur === null) {
+    return {
+      sessionKind,
+      sessionShortCode,
+      sessionLabelPt,
+      lapText: sessionShortCode ? `${sessionShortCode} · VOLTA --` : 'VOLTA --',
+      compactLapText: 'VOLTA --',
+      usesFixedTotalLaps: false,
+    };
+  }
+
+  const isFixedDistance = sessionKind === 'RACE' || sessionKind === 'SPRINT';
+  // Em corrida/sprint, usa sempre VOLTA cur/tot quando tot válido.
+  // Se sessionType for desconhecido (ex.: snapshot legado sem Packet 1), só mostra /tot se tot >= 5 e cur <= tot (nunca 3/2).
+  const usesFixedTotalLaps =
+    tot !== null &&
+    (isFixedDistance || (sessionKind === 'UNKNOWN' && tot >= 5 && cur <= tot));
+
+  if (usesFixedTotalLaps && tot !== null) {
+    const lapCore = `VOLTA ${cur}/${tot}`;
+    return {
+      sessionKind,
+      sessionShortCode,
+      sessionLabelPt,
+      lapText: sessionKind === 'SPRINT' ? `SPRINT · ${lapCore}` : lapCore,
+      compactLapText: lapCore,
+      usesFixedTotalLaps: true,
+    };
+  }
+
+  const lapCore = `VOLTA ${cur}`;
+  const prefixed =
+    sessionShortCode && sessionKind !== 'RACE'
+      ? `${sessionShortCode} · ${lapCore}`
+      : lapCore;
+
+  return {
+    sessionKind,
+    sessionShortCode,
+    sessionLabelPt,
+    lapText: prefixed,
+    compactLapText: prefixed,
+    usesFixedTotalLaps: false,
+  };
 }
 
 function rgbToHex(r: number, g: number, b: number): string {
@@ -393,9 +577,67 @@ function sanitizeDriverAbbreviation(
 }
 
 /**
+ * Avalia se uma rotação estável de 90° na camada de apresentação melhora
+ * comprovadamente o enquadramento do circuito dentro do viewport sem deformar proporções.
+ */
+export function selectStableTrackMapRotation(params: {
+  safeSpanX: number;
+  safeSpanZ: number;
+  innerW: number;
+  innerH: number;
+  closed?: boolean;
+  coverage?: number;
+  preferredRotationDeg?: F1TrackMapRotationDeg | null;
+  allowAutoRotate?: boolean;
+}): F1TrackMapRotationDeg {
+  const {
+    safeSpanX,
+    safeSpanZ,
+    innerW,
+    innerH,
+    closed = false,
+    coverage = 0,
+    preferredRotationDeg = null,
+    allowAutoRotate = true,
+  } = params;
+
+  if (!allowAutoRotate) return 0;
+
+  const scale0 = Math.min(innerW / safeSpanX, innerH / safeSpanZ);
+  const scale90 = Math.min(innerW / safeSpanZ, innerH / safeSpanX);
+
+  if (!Number.isFinite(scale0) || !Number.isFinite(scale90) || scale0 <= 0) {
+    return 0;
+  }
+
+  // Se já existe uma orientação estável escolhida para esta sessão/circuito, aplica histerese
+  // forte para impedir oscilações durante a condução.
+  if (preferredRotationDeg === 90) {
+    return scale90 >= scale0 * 1.04 ? 90 : 0;
+  }
+  if (preferredRotationDeg === 0) {
+    return scale90 >= scale0 * 1.32 && (closed || coverage >= 0.55) ? 90 : 0;
+  }
+
+  // Escolha inicial: só roda 90° se houver ganho comprovado (>= 18%) de escala útil
+  // e a geometria já tiver eixo dominante claro (evita rodar prematuramente no início da volta).
+  const hasClearAxis =
+    closed ||
+    coverage >= 0.4 ||
+    (safeSpanZ > safeSpanX * 1.35 && innerW > innerH * 1.15) ||
+    (safeSpanX > safeSpanZ * 1.35 && innerH > innerW * 1.15);
+
+  if (hasClearAxis && scale90 >= scale0 * F1_TRACK_MAP_ROTATION_GAIN_THRESHOLD) {
+    return 90;
+  }
+  return 0;
+}
+
+/**
  * Calcula a transformação 2D determinística (mundo -> viewport SVG) preservando
- * rigorosamente a proporção real (aspect ratio 1:1), centragem simétrica, suporte
- * a coordenadas negativas e proteção contra bounds degenerados / divisão por zero.
+ * rigorosamente a proporção real (aspect ratio 1:1), centragem simétrica, rotação
+ * estável de apresentação (0°/90°), zoom visual opcional, suporte a coordenadas
+ * negativas e proteção contra bounds degenerados / divisão por zero.
  */
 export function computeTrackMapTransform(params: {
   bounds: F1TrackMapClientBounds | null | undefined;
@@ -406,21 +648,28 @@ export function computeTrackMapTransform(params: {
   trackLength?: number | null;
   closed?: boolean;
   coverage?: number;
+  zoom?: number;
+  preferredRotationDeg?: F1TrackMapRotationDeg | null;
+  allowAutoRotate?: boolean;
 }): F1TrackMapTransform | null {
   const {
     bounds,
     segments,
     viewportWidth,
     viewportHeight,
-    padding = 18,
+    padding = 24,
     trackLength = null,
     closed = false,
     coverage = 0,
+    zoom = 1.0,
+    preferredRotationDeg = null,
+    allowAutoRotate = true,
   } = params;
 
-  const safeW = Number.isFinite(viewportWidth) ? Math.max(40, viewportWidth) : 320;
-  const safeH = Number.isFinite(viewportHeight) ? Math.max(40, viewportHeight) : 180;
-  const safePad = Math.max(4, Math.min(padding, Math.min(safeW, safeH) * 0.25));
+  const safeW = Number.isFinite(viewportWidth) ? Math.max(40, viewportWidth) : 440;
+  const safeH = Number.isFinite(viewportHeight) ? Math.max(40, viewportHeight) : 220;
+  const safePad = Math.max(6, Math.min(padding, Math.min(safeW, safeH) * 0.24));
+  const safeZoom = Number.isFinite(zoom) ? Math.min(1.5, Math.max(0.75, zoom)) : 1.0;
 
   let minX = Infinity;
   let maxX = -Infinity;
@@ -484,7 +733,22 @@ export function computeTrackMapTransform(params: {
 
   const innerW = Math.max(1, safeW - safePad * 2);
   const innerH = Math.max(1, safeH - safePad * 2);
-  const scale = Math.min(innerW / safeSpanX, innerH / safeSpanZ);
+
+  const rotationDeg = selectStableTrackMapRotation({
+    safeSpanX,
+    safeSpanZ,
+    innerW,
+    innerH,
+    closed,
+    coverage: Number.isFinite(coverage) ? coverage : 0,
+    preferredRotationDeg,
+    allowAutoRotate,
+  });
+
+  const effSpanH = rotationDeg === 90 ? safeSpanZ : safeSpanX;
+  const effSpanV = rotationDeg === 90 ? safeSpanX : safeSpanZ;
+  const baseScale = Math.min(innerW / effSpanH, innerH / effSpanV);
+  const scale = baseScale * safeZoom;
 
   if (!Number.isFinite(scale) || scale <= 0) {
     return null;
@@ -502,27 +766,39 @@ export function computeTrackMapTransform(params: {
     safeSpanX,
     safeSpanZ,
     scale,
+    baseScale,
+    zoom: safeZoom,
+    rotationDeg,
     viewportWidth: safeW,
     viewportHeight: safeH,
     padding: safePad,
   };
 }
 
+/**
+ * Projeta uma coordenada real (worldX, worldZ) para o viewport aplicando a mesma
+ * transformação (translação ao centro + rotação 0°/90° + escala uniforme 1:1)
+ * tanto aos segmentos do circuito como a todos os 24 marcadores de carros.
+ */
 export function projectTrackPoint(
   worldX: number,
   worldZ: number,
   transform: F1TrackMapTransform
 ): F1TrackMapProjectedPoint | null {
   if (!Number.isFinite(worldX) || !Number.isFinite(worldZ)) return null;
-  const sx = transform.viewportWidth / 2 + (worldX - transform.centerX) * transform.scale;
-  const sy = transform.viewportHeight / 2 + (worldZ - transform.centerZ) * transform.scale;
+  const dx = worldX - transform.centerX;
+  const dz = worldZ - transform.centerZ;
+  const rx = transform.rotationDeg === 90 ? -dz : dx;
+  const ry = transform.rotationDeg === 90 ? dx : dz;
+  const sx = transform.viewportWidth / 2 + rx * transform.scale;
+  const sy = transform.viewportHeight / 2 + ry * transform.scale;
   if (!Number.isFinite(sx) || !Number.isFinite(sy)) return null;
   return { sx, sy };
 }
 
 /**
  * Converte os segmentos reais em polilinhas independentes para SVG.
- * REGRA CRÍTICA (T04 / T05):
+ * REGRA CRÍTICA DE INTEGRIDADE GEOMÉTRICA:
  * - NUNCA liga o fim de um segmento ao início de outro.
  * - SÓ fecha visualmente o circuito se `closed === true` E existir exatamente
  *   1 segmento contínuo (>= 3 pontos) cujos extremos reais estejam a <= 40 m.
@@ -634,7 +910,7 @@ export function buildTrackRenderSegments(
           const len = Math.hypot(dx, dy);
           const nx = len > 1e-4 ? -dy / len : 0;
           const ny = len > 1e-4 ? dx / len : -1;
-          const halfTick = 6;
+          const halfTick = 7;
           startFinishMarker = {
             x1: p0.sx - nx * halfTick,
             y1: p0.sy - ny * halfTick,
@@ -653,10 +929,9 @@ export function buildTrackRenderSegments(
 
 /**
  * Resolve e deduplica os carros ativos da grelha (até 24 carros — F1 25 UDP 2026).
- * - Filtra slots vazios/inativos (`resultStatus === 0 | 1`, `teamId === 65535 && raceNumber === 0 && carPosition === null`, sem motion válido).
- * - Nunca descarta um carro ativo apenas por passar em `(0, 0)`.
- * - Nunca duplica o carro do jogador quando presente simultaneamente em `playerMotion` e `opponents[]`.
- * - Ordena o carro do jogador para o fim do array (topo da camada visual).
+ * - Filtra slots vazios/inativos sem descartar carros ativos que passem em (0, 0).
+ * - Nunca duplica o carro do jogador quando presente em `playerMotion` e `opponents[]`.
+ * - Ordena o carro do jogador para o topo da camada visual.
  */
 export function resolveActiveTrackMapCars(params: {
   opponents?: F1ClientOpponent[] | null;
@@ -708,12 +983,10 @@ export function resolveActiveTrackMapCars(params: {
         Boolean(opp.isPlayer) ||
         (resolvedPlayerIdx !== null && opp.carIdx === resolvedPlayerIdx);
 
-      // Filtra slots inválidos ou inativos (0 = Invalid, 1 = Inactive)
       if (opp.resultStatus === 0 || opp.resultStatus === 1) {
         continue;
       }
 
-      // Filtra slots vazios de grelha 24 carros sem participante real nem posição
       const isEmptyGridSlot =
         !isPlayer &&
         (opp.teamId === 65535 || opp.teamId === null) &&
@@ -771,7 +1044,6 @@ export function resolveActiveTrackMapCars(params: {
     }
   }
 
-  // Reconcilia playerMotion sem NUNCA duplicar o carro do jogador
   if (
     playerMotion &&
     Number.isFinite(playerMotion.worldPositionX) &&
@@ -809,7 +1081,6 @@ export function resolveActiveTrackMapCars(params: {
             (typeof playerPitStatus === 'number' && playerPitStatus !== 0),
         });
       } else {
-        // Garante que nenhum outro slot ficou marcado como isPlayer por erro de índice
         for (const [k, rec] of byCarIdx.entries()) {
           if (rec.isPlayer && k !== pIdx) {
             byCarIdx.set(k, { ...rec, isPlayer: false });
@@ -843,7 +1114,6 @@ export function resolveActiveTrackMapCars(params: {
 
   const list = Array.from(byCarIdx.values());
 
-  // Z-order determinístico: retirados no fundo -> adversários ativos -> jogador sempre no topo
   list.sort((a, b) => {
     if (a.isPlayer !== b.isPlayer) return a.isPlayer ? 1 : -1;
     if (a.isRetiredOrDsq !== b.isRetiredOrDsq) {
@@ -851,11 +1121,258 @@ export function resolveActiveTrackMapCars(params: {
     }
     const posA = a.carPosition ?? 99;
     const posB = b.carPosition ?? 99;
-    if (posA !== posB) return posB - posA; // P1 desenhado acima de P20
+    if (posA !== posB) return posB - posA;
     return a.carIdx - b.carIdx;
   });
 
   return list.slice(0, F1_TRACK_MAP_MAX_CARS);
+}
+
+interface LabelRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function rectsOverlap(a: LabelRect, b: LabelRect, margin = 1.5): boolean {
+  return (
+    a.x < b.x + b.w + margin &&
+    a.x + a.w + margin > b.x &&
+    a.y < b.y + b.h + margin &&
+    a.y + a.h + margin > b.y
+  );
+}
+
+/**
+ * Gestão determinística de etiquetas em pelotão compacto (F1.4-C2):
+ * - NUNCA altera a posição real (sx, sy) de qualquer marcador de carro.
+ * - Prioriza: 1) Jogador, 2) Rivais diretos (P±1), 3) Líder (P1), 4) Rivais próximos (P±2 / Top 3),
+ *   5) Carros nas boxes, 6) Restante pelotão por posição oficial.
+ * - Testa 8 posições candidatas ao redor do marcador mantendo a etiqueta dentro do viewport.
+ * - Se todas as posições colidirem numa zona densa, oculta seletivamente a etiqueta secundária
+ *   mantendo o marcador do carro sempre visível.
+ */
+export function layoutTrackMapCarLabels(params: {
+  cars: F1TrackMapActiveCar[];
+  transform: F1TrackMapTransform;
+  showAllLabels: boolean;
+  compactMode?: boolean;
+}): Map<number, F1TrackMapLabelPlacement> {
+  const { cars, transform, showAllLabels, compactMode = false } = params;
+  const placements = new Map<number, F1TrackMapLabelPlacement>();
+  if (!Array.isArray(cars) || cars.length === 0) return placements;
+
+  const playerCar = cars.find((c) => c.isPlayer) || null;
+  const playerPos = playerCar?.carPosition ?? null;
+
+  interface CandidateCar {
+    car: F1TrackMapActiveCar;
+    sx: number;
+    sy: number;
+    priority: number;
+    text: string;
+    boxW: number;
+    boxH: number;
+    radius: number;
+  }
+
+  const candidates: CandidateCar[] = [];
+  const markerDots: Array<{ carIdx: number; x: number; y: number; r: number }> = [];
+
+  for (const car of cars) {
+    const pt = projectTrackPoint(car.worldPositionX, car.worldPositionZ, transform);
+    if (!pt) continue;
+    const radius = car.isPlayer ? (compactMode ? 4.8 : 5.6) : compactMode ? 3.0 : 3.6;
+    markerDots.push({ carIdx: car.carIdx, x: pt.sx, y: pt.sy, r: radius + 1.5 });
+
+    if (car.isRetiredOrDsq) continue;
+    if (!showAllLabels && !car.isPlayer) continue;
+
+    let priority = 100 - (car.carPosition ?? 30);
+    if (car.isPlayer) {
+      priority = 1000;
+    } else if (
+      playerPos !== null &&
+      car.carPosition !== null &&
+      Math.abs(car.carPosition - playerPos) === 1
+    ) {
+      priority = 800;
+    } else if (car.carPosition === 1) {
+      priority = 700;
+    } else if (
+      (playerPos !== null &&
+        car.carPosition !== null &&
+        Math.abs(car.carPosition - playerPos) === 2) ||
+      (car.carPosition !== null && car.carPosition <= 3)
+    ) {
+      priority = 520 - (car.carPosition ?? 20);
+    } else if (car.inPit) {
+      priority = 300 - (car.carPosition ?? 20);
+    }
+
+    const text = car.inPit ? `${car.abbreviation} PIT` : car.abbreviation;
+    const charW = car.isPlayer ? 6.0 : 5.3;
+    const boxW = Math.round(text.length * charW + 8);
+    const boxH = car.isPlayer ? 14 : 12.5;
+
+    candidates.push({
+      car,
+      sx: pt.sx,
+      sy: pt.sy,
+      priority,
+      text,
+      boxW,
+      boxH,
+      radius,
+    });
+  }
+
+  // Em modo compacto, limita etiquetas visíveis a jogador + rivais imediatos + P1 para evitar ruído
+  const maxVisibleLabels = compactMode ? 4 : F1_TRACK_MAP_MAX_CARS;
+
+  candidates.sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    return a.car.carIdx - b.car.carIdx;
+  });
+
+  const placedRects: LabelRect[] = [];
+  const vpW = transform.viewportWidth;
+  const vpH = transform.viewportHeight;
+  const edgePad = 3;
+  let visibleCount = 0;
+
+  for (const item of candidates) {
+    if (!item.car.isPlayer && visibleCount >= maxVisibleLabels) {
+      placements.set(item.car.carIdx, {
+        carIdx: item.car.carIdx,
+        visible: false,
+        priority: item.priority,
+        text: item.text,
+        anchorX: item.sx,
+        anchorY: item.sy,
+        boxX: item.sx,
+        boxY: item.sy,
+        boxW: item.boxW,
+        boxH: item.boxH,
+        markerX: item.sx,
+        markerY: item.sy,
+        showLeaderLine: false,
+      });
+      continue;
+    }
+
+    const gap = item.radius + 4;
+    const offsets: Array<{ dx: number; dy: number; far: boolean }> = [
+      { dx: gap, dy: -item.boxH / 2, far: false }, // direita
+      { dx: gap, dy: -item.boxH - 2, far: false }, // topo-direita
+      { dx: gap, dy: 2, far: false }, // fundo-direita
+      { dx: -gap - item.boxW, dy: -item.boxH / 2, far: false }, // esquerda
+      { dx: -gap - item.boxW, dy: -item.boxH - 2, far: false }, // topo-esquerda
+      { dx: -gap - item.boxW, dy: 2, far: false }, // fundo-esquerda
+      { dx: -item.boxW / 2, dy: -item.radius - item.boxH - 3, far: true }, // topo
+      { dx: -item.boxW / 2, dy: item.radius + 3, far: true }, // fundo
+    ];
+
+    let chosen: { rect: LabelRect; far: boolean } | null = null;
+
+    for (const off of offsets) {
+      const rx = item.sx + off.dx;
+      const ry = item.sy + off.dy;
+      if (
+        rx < edgePad ||
+        ry < edgePad ||
+        rx + item.boxW > vpW - edgePad ||
+        ry + item.boxH > vpH - edgePad
+      ) {
+        continue;
+      }
+
+      const rect: LabelRect = { x: rx, y: ry, w: item.boxW, h: item.boxH };
+      let collides = false;
+
+      for (const prev of placedRects) {
+        if (rectsOverlap(rect, prev, 1.5)) {
+          collides = true;
+          break;
+        }
+      }
+      if (collides) continue;
+
+      // Nunca cobrir o marcador do jogador com etiqueta de adversário
+      if (!item.car.isPlayer && playerCar) {
+        const pDot = markerDots.find((d) => d.carIdx === playerCar.carIdx);
+        if (pDot) {
+          const pRect: LabelRect = {
+            x: pDot.x - pDot.r,
+            y: pDot.y - pDot.r,
+            w: pDot.r * 2,
+            h: pDot.r * 2,
+          };
+          if (rectsOverlap(rect, pRect, 1)) {
+            continue;
+          }
+        }
+      }
+
+      chosen = { rect, far: off.far };
+      break;
+    }
+
+    // O jogador tem sempre etiqueta garantida (clampada ao viewport se encostado à borda)
+    if (!chosen && item.car.isPlayer) {
+      const clampedX = Math.min(
+        Math.max(edgePad, item.sx + gap),
+        Math.max(edgePad, vpW - item.boxW - edgePad)
+      );
+      const clampedY = Math.min(
+        Math.max(edgePad, item.sy - item.boxH / 2),
+        Math.max(edgePad, vpH - item.boxH - edgePad)
+      );
+      chosen = {
+        rect: { x: clampedX, y: clampedY, w: item.boxW, h: item.boxH },
+        far: false,
+      };
+    }
+
+    if (chosen) {
+      placedRects.push(chosen.rect);
+      visibleCount += 1;
+      placements.set(item.car.carIdx, {
+        carIdx: item.car.carIdx,
+        visible: true,
+        priority: item.priority,
+        text: item.text,
+        anchorX: chosen.rect.x + 4,
+        anchorY: chosen.rect.y + chosen.rect.h - 3.2,
+        boxX: chosen.rect.x,
+        boxY: chosen.rect.y,
+        boxW: chosen.rect.w,
+        boxH: chosen.rect.h,
+        markerX: item.sx,
+        markerY: item.sy,
+        showLeaderLine: chosen.far,
+      });
+    } else {
+      placements.set(item.car.carIdx, {
+        carIdx: item.car.carIdx,
+        visible: false,
+        priority: item.priority,
+        text: item.text,
+        anchorX: item.sx,
+        anchorY: item.sy,
+        boxX: item.sx,
+        boxY: item.sy,
+        boxW: item.boxW,
+        boxH: item.boxH,
+        markerX: item.sx,
+        markerY: item.sy,
+        showLeaderLine: false,
+      });
+    }
+  }
+
+  return placements;
 }
 
 export function resolveTrackMapStatusMeta(
@@ -864,53 +1381,59 @@ export function resolveTrackMapStatusMeta(
 ): {
   label: string;
   toneClass: string;
+  dataAvailabilityLabel: string;
   isStale: boolean;
 } {
   if (!telemetryActive && (!trackMap || !trackMap.available)) {
     return {
       label: 'SESSÃO INATIVA',
-      toneClass: 'text-slate-400 border-slate-500/35 bg-slate-900/50',
+      toneClass: 'text-slate-400',
+      dataAvailabilityLabel: 'SEM SINAL UDP',
       isStale: true,
     };
   }
   if (!trackMap || (!trackMap.available && trackMap.observedBuckets === 0)) {
     return {
       label: 'SEM GEOMETRIA',
-      toneClass: 'text-amber-300 border-amber-400/35 bg-amber-500/10',
+      toneClass: 'text-amber-300',
+      dataAvailabilityLabel: telemetryActive ? 'UDP ATIVO' : 'INDISPONÍVEL',
       isStale: false,
     };
   }
   if (!trackMap.freshness?.fresh) {
     return {
       label: 'DESATUALIZADO',
-      toneClass: 'text-amber-300 border-amber-400/40 bg-amber-500/10',
+      toneClass: 'text-amber-300',
+      dataAvailabilityLabel: 'DADOS DESATUALIZADOS',
       isStale: true,
     };
   }
   if (trackMap.closed && trackMap.source === 'player_confirmed') {
     return {
       label: 'CIRCUITO FECHADO',
-      toneClass: 'text-emerald-300 border-emerald-400/45 bg-emerald-500/15',
+      toneClass: 'text-emerald-300',
+      dataAvailabilityLabel: 'GEOMETRIA CONFIRMADA',
       isStale: false,
     };
   }
   if (trackMap.source === 'player_confirmed') {
     return {
       label: 'CONFIRMADO (PARCIAL)',
-      toneClass: 'text-cyan-200 border-cyan-400/40 bg-cyan-500/15',
+      toneClass: 'text-cyan-200',
+      dataAvailabilityLabel: 'DADOS REAIS',
       isStale: false,
     };
   }
   return {
     label: 'EM CONSTRUÇÃO',
-    toneClass: 'text-amber-200 border-amber-400/40 bg-amber-500/10',
+    toneClass: 'text-amber-200',
+    dataAvailabilityLabel: 'CAPTURA EM CURSO',
     isStale: false,
   };
 }
 
 // ============================================================================
 // CAMADA 1 (MEMOIZADA): GEOMETRIA DO CIRCUITO
-// Só redesenha quando a geometria/bounds/estado/dimensões ou tema mudam.
 // ============================================================================
 
 interface TrackGeometrySvgLayerProps {
@@ -935,7 +1458,7 @@ const TrackGeometrySvgLayer = React.memo<TrackGeometrySvgLayerProps>(
 
     return (
       <g className="f1-track-geometry-layer">
-        {/* Grelha tática subtil de telemetria */}
+        {/* Grelha técnica subtil de referência */}
         <line
           x1={viewportWidth * 0.25}
           y1={8}
@@ -976,7 +1499,7 @@ const TrackGeometrySvgLayer = React.memo<TrackGeometrySvgLayerProps>(
               key={`seg-pt-${idx}`}
               cx={seg.firstScreen.sx}
               cy={seg.firstScreen.sy}
-              r={2.5}
+              r={2.8}
               fill={strokeMain}
             />
           ) : (
@@ -985,7 +1508,15 @@ const TrackGeometrySvgLayer = React.memo<TrackGeometrySvgLayerProps>(
                 points={seg.pointsAttr}
                 fill="none"
                 stroke={palette.trackCasing}
-                strokeWidth={7}
+                strokeWidth={9}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              <polyline
+                points={seg.pointsAttr}
+                fill="none"
+                stroke="#0B1220"
+                strokeWidth={5.2}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -993,7 +1524,7 @@ const TrackGeometrySvgLayer = React.memo<TrackGeometrySvgLayerProps>(
                 points={seg.pointsAttr}
                 fill="none"
                 stroke={strokeMain}
-                strokeWidth={2.4}
+                strokeWidth={2.5}
                 strokeLinecap="round"
                 strokeLinejoin="round"
               />
@@ -1009,15 +1540,18 @@ const TrackGeometrySvgLayer = React.memo<TrackGeometrySvgLayerProps>(
               y1={startFinishMarker.y1}
               x2={startFinishMarker.x2}
               y2={startFinishMarker.y2}
-              stroke={palette.startFinishStroke}
-              strokeWidth={2.4}
+              stroke="#FFFFFF"
+              strokeWidth={3.4}
               strokeLinecap="round"
             />
-            <circle
-              cx={startFinishMarker.cx}
-              cy={startFinishMarker.cy}
-              r={2}
-              fill={palette.startFinishStroke}
+            <line
+              x1={startFinishMarker.x1}
+              y1={startFinishMarker.y1}
+              x2={startFinishMarker.x2}
+              y2={startFinishMarker.y2}
+              stroke={palette.startFinishStroke}
+              strokeWidth={2}
+              strokeLinecap="round"
             />
           </g>
         )}
@@ -1028,7 +1562,7 @@ const TrackGeometrySvgLayer = React.memo<TrackGeometrySvgLayerProps>(
 TrackGeometrySvgLayer.displayName = 'TrackGeometrySvgLayer';
 
 // ============================================================================
-// CAMADA 2 (ATUALIZAÇÃO LEVE): CARROS EM TEMPO REAL (ATÉ 24 CARROS)
+// CAMADA 2 (ATUALIZAÇÃO LEVE): CARROS EM TEMPO REAL + ETIQUETAS PRIORITÁRIAS
 // ============================================================================
 
 interface TrackCarsSvgLayerProps {
@@ -1036,12 +1570,25 @@ interface TrackCarsSvgLayerProps {
   transform: F1TrackMapTransform;
   palette: F1TrackMapThemePalette;
   showLabels: boolean;
+  compactMode: boolean;
 }
 
 const TrackCarsSvgLayer = React.memo<TrackCarsSvgLayerProps>(
-  ({ cars, transform, palette, showLabels }) => {
+  ({ cars, transform, palette, showLabels, compactMode }) => {
+    const labelPlacements = useMemo(
+      () =>
+        layoutTrackMapCarLabels({
+          cars,
+          transform,
+          showAllLabels: showLabels,
+          compactMode,
+        }),
+      [cars, transform, showLabels, compactMode]
+    );
+
     return (
       <g className="f1-track-cars-layer">
+        {/* Camada 2A: Marcadores de todos os carros nas suas coordenadas reais exatas */}
         {cars.map((car) => {
           const pt = projectTrackPoint(
             car.worldPositionX,
@@ -1050,22 +1597,28 @@ const TrackCarsSvgLayer = React.memo<TrackCarsSvgLayerProps>(
           );
           if (!pt) return null;
 
-          const opacity = car.isRetiredOrDsq ? 0.32 : car.inPit ? 0.78 : 1;
-          const radius = car.isPlayer ? 5.2 : 3.5;
+          const opacity = car.isRetiredOrDsq ? 0.3 : car.inPit ? 0.78 : 1;
+          const radius = car.isPlayer
+            ? compactMode
+              ? 4.8
+              : 5.6
+            : compactMode
+            ? 3.0
+            : 3.6;
 
           return (
             <g
-              key={`car-${car.carIdx}`}
+              key={`car-dot-${car.carIdx}`}
               transform={`translate(${pt.sx.toFixed(1)}, ${pt.sy.toFixed(1)})`}
               opacity={opacity}
             >
               {car.isPlayer && (
                 <circle
-                  r={8.5}
+                  r={radius + 3.6}
                   fill="none"
                   stroke={palette.playerRing}
-                  strokeWidth={1.3}
-                  strokeOpacity={0.85}
+                  strokeWidth={1.5}
+                  strokeOpacity={0.92}
                 />
               )}
               {car.inPit && (
@@ -1073,7 +1626,7 @@ const TrackCarsSvgLayer = React.memo<TrackCarsSvgLayerProps>(
                   r={radius + 2.4}
                   fill="none"
                   stroke="#FBBF24"
-                  strokeWidth={1}
+                  strokeWidth={1.1}
                   strokeDasharray="2,1.5"
                 />
               )}
@@ -1081,37 +1634,53 @@ const TrackCarsSvgLayer = React.memo<TrackCarsSvgLayerProps>(
                 r={radius}
                 fill={car.colorHex}
                 stroke={car.isPlayer ? palette.playerRing : '#020712'}
-                strokeWidth={car.isPlayer ? 1.8 : 1.1}
+                strokeWidth={car.isPlayer ? 2.0 : 1.2}
               />
-              {(showLabels || car.isPlayer) && !car.isRetiredOrDsq && (
-                <g transform={`translate(${radius + 3.5}, 3)`}>
-                  <text
-                    x={0}
-                    y={0}
-                    fontSize={car.isPlayer ? 9.5 : 8}
-                    fontWeight={car.isPlayer ? 700 : 600}
-                    fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
-                    fill="#020712"
-                    stroke="#020712"
-                    strokeWidth={2.6}
-                    paintOrder="stroke"
-                  >
-                    {car.abbreviation}
-                    {car.inPit ? ' PIT' : ''}
-                  </text>
-                  <text
-                    x={0}
-                    y={0}
-                    fontSize={car.isPlayer ? 9.5 : 8}
-                    fontWeight={car.isPlayer ? 700 : 600}
-                    fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
-                    fill={car.isPlayer ? '#FFFFFF' : '#E2E8F0'}
-                  >
-                    {car.abbreviation}
-                    {car.inPit ? ' PIT' : ''}
-                  </text>
-                </g>
+            </g>
+          );
+        })}
+
+        {/* Camada 2B: Etiquetas legíveis posicionadas sem colisão acima dos marcadores */}
+        {cars.map((car) => {
+          const place = labelPlacements.get(car.carIdx);
+          if (!place || !place.visible) return null;
+
+          const boxCenterX = place.boxX + place.boxW / 2;
+          const boxCenterY = place.boxY + place.boxH / 2;
+
+          return (
+            <g key={`car-lbl-${car.carIdx}`} pointerEvents="none">
+              {place.showLeaderLine && (
+                <line
+                  x1={place.markerX.toFixed(1)}
+                  y1={place.markerY.toFixed(1)}
+                  x2={boxCenterX.toFixed(1)}
+                  y2={boxCenterY.toFixed(1)}
+                  stroke={car.isPlayer ? palette.playerRing : car.colorHex}
+                  strokeWidth={0.8}
+                  strokeOpacity={0.65}
+                />
               )}
+              <rect
+                x={place.boxX.toFixed(1)}
+                y={place.boxY.toFixed(1)}
+                width={place.boxW}
+                height={place.boxH}
+                rx={2.5}
+                fill={car.isPlayer ? palette.labelPlayerBg : palette.labelBg}
+                stroke={car.isPlayer ? palette.playerRing : palette.labelBorder}
+                strokeWidth={car.isPlayer ? 1.1 : 0.7}
+              />
+              <text
+                x={place.anchorX.toFixed(1)}
+                y={place.anchorY.toFixed(1)}
+                fontSize={car.isPlayer ? 9.5 : 8.2}
+                fontWeight={car.isPlayer ? 700 : 600}
+                fontFamily="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace"
+                fill={car.isPlayer ? '#FFFFFF' : '#E2E8F0'}
+              >
+                {place.text}
+              </text>
             </g>
           );
         })}
@@ -1122,7 +1691,7 @@ const TrackCarsSvgLayer = React.memo<TrackCarsSvgLayerProps>(
 TrackCarsSvgLayer.displayName = 'TrackCarsSvgLayer';
 
 // ============================================================================
-// COMPONENTE PRINCIPAL: F1TrackMapPanel
+// COMPONENTE PRINCIPAL: F1TrackMapPanel (STARK PIT WALL)
 // ============================================================================
 
 export interface F1TrackMapPanelProps {
@@ -1130,19 +1699,32 @@ export interface F1TrackMapPanelProps {
   f1Telemetry: F1TrackMapTelemetryInput | null;
   hudTheme: F1TrackMapTheme;
   ecoMode?: boolean;
+  variant?: F1TrackMapVariant;
+  fillContainer?: boolean;
 }
 
 export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
   trackMap,
   f1Telemetry,
   hudTheme,
+  variant = 'race',
+  fillContainer = false,
 }) => {
+  const isCompact = variant === 'compact';
   const stageRef = useRef<HTMLDivElement | null>(null);
+  const stableRotationRef = useRef<{
+    sessionKey: string;
+    rotationDeg: F1TrackMapRotationDeg;
+  } | null>(null);
+
   const [viewport, setViewport] = useState<{ width: number; height: number }>({
-    width: 440,
-    height: 176,
+    width: fillContainer ? 440 : 560,
+    height: isCompact ? 104 : fillContainer ? 186 : 236,
   });
   const [showAllLabels, setShowAllLabels] = useState<boolean>(true);
+  const [mapZoomIdx, setMapZoomIdx] = useState<number>(1); // 1.0x (100%)
+
+  const mapZoom = F1_TRACK_MAP_ZOOM_STEPS[mapZoomIdx] ?? 1.0;
 
   useEffect(() => {
     const el = stageRef.current;
@@ -1150,8 +1732,11 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
 
     const updateSize = () => {
       const rect = el.getBoundingClientRect();
-      const nextW = Math.max(220, Math.round(rect.width));
-      const nextH = Math.max(140, Math.round(rect.height));
+      const nextW = Math.max(200, Math.round(rect.width));
+      const nextH = Math.max(
+        isCompact ? 92 : fillContainer ? 148 : 180,
+        Math.round(rect.height)
+      );
       setViewport((prev) =>
         prev.width === nextW && prev.height === nextH
           ? prev
@@ -1163,13 +1748,12 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
     const observer = new ResizeObserver(updateSize);
     observer.observe(el);
     return () => observer.disconnect();
-  }, []);
+  }, [isCompact, fillContainer]);
 
   const palette = useMemo(() => resolveF1TrackMapPalette(hudTheme), [hudTheme]);
   const telemetryActive = Boolean(f1Telemetry?.active);
 
-  const effectiveTrackId =
-    trackMap?.trackId ?? f1Telemetry?.trackId ?? null;
+  const effectiveTrackId = trackMap?.trackId ?? f1Telemetry?.trackId ?? null;
   const trackName = useMemo(
     () => resolveF1TrackNamePt(effectiveTrackId),
     [effectiveTrackId]
@@ -1184,7 +1768,8 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
     [trackMap, telemetryActive]
   );
 
-  // Assinatura estável de geometria para evitar reconstrução do traçado quando só os carros mexem
+  const sessionKey = `${f1Telemetry?.sessionUID || 'nosess'}|${effectiveTrackId ?? 'notrk'}`;
+
   const geometrySignature = useMemo(() => {
     if (!trackMap) return 'none';
     const b = trackMap.bounds;
@@ -1196,6 +1781,9 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
 
   const geometryModel = useMemo(() => {
     if (!trackMap || !trackMap.segments || trackMap.segments.length === 0) {
+      if (stableRotationRef.current?.sessionKey !== sessionKey) {
+        stableRotationRef.current = null;
+      }
       return {
         transform: null as F1TrackMapTransform | null,
         renderSegments: [] as F1TrackMapRenderSegment[],
@@ -1203,16 +1791,31 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
       };
     }
 
+    const prevRot =
+      stableRotationRef.current?.sessionKey === sessionKey
+        ? stableRotationRef.current.rotationDeg
+        : null;
+
     const transform = computeTrackMapTransform({
       bounds: trackMap.bounds,
       segments: trackMap.segments,
       viewportWidth: viewport.width,
       viewportHeight: viewport.height,
-      padding: 18,
+      padding: isCompact ? 14 : fillContainer ? 18 : 24,
       trackLength: trackMap.trackLength ?? f1Telemetry?.trackLength ?? null,
       closed: trackMap.closed,
       coverage: trackMap.coverage,
+      zoom: mapZoom,
+      preferredRotationDeg: prevRot,
+      allowAutoRotate: true,
     });
+
+    if (transform) {
+      stableRotationRef.current = {
+        sessionKey,
+        rotationDeg: transform.rotationDeg,
+      };
+    }
 
     const { renderSegments, startFinishMarker } = buildTrackRenderSegments(
       trackMap.segments,
@@ -1224,9 +1827,13 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     geometrySignature,
+    sessionKey,
     viewport.width,
     viewport.height,
     f1Telemetry?.trackLength,
+    mapZoom,
+    isCompact,
+    fillContainer,
   ]);
 
   const activeCars = useMemo(() => {
@@ -1251,53 +1858,81 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
     palette.playerFill,
   ]);
 
-  const currentLap = f1Telemetry?.currentLap ?? 0;
-  const totalLaps = f1Telemetry?.totalLaps ?? null;
-  const lapLabel =
-    currentLap > 0
-      ? totalLaps && totalLaps > 0
-        ? `Volta ${currentLap}/${totalLaps}`
-        : `Volta ${currentLap}`
-      : 'Volta --';
+  const lapMeta = useMemo(
+    () =>
+      formatF1SessionLapLabel({
+        sessionType: f1Telemetry?.sessionType ?? null,
+        currentLap: f1Telemetry?.currentLap ?? null,
+        totalLaps: f1Telemetry?.totalLaps ?? null,
+        active: telemetryActive,
+      }),
+    [
+      f1Telemetry?.sessionType,
+      f1Telemetry?.currentLap,
+      f1Telemetry?.totalLaps,
+      telemetryActive,
+    ]
+  );
 
   const hasRenderableGeometry =
     geometryModel.transform !== null && geometryModel.renderSegments.length > 0;
 
   return (
     <div
-      className="stark-card rounded-lg px-2.5 py-2 space-y-1.5"
+      className={`stark-card rounded-lg px-2 py-1.5 ${
+        fillContainer ? 'h-full flex flex-col gap-1' : 'space-y-1'
+      }`}
       data-testid="f1-live-track-map"
     >
-      {/* Cabeçalho tático: LIVE TRACK MAP · Circuito · Volta · Cobertura · Estado */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono text-[9.5px]">
+      {/* Cabeçalho técnico limpo (sem cápsulas redundantes): Circuito · Progresso · Carros · Estado */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono text-[9.5px] shrink-0">
         <div className="flex items-center gap-1.5 min-w-0">
           <span className="font-bold tracking-wider uppercase stark-text-primary shrink-0">
-            LIVE TRACK MAP
+            MAPA DE PISTA
           </span>
-          <span className="stark-text-dim">·</span>
+          <span className="stark-text-dim" aria-hidden="true">
+            ·
+          </span>
           <span className="font-semibold stark-text-strong truncate">
             {trackName}
           </span>
+          {geometryModel.transform?.rotationDeg === 90 && (
+            <span className="text-[8.5px] stark-text-dim shrink-0">90°</span>
+          )}
         </div>
 
-        <div className="flex items-center gap-1.5 flex-wrap">
-          <span className="stark-text-muted tabular-nums">{lapLabel}</span>
-          <span className="stark-text-dim">·</span>
-          <span className="stark-text-strong font-semibold tabular-nums">
-            {coveragePct}%
+        <div className="flex items-center gap-1.5 flex-wrap tabular-nums text-[9px]">
+          <span className="stark-text-muted">{lapMeta.compactLapText}</span>
+          <span className="stark-text-dim" aria-hidden="true">
+            ·
           </span>
-          <span
-            className={`px-1.5 py-0.5 rounded border text-[8.5px] font-bold tracking-wider uppercase ${statusMeta.toneClass}`}
-          >
+          <span className="stark-text-strong font-bold">{coveragePct}%</span>
+          <span className="stark-text-dim" aria-hidden="true">
+            ·
+          </span>
+          <span className="stark-text-muted">
+            {activeCars.length}/{F1_TRACK_MAP_MAX_CARS}
+          </span>
+          <span className="stark-text-dim" aria-hidden="true">
+            ·
+          </span>
+          <span className={`font-bold tracking-wide uppercase ${statusMeta.toneClass}`}>
             {statusMeta.label}
           </span>
         </div>
       </div>
 
-      {/* Palco SVG responsivo com separação de camadas (Geometria memoizada vs Carros ao vivo) */}
+      {/* Palco SVG dominante e responsivo */}
       <div
         ref={stageRef}
-        className="relative w-full h-44 rounded-md border border-[var(--stark-border-subtle)] bg-[#020712]/80 overflow-hidden"
+        className={`relative w-full rounded-md border border-[var(--stark-border-subtle)] overflow-hidden ${
+          isCompact
+            ? 'h-[98px]'
+            : fillContainer
+            ? 'flex-1 min-h-[164px]'
+            : 'h-48 sm:h-56'
+        }`}
+        style={{ backgroundColor: palette.stageBg }}
       >
         {hasRenderableGeometry && geometryModel.transform ? (
           <svg
@@ -1322,16 +1957,17 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
               transform={geometryModel.transform}
               palette={palette}
               showLabels={showAllLabels}
+              compactMode={isCompact}
             />
           </svg>
         ) : (
           <div className="w-full h-full flex flex-col items-center justify-center text-center px-3 font-mono">
-            <span className="text-[10px] font-bold tracking-widest uppercase stark-text-primary">
+            <span className="text-[10.5px] font-bold tracking-widest uppercase stark-text-primary">
               {telemetryActive
                 ? 'A RECONSTRUIR TRAÇADO REAL DO CIRCUITO...'
                 : 'AGUARDANDO SESSÃO F1 25 (UDP 2026)'}
             </span>
-            <span className="text-[9px] stark-text-dim mt-1">
+            <span className="text-[9.5px] stark-text-dim mt-1">
               {telemetryActive
                 ? 'Geometria gerada em tempo real a partir das coordenadas do monolugar.'
                 : 'Sem coordenadas reais ativas. O circuito surgirá automaticamente em pista.'}
@@ -1339,23 +1975,58 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
           </div>
         )}
 
-        {/* Rodapé discreto interno com contagem da grelha e alternância de etiquetas */}
-        <div className="absolute bottom-1 left-1.5 right-1.5 flex items-center justify-between pointer-events-none font-mono text-[8.5px]">
+        {/* Rodapé técnico discreto com disponibilidade, controlo de escala visual do mapa e etiquetas */}
+        <div className="absolute bottom-1.5 left-2 right-2 flex items-center justify-between gap-2 pointer-events-none font-mono text-[9px]">
           <span className="px-1.5 py-0.5 rounded bg-[#020712]/80 border border-[var(--stark-border-subtle)] stark-text-muted tabular-nums">
-            {activeCars.length}/{F1_TRACK_MAP_MAX_CARS} CARROS
+            {statusMeta.dataAvailabilityLabel}
             {trackMap && trackMap.totalBuckets > 0
-              ? ` · ${trackMap.observedBuckets}/${trackMap.totalBuckets} PTS`
+              ? ` · ${trackMap.observedBuckets}/${trackMap.totalBuckets} pts`
               : ''}
           </span>
-          {hasRenderableGeometry && (
-            <button
-              type="button"
-              onClick={() => setShowAllLabels((v) => !v)}
-              className="pointer-events-auto px-1.5 py-0.5 rounded bg-[#020712]/85 border border-[var(--stark-border-subtle)] stark-text-muted hover:stark-text-strong transition-colors"
-              title="Alternar abreviaturas dos adversários no mapa"
-            >
-              {showAllLabels ? 'SIGLAS: ON' : 'SIGLAS: JOGADOR'}
-            </button>
+
+          {hasRenderableGeometry && !isCompact && (
+            <div className="flex items-center gap-1 pointer-events-auto">
+              <button
+                type="button"
+                disabled={mapZoomIdx <= 0}
+                onClick={() => setMapZoomIdx((i) => Math.max(0, i - 1))}
+                className="px-1.5 py-0.5 rounded bg-[#020712]/88 border border-[var(--stark-border-subtle)] stark-text-muted hover:stark-text-strong disabled:opacity-40 transition-colors cursor-pointer"
+                title="Reduzir escala visual do mapa"
+                aria-label="Reduzir escala do mapa"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                onClick={() => setMapZoomIdx(1)}
+                className="px-1.5 py-0.5 rounded bg-[#020712]/88 border border-[var(--stark-border-subtle)] stark-text-strong tabular-nums hover:border-[var(--stark-primary)] transition-colors cursor-pointer"
+                title="Repor escala visual do mapa para 100%"
+              >
+                {Math.round(mapZoom * 100)}%
+              </button>
+              <button
+                type="button"
+                disabled={mapZoomIdx >= F1_TRACK_MAP_ZOOM_STEPS.length - 1}
+                onClick={() =>
+                  setMapZoomIdx((i) =>
+                    Math.min(F1_TRACK_MAP_ZOOM_STEPS.length - 1, i + 1)
+                  )
+                }
+                className="px-1.5 py-0.5 rounded bg-[#020712]/88 border border-[var(--stark-border-subtle)] stark-text-muted hover:stark-text-strong disabled:opacity-40 transition-colors cursor-pointer"
+                title="Ampliar escala visual do mapa"
+                aria-label="Ampliar escala do mapa"
+              >
+                +
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAllLabels((v) => !v)}
+                className="px-1.5 py-0.5 rounded bg-[#020712]/88 border border-[var(--stark-border-subtle)] stark-text-muted hover:stark-text-strong transition-colors cursor-pointer whitespace-nowrap"
+                title="Alternar siglas dos adversários no mapa"
+              >
+                {showAllLabels ? 'SIGLAS: AUTO' : 'SIGLAS: JOGADOR'}
+              </button>
+            </div>
           )}
         </div>
       </div>
