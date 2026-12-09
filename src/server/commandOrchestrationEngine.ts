@@ -45,7 +45,17 @@ import {
   consumePendingConfirmationToken,
   invalidatePendingConfirmationsForSession,
 } from './windowsAutomation';
-import { matchF1OverlayVoiceCommand } from './f1OverlayEngine';
+import { Type, type FunctionDeclaration } from '@google/genai';
+import {
+  matchF1OverlayVoiceCommand,
+  resolvePendingF1OverlayClarification,
+  normalizeF1OverlayPtUtterance,
+  getPendingF1OverlayClarification,
+  clearPendingF1OverlayClarification,
+  starkF1OverlayManager,
+  buildTruthfulF1OverlayReply,
+  type F1OverlayMode,
+} from './f1OverlayEngine';
 import {
   executarComandoPCDeclaration,
   executarRotinaPCDeclaration,
@@ -113,6 +123,348 @@ import {
   deleteAuthoritativeTimerOrAlarmOnServer,
   executeAuthoritativeTimerOrAlarmVoiceAction,
 } from './authoritativeTimersAndAlarmsEngine';
+
+const ALLOWED_F1_OVERLAY_FALLBACK_ACTIONS = new Set([
+  'ativar_overlay',
+  'desativar_overlay',
+  'modo_compact',
+  'modo_race',
+  'modo_engineer',
+  'aumentar_overlay',
+  'diminuir_overlay',
+  'escala_overlay',
+  'repor_tamanho_overlay',
+  'mover_overlay',
+  'travar_overlay',
+]);
+
+/**
+ * HOTFIX 01-B (Correção 03): Declaração oficial de `controlarOverlayF1` no fallback Gemini,
+ * reutilizando integralmente o contrato existente em `starkF1OverlayManager` e `App.tsx:5135`.
+ */
+export const controlarOverlayF1Declaration: FunctionDeclaration = {
+  name: 'controlarOverlayF1',
+  description:
+    'Controla EXCLUSIVAMENTE a overlay visual STARK PIT WALL do F1 25 (abrir, fechar, alternar modo visual compacto/corrida/engenheiro, ajustar escala 75%-150%, repor tamanho, desbloquear/mover ou bloquear click-through). PROIBIDO usar para ativar/desativar o engenheiro de pista por voz (`f1_engenheiro_pista`) e PROIBIDO usar para NVIDIA/GeForce Overlay (`nvidia_overlay`/`nvidia_fps`).',
+  parameters: {
+    type: Type.OBJECT,
+    properties: {
+      acao: {
+        type: Type.STRING,
+        description:
+          'Ação permitida: "ativar_overlay", "desativar_overlay", "modo_compact", "modo_race", "modo_engineer", "aumentar_overlay", "diminuir_overlay", "escala_overlay", "repor_tamanho_overlay", "mover_overlay" ou "travar_overlay".',
+      },
+      escalaPercentagem: {
+        type: Type.NUMBER,
+        description:
+          'Opcional (apenas para "escala_overlay"): percentagem entre 75 e 150 (ex.: 75, 100, 125, 150).',
+      },
+    },
+    required: ['acao'],
+  },
+};
+
+function normalizePtOverlayIntentText(raw: string): string {
+  return normalizeF1OverlayPtUtterance(raw).norm;
+}
+
+export interface F1OverlayVsEngineerGuardResult {
+  allow: boolean;
+  reason: string;
+  clarificationReply?: string;
+}
+
+/**
+ * HOTFIX 01-B + HOTFIX 02 (VOICE-01 / VOICE-02): Portão determinístico independente do modelo que impede
+ * colisão entre Overlay Visual F1 (`controlarOverlayF1`), Engenheiro de Pista por Voz
+ * (`controlarSistemaWindows.f1_engenheiro_pista`) e NVIDIA Overlay, bem como falsos
+ * positivos em frases negativas, ambíguas ou não relacionadas.
+ */
+export function evaluateF1OverlayVsEngineerGuard(
+  rawUserText: string,
+  fc: { name?: string; args?: Record<string, unknown> },
+  options?: { sessionId?: string | null; nowMs?: number }
+): F1OverlayVsEngineerGuardResult {
+  const parsed = normalizeF1OverlayPtUtterance(rawUserText);
+  const norm = parsed.norm;
+  const fcName = String(fc?.name || '').trim();
+  const fcArgs = (fc?.args || {}) as Record<string, unknown>;
+  const op = String(fcArgs.operacao || '').trim().toLowerCase();
+
+  const mentionsNvidia = parsed.mentionsNvidia;
+  const hasExplicitOverlayTerm = parsed.hasExplicitVisualTarget;
+  const hasVisualOverlayModeOrLayout =
+    hasExplicitOverlayTerm ||
+    /\b(?:modo\s+compact[oa]|modo\s+corrida|pit\s*wall|click[\s-]*through|repor\s+o?\s*tamanho|permite\s+mover)\b/.test(
+      norm
+    );
+  const hasRaceEngineerPhrase = parsed.hasRaceEngineerPhrase;
+  const hasNegativeCancellation = parsed.hasRealNegation;
+
+  // 1) Proteção de `controlarSistemaWindows(operacao="f1_engenheiro_pista")`
+  if (fcName === 'controlarSistemaWindows' && op === 'f1_engenheiro_pista') {
+    if (mentionsNvidia) {
+      return {
+        allow: false,
+        reason: 'nvidia_overlay_not_race_engineer',
+        clarificationReply:
+          'Não alterei o engenheiro de pista porque o pedido refere-se à NVIDIA Overlay, chefe.',
+      };
+    }
+    if (hasVisualOverlayModeOrLayout && !hasRaceEngineerPhrase) {
+      return {
+        allow: false,
+        reason: 'visual_overlay_must_not_trigger_race_engineer',
+        clarificationReply:
+          'Não alterei o engenheiro de pista porque o pedido refere-se à overlay visual F1, chefe. Repita a ação pretendida para a overlay.',
+      };
+    }
+    if (hasNegativeCancellation) {
+      return {
+        allow: false,
+        reason: 'negative_intent_blocked_race_engineer',
+        clarificationReply:
+          'Entendido, não fiz qualquer alteração no engenheiro de pista, chefe.',
+      };
+    }
+    if (!/\b(?:engenheiro|race\s+engineer|radio\s+de\s+pista)\b/.test(norm)) {
+      return {
+        allow: false,
+        reason: 'missing_explicit_race_engineer_intent',
+        clarificationReply:
+          'O pedido ficou ambíguo e não alterei o engenheiro de pista por segurança, chefe. Diga explicitamente se pretende ativar ou desativar o engenheiro de pista ou alterar a overlay visual.',
+      };
+    }
+    return { allow: true, reason: 'explicit_race_engineer_intent' };
+  }
+
+  // 2) Proteção de `controlarOverlayF1` no fallback Gemini
+  if (fcName === 'controlarOverlayF1') {
+    const acao = String(fcArgs.acao || '').trim().toLowerCase();
+    if (!ALLOWED_F1_OVERLAY_FALLBACK_ACTIONS.has(acao)) {
+      return {
+        allow: false,
+        reason: 'invalid_overlay_action',
+        clarificationReply:
+          'Ação de overlay não reconhecida; nenhuma alteração foi aplicada, chefe.',
+      };
+    }
+    if (mentionsNvidia) {
+      return {
+        allow: false,
+        reason: 'nvidia_overlay_excluded_from_f1_overlay',
+        clarificationReply:
+          'Esse comando pertence à NVIDIA Overlay e não à overlay F1, chefe.',
+      };
+    }
+    if (hasRaceEngineerPhrase && !hasExplicitOverlayTerm) {
+      return {
+        allow: false,
+        reason: 'race_engineer_must_not_trigger_visual_overlay',
+        clarificationReply:
+          'Esse pedido refere-se ao engenheiro de pista por voz e não à overlay visual, chefe.',
+      };
+    }
+    if (hasNegativeCancellation) {
+      return {
+        allow: false,
+        reason: 'negative_intent_blocked_overlay',
+        clarificationReply:
+          'Entendido, não fiz qualquer alteração na overlay F1, chefe.',
+      };
+    }
+    if (!hasVisualOverlayModeOrLayout) {
+      const pendingClarification = getPendingF1OverlayClarification(
+        options?.sessionId,
+        options?.nowMs
+      );
+      const isBareAffirmation =
+        /^(?:sim|ok|okay|claro|afirmativo|confirmo|pode\s+ser|faz|faz\s+isso|exato|certo|isso)$/.test(
+          norm
+        );
+      if (
+        pendingClarification &&
+        !isBareAffirmation &&
+        pendingClarification.allowedActions.includes(acao)
+      ) {
+        return {
+          allow: true,
+          reason: 'authorized_pending_overlay_clarification',
+        };
+      }
+      return {
+        allow: false,
+        reason: 'missing_visual_overlay_cue',
+        clarificationReply:
+          'O pedido ficou ambíguo; nenhuma alteração foi feita na overlay F1, chefe. Indique explicitamente a ação na overlay.',
+      };
+    }
+    return { allow: true, reason: 'authorized_visual_overlay_intent' };
+  }
+
+  return { allow: true, reason: 'not_f1_overlay_or_engineer_tool' };
+}
+
+/**
+ * Executa uma chamada `controlarOverlayF1` autorizada no fallback Gemini reutilizando
+ * integralmente `starkF1OverlayManager.configure(...)` e `buildTruthfulF1OverlayReply(...)`.
+ */
+export function executeAuthorizedF1OverlayFallbackTool(
+  rawArgs: Record<string, unknown>,
+  sanitizeFn: (text: string) => string = (t) => t
+): {
+  reply: string;
+  enrichedArgs: Record<string, unknown>;
+} | null {
+  const acao = String(rawArgs.acao || '').trim().toLowerCase();
+  if (!ALLOWED_F1_OVERLAY_FALLBACK_ACTIONS.has(acao)) {
+    return null;
+  }
+
+  if (acao === 'ativar_overlay') {
+    const status = starkF1OverlayManager.configure({ enabled: true });
+    return {
+      reply: sanitizeFn(
+        buildTruthfulF1OverlayReply(status, { action: 'enable' })
+      ),
+      enrichedArgs: {
+        acao,
+        enabled: true,
+        f1HudPinned: true,
+        status,
+      },
+    };
+  }
+
+  if (acao === 'desativar_overlay') {
+    const status = starkF1OverlayManager.configure({ enabled: false });
+    return {
+      reply: sanitizeFn(
+        buildTruthfulF1OverlayReply(status, { action: 'disable' })
+      ),
+      enrichedArgs: {
+        acao,
+        enabled: false,
+        f1HudPinned: false,
+        status,
+      },
+    };
+  }
+
+  if (
+    acao === 'modo_compact' ||
+    acao === 'modo_race' ||
+    acao === 'modo_engineer'
+  ) {
+    const modeMap: Record<string, { mode: F1OverlayMode; labelPt: string }> = {
+      modo_compact: { mode: 'compact', labelPt: 'compacto' },
+      modo_race: { mode: 'race', labelPt: 'corrida' },
+      modo_engineer: { mode: 'engineer', labelPt: 'engenheiro' },
+    };
+    const chosen = modeMap[acao];
+    const status = starkF1OverlayManager.configure({
+      enabled: true,
+      mode: chosen.mode,
+    });
+    return {
+      reply: sanitizeFn(
+        buildTruthfulF1OverlayReply(status, {
+          action: 'mode',
+          modeLabelPt: chosen.labelPt,
+        })
+      ),
+      enrichedArgs: {
+        acao,
+        enabled: true,
+        mode: chosen.mode,
+        f1HudPinned: true,
+        status,
+      },
+    };
+  }
+
+  if (acao === 'mover_overlay') {
+    const status = starkF1OverlayManager.configure({
+      enabled: true,
+      locked: false,
+    });
+    return {
+      reply: sanitizeFn(
+        buildTruthfulF1OverlayReply(status, { action: 'unlock' })
+      ),
+      enrichedArgs: {
+        acao,
+        enabled: true,
+        locked: false,
+        f1HudPinned: true,
+        status,
+      },
+    };
+  }
+
+  if (acao === 'travar_overlay') {
+    const status = starkF1OverlayManager.configure({ locked: true });
+    return {
+      reply: sanitizeFn(
+        buildTruthfulF1OverlayReply(status, { action: 'lock' })
+      ),
+      enrichedArgs: {
+        acao,
+        locked: true,
+        status,
+      },
+    };
+  }
+
+  if (acao === 'repor_tamanho_overlay') {
+    const status = starkF1OverlayManager.configure({
+      scale: 1.0,
+      customWidth: null,
+      customHeight: null,
+    });
+    return {
+      reply: sanitizeFn(
+        buildTruthfulF1OverlayReply(status, { action: 'reset_size' })
+      ),
+      enrichedArgs: {
+        acao,
+        scale: 1.0,
+        status,
+      },
+    };
+  }
+
+  // aumentar_overlay | diminuir_overlay | escala_overlay
+  const currentScale = starkF1OverlayManager.getStatus().config.scale || 1.0;
+  let targetScale = currentScale;
+  if (acao === 'aumentar_overlay') {
+    targetScale = Math.min(1.5, Number((currentScale + 0.1).toFixed(2)));
+  } else if (acao === 'diminuir_overlay') {
+    targetScale = Math.max(0.75, Number((currentScale - 0.1).toFixed(2)));
+  } else {
+    const rawPct = Number(rawArgs.escalaPercentagem);
+    if (Number.isFinite(rawPct)) {
+      const normalized = rawPct > 3 ? rawPct / 100 : rawPct;
+      targetScale = Math.max(0.75, Math.min(1.5, Number(normalized.toFixed(2))));
+    }
+  }
+  const status = starkF1OverlayManager.configure({
+    scale: targetScale,
+    customWidth: null,
+    customHeight: null,
+  });
+  const scalePct = Math.round(status.config.scale * 100);
+  return {
+    reply: sanitizeFn(
+      buildTruthfulF1OverlayReply(status, { action: 'scale', scalePct })
+    ),
+    enrichedArgs: {
+      acao: 'redimensionar_overlay',
+      scale: status.config.scale,
+      status,
+    },
+  };
+}
 
 export function registerJarvisMainCommandRoute(
   app: express.Express
@@ -304,8 +656,22 @@ export function registerJarvisMainCommandRoute(
     }
 
     // INTERCEPTADORES DIRETOS DA STARK F1 OVERLAY V1 (< 10ms, ZERO LATÊNCIA DE NUVEM):
-    const f1OverlayIntercept = matchF1OverlayVoiceCommand(userMessage, (txt) =>
-      sanitizeChefeByMemory(txt, evolutionaryMemories)
+    // HOTFIX 02 (VOICE-02): Primeiro resolve esclarecimento pendente da própria overlay F1 (sessão + TTL curto + consumo único)
+    const f1OverlayClarificationIntercept = resolvePendingF1OverlayClarification(
+      userMessage,
+      reqSessionId,
+      (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories)
+    );
+    if (f1OverlayClarificationIntercept) {
+      prewarmFreeNeuralTtsIfNeeded(f1OverlayClarificationIntercept.reply, voiceId);
+      res.json(f1OverlayClarificationIntercept);
+      return;
+    }
+
+    const f1OverlayIntercept = matchF1OverlayVoiceCommand(
+      userMessage,
+      (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
+      { sessionId: reqSessionId }
     );
     if (f1OverlayIntercept) {
       prewarmFreeNeuralTtsIfNeeded(f1OverlayIntercept.reply, voiceId);
@@ -2043,8 +2409,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 6. Downloads: \`controlarSistemaWindows(operacao="abrir_ultimo_download" | "organizar_downloads", parametro="...")\`.
 7. Abrir jogo/programa/site/pasta: \`executarComandoPC(acao="abrir", alvo="...", tipo="game" | "app" | "folder", caminho="...")\`.
 8. Fechar programa/janela: \`controlarSistemaWindows(operacao="fechar_programa", parametro="...")\`.
-9. Sistema/Janelas/Energia/F1/Áudio de Aplicação: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "consultar_audio_aplicacao" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\` (usar \`consultar_audio_aplicacao\` apenas para ler em modo Read-Only o volume individual/mute de uma aplicação como Discord, Spotify, Edge ou Chrome; usar \`nvidia_overlay\`/\`nvidia_fps\` APENAS quando o utilizador pedir explicitamente NVIDIA/GeForce; nunca para overlay F1/F1 25).
-10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Rotinas: \`executarRotinaPC\`. Painel Holográfico (\`abrirPainelHolografico\`): usar APENAS em pedido explícito para mostrar/abrir no painel OU pedido explícito de criação de conteúdo estruturado/extenso (código, script, roteiro, relatório, documento, tabela, nota). PROIBIDO chamar \`abrirPainelHolografico\` em perguntas informativas, factuais, locais, restaurantes ou pessoas (responde diretamente no diálogo/voz sem abrir painel) ou se o utilizador pedir para não abrir o painel.`
+9. Sistema/Janelas/Energia/F1/Áudio de Aplicação: \`controlarSistemaWindows(operacao="suspender_pc" | "hibernar_pc" | "reiniciar_pc" | "desligar_pc" | "cancelar_desligamento" | "bloquear_pc" | "minimizar_tudo" | "alternar_janela" | "maximizar_janela" | "dividir_tela_esquerda" | "dividir_tela_direita" | "ajustar_volume_nivel" | "consultar_audio_aplicacao" | "relatorio_sistema" | "criar_arquivo_desktop" | "f1_engenheiro_pista" | "nvidia_fps" | "nvidia_overlay", parametro="...")\` (usar \`consultar_audio_aplicacao\` apenas para ler em modo Read-Only o volume individual/mute de uma aplicação como Discord, Spotify, Edge ou Chrome; usar \`f1_engenheiro_pista\` EXCLUSIVAMENTE para ativar/desativar o Engenheiro de Pista por voz — PROIBIDO usar \`f1_engenheiro_pista\` para comandos da overlay visual F1, modos compacto/corrida/engenheiro da overlay, tamanho ou posição; usar \`nvidia_overlay\`/\`nvidia_fps\` APENAS quando o utilizador pedir explicitamente NVIDIA/GeForce; nunca para overlay F1/F1 25).
+10. Clipboard (Ctrl+C): \`processarAreaDeTransferencia\`. Timers/Despertador: \`gerenciarTarefasETimers(acao="agendar_horario" | "criar_timer" | "eliminar_alarme" | "cancelar_timer" | "adicionar_tarefa" | "concluir_tarefa" | "eliminar_tarefa")\`. Rotinas: \`executarRotinaPC\`. Painel Holográfico (\`abrirPainelHolografico\`): usar APENAS em pedido explícito para mostrar/abrir no painel OU pedido explícito de criação de conteúdo estruturado/extenso (código, script, roteiro, relatório, documento, tabela, nota). PROIBIDO chamar \`abrirPainelHolografico\` em perguntas informativas, factuais, locais, restaurantes ou pessoas (responde diretamente no diálogo/voz sem abrir painel) ou se o utilizador pedir para não abrir o painel.
+11. Overlay Visual F1 (STARK PIT WALL): \`controlarOverlayF1(acao="ativar_overlay" | "desativar_overlay" | "modo_compact" | "modo_race" | "modo_engineer" | "aumentar_overlay" | "diminuir_overlay" | "escala_overlay" | "repor_tamanho_overlay" | "mover_overlay" | "travar_overlay", escalaPercentagem=...)\` — usar EXCLUSIVAMENTE para a overlay visual F1 25; PROIBIDO usar para o engenheiro de pista por voz (\`f1_engenheiro_pista\`) ou para a NVIDIA Overlay (\`nvidia_overlay\`/\`nvidia_fps\`). Em caso de ambiguidade real, NÃO execute uma ferramenta errada; peça esclarecimento.`
       }`;
 
       const needsWebSearch =
@@ -2068,6 +2435,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
                 analisarTelaWindowsDeclaration,
                 processarAreaDeTransferenciaDeclaration,
                 controlarInterfaceHUDDeclaration,
+                controlarOverlayF1Declaration,
                 executarComandoPCDeclaration,
                 executarRotinaPCDeclaration,
                 controlarSistemaWindowsDeclaration,
@@ -2099,6 +2467,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
       let blockedHolographicPanelCall = false;
       let blockedHolographicPanelArgs: Record<string, unknown> | null = null;
       let blockedUnauthorizedOpenTarget = '';
+      let blockedF1IntentClarificationReply = '';
       let blockedSecurityToolCallCount = 0;
       const authorizedCustomItemsForGuard = getAuthorizedCustomCatalogItems();
 
@@ -2286,10 +2655,52 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           return true;
         }
 
+        if (fc.name === 'controlarOverlayF1') {
+          const f1OverlayGuard = evaluateF1OverlayVsEngineerGuard(
+            rawUserForGuard,
+            {
+              name: fc.name,
+              args: (fc.args || {}) as Record<string, unknown>,
+            },
+            { sessionId: reqSessionId }
+          );
+          if (!f1OverlayGuard.allow) {
+            blockedSecurityToolCallCount++;
+            if (f1OverlayGuard.clarificationReply && !blockedF1IntentClarificationReply) {
+              blockedF1IntentClarificationReply = f1OverlayGuard.clarificationReply;
+            }
+            console.warn(
+              `[STARK F1 INTENT GUARD] Bloqueado controlarOverlayF1 (${f1OverlayGuard.reason}).`
+            );
+            return false;
+          }
+          return true;
+        }
+
         if (fc.name !== 'controlarSistemaWindows') return true;
         const op = String((fc.args as Record<string, unknown>)?.operacao || '')
           .trim()
           .toLowerCase();
+        if (op === 'f1_engenheiro_pista') {
+          const f1EngineerGuard = evaluateF1OverlayVsEngineerGuard(
+            rawUserForGuard,
+            {
+              name: fc.name,
+              args: (fc.args || {}) as Record<string, unknown>,
+            },
+            { sessionId: reqSessionId }
+          );
+          if (!f1EngineerGuard.allow) {
+            blockedSecurityToolCallCount++;
+            if (f1EngineerGuard.clarificationReply && !blockedF1IntentClarificationReply) {
+              blockedF1IntentClarificationReply = f1EngineerGuard.clarificationReply;
+            }
+            console.warn(
+              `[STARK F1 INTENT GUARD] Bloqueado f1_engenheiro_pista (${f1EngineerGuard.reason}).`
+            );
+            return false;
+          }
+        }
         if (op === 'fechar_programa' && !closeIntentCheck.authorized) {
           blockedSecurityToolCallCount++;
           console.warn(
@@ -2386,7 +2797,32 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
 
       // Se o Gemini chamou salvarMemoriaEvolutiva, gerenciarTarefasETimers ou controlarSistemaWindows (áudio individual), executa e valida no estado autoritativo do servidor
       const updatedFunctionCalls: typeof functionCalls = [];
+      let executedF1OverlayFallbackInTurn = false;
       for (const fc of functionCalls) {
+        if (fc.name === 'controlarOverlayF1') {
+          if (executedF1OverlayFallbackInTurn) {
+            console.warn(
+              '[STARK F1 INTENT GUARD] Ignorada segunda chamada controlarOverlayF1 no mesmo turno (proteção contra execução duplicada).'
+            );
+            continue;
+          }
+          clearPendingF1OverlayClarification(reqSessionId);
+          const args = (fc.args || {}) as Record<string, unknown>;
+          const executedOverlay = executeAuthorizedF1OverlayFallbackTool(
+            args,
+            (txt) => sanitizeChefeByMemory(txt, mergedMemories)
+          );
+          if (executedOverlay) {
+            executedF1OverlayFallbackInTurn = true;
+            spokenReply = executedOverlay.reply;
+            updatedFunctionCalls.push({
+              ...fc,
+              args: executedOverlay.enrichedArgs,
+            });
+          }
+          continue;
+        }
+
         if (fc.name === 'salvarMemoriaEvolutiva') {
           const args = (fc.args || {}) as Record<string, unknown>;
           const fato = String(args.fatoOuRegra || '').trim().slice(0, 400);
@@ -2786,7 +3222,9 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           spokenReply = `Pronto, chefe! Estou ${parts.join(' e ')}.`;
         }
       } else if (functionCalls.length === 0) {
-        if (blockedUnauthorizedOpenTarget) {
+        if (blockedF1IntentClarificationReply) {
+          spokenReply = blockedF1IntentClarificationReply;
+        } else if (blockedUnauthorizedOpenTarget) {
           spokenReply = `Não encontrei "${blockedUnauthorizedOpenTarget}" instalado ou autorizado no catálogo do J.A.R.V.I.S., chefe. Se estiver instalado no PC, pode adicioná-lo no gestor de atalhos.`;
         } else if (
           blockedSecurityToolCallCount > 0 &&
