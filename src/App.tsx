@@ -53,6 +53,7 @@ import {
   synthesizeElevenLabsSpeechBlob,
   playBlobThroughAnalyser,
 } from './services/elevenLabsTts';
+import { prepareTextForSpeechPt } from './shared/speechTextPrepPt';
 import { StarkAudioReactorCanvas } from './components/StarkAudioReactorCanvas';
 import { LeftHudWing } from './components/LeftHudWing';
 import { RightHudWing } from './components/RightHudWing';
@@ -334,12 +335,12 @@ function sanitizeClientPreferencesSnapshot(input: {
     voiceProfile: {
       enabled: Boolean(cfg?.enabled ?? true),
       voiceId:
-        String(cfg?.voiceId || 'edge_antonio_neural').trim() ||
-        'edge_antonio_neural',
+        String(cfg?.voiceId || 'edge_duarte_neural').trim() ||
+        'edge_duarte_neural',
       voiceName:
         String(
-          cfg?.voiceName || 'Antônio Neural (J.A.R.V.I.S. PT-BR Oficial)'
-        ).trim() || 'Antônio Neural (J.A.R.V.I.S. PT-BR Oficial)',
+          cfg?.voiceName || 'Duarte Neural (100% Grátis & Ilimitado - PT-PT)'
+        ).trim() || 'Duarte Neural (100% Grátis & Ilimitado - PT-PT)',
       modelId:
         String(cfg?.modelId || 'eleven_multilingual_v2').trim() ||
         'eleven_multilingual_v2',
@@ -384,6 +385,130 @@ function isLegacyDemoMemoryClient(m: EvolutionaryMemoryItem): boolean {
     r.includes("tratando o operador como 'chefe'") ||
     r.includes('(cs2 / cyberpunk 2077)')
   );
+}
+
+export const STARTUP_GREETING_TTL_MS = 60_000;
+export const STARTUP_AUDIO_PROBE_TIMEOUT_MS = 150;
+
+export interface StartupGreetingPendingMeta {
+  id: number;
+  createdAtMs: number;
+  expiresAtMs: number;
+  cancelled: boolean;
+  played: boolean;
+}
+
+export interface StartupAudioProbeResult {
+  state: 'running' | 'suspended' | 'unavailable';
+  rejectedByPolicy: boolean;
+}
+
+const NON_UNLOCK_MODIFIER_KEYS = new Set<string>([
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'NumLock',
+  'ScrollLock',
+  'AltGraph',
+  'OS',
+]);
+
+export function isLegitimateStartupUnlockKey(ev: {
+  key?: string;
+  repeat?: boolean;
+}): boolean {
+  if (!ev || ev.repeat) return false;
+  if (typeof ev.key !== 'string' || ev.key.length === 0) return false;
+  if (ev.key === ' ') return true;
+  const key = ev.key.trim();
+  if (!key) return false;
+  return !NON_UNLOCK_MODIFIER_KEYS.has(key);
+}
+
+export function isEditableKeyboardTarget(target: EventTarget | null): boolean {
+  if (!target || typeof target !== 'object') return false;
+  const el = target as {
+    tagName?: string;
+    isContentEditable?: boolean;
+    closest?: (selector: string) => unknown;
+  };
+  const tag = String(el.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (el.isContentEditable) return true;
+  if (typeof el.closest === 'function') {
+    return Boolean(
+      el.closest('input, textarea, select, [contenteditable="true"]')
+    );
+  }
+  return false;
+}
+
+export function isStartupGreetingPendingValid(
+  text: string | null,
+  meta: StartupGreetingPendingMeta | null,
+  nowMs = Date.now()
+): boolean {
+  if (!text || !text.trim()) return false;
+  if (!meta) return false;
+  if (meta.cancelled || meta.played) return false;
+  return nowMs <= meta.expiresAtMs;
+}
+
+export function isAutoplayPolicyError(err: unknown): boolean {
+  if (!err) return false;
+  const name =
+    typeof err === 'object' && 'name' in err
+      ? String((err as { name?: unknown }).name || '')
+      : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    /NotAllowedError/i.test(name) ||
+    /notallowederror|autoplay|user gesture|audio.*suspend|play\(\).*not allowed/i.test(
+      msg
+    )
+  );
+}
+
+export async function probeAudioContextForStartupPlayback(
+  getOrCreateCtx: () => {
+    state: string;
+    resume: () => Promise<void>;
+  } | null,
+  timeoutMs = STARTUP_AUDIO_PROBE_TIMEOUT_MS
+): Promise<StartupAudioProbeResult> {
+  const ctx = getOrCreateCtx();
+  if (!ctx || ctx.state === 'closed') {
+    return { state: 'unavailable', rejectedByPolicy: false };
+  }
+  if (ctx.state === 'running') {
+    return { state: 'running', rejectedByPolicy: false };
+  }
+
+  let rejectedByPolicy = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const resumePromise = Promise.resolve(ctx.resume()).catch((err: unknown) => {
+      if (isAutoplayPolicyError(err) || err !== undefined) {
+        rejectedByPolicy = true;
+      }
+    });
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, Math.max(20, timeoutMs));
+    });
+    await Promise.race([resumePromise, timeoutPromise]);
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  }
+
+  return {
+    state: ctx.state === 'running' ? 'running' : 'suspended',
+    rejectedByPolicy,
+  };
 }
 
 export default function App() {
@@ -765,6 +890,8 @@ export default function App() {
           queueEpoch?: number;
           isTerminal?: boolean;
           category?: string;
+          isStartupGreeting?: boolean;
+          fromStartupGesture?: boolean;
         }
       ) => void)
     | null
@@ -1169,6 +1296,7 @@ export default function App() {
       }
 
       activeSpeechMetaRef.current = null;
+      activeSpeechDeadlineMsRef.current = 0;
       isJarvisSpeakingRef.current = false;
       lastSpeechEndMsRef.current = Date.now();
       setRealTtsAudioActive(false);
@@ -1181,8 +1309,95 @@ export default function App() {
   const liveTranscriptRef = useRef<string>('');
   liveTranscriptRef.current = liveTranscript;
   const hasGreetedSessionRef = useRef<boolean>(false);
+  // Contrato imutável com useJarvisMicrophone.ts (protegido): permanece React.MutableRefObject<string | null>
   const pendingStartupGreetingRef = useRef<string | null>(null);
+  const pendingStartupGreetingMetaRef = useRef<StartupGreetingPendingMeta | null>(null);
+  const startupGreetingExpiryTimerRef = useRef<number | null>(null);
+  const startupGreetingSupersededRef = useRef<boolean>(false);
+  const hadLegitimateUserGestureRef = useRef<boolean>(false);
+  const startupGreetingInitSeqRef = useRef<number>(0);
+  const startupGreetingUnlockInFlightRef = useRef<boolean>(false);
+  const startupUnlockListenersCleanupRef = useRef<(() => void) | null>(null);
+  const startupAttachListenersRef = useRef<(() => void) | null>(null);
+  const startupTryUnlockRef = useRef<(() => void) | null>(null);
+  const [startupGreetingAwaitingInteraction, setStartupGreetingAwaitingInteraction] =
+    useState<boolean>(false);
   const speechGenerationIdRef = useRef<number>(0);
+  const activeSpeechDeadlineMsRef = useRef<number>(0);
+  const commandRequestGenerationIdRef = useRef<number>(0);
+
+  const cancelPendingStartupGreeting = useCallback(
+    (markSuperseded = true) => {
+      pendingStartupGreetingRef.current = null;
+      if (pendingStartupGreetingMetaRef.current) {
+        pendingStartupGreetingMetaRef.current = {
+          ...pendingStartupGreetingMetaRef.current,
+          cancelled: true,
+        };
+      }
+      if (markSuperseded) {
+        startupGreetingSupersededRef.current = true;
+      }
+      if (startupGreetingExpiryTimerRef.current !== null) {
+        window.clearTimeout(startupGreetingExpiryTimerRef.current);
+        startupGreetingExpiryTimerRef.current = null;
+      }
+      setStartupGreetingAwaitingInteraction(false);
+      if (startupUnlockListenersCleanupRef.current) {
+        startupUnlockListenersCleanupRef.current();
+        startupUnlockListenersCleanupRef.current = null;
+      }
+    },
+    []
+  );
+
+  const queuePendingStartupGreeting = useCallback(
+    (greetTxt: string, existingMeta?: StartupGreetingPendingMeta | null) => {
+      const clean = String(greetTxt || '').trim();
+      if (!clean) return;
+      if (
+        startupGreetingSupersededRef.current ||
+        isJarvisSpeakingRef.current ||
+        isProcessingCommandRef.current ||
+        isPttKeyPressedRef.current
+      ) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+
+      const nowMs = Date.now();
+      const meta: StartupGreetingPendingMeta =
+        existingMeta && !existingMeta.cancelled && !existingMeta.played
+          ? existingMeta
+          : {
+              id: ++startupGreetingInitSeqRef.current,
+              createdAtMs: nowMs,
+              expiresAtMs: nowMs + STARTUP_GREETING_TTL_MS,
+              cancelled: false,
+              played: false,
+            };
+
+      const remainingMs = meta.expiresAtMs - nowMs;
+      if (remainingMs <= 0) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+
+      pendingStartupGreetingRef.current = clean;
+      pendingStartupGreetingMetaRef.current = meta;
+      setStartupGreetingAwaitingInteraction(true);
+      startupAttachListenersRef.current?.();
+
+      if (startupGreetingExpiryTimerRef.current !== null) {
+        window.clearTimeout(startupGreetingExpiryTimerRef.current);
+      }
+      startupGreetingExpiryTimerRef.current = window.setTimeout(() => {
+        startupGreetingExpiryTimerRef.current = null;
+        cancelPendingStartupGreeting(true);
+      }, remainingMs);
+    },
+    [cancelPendingStartupGreeting]
+  );
 
   const handleSaveElevenLabsConfig = useCallback(
     (next: ElevenLabsVoiceConfig) => {
@@ -1310,6 +1525,7 @@ export default function App() {
     speakingSafetyTimerRef,
     speechTailGuardTimerRef,
     speechGenerationIdRef,
+    activeSpeechDeadlineMsRef,
     pendingStartupGreetingRef,
     queuedVoiceCommandRef,
     liveTranscriptRef,
@@ -3145,9 +3361,10 @@ export default function App() {
 
           reconcileClientVoiceAlertsQueue(nowPollMs);
 
-          // Se houver alerta de rádio F1 na fila e o piloto NÃO estiver a falar agora, reproduz!
+          // Se houver alerta de rádio F1 na fila e o piloto NÃO estiver a falar agora (incluindo Mouse5 PTT premido antes da 1.ª sílaba), reproduz!
           const isUserSpeakingNow = Boolean(
-            liveTranscriptRef.current.trim() ||
+            isPttKeyPressedRef.current ||
+              liveTranscriptRef.current.trim() ||
               accumulatedFinalRef.current.trim() ||
               pendingInterimRef.current.trim()
           );
@@ -3289,16 +3506,191 @@ export default function App() {
     };
     void fetchTelemetry();
 
-    // Saudação Automática Inicial com Hora Humana + Temperatura e Clima Local Real
+    // Saudação Automática Inicial com Hora Humana + Temperatura e Clima Local Real (HOTFIX 02 — BUG-01)
+    const detachStartupUnlockListeners = () => {
+      window.removeEventListener('pointerdown', handleStartupPointerUnlock);
+      window.removeEventListener('keydown', handleStartupKeyUnlock);
+      if (startupUnlockListenersCleanupRef.current === detachStartupUnlockListeners) {
+        startupUnlockListenersCleanupRef.current = null;
+      }
+    };
+
+    const tryConsumeAndSpeakPendingGreeting = async () => {
+      if (isUnmounted || startupGreetingUnlockInFlightRef.current) return;
+
+      // Sincroniza cancelamento externo efetuado pelo hook protegido useJarvisMicrophone.ts (Mouse5/PTT)
+      if (
+        pendingStartupGreetingMetaRef.current &&
+        pendingStartupGreetingRef.current === null
+      ) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+
+      if (!pendingStartupGreetingRef.current) {
+        // Interação ocorreu antes de a resposta HTTP chegar: preserva listeners para o caso de AudioContext continuar suspenso
+        return;
+      }
+
+      if (
+        !isStartupGreetingPendingValid(
+          pendingStartupGreetingRef.current,
+          pendingStartupGreetingMetaRef.current,
+          Date.now()
+        )
+      ) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+
+      if (
+        startupGreetingSupersededRef.current ||
+        isPttKeyPressedRef.current ||
+        isProcessingCommandRef.current
+      ) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+
+      if (isJarvisSpeakingRef.current || alwaysListeningRef.current) {
+        return;
+      }
+
+      startupGreetingUnlockInFlightRef.current = true;
+      try {
+        const probe = await probeAudioContextForStartupPlayback(
+          getOrCreateAudioContext,
+          STARTUP_AUDIO_PROBE_TIMEOUT_MS
+        );
+        if (isUnmounted) return;
+
+        if (
+          startupGreetingSupersededRef.current ||
+          isPttKeyPressedRef.current ||
+          isProcessingCommandRef.current ||
+          !isStartupGreetingPendingValid(
+            pendingStartupGreetingRef.current,
+            pendingStartupGreetingMetaRef.current,
+            Date.now()
+          )
+        ) {
+          cancelPendingStartupGreeting(true);
+          return;
+        }
+
+        if (
+          probe.state === 'running' &&
+          !isJarvisSpeakingRef.current &&
+          !alwaysListeningRef.current
+        ) {
+          const txt = pendingStartupGreetingRef.current;
+          pendingStartupGreetingRef.current = null;
+          if (pendingStartupGreetingMetaRef.current) {
+            pendingStartupGreetingMetaRef.current = {
+              ...pendingStartupGreetingMetaRef.current,
+              played: true,
+            };
+          }
+          if (startupGreetingExpiryTimerRef.current !== null) {
+            window.clearTimeout(startupGreetingExpiryTimerRef.current);
+            startupGreetingExpiryTimerRef.current = null;
+          }
+          setStartupGreetingAwaitingInteraction(false);
+          detachStartupUnlockListeners();
+          if (txt) {
+            speakWithJarvisRef.current?.(txt, undefined, {
+              source: 'assistant',
+              isStartupGreeting: true,
+              fromStartupGesture: true,
+            });
+          }
+        }
+      } finally {
+        startupGreetingUnlockInFlightRef.current = false;
+      }
+    };
+
+    const handleStartupPointerUnlock = (ev: PointerEvent) => {
+      if (isUnmounted) return;
+      // Botões laterais de rato (Mouse4/Mouse5 PTT) têm prioridade absoluta sobre a saudação
+      if (ev.button === 3 || ev.button === 4) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+      const target = ev.target as HTMLElement | null;
+      // Se o clique foi na Esfera ou botão de microfone, prioriza a escuta sem interromper com a saudação
+      if (target?.closest('[data-jarvis-mic-trigger="true"]')) {
+        cancelPendingStartupGreeting(true);
+        return;
+      }
+      hadLegitimateUserGestureRef.current = true;
+      // Cria/reativa AudioContext sincronamente dentro do gesto legítimo do utilizador
+      getOrCreateAudioContext();
+      void tryConsumeAndSpeakPendingGreeting();
+    };
+
+    const handleStartupKeyUnlock = (ev: KeyboardEvent) => {
+      if (isUnmounted) return;
+      if (!isLegitimateStartupUnlockKey(ev)) return;
+      hadLegitimateUserGestureRef.current = true;
+      getOrCreateAudioContext();
+      // Se o operador está a escrever um comando num campo de texto, não dispara a saudação por cima da digitação
+      if (isEditableKeyboardTarget(ev.target)) {
+        return;
+      }
+      void tryConsumeAndSpeakPendingGreeting();
+    };
+
+    const attachStartupUnlockListeners = () => {
+      if (isUnmounted || startupGreetingSupersededRef.current) return;
+      if (startupUnlockListenersCleanupRef.current === detachStartupUnlockListeners) {
+        return;
+      }
+      startupUnlockListenersCleanupRef.current?.();
+      window.addEventListener('pointerdown', handleStartupPointerUnlock);
+      window.addEventListener('keydown', handleStartupKeyUnlock);
+      startupUnlockListenersCleanupRef.current = detachStartupUnlockListeners;
+    };
+
+    startupAttachListenersRef.current = attachStartupUnlockListeners;
+    startupTryUnlockRef.current = () => {
+      void tryConsumeAndSpeakPendingGreeting();
+    };
+
+    // Regista listeners sem `{ once: true }` para não perder o desbloqueio caso o primeiro clique
+    // ocorra antes da chegada da resposta HTTP `/api/jarvis/greeting`; remove assim que concluir/cancelar/desmontar.
+    if (!hasGreetedSessionRef.current && !startupGreetingSupersededRef.current) {
+      attachStartupUnlockListeners();
+    }
+
     const fetchInitialGreeting = async () => {
-      if (hasGreetedSessionRef.current) return;
+      if (isUnmounted || hasGreetedSessionRef.current) return;
+      const myInitSeq = ++startupGreetingInitSeqRef.current;
       try {
         const res = await jarvisFetch('/api/jarvis/greeting');
+        if (
+          isUnmounted ||
+          hasGreetedSessionRef.current ||
+          myInitSeq !== startupGreetingInitSeqRef.current
+        ) {
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
-          if (data?.greeting && !hasGreetedSessionRef.current) {
+          if (
+            isUnmounted ||
+            hasGreetedSessionRef.current ||
+            myInitSeq !== startupGreetingInitSeqRef.current
+          ) {
+            return;
+          }
+          if (data?.greeting) {
             hasGreetedSessionRef.current = true;
             const greetTxt = String(data.greeting).trim();
+            if (!greetTxt) {
+              detachStartupUnlockListeners();
+              return;
+            }
             setMessages((prev) => [
               {
                 id: `greet-${Date.now()}`,
@@ -3310,44 +3702,63 @@ export default function App() {
             ]);
             setLastSpokenText(greetTxt);
             triggerSubtitleBriefly(9000);
-            // Só fala imediatamente se o AudioContext já estiver desbloqueado;
-            // caso contrário guarda para a primeira interação sem travar o motor de voz antecipadamente!
+
             if (
-              audioCtxRef.current &&
-              audioCtxRef.current.state === 'running'
+              startupGreetingSupersededRef.current ||
+              isJarvisSpeakingRef.current ||
+              isProcessingCommandRef.current ||
+              isPttKeyPressedRef.current ||
+              alwaysListeningRef.current
             ) {
-              speakWithJarvisRef.current?.(greetTxt);
+              cancelPendingStartupGreeting(true);
+              return;
+            }
+
+            // Sonda ativa e limitada do AudioContext real via getOrCreateAudioContext()
+            const probe = await probeAudioContextForStartupPlayback(
+              getOrCreateAudioContext,
+              STARTUP_AUDIO_PROBE_TIMEOUT_MS
+            );
+            if (isUnmounted) return;
+
+            if (
+              startupGreetingSupersededRef.current ||
+              isJarvisSpeakingRef.current ||
+              isProcessingCommandRef.current ||
+              isPttKeyPressedRef.current ||
+              alwaysListeningRef.current
+            ) {
+              cancelPendingStartupGreeting(true);
+              return;
+            }
+
+            if (probe.state === 'running') {
+              pendingStartupGreetingRef.current = null;
+              pendingStartupGreetingMetaRef.current = {
+                id: myInitSeq,
+                createdAtMs: Date.now(),
+                expiresAtMs: Date.now() + STARTUP_GREETING_TTL_MS,
+                cancelled: false,
+                played: true,
+              };
+              setStartupGreetingAwaitingInteraction(false);
+              detachStartupUnlockListeners();
+              speakWithJarvisRef.current?.(greetTxt, undefined, {
+                source: 'assistant',
+                isStartupGreeting: true,
+                fromStartupGesture: hadLegitimateUserGestureRef.current,
+              });
             } else {
-              pendingStartupGreetingRef.current = greetTxt;
+              // Navegador suspendeu legitimamente o AudioContext: guarda com TTL de 60s + indicador discreto
+              queuePendingStartupGreeting(greetTxt);
             }
           }
         }
       } catch {
-        // ignore
+        // Falha de rede silenciosa sem comprometer o arranque nem deixar listeners órfãos caso desmontado
       }
     };
     const greetTimer = window.setTimeout(fetchInitialGreeting, 700);
-
-    const playPendingGreetingOnFirstInteraction = (ev: PointerEvent) => {
-      const target = ev.target as HTMLElement | null;
-      // Se o primeiro clique já foi na Esfera ou botão de microfone, prioriza a escuta sem interromper com a saudação!
-      if (target?.closest('[data-jarvis-mic-trigger="true"]')) {
-        pendingStartupGreetingRef.current = null;
-        return;
-      }
-      if (
-        pendingStartupGreetingRef.current &&
-        !isJarvisSpeakingRef.current &&
-        !alwaysListeningRef.current
-      ) {
-        const txt = pendingStartupGreetingRef.current;
-        pendingStartupGreetingRef.current = null;
-        speakWithJarvisRef.current?.(txt);
-      }
-    };
-    window.addEventListener('pointerdown', playPendingGreetingOnFirstInteraction, {
-      once: true,
-    });
 
     return () => {
       isUnmounted = true;
@@ -3357,15 +3768,23 @@ export default function App() {
         telemetryTimeoutId = null;
       }
       clearTimeout(greetTimer);
-      window.removeEventListener(
-        'pointerdown',
-        playPendingGreetingOnFirstInteraction
-      );
+      if (startupGreetingExpiryTimerRef.current !== null) {
+        window.clearTimeout(startupGreetingExpiryTimerRef.current);
+        startupGreetingExpiryTimerRef.current = null;
+      }
+      if (startupAttachListenersRef.current === attachStartupUnlockListeners) {
+        startupAttachListenersRef.current = null;
+      }
+      startupTryUnlockRef.current = null;
+      detachStartupUnlockListeners();
     };
   }, [
     cancelActiveF1TacticalSpeechIfObsolete,
+    cancelPendingStartupGreeting,
     enqueueClientF1VoiceAlert,
+    getOrCreateAudioContext,
     isClientVoiceQueueItemValid,
+    queuePendingStartupGreeting,
     reconcileClientVoiceAlertsQueue,
     recordF1AlertLifecycle,
     shiftNextValidClientVoiceAlert,
@@ -3542,20 +3961,33 @@ export default function App() {
         queueEpoch?: number;
         isTerminal?: boolean;
         category?: string;
+        isStartupGreeting?: boolean;
+        fromStartupGesture?: boolean;
       }
     ) => {
       const cleanText = sanitizeChefeTextClient(text.trim());
       if (!cleanText) return;
+      // Qualquer nova fala legítima (resposta a comando, rádio do engenheiro ou temporizador)
+      // cancela imediatamente qualquer saudação inicial ainda pendente.
+      if (!speechMeta?.isStartupGreeting) {
+        cancelPendingStartupGreeting(true);
+      }
+      const spokenText = prepareTextForSpeechPt(cleanText) || cleanText;
 
       const mySpeechGen = ++speechGenerationIdRef.current;
       activeSpeechMetaRef.current = speechMeta ?? { source: 'assistant' };
 
-      lastSpokenJarvisTextRef.current = cleanText;
+      lastSpokenJarvisTextRef.current = spokenText;
       setLastSpokenText(cleanText);
       triggerSubtitleBriefly(7000);
 
       if (!ttsEnabled) {
+        if (expectingQuestionReplyRef.current) {
+          expectingQuestionReplyRef.current = false;
+          activeConversationUntilRef.current = Date.now() + 15000;
+        }
         activeSpeechMetaRef.current = null;
+        activeSpeechDeadlineMsRef.current = 0;
         setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
         return;
       }
@@ -3609,21 +4041,27 @@ export default function App() {
         window.speechSynthesis.cancel();
       }
 
-      // Watchdog de segurança dinâmico proporcional ao tamanho da fala (nunca corta falas longas no meio!)
+      // Watchdog de segurança dinâmico proporcional ao tamanho da fala (coordenado com activeSpeechDeadlineMsRef em useJarvisMicrophone)
       if (speakingSafetyTimerRef.current) {
         window.clearTimeout(speakingSafetyTimerRef.current);
       }
       const dynamicWatchdogMs = Math.max(
         10000,
-        Math.min(26000, cleanText.length * 90)
+        Math.min(26000, spokenText.length * 95)
       );
+      activeSpeechDeadlineMsRef.current = Date.now() + dynamicWatchdogMs;
       speakingSafetyTimerRef.current = window.setTimeout(() => {
         if (isJarvisSpeakingRef.current) {
           accumulatedFinalRef.current = '';
           pendingInterimRef.current = '';
           lastDraftTextRef.current = '';
           lastSpeechEndMsRef.current = Date.now();
+          if (expectingQuestionReplyRef.current) {
+            expectingQuestionReplyRef.current = false;
+            activeConversationUntilRef.current = Date.now() + 15000;
+          }
           activeSpeechMetaRef.current = null;
+          activeSpeechDeadlineMsRef.current = 0;
           isJarvisSpeakingRef.current = false;
           setRealTtsAudioActive(false);
           setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
@@ -3669,6 +4107,7 @@ export default function App() {
         setLiveTranscript('');
         lastSpeechEndMsRef.current = Date.now();
         activeSpeechMetaRef.current = null;
+        activeSpeechDeadlineMsRef.current = 0;
         setRealTtsAudioActive(false);
 
         if (pendingF1VoiceAlertsQueueRef.current.length > 0) {
@@ -3677,7 +4116,8 @@ export default function App() {
             speechTailGuardTimerRef.current = window.setTimeout(() => {
               speechTailGuardTimerRef.current = null;
               const isUserSpeakingNow = Boolean(
-                liveTranscriptRef.current.trim() ||
+                isPttKeyPressedRef.current ||
+                  liveTranscriptRef.current.trim() ||
                   accumulatedFinalRef.current.trim() ||
                   pendingInterimRef.current.trim()
               );
@@ -3738,10 +4178,11 @@ export default function App() {
           lastSpeechEndMsRef.current = Date.now();
           isJarvisSpeakingRef.current = false;
 
-          // Se chegou algum alerta de rádio F1 durante o Tail Guard e o piloto não está a falar,
+          // Se chegou algum alerta de rádio F1 durante o Tail Guard e o piloto não está a falar (incluindo PTT premido),
           // reproduz imediatamente!
           const isUserSpeakingAfterTail = Boolean(
-            liveTranscriptRef.current.trim() ||
+            isPttKeyPressedRef.current ||
+              liveTranscriptRef.current.trim() ||
               accumulatedFinalRef.current.trim() ||
               pendingInterimRef.current.trim()
           );
@@ -3758,7 +4199,7 @@ export default function App() {
           }
 
           if (shouldOpenFollowUpWindow) {
-            activeConversationUntilRef.current = Date.now() + 9000;
+            activeConversationUntilRef.current = Date.now() + 15000;
           } else {
             activeConversationUntilRef.current = 0;
           }
@@ -3792,12 +4233,12 @@ export default function App() {
 
       const cfg = overrideConfig || elevenLabsConfigRef.current;
 
-      // 1. Tentativa Primária: Motor Neural do Servidor (Antônio/Duarte Neural 100% Gratuito & Ilimitado OU ElevenLabs com Cache + AnalyserNode)
+      // 1. Tentativa Primária: Motor Neural do Servidor (Duarte/Antônio Neural 100% Gratuito & Ilimitado OU ElevenLabs com Cache + AnalyserNode)
       if (cfg.enabled) {
         const t0 = performance.now();
         try {
           const { blob, fromCache } = await synthesizeElevenLabsSpeechBlob(
-            cleanText,
+            spokenText,
             cfg
           );
           if (mySpeechGen !== speechGenerationIdRef.current) {
@@ -3805,13 +4246,41 @@ export default function App() {
           }
           const audioNodes = getOrCreateAnalyser();
           if (audioNodes) {
+            if (
+              speechMeta?.isStartupGreeting &&
+              audioNodes.ctx.state !== 'running'
+            ) {
+              const probeBeforePlay = await probeAudioContextForStartupPlayback(
+                () => audioNodes.ctx,
+                STARTUP_AUDIO_PROBE_TIMEOUT_MS
+              );
+              if (mySpeechGen !== speechGenerationIdRef.current) {
+                return;
+              }
+              if (probeBeforePlay.state !== 'running') {
+                if (speakingSafetyTimerRef.current) {
+                  window.clearTimeout(speakingSafetyTimerRef.current);
+                  speakingSafetyTimerRef.current = null;
+                }
+                activeSpeechMetaRef.current = null;
+                activeSpeechDeadlineMsRef.current = 0;
+                isJarvisSpeakingRef.current = false;
+                setRealTtsAudioActive(false);
+                setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
+                if (!speechMeta.fromStartupGesture) {
+                  queuePendingStartupGreeting(cleanText);
+                }
+                return;
+              }
+            }
+
             appendLog(
               'INFO',
               fromCache
                 ? 'ELEVENLABS.CACHE_HIT(0ms)'
                 : `ELEVENLABS.STREAM(${cfg.modelId})`,
               fromCache
-                ? `Reproduzido do cache instantâneo (0 créditos gastos): "${cleanText.slice(0, 48)}..."`
+                ? `Reproduzido do cache instantâneo (0 créditos gastos): "${spokenText.slice(0, 48)}..."`
                 : `Voz neural sincronizada ao AnalyserNode em ${Math.round(performance.now() - t0)}ms.`,
               fromCache ? 0 : Math.round(performance.now() - t0)
             );
@@ -3822,6 +4291,7 @@ export default function App() {
               audioNodes.analyser,
               () => {
                 pendingStartupGreetingRef.current = null;
+                setStartupGreetingAwaitingInteraction(false);
                 setRealTtsAudioActive(true);
                 setSubtitleVisible(true);
                 setVoiceState('speaking');
@@ -3841,11 +4311,33 @@ export default function App() {
               }
               return;
             }
+            const realDurationMs = Math.ceil(
+              (sourceNode.buffer?.duration || 2.5) * 1000
+            );
+            activeSpeechDeadlineMsRef.current = Math.max(
+              activeSpeechDeadlineMsRef.current,
+              Date.now() + realDurationMs + 1500
+            );
             activeTtsSourceRef.current = sourceNode;
             return;
           }
         } catch (err: unknown) {
           if (mySpeechGen !== speechGenerationIdRef.current) {
+            return;
+          }
+          if (speechMeta?.isStartupGreeting && isAutoplayPolicyError(err)) {
+            if (speakingSafetyTimerRef.current) {
+              window.clearTimeout(speakingSafetyTimerRef.current);
+              speakingSafetyTimerRef.current = null;
+            }
+            activeSpeechMetaRef.current = null;
+            activeSpeechDeadlineMsRef.current = 0;
+            isJarvisSpeakingRef.current = false;
+            setRealTtsAudioActive(false);
+            setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
+            if (!speechMeta.fromStartupGesture) {
+              queuePendingStartupGreeting(cleanText);
+            }
             return;
           }
           const errMsg =
@@ -3864,6 +4356,9 @@ export default function App() {
       }
 
       // 2. Fallback Automático: Sintetizador Nativo do Navegador (window.speechSynthesis)
+      // F1.5 HOTFIX 01 (DEF-05): Quando o modo ativo é PT-PT / Duarte Neural, NUNCA faz fallback
+      // silencioso para vozes PT-BR; se não existir voz local PT-PT, preserva a resposta visual,
+      // regista indisponibilidade em log e retoma imediatamente a escuta sem bloquear o microfone.
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
         resumeListeningAfterSpeech();
         return;
@@ -3871,14 +4366,27 @@ export default function App() {
 
       try {
         setRealTtsAudioActive(false);
-        const utter = new SpeechSynthesisUtterance(cleanText);
+        const utter = new SpeechSynthesisUtterance(spokenText);
         const activeSpeechLang = speechLangRef.current || 'pt-PT';
-        const activeSpeechLangLower = activeSpeechLang.toLowerCase();
-        utter.lang = activeSpeechLang;
+        const activeSpeechLangLower = activeSpeechLang.toLowerCase().replace('_', '-');
+        const requestedVoiceIdLower = String(cfg?.voiceId || '').trim().toLowerCase();
+        const isExplicitPtBrManualChoice =
+          requestedVoiceIdLower === 'edge_antonio_neural' ||
+          requestedVoiceIdLower === 'pt-br-antonioneural' ||
+          activeSpeechLangLower === 'pt-br';
+        const isStrictPtPtMode =
+          !isExplicitPtBrManualChoice &&
+          (requestedVoiceIdLower === 'edge_duarte_neural' ||
+            requestedVoiceIdLower === 'pt-pt-duarteneural' ||
+            activeSpeechLangLower === 'pt-pt');
+
+        utter.lang = isExplicitPtBrManualChoice ? 'pt-BR' : activeSpeechLang;
         utter.rate = 1.08;
         utter.pitch = 0.95;
 
         const voices = window.speechSynthesis.getVoices();
+        const normalizeVoiceLang = (lang?: string) =>
+          String(lang || '').trim().toLowerCase().replace('_', '-');
         const isFemaleName = (n: string) =>
           /maria|francisca|raquel|fernanda|luciana|heloisa|thalita|camila|vitoria|female|mulher/i.test(
             n
@@ -3887,27 +4395,55 @@ export default function App() {
           /antonio|duarte|daniel|julio|nicolau|humberto|valerio|male/i.test(
             n.toLowerCase()
           );
-        const ptVoice =
-          voices.find(
-            (v) =>
-              v.lang.toLowerCase().replace('_', '-') === activeSpeechLangLower &&
-              isMaleName(v.name)
-          ) ||
-          voices.find(
-            (v) =>
-              v.lang.toLowerCase().replace('_', '-') === activeSpeechLangLower &&
-              !isFemaleName(v.name)
-          ) ||
-          voices.find((v) =>
-            v.lang.toLowerCase().includes('pt') && isMaleName(v.name)
-          ) ||
-          voices.find(
-            (v) =>
-              v.lang.toLowerCase().includes('pt') && !isFemaleName(v.name)
-          ) ||
-          voices.find((v) => v.lang.toLowerCase().includes('pt'));
 
-        if (ptVoice) utter.voice = ptVoice;
+        let selectedVoice: SpeechSynthesisVoice | undefined;
+        if (isStrictPtPtMode) {
+          const ptPtVoices = voices.filter(
+            (v) => normalizeVoiceLang(v.lang) === 'pt-pt'
+          );
+          selectedVoice =
+            ptPtVoices.find((v) => isMaleName(v.name)) ||
+            ptPtVoices.find((v) => !isFemaleName(v.name)) ||
+            ptPtVoices[0];
+
+          if (!selectedVoice) {
+            appendLog(
+              'WARN',
+              'TTS.PT_PT_LOCAL_UNAVAILABLE',
+              'Voz neural PT-PT indisponível e nenhuma voz local pt-PT encontrada no navegador; fallback silencioso para pt-BR bloqueado (resposta visual preservada).',
+              0
+            );
+            resumeListeningAfterSpeech();
+            return;
+          }
+        } else {
+          const targetLang = isExplicitPtBrManualChoice
+            ? 'pt-br'
+            : activeSpeechLangLower;
+          selectedVoice =
+            voices.find(
+              (v) =>
+                normalizeVoiceLang(v.lang) === targetLang && isMaleName(v.name)
+            ) ||
+            voices.find(
+              (v) =>
+                normalizeVoiceLang(v.lang) === targetLang &&
+                !isFemaleName(v.name)
+            ) ||
+            voices.find((v) => normalizeVoiceLang(v.lang) === targetLang) ||
+            voices.find(
+              (v) =>
+                normalizeVoiceLang(v.lang).includes('pt') && isMaleName(v.name)
+            ) ||
+            voices.find(
+              (v) =>
+                normalizeVoiceLang(v.lang).includes('pt') &&
+                !isFemaleName(v.name)
+            ) ||
+            voices.find((v) => normalizeVoiceLang(v.lang).includes('pt'));
+        }
+
+        if (selectedVoice) utter.voice = selectedVoice;
 
         utter.onstart = () => {
           setSubtitleVisible(true);
@@ -3921,7 +4457,14 @@ export default function App() {
         resumeListeningAfterSpeech();
       }
     },
-    [ttsEnabled, getOrCreateAnalyser, appendLog, triggerSubtitleBriefly]
+    [
+      ttsEnabled,
+      getOrCreateAnalyser,
+      appendLog,
+      triggerSubtitleBriefly,
+      cancelPendingStartupGreeting,
+      queuePendingStartupGreeting,
+    ]
   );
   speakWithJarvisRef.current = speakWithJarvis;
 
@@ -4328,9 +4871,15 @@ export default function App() {
         return;
       }
 
+      // Qualquer comando manual ou vocal aceite pelo operador cancela imediatamente saudação inicial pendente
+      cancelPendingStartupGreeting(true);
+
       // Fecha imediatamente a janela temporária de captura ao despachar o comando
-      // (só voltará a abrir por 9s se este comando foi por voz, continha a wake word e o Jarvis responder com uma pergunta "?")
+      // (voltará a abrir por 15s se este comando foi por voz e o servidor pedir esclarecimento/confirmação ou responder com pergunta "?")
       const hadExplicitWakeWord = hasWakeWordPhonetic(trimmedCmd);
+      const wasFollowUpTurn =
+        Date.now() < activeConversationUntilRef.current ||
+        expectingQuestionReplyRef.current;
       const cleanCmd = viaVoice
         ? normalizeVoiceCommandPreservingTrailingWakeWord(trimmedCmd)
         : trimmedCmd;
@@ -4433,6 +4982,7 @@ export default function App() {
         ...prev,
       ]);
 
+      const myCommandGen = ++commandRequestGenerationIdRef.current;
       isProcessingCommandRef.current = true;
       lastCommandStartMsRef.current = Date.now();
       setVoiceState('processing');
@@ -4471,11 +5021,187 @@ export default function App() {
             evolutionaryMemories: memoriesRef.current,
             recentMessages: previousHistory,
             voiceId:
-              elevenLabsConfigRef.current?.voiceId || 'edge_antonio_neural',
+              elevenLabsConfigRef.current?.voiceId || 'edge_duarte_neural',
             speechLang: speechLangRef.current || 'pt-PT',
           }),
         });
         window.clearTimeout(cmdTimeout);
+
+        const applyMonotonicStateSync = (
+          stateSyncPayload: unknown,
+          requireStrictlyNewerRevision: boolean
+        ): boolean => {
+          if (!stateSyncPayload || typeof stateSyncPayload !== 'object') {
+            return false;
+          }
+          const ss = stateSyncPayload as {
+            stateRevision?: unknown;
+            hydrationToken?: unknown;
+            memories?: unknown;
+            timers?: unknown;
+          };
+          if (
+            typeof ss.stateRevision !== 'number' ||
+            !Number.isFinite(ss.stateRevision) ||
+            typeof ss.hydrationToken !== 'string'
+          ) {
+            return false;
+          }
+          const currentRev =
+            typeof stateRevisionRef.current === 'number'
+              ? stateRevisionRef.current
+              : -1;
+          if (requireStrictlyNewerRevision) {
+            if (ss.stateRevision <= currentRev) {
+              return false;
+            }
+          } else if (ss.stateRevision < currentRev) {
+            return false;
+          }
+
+          stateRevisionRef.current = ss.stateRevision;
+          hydrationTokenRef.current = ss.hydrationToken;
+          let nextMemoriesJson =
+            lastConfirmedServerSnapshotRef.current?.memoriesJson;
+          let nextTimersJson =
+            lastConfirmedServerSnapshotRef.current?.timersJson;
+
+          if (Array.isArray(ss.memories)) {
+            const syncedMemories = (
+              ss.memories as EvolutionaryMemoryItem[]
+            ).filter((m) => m?.fatoOuRegra && !isLegacyDemoMemoryClient(m));
+            memoriesRef.current = syncedMemories;
+            setMemories([...syncedMemories]);
+            nextMemoriesJson = JSON.stringify(syncedMemories);
+          }
+
+          if (Array.isArray(ss.timers)) {
+            const syncedTimers = (ss.timers as HudTimer[]).filter(
+              (tm) => tm && typeof tm === 'object' && !tm.completed
+            );
+            timersRef.current = syncedTimers;
+            setTimers([...syncedTimers]);
+            nextTimersJson = JSON.stringify(syncedTimers);
+          }
+
+          if (lastConfirmedServerSnapshotRef.current) {
+            lastConfirmedServerSnapshotRef.current = {
+              ...lastConfirmedServerSnapshotRef.current,
+              stateRevision: ss.stateRevision,
+              hydrationToken: ss.hydrationToken,
+              ...(nextMemoriesJson !== undefined
+                ? { memoriesJson: nextMemoriesJson }
+                : {}),
+              ...(nextTimersJson !== undefined
+                ? { timersJson: nextTimersJson }
+                : {}),
+            };
+          }
+
+          try {
+            sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
+          } catch {
+            // ignore
+          }
+          return true;
+        };
+
+        // F1.5 HOTFIX 01 (DEF-04): Reconciliação segura de respostas HTTP antigas/sobrepostas.
+        // - NUNCA reproduz áudio nem interrompe a voz ativa.
+        // - NUNCA reexecuta functionCalls no cliente nem reabre confirmações/escuta antigas.
+        // - Reconcilia stateSync apenas se stateRevision for estritamente mais recente (monotonicidade).
+        // - Regista facto objetivo no histórico/logs quando o servidor já executou ação, resolveu confirmação ou reportou erro.
+        if (myCommandGen !== commandRequestGenerationIdRef.current) {
+          let staleData: Record<string, unknown> | null = null;
+          try {
+            const parsedJson = await res.json();
+            if (parsedJson && typeof parsedJson === 'object') {
+              staleData = parsedJson as Record<string, unknown>;
+            }
+          } catch {
+            return;
+          }
+
+          const appliedNewerRevision = applyMonotonicStateSync(
+            staleData?.stateSync,
+            true
+          );
+
+          const staleRawCalls = Array.isArray(staleData?.functionCalls)
+            ? (staleData.functionCalls as Array<{
+                name?: string;
+                args?: Record<string, unknown>;
+              }>)
+            : [];
+          const hasServerExecutedOverlay = staleRawCalls.some(
+            (fc) => fc?.name === 'controlarOverlayF1'
+          );
+          if (hasServerExecutedOverlay) {
+            setF1OverlaySyncTick((t) => t + 1);
+          }
+
+          const staleConfirmationResolved = Boolean(
+            staleData?.confirmationResolved
+          );
+          if (
+            staleConfirmationResolved &&
+            !staleData?.requiresConfirmation &&
+            pendingConfirmationRef.current &&
+            (!staleData?.confirmToken ||
+              pendingConfirmationRef.current.confirmToken ===
+                String(staleData.confirmToken))
+          ) {
+            setPendingConfirmation(null);
+            pendingConfirmationRef.current = null;
+          }
+
+          const isStaleError =
+            !res.ok || Boolean(staleData?.error);
+          const hasFactualServerOutcome =
+            appliedNewerRevision ||
+            staleConfirmationResolved ||
+            Boolean(staleData?.nativeExecuted) ||
+            Boolean(staleData?.cancelled) ||
+            hasServerExecutedOverlay ||
+            isStaleError;
+
+          if (hasFactualServerOutcome) {
+            const staleReplyText =
+              typeof staleData?.reply === 'string' && staleData.reply.trim()
+                ? staleData.reply.trim()
+                : typeof staleData?.error === 'string' && staleData.error.trim()
+                  ? staleData.error.trim()
+                  : `HTTP ${res.status}`;
+            appendLog(
+              isStaleError ? 'WARN' : 'INFO',
+              isStaleError
+                ? 'COMMAND.STALE_SERVER_ERROR'
+                : 'COMMAND.STALE_STATE_RECONCILED',
+              `[Gen #${myCommandGen} < #${commandRequestGenerationIdRef.current}] ${staleReplyText}`,
+              Math.round(performance.now() - t0)
+            );
+            setMessages((prev) => [
+              {
+                id: `j-stale-${Date.now()}`,
+                sender: 'jarvis',
+                text: isStaleError
+                  ? `[Pedido anterior · falha no servidor] ${staleReplyText}`
+                  : `[Pedido anterior concluído no servidor] ${staleReplyText}`,
+                timestamp: new Date().toTimeString().slice(0, 8),
+                functionCalls: [],
+              },
+              ...prev,
+            ]);
+          } else {
+            appendLog(
+              'INFO',
+              'COMMAND.STALE_CONVERSATIONAL_DISCARDED',
+              `Resposta conversacional tardia ignorada (Gen #${myCommandGen} < #${commandRequestGenerationIdRef.current}).`,
+              Math.round(performance.now() - t0)
+            );
+          }
+          return;
+        }
 
         const data = await res.json();
         if (data?.voiceDiagnostic && typeof data.voiceDiagnostic === 'object') {
@@ -4572,59 +5298,9 @@ export default function App() {
           );
         }
 
-        // B3-DEF-05 + V6-A1 (V6A-DEF-02 / V6A-DEF-03): Se o servidor persistiu memórias, alarmes ou temporizadores
-        // neste turno (via voz ou texto), adota imediatamente stateRevision, hydrationToken, memórias e timers confirmados
-        // pelo servidor para que o HUD reflita a operação no mesmo milissegundo e nunca ocorra conflito 409 nem ressuscitação após F5.
-        if (
-          data?.stateSync &&
-          typeof data.stateSync.stateRevision === 'number' &&
-          typeof data.stateSync.hydrationToken === 'string'
-        ) {
-          stateRevisionRef.current = data.stateSync.stateRevision;
-          hydrationTokenRef.current = data.stateSync.hydrationToken;
-          let nextMemoriesJson =
-            lastConfirmedServerSnapshotRef.current?.memoriesJson;
-          let nextTimersJson =
-            lastConfirmedServerSnapshotRef.current?.timersJson;
-
-          if (Array.isArray(data.stateSync.memories)) {
-            const syncedMemories = (
-              data.stateSync.memories as EvolutionaryMemoryItem[]
-            ).filter((m) => m?.fatoOuRegra && !isLegacyDemoMemoryClient(m));
-            memoriesRef.current = syncedMemories;
-            setMemories([...syncedMemories]);
-            nextMemoriesJson = JSON.stringify(syncedMemories);
-          }
-
-          if (Array.isArray(data.stateSync.timers)) {
-            const syncedTimers = (data.stateSync.timers as HudTimer[]).filter(
-              (tm) => tm && typeof tm === 'object' && !tm.completed
-            );
-            timersRef.current = syncedTimers;
-            setTimers([...syncedTimers]);
-            nextTimersJson = JSON.stringify(syncedTimers);
-          }
-
-          if (lastConfirmedServerSnapshotRef.current) {
-            lastConfirmedServerSnapshotRef.current = {
-              ...lastConfirmedServerSnapshotRef.current,
-              stateRevision: data.stateSync.stateRevision,
-              hydrationToken: data.stateSync.hydrationToken,
-              ...(nextMemoriesJson !== undefined
-                ? { memoriesJson: nextMemoriesJson }
-                : {}),
-              ...(nextTimersJson !== undefined
-                ? { timersJson: nextTimersJson }
-                : {}),
-            };
-          }
-
-          try {
-            sessionStorage.removeItem('jarvis_pending_journal_v5b3b3');
-          } catch {
-            // ignore
-          }
-        }
+        // B3-DEF-05 + V6-A1 (V6A-DEF-02 / V6A-DEF-03) + F1.5 HOTFIX 01 (DEF-04):
+        // Adota stateRevision, hydrationToken, memórias e timers confirmados pelo servidor de forma monotónica.
+        applyMonotonicStateSync(data?.stateSync, false);
 
         // Aguarda o resultado real do Windows antes de falar para ferramentas que retornam diagnóstico/relatório dinâmico
         // (Visão da Tela, Clipboard, Relatório de Sistema, Fechar Programa, Último Download, Organizar Downloads e Engenheiro F1).
@@ -4652,10 +5328,19 @@ export default function App() {
 
         const initialReply =
           data.reply || 'Comando processado com sucesso, chefe.';
+        const isStructuredClarification =
+          Boolean(data?.awaitingClarification) ||
+          Boolean(data?.requiresConfirmation) ||
+          data?.voiceDiagnostic?.failureKind === 'AMBIGUOUS_INTENT';
         let hasAlreadySpoken = false;
         if (!needsDeferredSpeech) {
           hasAlreadySpoken = true;
-          if (viaVoice && hadExplicitWakeWord && /\?\s*$/.test(initialReply)) {
+          if (
+            viaVoice &&
+            (isStructuredClarification ||
+              ((hadExplicitWakeWord || wasFollowUpTurn) &&
+                /\?\s*$/.test(initialReply)))
+          ) {
             expectingQuestionReplyRef.current = true;
           }
           speakWithJarvis(initialReply);
@@ -5453,12 +6138,35 @@ export default function App() {
         ]);
 
         if (!hasAlreadySpoken) {
-          if (viaVoice && hadExplicitWakeWord && /\?\s*$/.test(reply)) {
+          if (
+            viaVoice &&
+            (isStructuredClarification ||
+              ((hadExplicitWakeWord || wasFollowUpTurn) &&
+                /\?\s*$/.test(reply)))
+          ) {
             expectingQuestionReplyRef.current = true;
           }
           speakWithJarvis(reply);
         }
       } catch (err: unknown) {
+        if (myCommandGen !== commandRequestGenerationIdRef.current) {
+          const staleErrMsg =
+            err instanceof Error && err.message ? err.message : String(err || '');
+          if (
+            staleErrMsg &&
+            !/signal is aborted|aborted without reason|AbortError/i.test(
+              staleErrMsg
+            )
+          ) {
+            appendLog(
+              'WARN',
+              'COMMAND.STALE_ERROR_IGNORED',
+              `Erro de pedido anterior ignorado sem interromper o comando ativo (Gen #${myCommandGen}): ${staleErrMsg}`,
+              Math.round(performance.now() - t0)
+            );
+          }
+          return;
+        }
         const rawErrMsg =
           err instanceof Error && err.message ? err.message : String(err || '');
         const isAbortOrTimeout =
@@ -5496,7 +6204,9 @@ export default function App() {
 
         speakWithJarvis(realDiagnostic);
       } finally {
-        isProcessingCommandRef.current = false;
+        if (myCommandGen === commandRequestGenerationIdRef.current) {
+          isProcessingCommandRef.current = false;
+        }
         if (queuedVoiceCommandRef.current) {
           const nextCmd = queuedVoiceCommandRef.current;
           queuedVoiceCommandRef.current = null;
@@ -5515,6 +6225,7 @@ export default function App() {
       appendLog,
       speakWithJarvis,
       triggerSubtitleBriefly,
+      cancelPendingStartupGreeting,
     ]
   );
   processUserCommandRef.current = processUserCommand;
@@ -7090,6 +7801,25 @@ export default function App() {
               </div>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Indicação discreta quando o navegador suspende o áudio automático de arranque (HOTFIX 02 — BUG-01) */}
+      {startupGreetingAwaitingInteraction && (
+        <div className="fixed bottom-4 left-4 z-40 animate-in fade-in duration-300">
+          <button
+            type="button"
+            data-jarvis-audio-unlock="true"
+            onClick={() => {
+              getOrCreateAudioContext();
+              startupTryUnlockRef.current?.();
+            }}
+            className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#040d1a]/85 border border-[#00f3ff]/35 text-[#00f3ff]/90 hover:border-[#00f3ff] hover:text-[#00f3ff] text-xs font-mono tracking-wide backdrop-blur-sm transition-colors shadow-sm"
+            title="O navegador pausou o áudio automático de arranque. Clique ou prima uma tecla para ouvir a saudação."
+          >
+            <Volume2 className="w-3.5 h-3.5 shrink-0 opacity-80" />
+            <span>Áudio em espera · clique ou prima uma tecla</span>
+          </button>
         </div>
       )}
 
