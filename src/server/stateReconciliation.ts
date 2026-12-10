@@ -117,8 +117,8 @@ export function getDefaultPersistedUserPreferences(): PersistedUserPreferences {
     deletedPcItemIds: [],
     voiceProfile: {
       enabled: true,
-      voiceId: 'edge_antonio_neural',
-      voiceName: 'António (Português de Portugal - Masculino Natural)',
+      voiceId: 'edge_duarte_neural',
+      voiceName: 'Duarte Neural (100% Grátis & Ilimitado - PT-PT)',
       modelId: 'eleven_multilingual_v2',
       stability: 0.6,
       similarityBoost: 0.88,
