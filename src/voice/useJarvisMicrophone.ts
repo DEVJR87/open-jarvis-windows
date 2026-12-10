@@ -219,6 +219,7 @@ export interface UseJarvisMicrophoneParams {
   speakingSafetyTimerRef: React.MutableRefObject<number | null>;
   speechTailGuardTimerRef: React.MutableRefObject<number | null>;
   speechGenerationIdRef: React.MutableRefObject<number>;
+  activeSpeechDeadlineMsRef?: React.MutableRefObject<number>;
   pendingStartupGreetingRef: React.MutableRefObject<string | null>;
   queuedVoiceCommandRef: React.MutableRefObject<{
     text: string;
@@ -263,6 +264,7 @@ export function useJarvisMicrophone({
   speakingSafetyTimerRef,
   speechTailGuardTimerRef,
   speechGenerationIdRef,
+  activeSpeechDeadlineMsRef,
   pendingStartupGreetingRef,
   queuedVoiceCommandRef,
   liveTranscriptRef,
@@ -570,12 +572,16 @@ export function useJarvisMicrophone({
         .replace(/\s+/g, ' ')
         .trim();
 
+      const nowCommitMs = Date.now();
+      const hadOpenFollowUpWindow =
+        nowCommitMs < activeConversationUntilRef.current;
+
       accumulatedFinalRef.current = '';
       pendingInterimRef.current = '';
       lastDraftTextRef.current = '';
       lastUnwakedShortChunkRef.current = null;
       lastIncompleteWakedPrefixRef.current = null;
-      // Fecha imediatamente a janela pós-wake-word ao despachar o comando para a TV nunca sequestrar a escuta seguinte!
+      // Fecha imediatamente a janela pós-wake-word / follow-up ao despachar o comando (consumo único) para a TV nunca sequestrar a escuta seguinte!
       activeConversationUntilRef.current = 0;
       setLiveTranscript('');
 
@@ -588,7 +594,8 @@ export function useJarvisMicrophone({
         return;
       }
 
-      const slicedFromWakeWord = hasWakeWordPhonetic(rawCombined)
+      const hasExplicitWake = hasWakeWordPhonetic(rawCombined);
+      const slicedFromWakeWord = hasExplicitWake
         ? normalizeVoiceCommandPreservingTrailingWakeWord(rawCombined) ||
           extractCommandFromLastWakeWord(rawCombined) ||
           rawCombined
@@ -596,10 +603,13 @@ export function useJarvisMicrophone({
 
       if (
         slicedFromWakeWord &&
-        (!wakeWordOnlyRef.current || hasWakeWordPhonetic(slicedFromWakeWord))
+        (!wakeWordOnlyRef.current ||
+          hadOpenFollowUpWindow ||
+          hasWakeWordPhonetic(slicedFromWakeWord))
       ) {
-        const normalizedSentence =
-          normalizeVoiceCommandPreservingTrailingWakeWord(slicedFromWakeWord);
+        const normalizedSentence = hasExplicitWake
+          ? normalizeVoiceCommandPreservingTrailingWakeWord(slicedFromWakeWord)
+          : stripLeadingWakeWord(slicedFromWakeWord) || slicedFromWakeWord;
         // Limita a no máximo 18 palavras para cortar eventual cauda da TV em ambiente ruidoso
         const cappedSentence = normalizedSentence
           .split(/\s+/)
@@ -1129,6 +1139,12 @@ export function useJarvisMicrophone({
         !isJarvisSpeakingRef.current &&
         Date.now() - lastSpeechEndMsRef.current >= 750
       ) {
+        if (maxCommandCommitTimerRef.current) {
+          window.clearTimeout(maxCommandCommitTimerRef.current);
+          maxCommandCommitTimerRef.current = null;
+        }
+        const hadOpenFollowUpWindow =
+          Date.now() < activeConversationUntilRef.current;
         const leftover = [
           accumulatedFinalRef.current,
           pendingInterimRef.current,
@@ -1144,17 +1160,23 @@ export function useJarvisMicrophone({
         activeConversationUntilRef.current = 0;
         setLiveTranscript('');
         if (leftover && !isEchoFromJarvisSpeakers(leftover)) {
-          const slicedLeftover = hasWakeWordPhonetic(leftover)
+          const hasExplicitWake = hasWakeWordPhonetic(leftover);
+          const slicedLeftover = hasExplicitWake
             ? normalizeVoiceCommandPreservingTrailingWakeWord(leftover) ||
               extractCommandFromLastWakeWord(leftover) ||
               leftover
             : leftover;
           if (
             slicedLeftover &&
-            (!wakeWordOnlyRef.current || hasWakeWordPhonetic(slicedLeftover))
+            (!wakeWordOnlyRef.current ||
+              hadOpenFollowUpWindow ||
+              hasWakeWordPhonetic(slicedLeftover))
           ) {
+            const normalizedLeftover = hasExplicitWake
+              ? normalizeVoiceCommandPreservingTrailingWakeWord(slicedLeftover)
+              : stripLeadingWakeWord(slicedLeftover) || slicedLeftover;
             processUserCommandRef.current?.(
-              normalizeVoiceCommandPreservingTrailingWakeWord(slicedLeftover)
+              normalizedLeftover
                 .split(/\s+/)
                 .slice(0, 18)
                 .join(' '),
@@ -1346,9 +1368,13 @@ export function useJarvisMicrophone({
       window.speechSynthesis.cancel();
     }
     isJarvisSpeakingRef.current = false;
+    if (activeSpeechDeadlineMsRef) {
+      activeSpeechDeadlineMsRef.current = 0;
+    }
     setRealTtsAudioActive(false);
     setVoiceState('idle');
   }, [
+    activeSpeechDeadlineMsRef,
     activeTtsSourceRef,
     alwaysListeningRef,
     isJarvisSpeakingRef,
@@ -1406,6 +1432,9 @@ export function useJarvisMicrophone({
       window.speechSynthesis.cancel();
     }
     isJarvisSpeakingRef.current = false;
+    if (activeSpeechDeadlineMsRef) {
+      activeSpeechDeadlineMsRef.current = 0;
+    }
     isProcessingCommandRef.current = false;
     setRealTtsAudioActive(false);
 
@@ -1422,6 +1451,7 @@ export function useJarvisMicrophone({
     triggerSubtitleBrieflyRef.current(8000);
     startAudioAndVoiceEngine();
   }, [
+    activeSpeechDeadlineMsRef,
     activeTtsSourceRef,
     alwaysListeningRef,
     isJarvisSpeakingRef,
@@ -1514,6 +1544,9 @@ export function useJarvisMicrophone({
         window.speechSynthesis.cancel();
       }
       isJarvisSpeakingRef.current = false;
+      if (activeSpeechDeadlineMsRef) {
+        activeSpeechDeadlineMsRef.current = 0;
+      }
       isProcessingCommandRef.current = false;
       setRealTtsAudioActive(false);
       if (pushToTalkModeRef.current) {
@@ -1548,6 +1581,7 @@ export function useJarvisMicrophone({
       startAudioAndVoiceEngine();
     }
   }, [
+    activeSpeechDeadlineMsRef,
     activeTtsSourceRef,
     alwaysListeningRef,
     isJarvisSpeakingRef,
@@ -1611,11 +1645,24 @@ export function useJarvisMicrophone({
         audioCtxRef.current.resume().catch(() => {});
       }
       const nowMs = Date.now();
+      const isActivelyPlayingBufferSource =
+        activeTtsSourceRef.current !== null &&
+        audioCtxRef.current !== null &&
+        audioCtxRef.current.state === 'running';
+      const effectiveSpeechDeadlineMs =
+        activeSpeechDeadlineMsRef?.current &&
+        activeSpeechDeadlineMsRef.current > lastSpeechStartMsRef.current
+          ? activeSpeechDeadlineMsRef.current
+          : lastSpeechStartMsRef.current +
+            (isActivelyPlayingBufferSource ? 26000 : 12000);
       if (
         isJarvisSpeakingRef.current &&
-        nowMs - lastSpeechStartMsRef.current > 10000
+        nowMs > effectiveSpeechDeadlineMs
       ) {
         isJarvisSpeakingRef.current = false;
+        if (activeSpeechDeadlineMsRef) {
+          activeSpeechDeadlineMsRef.current = 0;
+        }
         setRealTtsAudioActive(false);
       }
       if (

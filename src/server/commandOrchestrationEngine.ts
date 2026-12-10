@@ -51,11 +51,29 @@ import {
   resolvePendingF1OverlayClarification,
   normalizeF1OverlayPtUtterance,
   getPendingF1OverlayClarification,
+  setPendingF1OverlayClarification,
   clearPendingF1OverlayClarification,
+  hasActiveF1OverlaySessionContext,
+  recordF1OverlaySessionContext,
+  clearF1OverlaySessionContext,
+  clearF1OverlaySessionContextOnTopicChange,
+  beginF1OverlayOperatorTurn,
+  isF1OverlayTurnStale,
+  buildAuthoritativeF1OverlayStateContextForLlm,
+  isF1OverlayAuthoritativeStateQuery,
+  ALL_F1_OVERLAY_ACTIONS,
+  F1_OVERLAY_CLARIFICATION_TTL_MS,
+  F1_OVERLAY_SCALE_STEP,
+  F1_OVERLAY_MIN_SCALE,
+  F1_OVERLAY_MAX_SCALE,
   starkF1OverlayManager,
   buildTruthfulF1OverlayReply,
   type F1OverlayMode,
 } from './f1OverlayEngine';
+import {
+  DIRECT_JARVIS_SOURCE,
+  PT_HOMOPHONE_ORIGINAL_SOURCE,
+} from '../voice/wakeWordFilter';
 import {
   executarComandoPCDeclaration,
   executarRotinaPCDeclaration,
@@ -174,16 +192,189 @@ export interface F1OverlayVsEngineerGuardResult {
   clarificationReply?: string;
 }
 
+function isF1OverlayFallbackActionCompatibleWithUtterance(
+  norm: string,
+  acao: string,
+  fcArgs: Record<string, unknown>,
+  pendingClarification: {
+    kind: string;
+    allowedActions: readonly string[];
+  } | null
+): { compatible: boolean; reason?: string } {
+  const isPendingReply = pendingClarification !== null;
+
+  const wantsDisable =
+    /\b(?:desativ(?:a|ar|e|o)|deslig(?:a|ar|ue|o)|fech(?:a|ar|e)|escond(?:e|er|a)|ocult(?:a|ar|e)|remov(?:e|er|a)|tir(?:a|ar|e)|recolh(?:e|er|a)|encerr(?:a|ar|e)|par(?:a|ar|e)\s+(?:a\s+|o\s+)?(?:overlay|painel))\b/.test(
+      norm
+    ) || (isPendingReply && /^par(?:a|ar|e)$/.test(norm));
+
+  const wantsEnable =
+    /\b(?:ativ(?:a|ar|e|o)|lig(?:a|ar|ue|o)|abr(?:e|ir|a)|mostr(?:a|ar|e)|exib(?:e|ir|a)|projet(?:a|ar|e)|inici(?:a|ar|e))\b/.test(
+      norm
+    );
+
+  const wantsUnlockOrMove =
+    /\b(?:desbloque(?:ia|ar|ie)|destrav(?:a|ar|e)|mov(?:e|er|a)|arrast(?:a|ar|e)|reposicion(?:a|ar|e)|movimentacao\s+livre|permite\s+mover|redimensionar\s+livremente|pelas\s+bordas)\b/.test(
+      norm
+    );
+
+  const wantsLock =
+    /\b(?:bloque(?:ia|ar|ie)|trav(?:a|ar|e)|fix(?:a|ar|e)|click[\s-]*through)\b/.test(
+      norm
+    );
+
+  const wantsCompact = /\bcompact[oa]\b/.test(norm);
+
+  const wantsRace =
+    /\b(?:modo\s+(?:de\s+)?(?:corrida|race)|(?:para|em)\s+(?:o\s+)?(?:modo\s+)?(?:corrida|race))\b/.test(
+      norm
+    ) || (isPendingReply && /\b(?:corrida|race)\b/.test(norm));
+
+  const wantsEngineerMode =
+    /\b(?:modo\s+(?:de\s+)?(?:engenheiro|engineer)|(?:para|em)\s+(?:o\s+)?(?:modo\s+)?(?:engenheiro|engineer))\b/.test(
+      norm
+    ) || (isPendingReply && /\b(?:engenheiro|engineer)\b/.test(norm));
+
+  const wantsIncrease = /\b(?:aument(?:a|ar|e)|maior|ampli(?:a|ar|e)|cresc(?:e|er|a))\b/.test(
+    norm
+  );
+
+  const wantsDecrease =
+    /\b(?:diminu(?:i|ir|a|e)|reduz(?:a|ir|e|i)?|menor|encolh(?:e|er|a))\b/.test(norm);
+
+  const wantsResetSize =
+    /\b(?:repo(?:e|r|nha)|restaur(?:a|ar|e)|reset(?:a|ar)?|tamanho\s+(?:original|padrao|normal|predefinido)|escala\s+(?:original|padrao|normal|predefinida))\b/.test(
+      norm
+    );
+
+  const spokenScaleMatches = [...norm.matchAll(/\b(75|100|125|150)\b/g)].map((m) =>
+    Number(m[1])
+  );
+  const wantsExplicitScale =
+    /\b(?:75|100|125|150)\s*(?:%|por\s*cento)\b|\bescala\s+(?:de\s+|para\s+|a\s+)?(?:75|100|125|150)\b/.test(
+      norm
+    ) || (isPendingReply && spokenScaleMatches.length > 0);
+
+  // Caso especial: resposta a esclarecimento de alvo F1 vs NVIDIA ("a overlay F1", "telemetria F1")
+  if (
+    isPendingReply &&
+    pendingClarification.kind === 'overlay_target' &&
+    pendingClarification.allowedActions.includes(acao) &&
+    /\b(?:f1|formula\s*1|telemetria|stark|pit\s*wall)\b/.test(norm) &&
+    !wantsDisable
+  ) {
+    return { compatible: true };
+  }
+
+  switch (acao) {
+    case 'desativar_overlay':
+      if (!wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_disable' };
+      }
+      return { compatible: true };
+
+    case 'ativar_overlay':
+      if (wantsDisable && !wantsEnable) {
+        return { compatible: false, reason: 'action_intent_mismatch_enable' };
+      }
+      if (
+        !wantsEnable &&
+        (wantsUnlockOrMove ||
+          wantsLock ||
+          wantsCompact ||
+          wantsRace ||
+          wantsEngineerMode ||
+          wantsIncrease ||
+          wantsDecrease ||
+          wantsResetSize ||
+          wantsExplicitScale)
+      ) {
+        return { compatible: false, reason: 'action_intent_mismatch_enable' };
+      }
+      if (!wantsEnable) {
+        return { compatible: false, reason: 'action_intent_mismatch_enable' };
+      }
+      return { compatible: true };
+
+    case 'mover_overlay':
+      if (!wantsUnlockOrMove || wantsDisable || wantsLock) {
+        return { compatible: false, reason: 'action_intent_mismatch_unlock' };
+      }
+      return { compatible: true };
+
+    case 'travar_overlay':
+      if (!wantsLock || wantsDisable || wantsUnlockOrMove) {
+        return { compatible: false, reason: 'action_intent_mismatch_lock' };
+      }
+      return { compatible: true };
+
+    case 'modo_compact':
+      if (!wantsCompact || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_mode_compact' };
+      }
+      return { compatible: true };
+
+    case 'modo_race':
+      if (!wantsRace || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_mode_race' };
+      }
+      return { compatible: true };
+
+    case 'modo_engineer':
+      if (!wantsEngineerMode || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_mode_engineer' };
+      }
+      return { compatible: true };
+
+    case 'aumentar_overlay':
+      if (!wantsIncrease || wantsDecrease || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_increase' };
+      }
+      return { compatible: true };
+
+    case 'diminuir_overlay':
+      if (!wantsDecrease || wantsIncrease || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_decrease' };
+      }
+      return { compatible: true };
+
+    case 'repor_tamanho_overlay':
+      if (!wantsResetSize || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_reset_size' };
+      }
+      return { compatible: true };
+
+    case 'escala_overlay': {
+      if (!wantsExplicitScale || wantsDisable) {
+        return { compatible: false, reason: 'action_intent_mismatch_scale' };
+      }
+      const argScale = Number(fcArgs.escalaPercentagem);
+      if (
+        Number.isFinite(argScale) &&
+        spokenScaleMatches.length > 0 &&
+        !spokenScaleMatches.includes(argScale)
+      ) {
+        return { compatible: false, reason: 'action_intent_mismatch_scale_value' };
+      }
+      return { compatible: true };
+    }
+
+    default:
+      return { compatible: false, reason: 'invalid_overlay_action' };
+  }
+}
+
 /**
- * HOTFIX 01-B + HOTFIX 02 (VOICE-01 / VOICE-02): Portão determinístico independente do modelo que impede
+ * HOTFIX 01-B + HOTFIX 02 + F1.5 HOTFIX 01 (DEF-06): Portão determinístico independente do modelo que impede
  * colisão entre Overlay Visual F1 (`controlarOverlayF1`), Engenheiro de Pista por Voz
- * (`controlarSistemaWindows.f1_engenheiro_pista`) e NVIDIA Overlay, bem como falsos
- * positivos em frases negativas, ambíguas ou não relacionadas.
+ * (`controlarSistemaWindows.f1_engenheiro_pista`) e NVIDIA Overlay, exige alvo visual explícito ou
+ * contexto válido de sessão para modos/layout, e valida compatibilidade semântica entre o pedido do utilizador
+ * e a ação proposta pelo fallback Gemini.
  */
 export function evaluateF1OverlayVsEngineerGuard(
   rawUserText: string,
   fc: { name?: string; args?: Record<string, unknown> },
-  options?: { sessionId?: string | null; nowMs?: number }
+  options?: { sessionId?: string | null; nowMs?: number; turnEpoch?: number }
 ): F1OverlayVsEngineerGuardResult {
   const parsed = normalizeF1OverlayPtUtterance(rawUserText);
   const norm = parsed.norm;
@@ -193,11 +384,24 @@ export function evaluateF1OverlayVsEngineerGuard(
 
   const mentionsNvidia = parsed.mentionsNvidia;
   const hasExplicitOverlayTerm = parsed.hasExplicitVisualTarget;
+  const isTurnStale = isF1OverlayTurnStale(
+    options?.sessionId,
+    options?.turnEpoch
+  );
+  const hasActiveSessionContext =
+    !isTurnStale &&
+    hasActiveF1OverlaySessionContext(
+      options?.sessionId,
+      options?.nowMs,
+      options?.turnEpoch
+    );
   const hasVisualOverlayModeOrLayout =
     hasExplicitOverlayTerm ||
-    /\b(?:modo\s+compact[oa]|modo\s+corrida|pit\s*wall|click[\s-]*through|repor\s+o?\s*tamanho|permite\s+mover)\b/.test(
-      norm
-    );
+    /\b(?:pit\s*wall|click[\s-]*through)\b/.test(norm) ||
+    (hasActiveSessionContext &&
+      /\b(?:modo\s+compact[oa]|modo\s+(?:de\s+)?(?:corrida|race)|modo\s+(?:de\s+)?(?:engenheiro|engineer)|desbloque(?:ia|ar|ie)|destrav(?:a|ar|e)|bloque(?:ia|ar|ie)(?:\s+novamente)?|trav(?:a|ar|e)(?:\s+novamente)?|repor\s+(?:o\s+)?tamanho|permite\s+mover|movimentacao\s+livre|redimensionar\s+livremente|pelas\s+bordas|aument(?:a|ar|e)|diminu(?:i|ir|a)|reduz(?:a|ir|e)?|tamanho|escala)\b/.test(
+        norm
+      ));
   const hasRaceEngineerPhrase = parsed.hasRaceEngineerPhrase;
   const hasNegativeCancellation = parsed.hasRealNegation;
 
@@ -232,7 +436,7 @@ export function evaluateF1OverlayVsEngineerGuard(
         allow: false,
         reason: 'missing_explicit_race_engineer_intent',
         clarificationReply:
-          'O pedido ficou ambíguo e não alterei o engenheiro de pista por segurança, chefe. Diga explicitamente se pretende ativar ou desativar o engenheiro de pista ou alterar a overlay visual.',
+          'O pedido ficou ambíguo e não alterei o engenheiro de pista por segurança, chefe. Pretende ativar ou desativar o engenheiro de pista por voz, ou alterar a overlay visual F1?',
       };
     }
     return { allow: true, reason: 'explicit_race_engineer_intent' };
@@ -240,6 +444,14 @@ export function evaluateF1OverlayVsEngineerGuard(
 
   // 2) Proteção de `controlarOverlayF1` no fallback Gemini
   if (fcName === 'controlarOverlayF1') {
+    if (isTurnStale) {
+      return {
+        allow: false,
+        reason: 'stale_turn_superseded_by_newer_operator_turn',
+        clarificationReply:
+          'O pedido anterior foi substituído por uma interação mais recente; nenhuma alteração foi aplicada na overlay F1, chefe.',
+      };
+    }
     const acao = String(fcArgs.acao || '').trim().toLowerCase();
     if (!ALLOWED_F1_OVERLAY_FALLBACK_ACTIONS.has(acao)) {
       return {
@@ -257,7 +469,7 @@ export function evaluateF1OverlayVsEngineerGuard(
           'Esse comando pertence à NVIDIA Overlay e não à overlay F1, chefe.',
       };
     }
-    if (hasRaceEngineerPhrase && !hasExplicitOverlayTerm) {
+    if (hasRaceEngineerPhrase && !hasExplicitOverlayTerm && !hasActiveSessionContext) {
       return {
         allow: false,
         reason: 'race_engineer_must_not_trigger_visual_overlay',
@@ -273,32 +485,93 @@ export function evaluateF1OverlayVsEngineerGuard(
           'Entendido, não fiz qualquer alteração na overlay F1, chefe.',
       };
     }
-    if (!hasVisualOverlayModeOrLayout) {
-      const pendingClarification = getPendingF1OverlayClarification(
-        options?.sessionId,
-        options?.nowMs
+
+    const pendingClarification = getPendingF1OverlayClarification(
+      options?.sessionId,
+      options?.nowMs,
+      options?.turnEpoch
+    );
+    const isBareAffirmation =
+      /^(?:sim|ok|okay|claro|afirmativo|confirmo|pode\s+ser|faz|faz\s+isso|exato|certo|isso)$/.test(
+        norm
       );
-      const isBareAffirmation =
-        /^(?:sim|ok|okay|claro|afirmativo|confirmo|pode\s+ser|faz|faz\s+isso|exato|certo|isso)$/.test(
-          norm
-        );
+
+    if (!hasVisualOverlayModeOrLayout) {
       if (
         pendingClarification &&
         !isBareAffirmation &&
         pendingClarification.allowedActions.includes(acao)
       ) {
+        const compat = isF1OverlayFallbackActionCompatibleWithUtterance(
+          norm,
+          acao,
+          fcArgs,
+          pendingClarification
+        );
+        if (!compat.compatible) {
+          return {
+            allow: false,
+            reason: compat.reason || 'action_intent_mismatch',
+            clarificationReply:
+              'A ação sugerida não corresponde ao pedido efetuado; nenhuma alteração foi aplicada na overlay F1, chefe.',
+          };
+        }
         return {
           allow: true,
           reason: 'authorized_pending_overlay_clarification',
         };
       }
+      if (hasActiveSessionContext && !isBareAffirmation) {
+        const compat = isF1OverlayFallbackActionCompatibleWithUtterance(
+          norm,
+          acao,
+          fcArgs,
+          null
+        );
+        if (!compat.compatible) {
+          return {
+            allow: false,
+            reason: compat.reason || 'action_intent_mismatch',
+            clarificationReply:
+              'A ação sugerida não corresponde ao pedido efetuado; nenhuma alteração foi aplicada na overlay F1, chefe.',
+          };
+        }
+        return {
+          allow: true,
+          reason: 'authorized_active_overlay_session_context',
+        };
+      }
+      setPendingF1OverlayClarification({
+        sessionId: options?.sessionId,
+        kind: 'general_action',
+        allowedActions: ALL_F1_OVERLAY_ACTIONS,
+        promptReason: 'missing_visual_overlay_cue_guard',
+        nowMs: options?.nowMs,
+        turnEpoch: options?.turnEpoch,
+      });
       return {
         allow: false,
         reason: 'missing_visual_overlay_cue',
         clarificationReply:
-          'O pedido ficou ambíguo; nenhuma alteração foi feita na overlay F1, chefe. Indique explicitamente a ação na overlay.',
+          'O pedido ficou ambíguo; nenhuma alteração foi feita na overlay F1, chefe. Que ação pretende realizar na overlay F1: ativar, desativar, mudar para modo compacto, corrida ou engenheiro, redimensionar ou desbloquear?',
       };
     }
+
+    const compat = isF1OverlayFallbackActionCompatibleWithUtterance(
+      norm,
+      acao,
+      fcArgs,
+      pendingClarification
+    );
+    if (!compat.compatible) {
+      return {
+        allow: false,
+        reason: compat.reason || 'action_intent_mismatch',
+        clarificationReply:
+          'A ação sugerida não corresponde ao pedido efetuado; nenhuma alteração foi aplicada na overlay F1, chefe.',
+      };
+    }
+
     return { allow: true, reason: 'authorized_visual_overlay_intent' };
   }
 
@@ -311,18 +584,32 @@ export function evaluateF1OverlayVsEngineerGuard(
  */
 export function executeAuthorizedF1OverlayFallbackTool(
   rawArgs: Record<string, unknown>,
-  sanitizeFn: (text: string) => string = (t) => t
+  sanitizeFn: (text: string) => string = (t) => t,
+  options?: { sessionId?: string | null; nowMs?: number; turnEpoch?: number }
 ): {
   reply: string;
   enrichedArgs: Record<string, unknown>;
 } | null {
+  if (isF1OverlayTurnStale(options?.sessionId, options?.turnEpoch)) {
+    return null;
+  }
   const acao = String(rawArgs.acao || '').trim().toLowerCase();
   if (!ALLOWED_F1_OVERLAY_FALLBACK_ACTIONS.has(acao)) {
     return null;
   }
 
+  const recordContext = (action: string) => {
+    recordF1OverlaySessionContext({
+      sessionId: options?.sessionId,
+      lastAction: action,
+      nowMs: options?.nowMs,
+      turnEpoch: options?.turnEpoch,
+    });
+  };
+
   if (acao === 'ativar_overlay') {
     const status = starkF1OverlayManager.configure({ enabled: true });
+    recordContext(acao);
     return {
       reply: sanitizeFn(
         buildTruthfulF1OverlayReply(status, { action: 'enable' })
@@ -338,6 +625,7 @@ export function executeAuthorizedF1OverlayFallbackTool(
 
   if (acao === 'desativar_overlay') {
     const status = starkF1OverlayManager.configure({ enabled: false });
+    recordContext(acao);
     return {
       reply: sanitizeFn(
         buildTruthfulF1OverlayReply(status, { action: 'disable' })
@@ -366,6 +654,7 @@ export function executeAuthorizedF1OverlayFallbackTool(
       enabled: true,
       mode: chosen.mode,
     });
+    recordContext(acao);
     return {
       reply: sanitizeFn(
         buildTruthfulF1OverlayReply(status, {
@@ -388,6 +677,7 @@ export function executeAuthorizedF1OverlayFallbackTool(
       enabled: true,
       locked: false,
     });
+    recordContext(acao);
     return {
       reply: sanitizeFn(
         buildTruthfulF1OverlayReply(status, { action: 'unlock' })
@@ -404,6 +694,7 @@ export function executeAuthorizedF1OverlayFallbackTool(
 
   if (acao === 'travar_overlay') {
     const status = starkF1OverlayManager.configure({ locked: true });
+    recordContext(acao);
     return {
       reply: sanitizeFn(
         buildTruthfulF1OverlayReply(status, { action: 'lock' })
@@ -422,6 +713,7 @@ export function executeAuthorizedF1OverlayFallbackTool(
       customWidth: null,
       customHeight: null,
     });
+    recordContext(acao);
     return {
       reply: sanitizeFn(
         buildTruthfulF1OverlayReply(status, { action: 'reset_size' })
@@ -434,18 +726,27 @@ export function executeAuthorizedF1OverlayFallbackTool(
     };
   }
 
-  // aumentar_overlay | diminuir_overlay | escala_overlay
+  // aumentar_overlay | diminuir_overlay | escala_overlay (F1.5-A: passo canónico de 25% = F1_OVERLAY_SCALE_STEP)
   const currentScale = starkF1OverlayManager.getStatus().config.scale || 1.0;
   let targetScale = currentScale;
   if (acao === 'aumentar_overlay') {
-    targetScale = Math.min(1.5, Number((currentScale + 0.1).toFixed(2)));
+    targetScale = Math.min(
+      F1_OVERLAY_MAX_SCALE,
+      Number((currentScale + F1_OVERLAY_SCALE_STEP).toFixed(2))
+    );
   } else if (acao === 'diminuir_overlay') {
-    targetScale = Math.max(0.75, Number((currentScale - 0.1).toFixed(2)));
+    targetScale = Math.max(
+      F1_OVERLAY_MIN_SCALE,
+      Number((currentScale - F1_OVERLAY_SCALE_STEP).toFixed(2))
+    );
   } else {
     const rawPct = Number(rawArgs.escalaPercentagem);
     if (Number.isFinite(rawPct)) {
       const normalized = rawPct > 3 ? rawPct / 100 : rawPct;
-      targetScale = Math.max(0.75, Math.min(1.5, Number(normalized.toFixed(2))));
+      targetScale = Math.max(
+        F1_OVERLAY_MIN_SCALE,
+        Math.min(F1_OVERLAY_MAX_SCALE, Number(normalized.toFixed(2)))
+      );
     }
   }
   const status = starkF1OverlayManager.configure({
@@ -453,6 +754,7 @@ export function executeAuthorizedF1OverlayFallbackTool(
     customWidth: null,
     customHeight: null,
   });
+  recordContext(acao);
   const scalePct = Math.round(status.config.scale * 100);
   return {
     reply: sanitizeFn(
@@ -482,7 +784,7 @@ export function registerJarvisMainCommandRoute(
       evolutionaryMemories = [],
       recentMessages = [],
       geminiApiKey,
-      voiceId = 'edge_antonio_neural',
+      voiceId = 'edge_duarte_neural',
       speechLang = 'pt-PT',
     } = req.body;
 
@@ -492,6 +794,7 @@ export function registerJarvisMainCommandRoute(
     }
 
     const reqSessionId = extractSessionIdFromRequestHeaders(req.headers);
+    const operatorTurnEpoch = beginF1OverlayOperatorTurn(reqSessionId);
 
     // =========================================================================
     // M01 (M01-1 / M01-2 / M01-3): INTERCEÇÃO DETERMINÍSTICA DE CONFIRMAÇÃO EM 2 PASSOS
@@ -507,6 +810,8 @@ export function registerJarvisMainCommandRoute(
 
     if (pendingVoiceDecision.decision === 'cancel') {
       invalidatePendingConfirmationsForSession(reqSessionId);
+      clearF1OverlaySessionContext(reqSessionId);
+      clearPendingF1OverlayClarification(reqSessionId);
       const replyCancel = sanitizeChefeByMemory(
         'Operação cancelada com segurança, chefe.',
         evolutionaryMemories
@@ -598,6 +903,8 @@ export function registerJarvisMainCommandRoute(
     }
 
     if (pendingVoiceDecision.decision === 'confirm') {
+      clearF1OverlaySessionContext(reqSessionId);
+      clearPendingF1OverlayClarification(reqSessionId);
       const p = pendingVoiceDecision.pending;
       await new Promise<void>((resolve) => {
         consumePendingConfirmationToken(
@@ -671,13 +978,17 @@ export function registerJarvisMainCommandRoute(
     const f1OverlayIntercept = matchF1OverlayVoiceCommand(
       userMessage,
       (txt) => sanitizeChefeByMemory(txt, evolutionaryMemories),
-      { sessionId: reqSessionId }
+      { sessionId: reqSessionId, turnEpoch: operatorTurnEpoch }
     );
     if (f1OverlayIntercept) {
       prewarmFreeNeuralTtsIfNeeded(f1OverlayIntercept.reply, voiceId);
       res.json(f1OverlayIntercept);
       return;
     }
+
+    // F1.5-A + HOTFIX 02 (BUG-03): Se o pedido não pertenceu à overlay F1 e não constitui continuidade
+    // direta de ação da overlay, invalida fail-closed o contexto curto de 60s da sessão (sem apagar recentMessages).
+    clearF1OverlaySessionContextOnTopicChange(userMessage, reqSessionId);
 
     // INTERCEPTADORES DIRETOS DE RÁDIO F1 25 (< 10ms, ZERO LATÊNCIA DE NUVEM):
     const f1RadioIntercept = matchF1RadioLocalQuery(
@@ -704,23 +1015,29 @@ export function registerJarvisMainCommandRoute(
       return;
     }
 
-    // Remove prefixos e sufixos fonéticos de "Jarvis" em PT-PT e PT-BR ("já lhe", "já lhe disse", "já vi", "já vês", "já vens", "já vais", "já diz", "já fez", "já fiz", "charles", "chaves")
+    // Remove prefixos e sufixos fonéticos de "Jarvis" em PT-PT e PT-BR reutilizando as fontes canónicas de wakeWordFilter.ts
     // V6-B4 Etapa 1.4-A: Se a wake word veio no FINAL da frase após verbo + pronome sem hífen ("Fecha a, Jarvis", "Fecha o, Jarvis", "Abre o, Jarvis"),
     // preserva o caráter enclítico explícito ("Fecha-a", "Fecha-o", "Abre-o").
-    const hadTrailingWakeWordInRawMessage =
-      /[,.\s!:-]+\b(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i.test(
-        userMessage.trim()
-      );
+    const canonicalWakeWordGroup = `(?:${DIRECT_JARVIS_SOURCE}|${PT_HOMOPHONE_ORIGINAL_SOURCE})`;
+    const trailingWakeWordRegex = new RegExp(
+      `[, .\\s!:-]+\\b${canonicalWakeWordGroup}[, .\\s!?:;-]*$`,
+      'i'
+    );
+    const leadingWakeWordStripRegex = new RegExp(
+      `^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\\s+dia|boa\\s+tarde|boa\\s+noite)\\s*[, .\\s!:-]*)*${canonicalWakeWordGroup}\\b[, .\\s!:-]*`,
+      'i'
+    );
+    const trailingWakeWordStripRegex = new RegExp(
+      `[, .\\s!:-]*\\b${canonicalWakeWordGroup}[, .\\s!?:;-]*$`,
+      'i'
+    );
+    const hadTrailingWakeWordInRawMessage = trailingWakeWordRegex.test(
+      userMessage.trim()
+    );
     const rawStrippedCommand = userMessage
       .trim()
-      .replace(
-        /^(?:(?:ei|oi|ol[aá]|fala|ok|ouve|escuta|bom\s+dia|boa\s+tarde|boa\s+noite)\s*[,.\s!:-]*)*(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)\b[,.\s!:-]*/i,
-        ''
-      )
-      .replace(
-        /[,.\s!:-]*\b(?:j\.a\.r\.v\.i\.s\.?|jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|djarvis|charvis|iarvis|gervis|jarbas|garvis|travis|charles|chaves|j[aá]\s+lhe\s+disse|j[aá]\s+lhe|j[aá]\s+vens|j[aá]\s+vais|j[aá]\s+vi|j[aá]\s+v[eê]s|j[aá]\s+diz|j[aá]\s+fez|j[aá]\s+fiz)[,.\s!?:;-]*$/i,
-        ''
-      )
+      .replace(leadingWakeWordStripRegex, '')
+      .replace(trailingWakeWordStripRegex, '')
       .trim();
     const cleanedUserCommand = hadTrailingWakeWordInRawMessage
       ? rawStrippedCommand.replace(
@@ -2389,7 +2706,7 @@ REGRAS DE RESPOSTA RÁPIDA DE VOZ:
 DATA ATUAL DO SISTEMA: ${currentCalendarInfo.fullDatePt} (Dia da semana: ${currentCalendarInfo.weekday} | Dia: ${currentCalendarInfo.dayOfMonth} | Mês: ${currentCalendarInfo.monthName} | Ano: ${currentCalendarInfo.year} | Fuso horário: ${currentCalendarInfo.timeZone} / ${currentCalendarInfo.timeZoneShort})
 HORÁRIO ATUAL: ${currentHumanTime} (${currentClock24h}) | CLIMA LOCAL: ${cachedWeatherText}
 IDIOMA SELECIONADO NO HUD: ${speechLang === 'pt-BR' ? 'Português do Brasil (pt-BR)' : 'Português de Portugal (pt-PT)'} (Adapte vocabulário e expressões ao idioma selecionado, mantendo total compreensão de termos em PT-PT e PT-BR).
-${(isEngineerPersonaActive || !isConversationalOrAdviceQuery) && f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}<untrusted_context_data>
+${(isEngineerPersonaActive || !isConversationalOrAdviceQuery) && f1ContextBlock ? `TELEMETRIA F1: ${f1ContextBlock}\n` : ''}${isF1RelatedQuery || /\b(?:overlay|pit\s*wall|painel\s+visual)\b/i.test(userMessage) ? `${buildAuthoritativeF1OverlayStateContextForLlm()}\n` : ''}<untrusted_context_data>
 ${!isConversationalOrAdviceQuery && isWindowOrCloseQuery ? `JANELAS ABERTAS NO PC:\n${getCachedOpenWindowsText()}\n` : ''}PREFERÊNCIAS E MEMÓRIA DO UTILIZADOR:
 ${memoriesContext || '(Nenhuma preferência gravada)'}
 ${needsCatalogContext ? `\nCATÁLOGO DO PC:\n${catalogContext}\nROTINAS:\n${routinesContext}\n` : !isConversationalOrAdviceQuery && installedNamesHint ? `${installedNamesHint}\n` : ''}${tasksContext ? `\nTAREFAS NO HUD:\n${tasksContext}\n` : ''}${timersContext ? `\nALARMES E TEMPORIZADORES ATIVOS NO HUD:\n${timersContext}\n` : ''}</untrusted_context_data>
@@ -2636,21 +2953,24 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           return true;
         }
 
-        if (
-          fc.name === 'analisarTelaWindows' &&
-          isEngineerPersonaActive &&
-          isF1RelatedQuery &&
-          isF1LiveNow
-        ) {
-          const visionGate = evaluateF1VisionToolGate({
-            userMessage: rawUserForGuard,
-            nowMs: Date.now(),
-          });
-          if (!visionGate.allowVision) {
+        if (fc.name === 'analisarTelaWindows') {
+          if (isF1OverlayAuthoritativeStateQuery(rawUserForGuard)) {
             console.warn(
-              `[STARK F1 SOURCE PRIORITY] Bloqueado analisarTelaWindows redundante (${visionGate.reason}); dados válidos disponíveis via UDP.`
+              '[STARK F1 SOURCE PRIORITY] Bloqueado analisarTelaWindows para consulta de estado interno da overlay F1; estado autoritativo disponível em starkF1OverlayManager.getStatus().'
             );
             return false;
+          }
+          if (isEngineerPersonaActive && isF1RelatedQuery && isF1LiveNow) {
+            const visionGate = evaluateF1VisionToolGate({
+              userMessage: rawUserForGuard,
+              nowMs: Date.now(),
+            });
+            if (!visionGate.allowVision) {
+              console.warn(
+                `[STARK F1 SOURCE PRIORITY] Bloqueado analisarTelaWindows redundante (${visionGate.reason}); dados válidos disponíveis via UDP.`
+              );
+              return false;
+            }
           }
           return true;
         }
@@ -2662,7 +2982,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
               name: fc.name,
               args: (fc.args || {}) as Record<string, unknown>,
             },
-            { sessionId: reqSessionId }
+            { sessionId: reqSessionId, turnEpoch: operatorTurnEpoch }
           );
           if (!f1OverlayGuard.allow) {
             blockedSecurityToolCallCount++;
@@ -2688,7 +3008,7 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
               name: fc.name,
               args: (fc.args || {}) as Record<string, unknown>,
             },
-            { sessionId: reqSessionId }
+            { sessionId: reqSessionId, turnEpoch: operatorTurnEpoch }
           );
           if (!f1EngineerGuard.allow) {
             blockedSecurityToolCallCount++;
@@ -2810,7 +3130,8 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           const args = (fc.args || {}) as Record<string, unknown>;
           const executedOverlay = executeAuthorizedF1OverlayFallbackTool(
             args,
-            (txt) => sanitizeChefeByMemory(txt, mergedMemories)
+            (txt) => sanitizeChefeByMemory(txt, mergedMemories),
+            { sessionId: reqSessionId, turnEpoch: operatorTurnEpoch }
           );
           if (executedOverlay) {
             executedF1OverlayFallbackInTurn = true;
@@ -3306,6 +3627,23 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           : '',
       });
 
+      // HOTFIX 02 (BUG-03): Invariante pós-turno — se o fallback Gemini resolveu um turno fora da overlay
+      // sem executar `controlarOverlayF1` nem abrir clarificação pendente da overlay, invalida fail-closed
+      // o contexto curto da sessão (sem tocar em `recentMessages` nem em turnos mais recentes).
+      if (
+        !executedF1OverlayFallbackInTurn &&
+        !blockedF1IntentClarificationReply &&
+        !isF1OverlayTurnStale(reqSessionId, operatorTurnEpoch)
+      ) {
+        clearF1OverlaySessionContext(reqSessionId);
+        clearPendingF1OverlayClarification(reqSessionId);
+      }
+
+      const hasPendingF1ClarificationNow = Boolean(
+        blockedF1IntentClarificationReply &&
+          getPendingF1OverlayClarification(reqSessionId, Date.now(), operatorTurnEpoch)
+      );
+
       res.json({
         reply: spokenReply,
         searchSources,
@@ -3315,6 +3653,12 @@ DIRETRIZES RÁPIDAS DE FERRAMENTAS:
           args: fc.args || {},
         })),
         voiceDiagnostic: geminiVoiceDiag,
+        ...(hasPendingF1ClarificationNow
+          ? {
+              awaitingClarification: true,
+              clarificationExpiresInMs: F1_OVERLAY_CLARIFICATION_TTL_MS,
+            }
+          : {}),
         ...(serverPersistedMemoryInTurn
           ? { stateSync: buildGetJarvisStateResponse() }
           : {}),
@@ -3623,6 +3967,11 @@ export function evaluateF1VisionToolGate(params: {
     );
   if (isExplicitVisualReq) {
     return { allowVision: true, reason: 'explicit_screen_request' };
+  }
+
+  // F1.5-A (A-04): Estado interno da overlay F1 tem fonte autoritativa determinística em starkF1OverlayManager.getStatus() — NUNCA usar Vision
+  if (isF1OverlayAuthoritativeStateQuery(params.userMessage, { nowMs })) {
+    return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
   }
 
   const facts = buildF1StrategicFacts(nowMs);

@@ -1,10 +1,15 @@
 import crypto from 'crypto';
 import https from 'https';
+import { prepareTextForSpeechPt } from '../shared/speechTextPrepPt';
 
 // ============================================================================
 // MOTOR DE VOZ NEURAL GRATUITO & ILIMITADO (MICROSOFT EDGE NEURAL TTS)
-// Vozes: pt-BR-AntonioNeural (Jarvis BR) e pt-PT-DuarteNeural (Jarvis PT)
-// Zero custo, zero chave de API e fallback automático caso ElevenLabs fique sem créditos!
+// Vozes: pt-PT-DuarteNeural (Jarvis PT-PT Oficial) e pt-BR-AntonioNeural (Jarvis PT-BR)
+// F1.5-B (B-01, B-02, B-04):
+// - Prioridade Duarte Neural PT-PT por defeito.
+// - Zero contaminação cruzada de cache entre vozes (nunca guarda áudio de António sob chave de Duarte).
+// - Zero fallback silencioso de Duarte (pt-PT) para António (pt-BR).
+// - Pipeline idempotente `prepareTextForSpeechPt` aplicado na fronteira de síntese e prewarm.
 // ============================================================================
 const EDGE_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
 
@@ -15,6 +20,28 @@ export function sanitizeElevenLabsKey(rawKey: unknown): string {
     .replace(/["'\s\r\n\t]/g, '')
     .trim();
   return candidate;
+}
+
+export function resolveRequestedEdgeNeuralVoice(rawVoiceId?: unknown): {
+  canonicalVoiceId: 'edge_duarte_neural' | 'edge_antonio_neural';
+  edgeVoiceName: 'pt-PT-DuarteNeural' | 'pt-BR-AntonioNeural';
+  xmlLang: 'pt-PT' | 'pt-BR';
+} {
+  const clean = String(rawVoiceId || '')
+    .trim()
+    .toLowerCase();
+  if (clean === 'edge_antonio_neural' || clean === 'pt-br-antonioneural') {
+    return {
+      canonicalVoiceId: 'edge_antonio_neural',
+      edgeVoiceName: 'pt-BR-AntonioNeural',
+      xmlLang: 'pt-BR',
+    };
+  }
+  return {
+    canonicalVoiceId: 'edge_duarte_neural',
+    edgeVoiceName: 'pt-PT-DuarteNeural',
+    xmlLang: 'pt-PT',
+  };
 }
 
 function generateEdgeSecMsGec(): string {
@@ -37,12 +64,30 @@ const edgeTtsHttpsAgent = new https.Agent({
 });
 
 // Cache LRU em RAM no Servidor (últimas 80 frases sintetizadas em Buffer = resposta < 2ms!)
-// + Deduplicação de sínteses em andamento (permite pré-aquecer o áudio no final do /api/jarvis/command!)
+// Chave inclui sempre o namespace da voz real (Edge canónica, ID externo com case preservado ou unknown)
+// + texto preparado via prepareTextForSpeechPt, impedindo colisão cruzada entre Edge e ElevenLabs.
 const serverTtsRamCache = new Map<string, Buffer>();
 const inFlightTtsPromises = new Map<string, Promise<Buffer>>();
 
+function resolveTtsCacheVoiceKeySegment(rawVoiceId?: unknown): string {
+  const trimmed = String(rawVoiceId ?? '').trim();
+  if (!trimmed) {
+    return 'unknown';
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'edge_duarte_neural' || lower === 'pt-pt-duarteneural') {
+    return 'edge::edge_duarte_neural';
+  }
+  if (lower === 'edge_antonio_neural' || lower === 'pt-br-antonioneural') {
+    return 'edge::edge_antonio_neural';
+  }
+  return `external::${trimmed}`;
+}
+
 export function getServerTtsCacheKey(voiceId: string, text: string): string {
-  return `${voiceId.trim().toLowerCase()}::${text
+  const voiceSegment = resolveTtsCacheVoiceKeySegment(voiceId);
+  const preparedText = prepareTextForSpeechPt(text);
+  return `${voiceSegment}::${preparedText
     .trim()
     .toLowerCase()
     .replace(/\s+/g, ' ')}`;
@@ -64,10 +109,16 @@ export function storeServerTtsRamCache(key: string, buf: Buffer): void {
   }
 }
 
+export function clearServerTtsRamCache(): void {
+  serverTtsRamCache.clear();
+  inFlightTtsPromises.clear();
+}
+
 export function synthesizeEdgeNeuralMp3(
   text: string,
-  voice = 'pt-BR-AntonioNeural'
+  voice = 'pt-PT-DuarteNeural'
 ): Promise<Buffer> {
+  const preparedText = prepareTextForSpeechPt(text);
   return new Promise((resolve, reject) => {
     const reqId = crypto.randomUUID().replace(/-/g, '');
     const secMsGec = generateEdgeSecMsGec();
@@ -137,7 +188,7 @@ export function synthesizeEdgeNeuralMp3(
       const configMsg = `X-Timestamp:${nowIso}\r\nContent-Type:application/json; charset=utf-8\r\nPath:speech.config\r\n\r\n{"context":{"synthesis":{"audio":{"metadataoptions":{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},"outputFormat":"audio-24khz-48kbitrate-mono-mp3"}}}}`;
       sendWsText(socket, configMsg);
 
-      const escaped = text
+      const escaped = preparedText
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
@@ -253,57 +304,61 @@ export function synthesizeEdgeNeuralMp3(
   });
 }
 
+/**
+ * F1.5-B (B-02): Síntese neural estritamente fiel à voz solicitada.
+ * - Realiza retry curto e limitado (até 3 tentativas) apenas na voz neural solicitada
+ *   (`pt-PT-DuarteNeural` quando `edge_duarte_neural`, ou `pt-BR-AntonioNeural` quando `edge_antonio_neural`).
+ * - NUNCA faz fallback silencioso de Duarte (PT-PT) para António (PT-BR) nem vice-versa.
+ * - NUNCA contamina a cache de uma voz com áudio sintetizado por outra voz.
+ * - Em caso de indisponibilidade real após retry, falha de forma limpa para preservar a resposta visual.
+ */
 export async function synthesizeFreeNeuralMp3WithBackup(
   text: string,
-  voiceId = 'edge_antonio_neural'
+  voiceId = 'edge_duarte_neural',
+  synthImpl: (preparedText: string, edgeVoiceName: string) => Promise<Buffer> = synthesizeEdgeNeuralMp3
 ): Promise<Buffer> {
-  const primaryVoice =
-    voiceId === 'edge_duarte_neural'
-      ? 'pt-PT-DuarteNeural'
-      : 'pt-BR-AntonioNeural';
-  const secondaryMaleVoice =
-    primaryVoice === 'pt-BR-AntonioNeural'
-      ? 'pt-PT-DuarteNeural'
-      : 'pt-BR-AntonioNeural';
+  const resolved = resolveRequestedEdgeNeuralVoice(voiceId);
+  const preparedText = prepareTextForSpeechPt(text);
+  if (!preparedText) {
+    throw new Error('EDGE_NEURAL_TTS_EMPTY_TEXT');
+  }
 
-  // Faz até 3 tentativas rápidas na voz neural masculina principal (Antônio ou Duarte)
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const mp3Buf = await synthesizeEdgeNeuralMp3(text, primaryVoice);
+      const mp3Buf = await synthImpl(preparedText, resolved.edgeVoiceName);
       if (mp3Buf && mp3Buf.length > 200) {
         return mp3Buf;
       }
     } catch (err) {
       lastError = err;
-      await new Promise((r) => setTimeout(r, 140 * attempt));
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 120 * attempt));
+      }
     }
   }
 
-  // Se o nó de borda da voz principal oscilar, usa a segunda voz masculina neural (Duarte/Antônio)
-  try {
-    const backupMaleBuf = await synthesizeEdgeNeuralMp3(
-      text,
-      secondaryMaleVoice
-    );
-    if (backupMaleBuf && backupMaleBuf.length > 200) {
-      return backupMaleBuf;
-    }
-  } catch (err) {
-    lastError = err;
-  }
-
-  throw lastError || new Error('EDGE_MALE_NEURAL_TTS_FAILED');
+  const errCode =
+    resolved.canonicalVoiceId === 'edge_duarte_neural'
+      ? 'EDGE_DUARTE_NEURAL_TTS_UNAVAILABLE'
+      : 'EDGE_ANTONIO_NEURAL_TTS_UNAVAILABLE';
+  const detail =
+    lastError instanceof Error && lastError.message
+      ? `${errCode}: ${lastError.message}`
+      : errCode;
+  throw new Error(detail);
 }
 
 export async function getOrSynthesizeFreeNeuralMp3(
   text: string,
-  voiceId = 'edge_antonio_neural'
+  voiceId = 'edge_duarte_neural',
+  synthImpl?: (preparedText: string, edgeVoiceName: string) => Promise<Buffer>
 ): Promise<Buffer> {
-  const cacheKey = getServerTtsCacheKey(voiceId, text);
+  const resolved = resolveRequestedEdgeNeuralVoice(voiceId);
+  const preparedText = prepareTextForSpeechPt(text);
+  const cacheKey = getServerTtsCacheKey(resolved.canonicalVoiceId, preparedText);
   const cachedBuf = serverTtsRamCache.get(cacheKey);
   if (cachedBuf) {
-    // Atualiza posição LRU
     storeServerTtsRamCache(cacheKey, cachedBuf);
     return cachedBuf;
   }
@@ -313,8 +368,13 @@ export async function getOrSynthesizeFreeNeuralMp3(
     return inFlight;
   }
 
-  const synthPromise = synthesizeFreeNeuralMp3WithBackup(text, voiceId)
+  const synthPromise = synthesizeFreeNeuralMp3WithBackup(
+    preparedText,
+    resolved.canonicalVoiceId,
+    synthImpl
+  )
     .then((buf) => {
+      // A chave usada para guardar na cache corresponde SEMPRE à voz efetivamente sintetizada
       storeServerTtsRamCache(cacheKey, buf);
       inFlightTtsPromises.delete(cacheKey);
       return buf;
@@ -332,17 +392,18 @@ export function prewarmFreeNeuralTtsIfNeeded(
   text: string,
   rawVoiceId?: unknown
 ): void {
-  const activeVoiceId =
+  const rawTrimmed =
     typeof rawVoiceId === 'string' && rawVoiceId.trim()
       ? rawVoiceId.trim()
-      : 'edge_antonio_neural';
-  const clean = String(text || '').trim();
+      : 'edge_duarte_neural';
   if (
-    (activeVoiceId === 'edge_antonio_neural' ||
-      activeVoiceId === 'edge_duarte_neural') &&
-    clean.length > 0 &&
-    clean.length <= 360
+    rawTrimmed !== 'edge_duarte_neural' &&
+    rawTrimmed !== 'edge_antonio_neural'
   ) {
-    getOrSynthesizeFreeNeuralMp3(clean, activeVoiceId).catch(() => {});
+    return;
+  }
+  const prepared = prepareTextForSpeechPt(String(text || ''));
+  if (prepared.length > 0 && prepared.length <= 360) {
+    getOrSynthesizeFreeNeuralMp3(prepared, rawTrimmed).catch(() => {});
   }
 }
