@@ -9,7 +9,7 @@ import { EvolutionaryMemoryItem } from '../types/jarvisPtBr';
 
 // Pronúncias diretas e variações fonéticas PT-PT / PT-BR inequívocas (podem aparecer em qualquer ponto do áudio, mesmo com TV de fundo)
 export const DIRECT_JARVIS_SOURCE =
-  'jarvis|jarves|jarviz|jarvas|javes|javis|jarvi|javi|djarvis|charvis|iarvis|yarvis|gervis|jervis|jarbas|garvis|darvis|harvis|arvis|travis|charles|chaves|jardins|jardim';
+  'jarvis|jarves|jarviz|jarvas|jarvies|jargas|jargues|javes|javis|jarvi|javi|djarvis|charvis|iarvis|yarvis|gervis|jervis|jarbas|garvis|darvis|harvis|arvis|travis|charles|chaves|jardins|jardim';
 
 export const DIRECT_JARVIS_REGEX = new RegExp(
   `\\b(${DIRECT_JARVIS_SOURCE})\\b`,
