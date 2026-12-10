@@ -1,4 +1,5 @@
 import { jarvisFetch } from './jarvisAuthFetch';
+import { prepareTextForSpeechPt } from '../shared/speechTextPrepPt';
 
 export type ElevenLabsModelId =
   | 'eleven_flash_v2_5'
@@ -31,24 +32,24 @@ export const PRESET_JARVIS_VOICES: Array<{
   desc: string;
 }> = [
   {
-    id: 'edge_antonio_neural',
-    name: 'Antônio Neural (100% Grátis & Ilimitado - PT-BR)',
-    desc: 'Voz neural masculina profunda estilo J.A.R.V.I.S. (Sem chave, 0 créditos gastos)',
-  },
-  {
     id: 'edge_duarte_neural',
     name: 'Duarte Neural (100% Grátis & Ilimitado - PT-PT)',
-    desc: 'Voz neural masculina europeia clássica (Sem chave, 0 créditos gastos)',
+    desc: 'Voz neural masculina europeia oficial do J.A.R.V.I.S. PT-PT (Sem chave, 0 créditos gastos)',
+  },
+  {
+    id: 'edge_antonio_neural',
+    name: 'Antônio Neural (100% Grátis & Ilimitado - PT-BR)',
+    desc: 'Voz neural masculina profunda estilo J.A.R.V.I.S. PT-BR (Sem chave, 0 créditos gastos)',
   },
   {
     id: 'onwK4e9ZLuTAKqWW03F9',
     name: 'Daniel (ElevenLabs - J.A.R.V.I.S. Clássico)',
-    desc: 'Timbre britânico profundo, calmo e autoritário em PT-BR (Requer créditos ElevenLabs)',
+    desc: 'Timbre britânico profundo, calmo e autoritário (Requer créditos ElevenLabs)',
   },
   {
     id: 'pNInz6obpgDQGcFmaJgB',
     name: 'Adam (ElevenLabs - Grave Cinematográfico)',
-    desc: 'Voz masculina grave, ressonante e imponente em PT-BR (Requer créditos ElevenLabs)',
+    desc: 'Voz masculina grave, ressonante e imponente (Requer créditos ElevenLabs)',
   },
   {
     id: 'JBFqnCBsd6RMkjVDRZzb',
@@ -65,8 +66,8 @@ export const PRESET_JARVIS_VOICES: Array<{
 export const DEFAULT_ELEVENLABS_CONFIG: ElevenLabsVoiceConfig = {
   enabled: true,
   apiKey: '',
-  voiceId: 'edge_antonio_neural',
-  voiceName: 'Antônio Neural (100% Grátis & Ilimitado - PT-BR)',
+  voiceId: 'edge_duarte_neural',
+  voiceName: 'Duarte Neural (100% Grátis & Ilimitado - PT-PT)',
   modelId: 'eleven_flash_v2_5',
   stability: 0.55,
   similarityBoost: 0.8,
@@ -130,7 +131,8 @@ async function buildCacheKey(
   text: string,
   config: ElevenLabsVoiceConfig
 ): Promise<string> {
-  const normText = text.trim().toLowerCase().replace(/\s+/g, ' ');
+  const prepared = prepareTextForSpeechPt(text);
+  const normText = prepared.trim().toLowerCase().replace(/\s+/g, ' ');
   const payload = `${config.voiceId}::${config.modelId}::${normText}`;
   try {
     if (
@@ -363,7 +365,7 @@ export async function synthesizeElevenLabsSpeechBlob(
   text: string,
   config: ElevenLabsVoiceConfig
 ): Promise<{ blob: Blob; fromCache: boolean }> {
-  const cleanText = text.trim();
+  const cleanText = prepareTextForSpeechPt(text);
   const cleanKey = sanitizeElevenLabsApiKey(config.apiKey);
   const voiceId = config.voiceId.trim() || DEFAULT_ELEVENLABS_CONFIG.voiceId;
 
