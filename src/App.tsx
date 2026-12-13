@@ -81,6 +81,320 @@ import {
   normalizeVoiceCommandPreservingTrailingWakeWord,
 } from './voice/useJarvisMicrophone';
 
+export interface F1ClientVoiceQueueItem {
+  alertId?: string;
+  watchId?: string;
+  conditionId?: string;
+  eventId?: string;
+  serverGenerationId?: string;
+  opponentWatchCancelEpoch?: number;
+  text: string;
+  priority: number;
+  createdAtMs: number;
+  sessionUID: string;
+  queueEpoch: number;
+  combatEpoch?: number;
+  drsEpoch?: number;
+  ersEpoch?: number;
+  isTerminal?: boolean;
+  category?: string;
+  source: 'f1_tactical' | 'f1_terminal' | 'system_timer';
+}
+
+export interface F1ClientRadioInvalidationState {
+  serverGenerationId?: string;
+  sessionUID: string;
+  timelineEpoch: number;
+  sessionState: string;
+  combatAuthorized: boolean;
+  combatAuthUpdatedAtMs: number;
+  combatEpoch: number;
+  drsAuthorized: boolean;
+  drsEpoch: number;
+  ersAuthorized: boolean;
+  ersEpoch: number;
+  cancelledWatchIds?: string[];
+  cancelledAlertIds?: string[];
+  /** HF03 (VF03): Marcador monotónico de saturação da lista de cancelamentos `opponent_watch`. */
+  opponentWatchCancelEpoch?: number;
+  /** Compatibilidade aditiva legada (nunca usada como identidade autoritativa). */
+  cancelledWatchAlertTexts?: string[];
+}
+
+export interface F1ClientCombatAuthMetaState {
+  updatedAtMs: number;
+  serverGenerationId: string;
+  retiredServerGenerations: string[];
+  sessionUID?: string;
+  combatEpoch: number;
+  drsEpoch: number;
+  ersEpoch: number;
+  drsAuthorized: boolean;
+  ersAuthorized: boolean;
+  cancelledWatchIds: string[];
+  cancelledAlertIds: string[];
+  opponentWatchCancelEpoch?: number;
+}
+
+export interface F1ClientCombatAuthPollInput {
+  serverGenerationId?: string | null;
+  sessionUID?: string | null;
+  combatEpoch?: number;
+  drsEpoch?: number;
+  ersEpoch?: number;
+  cancelledWatchIds?: unknown;
+  cancelledAlertIds?: unknown;
+  opponentWatchCancelEpoch?: number;
+  combatAuthorized: boolean;
+  drsAuthorized: boolean;
+  ersAuthorized: boolean;
+}
+
+/**
+ * HF02 (Correções 01 & 04): Reconcilia a geração do servidor e as epochs táticas no cliente.
+ * - Dentro da mesma geração: preserva `Math.max` contra regressão fora de ordem.
+ * - Em nova geração (reinício do servidor, mesmo com a mesma `sessionUID`): reinicializa epochs
+ *   coerentemente para a nova geração e regista a geração anterior como reformada.
+ * - Snapshot atrasado de uma geração já reformada: rejeitado para nunca restaurar geração antiga.
+ */
+export function reconcileF1ClientCombatAuthMeta(
+  prevMeta: F1ClientCombatAuthMetaState,
+  incoming: F1ClientCombatAuthPollInput,
+  nowPollMs: number
+): {
+  nextMeta: F1ClientCombatAuthMetaState;
+  generationChanged: boolean;
+  ignoredStaleGeneration: boolean;
+} {
+  const incomingGenId =
+    typeof incoming.serverGenerationId === 'string' &&
+    incoming.serverGenerationId.trim().length > 0
+      ? incoming.serverGenerationId.trim()
+      : '';
+
+  if (
+    incomingGenId &&
+    prevMeta.retiredServerGenerations.includes(incomingGenId)
+  ) {
+    return {
+      nextMeta: prevMeta,
+      generationChanged: false,
+      ignoredStaleGeneration: true,
+    };
+  }
+
+  const generationChanged = Boolean(
+    incomingGenId &&
+      prevMeta.serverGenerationId &&
+      incomingGenId !== prevMeta.serverGenerationId
+  );
+
+  const nextRetired = generationChanged
+    ? [...prevMeta.retiredServerGenerations, prevMeta.serverGenerationId].slice(
+        -16
+      )
+    : prevMeta.retiredServerGenerations;
+
+  const nextServerGenId = incomingGenId || prevMeta.serverGenerationId;
+
+  const cleanWatchIds = Array.isArray(incoming.cancelledWatchIds)
+    ? incoming.cancelledWatchIds.filter(
+        (id: unknown): id is string =>
+          typeof id === 'string' && id.trim().length > 0
+      )
+    : [];
+  const cleanAlertIds = Array.isArray(incoming.cancelledAlertIds)
+    ? incoming.cancelledAlertIds.filter(
+        (id: unknown): id is string =>
+          typeof id === 'string' && id.trim().length > 0
+      )
+    : [];
+
+  const incomingSessionUid =
+    typeof incoming.sessionUID === 'string' && incoming.sessionUID.trim().length > 0
+      ? incoming.sessionUID.trim()
+      : '';
+  const sessionChanged = Boolean(
+    incomingSessionUid &&
+      prevMeta.sessionUID &&
+      incomingSessionUid !== prevMeta.sessionUID
+  );
+  const nextSessionUid = incomingSessionUid || prevMeta.sessionUID;
+  const prevCancelEpoch =
+    typeof prevMeta.opponentWatchCancelEpoch === 'number'
+      ? prevMeta.opponentWatchCancelEpoch
+      : 0;
+  const incomingCancelEpoch =
+    typeof incoming.opponentWatchCancelEpoch === 'number'
+      ? incoming.opponentWatchCancelEpoch
+      : 0;
+
+  const nextMeta: F1ClientCombatAuthMetaState = {
+    updatedAtMs: incoming.combatAuthorized ? nowPollMs : 0,
+    serverGenerationId: nextServerGenId,
+    retiredServerGenerations: nextRetired,
+    ...(nextSessionUid ? { sessionUID: nextSessionUid } : {}),
+    combatEpoch: generationChanged
+      ? typeof incoming.combatEpoch === 'number'
+        ? incoming.combatEpoch
+        : 0
+      : typeof incoming.combatEpoch === 'number'
+      ? Math.max(prevMeta.combatEpoch, incoming.combatEpoch)
+      : prevMeta.combatEpoch,
+    drsEpoch: generationChanged
+      ? typeof incoming.drsEpoch === 'number'
+        ? incoming.drsEpoch
+        : 0
+      : typeof incoming.drsEpoch === 'number'
+      ? Math.max(prevMeta.drsEpoch, incoming.drsEpoch)
+      : prevMeta.drsEpoch,
+    ersEpoch: generationChanged
+      ? typeof incoming.ersEpoch === 'number'
+        ? incoming.ersEpoch
+        : 0
+      : typeof incoming.ersEpoch === 'number'
+      ? Math.max(prevMeta.ersEpoch, incoming.ersEpoch)
+      : prevMeta.ersEpoch,
+    drsAuthorized: incoming.drsAuthorized,
+    ersAuthorized: incoming.ersAuthorized,
+    cancelledWatchIds: cleanWatchIds,
+    cancelledAlertIds: cleanAlertIds,
+    opponentWatchCancelEpoch:
+      generationChanged || sessionChanged
+        ? incomingCancelEpoch
+        : Math.max(prevCancelEpoch, incomingCancelEpoch),
+  };
+
+  return {
+    nextMeta,
+    generationChanged,
+    ignoredStaleGeneration: false,
+  };
+}
+
+/**
+ * P2-06 / HF02: Validação seletiva pura da fila local de alertas de rádio F1.
+ * Distingue rigorosamente geração do servidor (`serverGenerationId`), sessão/linha temporal
+ * (`timelineEpoch` / `sessionUID`), cancelamento estrutural (`watchId` / `alertId`, nunca texto)
+ * e invalidação tática seletiva (`combatEpoch` / `drsEpoch` / `ersEpoch`), preservando
+ * temporizadores pessoais, resumos terminais válidos e alertas factuais legítimos.
+ */
+export function evaluateF1ClientVoiceQueueItemValidity(
+  item: F1ClientVoiceQueueItem,
+  state: F1ClientRadioInvalidationState,
+  nowMs = Date.now()
+): boolean {
+  if (!item || !item.text || !item.text.trim()) return false;
+  // Alarmes e temporizadores pessoais do utilizador nunca expiram pelo ciclo F1 nem por reinício do servidor (E13 / HF02-32)
+  if (item.source === 'system_timer') return true;
+  // Reinício do servidor (nova geração) invalida alertas F1 antigos pertencentes à instância anterior (HF02-24..26)
+  if (
+    state.serverGenerationId &&
+    item.serverGenerationId &&
+    item.serverGenerationId !== state.serverGenerationId
+  ) {
+    return false;
+  }
+  const isTerminalItem =
+    Boolean(item.isTerminal) || item.source === 'f1_terminal';
+  // Mudança de sessionUID invalida todas as comunicações F1 da sessão anterior (E10)
+  if (state.sessionUID && item.sessionUID && item.sessionUID !== state.sessionUID) {
+    return false;
+  }
+  // Comunicado terminal nunca expira pelo TTL tático de 10s (E14),
+  // mas invalida-se se a sessão regressar a ACTIVE após Flashback (E09)
+  if (isTerminalItem) {
+    const isSessionStillTerminal =
+      state.sessionState === 'PLAYER_FINISHED' ||
+      state.sessionState === 'SESSION_ENDED';
+    if (!isSessionStillTerminal && item.queueEpoch !== state.timelineEpoch) {
+      return false;
+    }
+    return true;
+  }
+  // TTL máximo de 10 segundos para comunicações táticas F1 (E12)
+  if (nowMs - item.createdAtMs > 10000) return false;
+  // Invalidação temporal/sessão (Flashback, reset, limpeza manual — E09)
+  if (item.queueEpoch !== state.timelineEpoch) {
+    return false;
+  }
+  // Quando a sessão está em estado terminal, apenas o comunicado final é válido
+  if (
+    state.sessionState === 'PLAYER_FINISHED' ||
+    state.sessionState === 'SESSION_ENDED'
+  ) {
+    return false;
+  }
+  // HF02 Correção 01 + HF03 (VF03): Cancelamento voluntário elimina exclusivamente por identidade
+  // estrutural (`watchId` / `alertId`, nunca por texto) e aplica rejeição conservadora específica de
+  // `opponent_watch` quando o marcador monotónico `opponentWatchCancelEpoch` indica saturação de registos.
+  if (item.category === 'opponent_watch') {
+    const stateCancelEpoch =
+      typeof state.opponentWatchCancelEpoch === 'number'
+        ? state.opponentWatchCancelEpoch
+        : 0;
+    if (
+      stateCancelEpoch > 0 &&
+      (typeof item.opponentWatchCancelEpoch !== 'number' ||
+        item.opponentWatchCancelEpoch < stateCancelEpoch)
+    ) {
+      return false;
+    }
+    if (
+      item.watchId &&
+      Array.isArray(state.cancelledWatchIds) &&
+      state.cancelledWatchIds.includes(item.watchId)
+    ) {
+      return false;
+    }
+    if (
+      item.alertId &&
+      Array.isArray(state.cancelledAlertIds) &&
+      state.cancelledAlertIds.includes(item.alertId)
+    ) {
+      return false;
+    }
+  }
+  // Invalidação tática seletiva exclusivamente para categorias ofensivas (`combat_*`)
+  const isCombatItem =
+    item.category === 'combat_attack' ||
+    item.category === 'combat_defend' ||
+    item.category === 'combat_ers' ||
+    item.category === 'combat_drs';
+  if (isCombatItem) {
+    const isCombatAuthFresh =
+      state.combatAuthUpdatedAtMs > 0 &&
+      nowMs - state.combatAuthUpdatedAtMs <= 5000;
+    if (!state.combatAuthorized || !isCombatAuthFresh) {
+      return false;
+    }
+    // E15 / E20: Transição rápida CRITICAL -> NORMAL entre polls não ressuscita combate anterior
+    if (
+      typeof item.combatEpoch === 'number' &&
+      state.combatEpoch > item.combatEpoch
+    ) {
+      return false;
+    }
+    // E01: Avaria isolada de DRS invalida apenas recomendações `combat_drs`
+    if (
+      item.category === 'combat_drs' &&
+      (!state.drsAuthorized ||
+        (typeof item.drsEpoch === 'number' && state.drsEpoch > item.drsEpoch))
+    ) {
+      return false;
+    }
+    // E02: Avaria isolada de ERS invalida apenas recomendações `combat_ers`
+    if (
+      item.category === 'combat_ers' &&
+      (!state.ersAuthorized ||
+        (typeof item.ersEpoch === 'number' && state.ersEpoch > item.ersEpoch))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export interface LocalF1OverlayConfirmationOutcome {
   ok: boolean;
   timedOut?: boolean;
@@ -909,24 +1223,26 @@ export default function App() {
   >(null);
   const expectingQuestionReplyRef = useRef<boolean>(false);
   const queuedVoiceCommandRef = useRef<{ text: string; viaVoice: boolean } | null>(null);
-  const pendingF1VoiceAlertsQueueRef = useRef<
-    Array<{
-      text: string;
-      priority: number;
-      createdAtMs: number;
-      sessionUID: string;
-      queueEpoch: number;
-      isTerminal?: boolean;
-      category?: string;
-      source: 'f1_tactical' | 'f1_terminal' | 'system_timer';
-    }>
-  >([]);
+  const pendingF1VoiceAlertsQueueRef = useRef<F1ClientVoiceQueueItem[]>([]);
   const lastF1SessionUidRef = useRef<string>('');
   const lastF1QueueEpochRef = useRef<number>(0);
   const lastF1SessionStateRef = useRef<string>('INACTIVE');
-  // DEF-06: Cliente React fail-closed — inicia bloqueado até receber snapshot válido com combatStrategyAuthorized === true
+  // DEF-06 / P2-06: Cliente React fail-closed — inicia bloqueado até receber snapshot válido;
+  // armazena epochs táticas seletivas (combat/DRS/ERS) e cancelamentos sem criar novos hooks React.
   const lastF1CombatAuthorizedRef = useRef<boolean>(false);
-  const lastF1CombatAuthUpdatedAtMsRef = useRef<number>(0);
+  const lastF1CombatAuthMetaRef = useRef<F1ClientCombatAuthMetaState>({
+    updatedAtMs: 0,
+    serverGenerationId: '',
+    retiredServerGenerations: [],
+    combatEpoch: 0,
+    drsEpoch: 0,
+    ersEpoch: 0,
+    drsAuthorized: false,
+    ersAuthorized: false,
+    cancelledWatchIds: [],
+    cancelledAlertIds: [],
+    opponentWatchCancelEpoch: 0,
+  });
   const f1TelemetryPollSeqRef = useRef<number>(0);
   const lastAppliedF1TelemetryPollSeqRef = useRef<number>(0);
 
@@ -955,77 +1271,28 @@ export default function App() {
   );
 
   const isClientVoiceQueueItemValid = useCallback(
-    (
-      item: {
-        text: string;
-        priority: number;
-        createdAtMs: number;
-        sessionUID: string;
-        queueEpoch: number;
-        isTerminal?: boolean;
-        category?: string;
-        source: 'f1_tactical' | 'f1_terminal' | 'system_timer';
-      },
-      nowMs = Date.now()
-    ): boolean => {
-      if (!item || !item.text || !item.text.trim()) return false;
-      // Alarmes e temporizadores pessoais do utilizador nunca expiram pelo ciclo F1!
-      if (item.source === 'system_timer') return true;
-      const isTerminalItem =
-        Boolean(item.isTerminal) || item.source === 'f1_terminal';
-      // Invalida se mudou de sessionUID (única condição que invalida um comunicado terminal)
-      if (
-        lastF1SessionUidRef.current &&
-        item.sessionUID &&
-        item.sessionUID !== lastF1SessionUidRef.current
-      ) {
-        return false;
-      }
-      // Comunicado terminal nunca expira pelo TTL tático de 10 segundos.
-      // C1.3.1: Se a sessão regressou a ACTIVE após Flashback (queueEpoch avançou e estado não é terminal),
-      // invalida alertas terminais de épocas anteriores. Preserva bypass apenas quando a sessão continua terminal.
-      if (isTerminalItem) {
-        const isSessionStillTerminal =
-          lastF1SessionStateRef.current === 'PLAYER_FINISHED' ||
-          lastF1SessionStateRef.current === 'SESSION_ENDED';
-        if (
-          !isSessionStillTerminal &&
-          item.queueEpoch !== lastF1QueueEpochRef.current
-        ) {
-          return false;
-        }
-        return true;
-      }
-      // TTL máximo de 10 segundos apenas para comunicações táticas F1
-      if (nowMs - item.createdAtMs > 10000) return false;
-      // Invalida alertas táticos de épocas anteriores da fila
-      if (item.queueEpoch !== lastF1QueueEpochRef.current) {
-        return false;
-      }
-      // DEF-06: Invalida alertas de combate ofensivo/defensivo quando a estratégia de combate não está autorizada
-      // ou quando a última confirmação do servidor expirou (> 5000 ms sem atualização válida)
-      const isCombatItem =
-        item.category === 'combat_attack' ||
-        item.category === 'combat_defend' ||
-        item.category === 'combat_ers' ||
-        item.category === 'combat_drs';
-      const isCombatAuthFresh =
-        lastF1CombatAuthUpdatedAtMsRef.current > 0 &&
-        nowMs - lastF1CombatAuthUpdatedAtMsRef.current <= 5000;
-      if (
-        isCombatItem &&
-        (!lastF1CombatAuthorizedRef.current || !isCombatAuthFresh)
-      ) {
-        return false;
-      }
-      // Quando a sessão está em estado terminal, apenas o comunicado final é válido
-      if (
-        lastF1SessionStateRef.current === 'PLAYER_FINISHED' ||
-        lastF1SessionStateRef.current === 'SESSION_ENDED'
-      ) {
-        return false;
-      }
-      return true;
+    (item: F1ClientVoiceQueueItem, nowMs = Date.now()): boolean => {
+      const meta = lastF1CombatAuthMetaRef.current;
+      return evaluateF1ClientVoiceQueueItemValidity(
+        item,
+        {
+          serverGenerationId: meta.serverGenerationId,
+          sessionUID: lastF1SessionUidRef.current,
+          timelineEpoch: lastF1QueueEpochRef.current,
+          sessionState: lastF1SessionStateRef.current,
+          combatAuthorized: lastF1CombatAuthorizedRef.current,
+          combatAuthUpdatedAtMs: meta.updatedAtMs,
+          combatEpoch: meta.combatEpoch,
+          drsAuthorized: meta.drsAuthorized,
+          drsEpoch: meta.drsEpoch,
+          ersAuthorized: meta.ersAuthorized,
+          ersEpoch: meta.ersEpoch,
+          cancelledWatchIds: meta.cancelledWatchIds,
+          cancelledAlertIds: meta.cancelledAlertIds,
+          opponentWatchCancelEpoch: meta.opponentWatchCancelEpoch ?? 0,
+        },
+        nowMs
+      );
     },
     []
   );
@@ -1078,11 +1345,20 @@ export default function App() {
 
   const enqueueClientF1VoiceAlert = useCallback(
     (newItem: {
+      alertId?: string;
+      watchId?: string;
+      conditionId?: string;
+      eventId?: string;
+      serverGenerationId?: string;
+      opponentWatchCancelEpoch?: number;
       text: string;
       priority: number;
       createdAtMs: number;
       sessionUID: string;
       queueEpoch: number;
+      combatEpoch?: number;
+      drsEpoch?: number;
+      ersEpoch?: number;
       isTerminal?: boolean;
       category?: string;
       source?: 'f1_tactical' | 'f1_terminal';
@@ -1117,11 +1393,15 @@ export default function App() {
 
       const existing = pendingF1VoiceAlertsQueueRef.current;
       if (
-        existing.some(
-          (item) =>
-            (item.source === 'f1_tactical' || item.source === 'f1_terminal') &&
-            item.text === cleanText
-        )
+        existing.some((item) => {
+          if (item.source !== 'f1_tactical' && item.source !== 'f1_terminal') {
+            return false;
+          }
+          if (candidate.alertId && item.alertId) {
+            return item.alertId === candidate.alertId;
+          }
+          return item.text === cleanText;
+        })
       ) {
         return;
       }
@@ -3248,8 +3528,21 @@ export default function App() {
         const res = await jarvisFetch('/api/jarvis/telemetry');
         if (res.ok) {
           const data = await res.json();
-          // DEF-06: Descarta respostas HTTP atrasadas ou recebidas fora de ordem
+          // DEF-06 / HF02: Descarta respostas HTTP atrasadas, fora de ordem ou de gerações reformadas do servidor
           if (pollSeq < lastAppliedF1TelemetryPollSeqRef.current) {
+            return;
+          }
+          const incomingGenTop =
+            typeof data.f1Telemetry?.radioInvalidation?.serverGenerationId ===
+            'string'
+              ? data.f1Telemetry.radioInvalidation.serverGenerationId.trim()
+              : '';
+          if (
+            incomingGenTop &&
+            lastF1CombatAuthMetaRef.current.retiredServerGenerations.includes(
+              incomingGenTop
+            )
+          ) {
             return;
           }
           lastAppliedF1TelemetryPollSeqRef.current = pollSeq;
@@ -3315,10 +3608,44 @@ export default function App() {
             sessionCoherent &&
             snapshotFresh &&
             data.f1Telemetry?.combatStrategyAuthorized === true;
+          const explicitDrsAuthorized =
+            typeof data.f1Telemetry?.drsOffensiveAuthorized === 'boolean'
+              ? Boolean(data.f1Active) &&
+                sessionCoherent &&
+                snapshotFresh &&
+                data.f1Telemetry.drsOffensiveAuthorized
+              : explicitCombatAuthorized;
+          const explicitErsAuthorized =
+            typeof data.f1Telemetry?.ersOffensiveAuthorized === 'boolean'
+              ? Boolean(data.f1Active) &&
+                sessionCoherent &&
+                snapshotFresh &&
+                data.f1Telemetry.ersOffensiveAuthorized
+              : explicitCombatAuthorized;
+          const inv = data.f1Telemetry?.radioInvalidation;
+          const prevMeta = lastF1CombatAuthMetaRef.current;
+          const authReconcile = reconcileF1ClientCombatAuthMeta(
+            prevMeta,
+            {
+              serverGenerationId: inv?.serverGenerationId,
+              sessionUID: snapshotSessionUid || topSessionUid || undefined,
+              combatEpoch: inv?.combatEpoch,
+              drsEpoch: inv?.drsEpoch,
+              ersEpoch: inv?.ersEpoch,
+              cancelledWatchIds: inv?.cancelledWatchIds,
+              cancelledAlertIds: inv?.cancelledAlertIds,
+              opponentWatchCancelEpoch: inv?.opponentWatchCancelEpoch,
+              combatAuthorized: explicitCombatAuthorized,
+              drsAuthorized: explicitDrsAuthorized,
+              ersAuthorized: explicitErsAuthorized,
+            },
+            nowPollMs
+          );
+          if (authReconcile.ignoredStaleGeneration) {
+            return;
+          }
           lastF1CombatAuthorizedRef.current = explicitCombatAuthorized;
-          lastF1CombatAuthUpdatedAtMsRef.current = explicitCombatAuthorized
-            ? nowPollMs
-            : 0;
+          lastF1CombatAuthMetaRef.current = authReconcile.nextMeta;
 
           const currentSessionUid = lastF1SessionUidRef.current;
           const currentQueueEpoch = lastF1QueueEpochRef.current;
@@ -3341,13 +3668,16 @@ export default function App() {
             prevSessionState !== currentSessionState;
 
           if (
+            authReconcile.generationChanged ||
             sessionUidChanged ||
             queueEpochIncreased ||
             enteredTerminalState ||
             currentSessionState === 'PLAYER_FINISHED' ||
             currentSessionState === 'SESSION_ENDED'
           ) {
-            const cancelReason = sessionUidChanged
+            const cancelReason = authReconcile.generationChanged
+              ? 'server_generation_changed'
+              : sessionUidChanged
               ? 'session_uid_changed'
               : enteredTerminalState
               ? `entered_${currentSessionState}`
@@ -3393,8 +3723,48 @@ export default function App() {
               typeof data.f1VoiceAlertCategory === 'string'
                 ? data.f1VoiceAlertCategory
                 : undefined;
+            const dispatchedMeta = inv?.dispatchedAlertMeta;
+            const dispatchedMatchesAlert = Boolean(
+              dispatchedMeta &&
+                typeof dispatchedMeta.alertId === 'string' &&
+                dispatchedMeta.createdAtMs === alertCreatedAtMs &&
+                (!alertCategory ||
+                  !dispatchedMeta.category ||
+                  dispatchedMeta.category === alertCategory)
+            );
 
             const incomingCandidate = {
+              ...(dispatchedMatchesAlert && dispatchedMeta
+                ? {
+                    alertId: dispatchedMeta.alertId,
+                    ...(typeof dispatchedMeta.watchId === 'string'
+                      ? { watchId: dispatchedMeta.watchId }
+                      : {}),
+                    ...(typeof dispatchedMeta.conditionId === 'string'
+                      ? { conditionId: dispatchedMeta.conditionId }
+                      : {}),
+                    ...(typeof dispatchedMeta.eventId === 'string'
+                      ? { eventId: dispatchedMeta.eventId }
+                      : {}),
+                  }
+                : {}),
+              serverGenerationId:
+                (dispatchedMatchesAlert &&
+                typeof dispatchedMeta?.serverGenerationId === 'string'
+                  ? dispatchedMeta.serverGenerationId
+                  : lastF1CombatAuthMetaRef.current.serverGenerationId) ||
+                undefined,
+              ...(alertCategory === 'opponent_watch'
+                ? {
+                    opponentWatchCancelEpoch:
+                      dispatchedMatchesAlert &&
+                      typeof dispatchedMeta?.opponentWatchCancelEpoch ===
+                        'number'
+                        ? dispatchedMeta.opponentWatchCancelEpoch
+                        : lastF1CombatAuthMetaRef.current
+                            .opponentWatchCancelEpoch ?? 0,
+                  }
+                : {}),
               text: alertText,
               priority: alertPriority,
               createdAtMs: alertCreatedAtMs,
@@ -3410,6 +3780,9 @@ export default function App() {
                   : typeof data.f1QueueEpoch === 'number'
                   ? data.f1QueueEpoch
                   : lastF1QueueEpochRef.current,
+              combatEpoch: lastF1CombatAuthMetaRef.current.combatEpoch,
+              drsEpoch: lastF1CombatAuthMetaRef.current.drsEpoch,
+              ersEpoch: lastF1CombatAuthMetaRef.current.ersEpoch,
               isTerminal: alertIsTerminal,
               category: alertCategory,
               source: alertSource,
@@ -3459,7 +3832,12 @@ export default function App() {
         } else if (res.status === 401 || res.status === 403) {
           // DEF-06: Falha de autenticação revoga autorização de combate e cancela locuções ofensivas obsoletas
           lastF1CombatAuthorizedRef.current = false;
-          lastF1CombatAuthUpdatedAtMsRef.current = 0;
+          lastF1CombatAuthMetaRef.current = {
+            ...lastF1CombatAuthMetaRef.current,
+            updatedAtMs: 0,
+            drsAuthorized: false,
+            ersAuthorized: false,
+          };
           cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
           reconcileClientVoiceAlertsQueue(Date.now());
           setTelemetry((prev) => ({
@@ -3473,7 +3851,12 @@ export default function App() {
         } else {
           // DEF-06: Falha HTTP revoga autorização de combate e purga fila ofensiva local
           lastF1CombatAuthorizedRef.current = false;
-          lastF1CombatAuthUpdatedAtMsRef.current = 0;
+          lastF1CombatAuthMetaRef.current = {
+            ...lastF1CombatAuthMetaRef.current,
+            updatedAtMs: 0,
+            drsAuthorized: false,
+            ersAuthorized: false,
+          };
           cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
           reconcileClientVoiceAlertsQueue(Date.now());
           setTelemetry((prev) => ({
@@ -3488,7 +3871,12 @@ export default function App() {
       } catch {
         // DEF-06: Perda de ligação ao servidor revoga autorização de combate (fail-closed)
         lastF1CombatAuthorizedRef.current = false;
-        lastF1CombatAuthUpdatedAtMsRef.current = 0;
+        lastF1CombatAuthMetaRef.current = {
+          ...lastF1CombatAuthMetaRef.current,
+          updatedAtMs: 0,
+          drsAuthorized: false,
+          ersAuthorized: false,
+        };
         cancelActiveF1TacticalSpeechIfObsolete('combat_neutralized');
         reconcileClientVoiceAlertsQueue(Date.now());
         setTelemetry((prev) => ({
