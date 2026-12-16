@@ -92,6 +92,11 @@ export interface F1ClientTelemetryData {
   safetyCarStatus?: number | null;
   safetyCarDeltaSec?: number | null;
   raceControlState?: F1ClientRaceControlState | string;
+  raceControlIntelligence?: {
+    detailedState?: string;
+    isVscEnding?: boolean;
+    isScReturning?: boolean;
+  } | null;
   combatStrategyAuthorized?: boolean;
   vehicleFiaFlag?: number | null;
   localYellowFlagActive?: boolean;
@@ -642,7 +647,22 @@ export function resolveF1RaceControlVisual(
         isNeutralized: true,
         isCriticalBanner: true,
       };
-    case 'SAFETY_CAR_RETURNING':
+    case 'SAFETY_CAR_RETURNING': {
+      const isVscEnding =
+        telemetry.raceControlIntelligence?.detailedState === 'VSC_ENDING' ||
+        telemetry.raceControlIntelligence?.isVscEnding === true ||
+        telemetry.safetyCarStatus === 2;
+      if (isVscEnding) {
+        return {
+          state: 'SAFETY_CAR_RETURNING',
+          labelPt: 'VSC A TERMINAR · AGUARDAR BANDEIRA VERDE',
+          shortLabelPt: 'VSC A TERMINAR',
+          bannerClass: 'border-amber-300 bg-amber-500/25 text-amber-100',
+          accentHex: '#FCD34D',
+          isNeutralized: true,
+          isCriticalBanner: true,
+        };
+      }
       return {
         state: 'SAFETY_CAR_RETURNING',
         labelPt: 'SAFETY CAR A RECOLHER · AGUARDAR RELANÇAMENTO',
@@ -652,6 +672,7 @@ export function resolveF1RaceControlVisual(
         isNeutralized: true,
         isCriticalBanner: true,
       };
+    }
     case 'RESTART_PENDING':
       return {
         state: 'RESTART_PENDING',

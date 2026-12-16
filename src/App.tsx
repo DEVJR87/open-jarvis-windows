@@ -98,6 +98,8 @@ export interface F1ClientVoiceQueueItem {
   ersEpoch?: number;
   isTerminal?: boolean;
   category?: string;
+  arbiterTier?: number;
+  interruptLowerPriority?: boolean;
   source: 'f1_tactical' | 'f1_terminal' | 'system_timer';
 }
 
@@ -393,6 +395,139 @@ export function evaluateF1ClientVoiceQueueItemValidity(
     }
   }
   return true;
+}
+
+/**
+ * F1.6-B HF01 (P2-03): Classifica de forma pura se um descarte na fila local corresponde a
+ * expiração temporal (`EXPIRED`) ou cancelamento/evicção/invalidação (`CANCELLED`).
+ */
+export function resolveClientF1DiscardAckState(
+  item: { createdAtMs: number; isTerminal?: boolean; source?: string },
+  nowMs: number,
+  reason: string
+): 'EXPIRED' | 'CANCELLED' {
+  const isTerminal =
+    Boolean(item.isTerminal) || item.source === 'f1_terminal';
+  if (
+    /expired/i.test(reason) ||
+    (!isTerminal && nowMs - item.createdAtMs > 10000)
+  ) {
+    return 'EXPIRED';
+  }
+  return 'CANCELLED';
+}
+
+/**
+ * F1.6-B HF01 (P2-03): Política pura de interrupção segura da locução ativa no cliente.
+ * - NUNCA interrompe respostas pessoais (`assistant`), alarmes/temporizadores (`system_timer`)
+ *   nem confirmações de segurança.
+ * - Permite que avisos críticos F1 de nível 5 interrompam comunicações táticas F1 de prioridade
+ *   inferior (níveis 1, 2 e 3, incluindo `opponent_watch`), protegendo níveis 4 e 5.
+ */
+export function evaluateClientF1SpeechInterruption(
+  currentMeta: {
+    source: 'assistant' | 'f1_tactical' | 'f1_terminal' | 'system_timer';
+    isTerminal?: boolean;
+    category?: string;
+    arbiterTier?: number;
+  } | null,
+  reason: string,
+  options?: { isSessionStillTerminal?: boolean; incomingTier?: number }
+): {
+  shouldInterrupt: boolean;
+  ackState: 'INTERRUPTED' | 'CANCELLED' | null;
+} {
+  if (!currentMeta) {
+    return { shouldInterrupt: false, ackState: null };
+  }
+  // NUNCA cancelar 'assistant' ou 'system_timer'
+  if (
+    currentMeta.source !== 'f1_tactical' &&
+    currentMeta.source !== 'f1_terminal'
+  ) {
+    return { shouldInterrupt: false, ackState: null };
+  }
+
+  const isTerminalActive =
+    Boolean(currentMeta.isTerminal) || currentMeta.source === 'f1_terminal';
+  if (isTerminalActive) {
+    const isSessionStillTerminal = Boolean(options?.isSessionStillTerminal);
+    const shouldCancelTerminal =
+      reason === 'session_uid_changed' ||
+      (reason === 'queue_epoch_increased' && !isSessionStillTerminal);
+    if (!shouldCancelTerminal) {
+      return { shouldInterrupt: false, ackState: null };
+    }
+    return { shouldInterrupt: true, ackState: 'CANCELLED' };
+  }
+
+  if (reason === 'incoming_critical_f1_alert') {
+    const currentTier = currentMeta.arbiterTier ?? 2;
+    const incomingTier = options?.incomingTier ?? 5;
+    // Nível 5 pode interromper táticas F1 até nível 3 (incluindo opponent_watch), nunca nível 4 ou 5
+    if (incomingTier < 5 || currentTier > 3 || incomingTier <= currentTier) {
+      return { shouldInterrupt: false, ackState: null };
+    }
+    return { shouldInterrupt: true, ackState: 'INTERRUPTED' };
+  }
+
+  if (reason === 'incoming_terminal_alert') {
+    return { shouldInterrupt: true, ackState: 'INTERRUPTED' };
+  }
+
+  if (reason === 'combat_neutralized') {
+    const isCombatActive =
+      currentMeta.category === 'combat_attack' ||
+      currentMeta.category === 'combat_defend' ||
+      currentMeta.category === 'combat_ers' ||
+      currentMeta.category === 'combat_drs';
+    if (!isCombatActive) {
+      return { shouldInterrupt: false, ackState: null };
+    }
+    return { shouldInterrupt: true, ackState: 'CANCELLED' };
+  }
+
+  return { shouldInterrupt: true, ackState: 'CANCELLED' };
+}
+
+export type ClientF1PlaybackOutcome =
+  | 'started'
+  | 'played'
+  | 'playback_error'
+  | 'tts_unavailable'
+  | 'pt_pt_voice_unavailable'
+  | 'watchdog_timeout';
+
+/**
+ * F1.6-B HF01 (P2-03): Mapeia de forma pura o desfecho real de reprodução TTS para o estado
+ * exato de confirmação ao servidor, garantindo que falhas, watchdog ou TTS desligado NUNCA
+ * enviem `PLAYED` falso.
+ */
+export function resolveClientF1PlaybackAckTransition(params: {
+  ttsEnabled: boolean;
+  outcome: ClientF1PlaybackOutcome;
+}): {
+  state: 'PLAYING' | 'PLAYED' | 'CANCELLED' | 'EXPIRED';
+  reason?: string;
+} {
+  if (!params.ttsEnabled) {
+    return { state: 'CANCELLED', reason: 'tts_disabled' };
+  }
+  switch (params.outcome) {
+    case 'started':
+      return { state: 'PLAYING' };
+    case 'played':
+      return { state: 'PLAYED' };
+    case 'watchdog_timeout':
+      return { state: 'EXPIRED', reason: 'speech_watchdog_timeout' };
+    case 'tts_unavailable':
+      return { state: 'CANCELLED', reason: 'tts_unavailable' };
+    case 'pt_pt_voice_unavailable':
+      return { state: 'CANCELLED', reason: 'tts_pt_pt_voice_unavailable' };
+    case 'playback_error':
+    default:
+      return { state: 'CANCELLED', reason: 'tts_playback_error' };
+  }
 }
 
 export interface LocalF1OverlayConfirmationOutcome {
@@ -768,6 +903,19 @@ export function isStartupGreetingPendingValid(
   if (!meta) return false;
   if (meta.cancelled || meta.played) return false;
   return nowMs <= meta.expiresAtMs;
+}
+
+/**
+ * RE-17: Guarda determinística de geração de fala para o watchdog de áudio.
+ * Garante que um timeout atrasado de uma geração anterior nunca cancela, limpa
+ * nem emite ACK `EXPIRED` para uma nova fala em curso (F1, assistente ou temporizador).
+ */
+export function shouldAudioWatchdogFire(
+  callbackSpeechGen: number,
+  currentSpeechGen: number,
+  isSpeaking: boolean
+): boolean {
+  return isSpeaking && callbackSpeechGen === currentSpeechGen;
 }
 
 export function isAutoplayPolicyError(err: unknown): boolean {
@@ -1180,6 +1328,9 @@ export default function App() {
   const speechTailGuardTimerRef = useRef<number | null>(null);
   const activeSpeechMetaRef = useRef<{
     source: 'f1_tactical' | 'f1_terminal' | 'assistant' | 'system_timer';
+    alertId?: string;
+    serverGenerationId?: string;
+    arbiterTier?: number;
     sessionUID?: string;
     queueEpoch?: number;
     isTerminal?: boolean;
@@ -1200,6 +1351,9 @@ export default function App() {
         overrideConfig?: ElevenLabsVoiceConfig,
         speechMeta?: {
           source: 'f1_tactical' | 'f1_terminal' | 'assistant' | 'system_timer';
+          alertId?: string;
+          serverGenerationId?: string;
+          arbiterTier?: number;
           sessionUID?: string;
           queueEpoch?: number;
           isTerminal?: boolean;
@@ -1245,6 +1399,7 @@ export default function App() {
   });
   const f1TelemetryPollSeqRef = useRef<number>(0);
   const lastAppliedF1TelemetryPollSeqRef = useRef<number>(0);
+  const sentRadioDeliveryAcksRef = useRef<Set<string>>(new Set());
 
   const recordF1AlertLifecycle = useCallback(
     (
@@ -1297,6 +1452,71 @@ export default function App() {
     []
   );
 
+  const sendF1RadioDeliveryAck = useCallback(
+    (
+      meta: {
+        alertId?: string;
+        sessionUID?: string;
+        serverGenerationId?: string;
+        source?: string;
+      } | null | undefined,
+      state: 'ACCEPTED' | 'PLAYING' | 'PLAYED' | 'INTERRUPTED' | 'CANCELLED' | 'EXPIRED',
+      reason?: string
+    ) => {
+      if (
+        !meta?.alertId ||
+        (meta.source !== 'f1_tactical' && meta.source !== 'f1_terminal')
+      ) {
+        return;
+      }
+      const serverGenerationId =
+        meta.serverGenerationId ||
+        lastF1CombatAuthMetaRef.current.serverGenerationId;
+      if (!serverGenerationId) return;
+
+      const dedupKey = `${serverGenerationId}:${meta.alertId}:${state}`;
+      if (sentRadioDeliveryAcksRef.current.has(dedupKey)) {
+        return;
+      }
+      if (sentRadioDeliveryAcksRef.current.size >= 120) {
+        const oldestKey = sentRadioDeliveryAcksRef.current.values().next().value;
+        if (oldestKey) sentRadioDeliveryAcksRef.current.delete(oldestKey);
+      }
+      sentRadioDeliveryAcksRef.current.add(dedupKey);
+
+      const payload = JSON.stringify({
+        alertId: meta.alertId,
+        sessionUID: meta.sessionUID || lastF1SessionUidRef.current || undefined,
+        serverGenerationId,
+        state,
+        reason,
+      });
+
+      const MAX_ACK_RETRIES = 2;
+      const dispatchAck = (attempt: number) => {
+        void jarvisFetch('/api/jarvis/f1/radio-ack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: payload,
+        })
+          .then((res) => {
+            if (res.status >= 500 && attempt < MAX_ACK_RETRIES) {
+              const backoffMs = attempt === 0 ? 400 : 1200;
+              window.setTimeout(() => dispatchAck(attempt + 1), backoffMs);
+            }
+          })
+          .catch(() => {
+            if (attempt < MAX_ACK_RETRIES) {
+              const backoffMs = attempt === 0 ? 400 : 1200;
+              window.setTimeout(() => dispatchAck(attempt + 1), backoffMs);
+            }
+          });
+      };
+      dispatchAck(0);
+    },
+    []
+  );
+
   const reconcileClientVoiceAlertsQueue = useCallback(
     (nowMs = Date.now()) => {
       const kept: typeof pendingF1VoiceAlertsQueueRef.current = [];
@@ -1304,6 +1524,15 @@ export default function App() {
         if (isClientVoiceQueueItemValid(item, nowMs)) {
           kept.push(item);
         } else {
+          sendF1RadioDeliveryAck(
+            item,
+            resolveClientF1DiscardAckState(
+              item,
+              nowMs,
+              'queue_reconcile_invalid_or_expired'
+            ),
+            'queue_reconcile_invalid_or_expired'
+          );
           recordF1AlertLifecycle(
             item.text,
             item.source,
@@ -1314,7 +1543,11 @@ export default function App() {
       }
       pendingF1VoiceAlertsQueueRef.current = kept;
     },
-    [isClientVoiceQueueItemValid, recordF1AlertLifecycle]
+    [
+      isClientVoiceQueueItemValid,
+      recordF1AlertLifecycle,
+      sendF1RadioDeliveryAck,
+    ]
   );
 
   const shiftNextValidClientVoiceAlert = useCallback(
@@ -1326,6 +1559,15 @@ export default function App() {
           return nextItem;
         }
         if (nextItem) {
+          sendF1RadioDeliveryAck(
+            nextItem,
+            resolveClientF1DiscardAckState(
+              nextItem,
+              nowMs,
+              'shift_invalid_or_expired'
+            ),
+            'shift_invalid_or_expired'
+          );
           recordF1AlertLifecycle(
             nextItem.text,
             nextItem.source,
@@ -1340,6 +1582,7 @@ export default function App() {
       isClientVoiceQueueItemValid,
       reconcileClientVoiceAlertsQueue,
       recordF1AlertLifecycle,
+      sendF1RadioDeliveryAck,
     ]
   );
 
@@ -1351,6 +1594,8 @@ export default function App() {
       eventId?: string;
       serverGenerationId?: string;
       opponentWatchCancelEpoch?: number;
+      arbiterTier?: number;
+      interruptLowerPriority?: boolean;
       text: string;
       priority: number;
       createdAtMs: number;
@@ -1382,6 +1627,11 @@ export default function App() {
         source: resolvedSource,
       };
       if (!isClientVoiceQueueItemValid(candidate, nowMs)) {
+        sendF1RadioDeliveryAck(
+          candidate,
+          resolveClientF1DiscardAckState(candidate, nowMs, 'rejected_on_enqueue'),
+          'rejected_on_enqueue'
+        );
         recordF1AlertLifecycle(
           cleanText,
           resolvedSource,
@@ -1420,6 +1670,11 @@ export default function App() {
       if (isTerminal) {
         for (const oldItem of f1Items) {
           if (!oldItem.isTerminal && oldItem.source !== 'f1_terminal') {
+            sendF1RadioDeliveryAck(
+              oldItem,
+              'CANCELLED',
+              'superseded_by_terminal_alert'
+            );
             recordF1AlertLifecycle(
               oldItem.text,
               oldItem.source,
@@ -1445,6 +1700,7 @@ export default function App() {
       if (f1Items.length > 4) {
         const dropped = f1Items.slice(4);
         for (const d of dropped) {
+          sendF1RadioDeliveryAck(d, 'CANCELLED', 'queue_capacity_overflow');
           recordF1AlertLifecycle(
             d.text,
             d.source,
@@ -1462,22 +1718,16 @@ export default function App() {
       isClientVoiceQueueItemValid,
       reconcileClientVoiceAlertsQueue,
       recordF1AlertLifecycle,
+      sendF1RadioDeliveryAck,
     ]
   );
 
   // Inicia a reprodução efetiva de um item da fila (F1 ou system_timer),
   // registando no histórico de mensagens APENAS quando a fala realmente começa (RADIO15).
+  // O ACK PLAYING é emitido dentro de `speakWithJarvis` após validar `ttsEnabled`, evitando
+  // transições `PLAYING` falsas quando o TTS está desligado.
   const startQueuedVoiceAlertPlayback = useCallback(
-    (item: {
-      text: string;
-      priority: number;
-      createdAtMs: number;
-      sessionUID: string;
-      queueEpoch: number;
-      isTerminal?: boolean;
-      category?: string;
-      source: 'f1_tactical' | 'f1_terminal' | 'system_timer';
-    }) => {
+    (item: F1ClientVoiceQueueItem) => {
       if (item.source === 'f1_tactical' || item.source === 'f1_terminal') {
         setMessages((prev) => [
           {
@@ -1492,6 +1742,9 @@ export default function App() {
       recordF1AlertLifecycle(item.text, item.source, 'spoken');
       speakWithJarvisRef.current?.(item.text, undefined, {
         source: item.source,
+        alertId: item.alertId,
+        serverGenerationId: item.serverGenerationId,
+        arbiterTier: item.arbiterTier,
         sessionUID: item.sessionUID,
         queueEpoch: item.queueEpoch,
         isTerminal: item.isTerminal,
@@ -1503,45 +1756,32 @@ export default function App() {
 
   // Cancelamento seletivo da fala F1 quando a sessão entra em estado terminal,
   // quando f1QueueEpoch aumenta (incluindo Flashback que desfaz estado terminal),
-  // quando f1SessionUID muda ou quando a estratégia de combate fica neutralizada.
+  // quando f1SessionUID muda, quando a estratégia de combate fica neutralizada
+  // ou quando chega um alerta crítico F1 de nível 5 durante fala tática F1 de prioridade inferior (níveis 1..3).
   const cancelActiveF1TacticalSpeechIfObsolete = useCallback(
-    (reason: string) => {
+    (reason: string, incomingTier?: number) => {
       const currentMeta = activeSpeechMetaRef.current;
       if (!isJarvisSpeakingRef.current || !currentMeta) {
         return false;
       }
-      // NUNCA cancelar 'assistant' ou 'system_timer'
+      const isSessionStillTerminal =
+        lastF1SessionStateRef.current === 'PLAYER_FINISHED' ||
+        lastF1SessionStateRef.current === 'SESSION_ENDED';
+      const decision = evaluateClientF1SpeechInterruption(currentMeta, reason, {
+        isSessionStillTerminal,
+        incomingTier,
+      });
       if (
-        currentMeta.source !== 'f1_tactical' &&
-        currentMeta.source !== 'f1_terminal'
+        !decision.shouldInterrupt ||
+        !decision.ackState ||
+        (currentMeta.source !== 'f1_tactical' &&
+          currentMeta.source !== 'f1_terminal')
       ) {
         return false;
       }
 
-      const isTerminalActive =
-        Boolean(currentMeta.isTerminal) || currentMeta.source === 'f1_terminal';
-      if (isTerminalActive) {
-        const isSessionStillTerminal =
-          lastF1SessionStateRef.current === 'PLAYER_FINISHED' ||
-          lastF1SessionStateRef.current === 'SESSION_ENDED';
-        const shouldCancelTerminal =
-          reason === 'session_uid_changed' ||
-          (reason === 'queue_epoch_increased' && !isSessionStillTerminal);
-        if (!shouldCancelTerminal) {
-          return false;
-        }
-      } else if (reason === 'combat_neutralized') {
-        const isCombatActive =
-          currentMeta.category === 'combat_attack' ||
-          currentMeta.category === 'combat_defend' ||
-          currentMeta.category === 'combat_ers' ||
-          currentMeta.category === 'combat_drs';
-        if (!isCombatActive) {
-          return false;
-        }
-      }
-
       speechGenerationIdRef.current += 1;
+      sendF1RadioDeliveryAck(currentMeta, decision.ackState, reason);
       recordF1AlertLifecycle(
         lastSpokenJarvisTextRef.current || `(${currentMeta.source})`,
         currentMeta.source,
@@ -1583,7 +1823,7 @@ export default function App() {
       setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
       return true;
     },
-    [recordF1AlertLifecycle]
+    [recordF1AlertLifecycle, sendF1RadioDeliveryAck]
   );
 
   const liveTranscriptRef = useRef<string>('');
@@ -3733,10 +3973,27 @@ export default function App() {
                   dispatchedMeta.category === alertCategory)
             );
 
-            const incomingCandidate = {
+            const resolvedAlertId =
+              (dispatchedMatchesAlert && dispatchedMeta?.alertId) ||
+              (typeof data.f1VoiceAlertId === 'string' && data.f1VoiceAlertId.trim()
+                ? data.f1VoiceAlertId.trim()
+                : undefined);
+            const resolvedArbiterTier =
+              typeof data.f1VoiceAlertArbiterTier === 'number'
+                ? data.f1VoiceAlertArbiterTier
+                : typeof dispatchedMeta?.arbiterTier === 'number'
+                ? dispatchedMeta.arbiterTier
+                : undefined;
+            const resolvedInterruptLower =
+              Boolean(data.f1VoiceAlertInterruptLowerPriority) ||
+              Boolean(dispatchedMeta?.interruptLowerPriority);
+
+            const incomingCandidate: F1ClientVoiceQueueItem & {
+              source: 'f1_tactical' | 'f1_terminal';
+            } = {
+              ...(resolvedAlertId ? { alertId: resolvedAlertId } : {}),
               ...(dispatchedMatchesAlert && dispatchedMeta
                 ? {
-                    alertId: dispatchedMeta.alertId,
                     ...(typeof dispatchedMeta.watchId === 'string'
                       ? { watchId: dispatchedMeta.watchId }
                       : {}),
@@ -3767,6 +4024,12 @@ export default function App() {
                 : {}),
               text: alertText,
               priority: alertPriority,
+              ...(resolvedArbiterTier !== undefined
+                ? { arbiterTier: resolvedArbiterTier }
+                : {}),
+              ...(resolvedInterruptLower
+                ? { interruptLowerPriority: true }
+                : {}),
               createdAtMs: alertCreatedAtMs,
               sessionUID: String(
                 data.f1VoiceAlertSessionUID ||
@@ -3795,12 +4058,18 @@ export default function App() {
               alertCategory
             );
 
-            // Se chegou um comunicado terminal enquanto uma fala tática F1 ainda está ativa, interrompe-a
+            // Se chegou um comunicado terminal ou alerta crítico F1 de nível 5 durante fala tática F1 menos prioritária, interrompe-a
             if (alertIsTerminal) {
               cancelActiveF1TacticalSpeechIfObsolete('incoming_terminal_alert');
+            } else if (resolvedInterruptLower) {
+              cancelActiveF1TacticalSpeechIfObsolete(
+                'incoming_critical_f1_alert',
+                resolvedArbiterTier
+              );
             }
 
             if (isClientVoiceQueueItemValid(incomingCandidate, nowPollMs)) {
+              sendF1RadioDeliveryAck(incomingCandidate, 'ACCEPTED');
               if (
                 !isJarvisSpeakingRef.current &&
                 !isProcessingCommandRef.current &&
@@ -3811,6 +4080,15 @@ export default function App() {
                 enqueueClientF1VoiceAlert(incomingCandidate);
               }
             } else {
+              sendF1RadioDeliveryAck(
+                incomingCandidate,
+                resolveClientF1DiscardAckState(
+                  incomingCandidate,
+                  nowPollMs,
+                  'invalid_on_arrival'
+                ),
+                'invalid_on_arrival'
+              );
               recordF1AlertLifecycle(
                 alertText,
                 alertSource,
@@ -4349,6 +4627,9 @@ export default function App() {
         queueEpoch?: number;
         isTerminal?: boolean;
         category?: string;
+        alertId?: string;
+        serverGenerationId?: string;
+        arbiterTier?: number;
         isStartupGreeting?: boolean;
         fromStartupGesture?: boolean;
       }
@@ -4370,6 +4651,15 @@ export default function App() {
       triggerSubtitleBriefly(7000);
 
       if (!ttsEnabled) {
+        const disabledAck = resolveClientF1PlaybackAckTransition({
+          ttsEnabled: false,
+          outcome: 'started',
+        });
+        sendF1RadioDeliveryAck(
+          speechMeta,
+          disabledAck.state,
+          disabledAck.reason
+        );
         if (expectingQuestionReplyRef.current) {
           expectingQuestionReplyRef.current = false;
           activeConversationUntilRef.current = Date.now() + 15000;
@@ -4379,6 +4669,8 @@ export default function App() {
         setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
         return;
       }
+
+      sendF1RadioDeliveryAck(speechMeta, 'PLAYING');
 
       // Trava Anti-Eco: Bloqueia qualquer transcrição enquanto o Jarvis fala e limpa buffers residuais.
       // Se a aba estiver visível e em foco, pausa o motor SpeechRecognition; se estiver em outra aba/jogo (document.hidden ou sem foco),
@@ -4439,43 +4731,85 @@ export default function App() {
       );
       activeSpeechDeadlineMsRef.current = Date.now() + dynamicWatchdogMs;
       speakingSafetyTimerRef.current = window.setTimeout(() => {
-        if (isJarvisSpeakingRef.current) {
-          accumulatedFinalRef.current = '';
-          pendingInterimRef.current = '';
-          lastDraftTextRef.current = '';
-          lastSpeechEndMsRef.current = Date.now();
-          if (expectingQuestionReplyRef.current) {
-            expectingQuestionReplyRef.current = false;
-            activeConversationUntilRef.current = Date.now() + 15000;
+        // RE-17: Guarda explícita de geração de fala — ignora qualquer callback obsoleto após fim normal,
+        // interrupção, cancelamento ou arranque de nova fala (assistente, temporizador, alarme ou rádio F1).
+        if (
+          !shouldAudioWatchdogFire(
+            mySpeechGen,
+            speechGenerationIdRef.current,
+            isJarvisSpeakingRef.current
+          )
+        ) {
+          return;
+        }
+        speakingSafetyTimerRef.current = null;
+        if (activeTtsSourceRef.current) {
+          try {
+            activeTtsSourceRef.current.onended = null;
+            activeTtsSourceRef.current.stop();
+            activeTtsSourceRef.current.disconnect();
+          } catch {
+            // ignore
           }
-          activeSpeechMetaRef.current = null;
-          activeSpeechDeadlineMsRef.current = 0;
-          isJarvisSpeakingRef.current = false;
-          setRealTtsAudioActive(false);
-          setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
-          if (alwaysListeningRef.current && !isRecognitionRunningRef.current) {
-            if (recognitionRef.current) {
-              try {
-                recognitionRef.current.start();
+          activeTtsSourceRef.current = null;
+        } else if (
+          typeof window !== 'undefined' &&
+          'speechSynthesis' in window &&
+          window.speechSynthesis.speaking
+        ) {
+          window.speechSynthesis.cancel();
+        }
+        const timedOutMeta = activeSpeechMetaRef.current;
+        const timeoutAck = resolveClientF1PlaybackAckTransition({
+          ttsEnabled: true,
+          outcome: 'watchdog_timeout',
+        });
+        sendF1RadioDeliveryAck(
+          timedOutMeta,
+          timeoutAck.state,
+          timeoutAck.reason
+        );
+        accumulatedFinalRef.current = '';
+        pendingInterimRef.current = '';
+        lastDraftTextRef.current = '';
+        lastSpeechEndMsRef.current = Date.now();
+        if (expectingQuestionReplyRef.current) {
+          expectingQuestionReplyRef.current = false;
+          activeConversationUntilRef.current = Date.now() + 15000;
+        }
+        activeSpeechMetaRef.current = null;
+        activeSpeechDeadlineMsRef.current = 0;
+        isJarvisSpeakingRef.current = false;
+        setRealTtsAudioActive(false);
+        setVoiceState(alwaysListeningRef.current ? 'listening' : 'idle');
+        if (alwaysListeningRef.current && !isRecognitionRunningRef.current) {
+          if (recognitionRef.current) {
+            try {
+              recognitionRef.current.start();
+              isRecognitionRunningRef.current = true;
+            } catch (err: unknown) {
+              const errMsg = err instanceof Error ? err.message : String(err || '');
+              if (/already started/i.test(errMsg)) {
                 isRecognitionRunningRef.current = true;
-              } catch (err: unknown) {
-                const errMsg = err instanceof Error ? err.message : String(err || '');
-                if (/already started/i.test(errMsg)) {
-                  isRecognitionRunningRef.current = true;
-                } else {
-                  isRecognitionRunningRef.current = false;
-                  recognitionRef.current = null;
-                  startVoiceEngineRef.current?.();
-                }
+              } else {
+                isRecognitionRunningRef.current = false;
+                recognitionRef.current = null;
+                startVoiceEngineRef.current?.();
               }
-            } else {
-              startVoiceEngineRef.current?.();
             }
+          } else {
+            startVoiceEngineRef.current?.();
           }
         }
       }, dynamicWatchdogMs);
 
-      const resumeListeningAfterSpeech = () => {
+      const resumeListeningAfterSpeech = (
+        outcome:
+          | 'played'
+          | 'playback_error'
+          | 'tts_unavailable'
+          | 'pt_pt_voice_unavailable' = 'played'
+      ) => {
         if (mySpeechGen !== speechGenerationIdRef.current) {
           return;
         }
@@ -4493,6 +4827,12 @@ export default function App() {
         pendingInterimRef.current = '';
         lastDraftTextRef.current = '';
         setLiveTranscript('');
+        const finishedMeta = activeSpeechMetaRef.current;
+        const finishAck = resolveClientF1PlaybackAckTransition({
+          ttsEnabled: true,
+          outcome,
+        });
+        sendF1RadioDeliveryAck(finishedMeta, finishAck.state, finishAck.reason);
         lastSpeechEndMsRef.current = Date.now();
         activeSpeechMetaRef.current = null;
         activeSpeechDeadlineMsRef.current = 0;
@@ -4530,6 +4870,15 @@ export default function App() {
                     });
                   }
                 } else {
+                  sendF1RadioDeliveryAck(
+                    nextAlertItem,
+                    resolveClientF1DiscardAckState(
+                      nextAlertItem,
+                      nowCheckMs,
+                      'expired_during_tail_guard'
+                    ),
+                    'expired_during_tail_guard'
+                  );
                   recordF1AlertLifecycle(
                     nextAlertItem.text,
                     nextAlertItem.source,
@@ -4748,7 +5097,7 @@ export default function App() {
       // silencioso para vozes PT-BR; se não existir voz local PT-PT, preserva a resposta visual,
       // regista indisponibilidade em log e retoma imediatamente a escuta sem bloquear o microfone.
       if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-        resumeListeningAfterSpeech();
+        resumeListeningAfterSpeech('tts_unavailable');
         return;
       }
 
@@ -4801,7 +5150,7 @@ export default function App() {
               'Voz neural PT-PT indisponível e nenhuma voz local pt-PT encontrada no navegador; fallback silencioso para pt-BR bloqueado (resposta visual preservada).',
               0
             );
-            resumeListeningAfterSpeech();
+            resumeListeningAfterSpeech('pt_pt_voice_unavailable');
             return;
           }
         } else {
@@ -4837,12 +5186,12 @@ export default function App() {
           setSubtitleVisible(true);
           setVoiceState('speaking');
         };
-        utter.onend = resumeListeningAfterSpeech;
-        utter.onerror = resumeListeningAfterSpeech;
+        utter.onend = () => resumeListeningAfterSpeech('played');
+        utter.onerror = () => resumeListeningAfterSpeech('playback_error');
 
         window.speechSynthesis.speak(utter);
       } catch {
-        resumeListeningAfterSpeech();
+        resumeListeningAfterSpeech('playback_error');
       }
     },
     [
@@ -4852,6 +5201,7 @@ export default function App() {
       triggerSubtitleBriefly,
       cancelPendingStartupGreeting,
       queuePendingStartupGreeting,
+      sendF1RadioDeliveryAck,
     ]
   );
   speakWithJarvisRef.current = speakWithJarvis;

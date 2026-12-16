@@ -189,6 +189,7 @@ export interface F1OverlayTelemetryReadOnlySnapshot {
   sessionType: number | null;
   sessionState: string;
   raceControlState: string;
+  raceControlDetailedState?: string | null;
   combatStrategyAuthorized: boolean;
   safetyCarDeltaSec: number | null;
   gapToCarAheadExactSec: number | null;
@@ -213,6 +214,9 @@ export interface F1OverlayTelemetryReadOnlySnapshot {
   engineSeized: number | null;
   lastRadioCategory: string | null;
   lastRadioValid: boolean;
+  // INT-08: Coerência de geração de snapshot e diagnóstico leve de Race Control
+  snapshotGeneration?: number;
+  raceControlUnknownReason?: string | null;
 }
 
 const ALLOWED_MODES = new Set<F1OverlayMode>(['compact', 'race', 'engineer']);
@@ -509,14 +513,16 @@ export function sanitizeF1OverlayConfigPatch(
  * 100% SOMENTE-LEITURA — reutiliza `buildF1TelemetryApiSnapshot(nowMs)`.
  */
 export function buildReadOnlyF1OverlayActiveCars(
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  existingApiSnap?: ReturnType<typeof buildF1TelemetryApiSnapshot> | null
 ): F1OverlayTrackMapCar[] {
   const isLive =
     f1TelemetryState.lastPacketAtMs > 0 &&
     nowMs - f1TelemetryState.lastPacketAtMs < 12000;
   if (!isLive) return [];
 
-  const apiSnap = buildF1TelemetryApiSnapshot(nowMs, f1TelemetryState);
+  const apiSnap =
+    existingApiSnap ?? buildF1TelemetryApiSnapshot(nowMs, f1TelemetryState);
   const byCarIdx = new Map<number, F1OverlayTrackMapCar>();
   const resolvedPlayerIdx =
     apiSnap.playerMotion &&
@@ -791,9 +797,9 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     f1TelemetryState.lastPacketAtMs > 0 &&
     nowMs - f1TelemetryState.lastPacketAtMs < 12000;
   const apiSnap = isLive ? buildF1TelemetryApiSnapshot(nowMs, f1TelemetryState) : null;
-  const cars = isLive ? buildReadOnlyF1OverlayActiveCars(nowMs) : [];
+  const cars = isLive ? buildReadOnlyF1OverlayActiveCars(nowMs, apiSnap) : [];
   const mapSnap = buildF1TrackMapSnapshot(nowMs, f1TelemetryState);
-  const effectiveTrackId = mapSnap.trackId ?? f1TelemetryState.trackId ?? null;
+  const effectiveTrackId = mapSnap.trackId ?? apiSnap?.trackId ?? f1TelemetryState.trackId ?? null;
   const validRadio = resolveReadOnlyValidOverlayRadio(nowMs, isLive, apiSnap);
 
   let maxActivePos = 0;
@@ -813,7 +819,14 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
       }
     }
   }
-  const posNow = isLive ? f1TelemetryState.position : 0;
+  const lapFresh = Boolean(apiSnap?.freshness.lap.fresh);
+  const telemetryFresh = Boolean(apiSnap?.freshness.carTelemetry.fresh);
+  const sessionFresh = Boolean(apiSnap?.freshness.session.fresh);
+  const fuelAvail = Boolean(apiSnap?.fuel.available);
+  const ersAvail = Boolean(apiSnap?.ers.available);
+  const dmgAvail = Boolean(apiSnap?.damage.available);
+  const wearAvail = Boolean(apiSnap?.wear.available);
+  const posNow = isLive && apiSnap && lapFresh ? apiSnap.position : 0;
   const isLastPosition =
     isLive && posNow > 0 && maxActivePos > 0 && posNow >= maxActivePos;
 
@@ -834,64 +847,122 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     type: 'telemetry',
     active: isLive,
     position: posNow,
-    currentLap: isLive ? f1TelemetryState.currentLap : 0,
-    totalLaps: isLive ? f1TelemetryState.totalLaps : 0,
-    speedKmh: isLive ? f1TelemetryState.speedKmh : 0,
-    gear: isLive ? f1TelemetryState.gear : 0,
-    engineRpm: isLive ? f1TelemetryState.engineRpm : 0,
-    drsActive: isLive ? Boolean(f1TelemetryState.drsActive) : false,
-    drsAllowed: isLive ? Boolean(f1TelemetryState.drsAllowed) : false,
-    gapToCarAheadSec: isLive ? f1TelemetryState.gapToCarAheadSec : 0,
-    gapToCarBehindSec: isLive ? f1TelemetryState.gapToCarBehindSec : 0,
-    paceDeltaAheadSec: isLive ? f1TelemetryState.paceDeltaAheadSec : 0,
-    paceDeltaBehindSec: isLive ? f1TelemetryState.paceDeltaBehindSec : 0,
-    visualTyreCompound: isLive ? f1TelemetryState.visualTyreCompound || '' : '',
-    visualTyreLabelPt: isLive ? f1TelemetryState.visualTyreLabelPt || '' : '',
-    tyresAgeLaps: isLive ? f1TelemetryState.tyresAgeLaps : 0,
-    tyresWear: isLive
-      ? {
-          rl: f1TelemetryState.tyresWear.rl,
-          rr: f1TelemetryState.tyresWear.rr,
-          fl: f1TelemetryState.tyresWear.fl,
-          fr: f1TelemetryState.tyresWear.fr,
-        }
-      : { rl: 0, rr: 0, fl: 0, fr: 0 },
-    maxTyreWear: isLive ? f1TelemetryState.maxTyreWear : 0,
-    mostWornTyreLabelPt: isLive
-      ? f1TelemetryState.mostWornTyreLabelPt || ''
-      : '',
-    tyresSurfaceTempC: isLive
-      ? {
-          rl: f1TelemetryState.tyresSurfaceTempC.rl,
-          rr: f1TelemetryState.tyresSurfaceTempC.rr,
-          fl: f1TelemetryState.tyresSurfaceTempC.fl,
-          fr: f1TelemetryState.tyresSurfaceTempC.fr,
-        }
-      : { rl: 0, rr: 0, fl: 0, fr: 0 },
-    tyresInnerTempC: isLive
-      ? {
-          rl: f1TelemetryState.tyresInnerTempC.rl,
-          rr: f1TelemetryState.tyresInnerTempC.rr,
-          fl: f1TelemetryState.tyresInnerTempC.fl,
-          fr: f1TelemetryState.tyresInnerTempC.fr,
-        }
-      : { rl: 0, rr: 0, fl: 0, fr: 0 },
-    engineTempC: isLive ? f1TelemetryState.engineTempC : 0,
-    fuelInTankKg: isLive ? f1TelemetryState.fuelInTankKg : 0,
-    fuelRemainingLaps: isLive ? f1TelemetryState.fuelRemainingLaps : 0,
-    fuelMix: isLive ? f1TelemetryState.fuelMix : 0,
-    ersBatteryPct: isLive ? f1TelemetryState.ersBatteryPct : 0,
-    ersDeployMode: isLive ? f1TelemetryState.ersDeployMode : 0,
-    frontLeftWingDamage: isLive ? f1TelemetryState.frontLeftWingDamage : 0,
-    frontRightWingDamage: isLive ? f1TelemetryState.frontRightWingDamage : 0,
-    rearWingDamage: isLive ? f1TelemetryState.rearWingDamage : 0,
-    floorDamage: isLive ? f1TelemetryState.floorDamage : 0,
-    safetyCarStatus: isLive ? f1TelemetryState.safetyCarStatus : 0,
-    weatherStatus: isLive ? f1TelemetryState.weatherStatus : 0,
-    trackTempC: isLive ? f1TelemetryState.trackTempC : 0,
-    airTempC: isLive ? f1TelemetryState.airTempC : 0,
-    penaltiesSec: isLive ? f1TelemetryState.penaltiesSec : 0,
-    cornerWarnings: isLive ? f1TelemetryState.cornerWarnings : 0,
+    currentLap: isLive && apiSnap && lapFresh ? apiSnap.currentLap : 0,
+    totalLaps: isLive && apiSnap && apiSnap.totalLaps !== null ? apiSnap.totalLaps : 0,
+    speedKmh: isLive && apiSnap && telemetryFresh ? apiSnap.speedKmh : 0,
+    gear: isLive && apiSnap && telemetryFresh ? apiSnap.gear : 0,
+    engineRpm: isLive && apiSnap && telemetryFresh ? apiSnap.engineRpm : 0,
+    drsActive: isLive && apiSnap && telemetryFresh ? Boolean(apiSnap.drsActive) : false,
+    drsAllowed: isLive && apiSnap && ersAvail ? Boolean(apiSnap.drsAllowed) : false,
+    gapToCarAheadSec:
+      isLive && apiSnap && typeof apiSnap.gapToCarAheadSec === 'number'
+        ? apiSnap.gapToCarAheadSec
+        : 0,
+    gapToCarBehindSec:
+      isLive && apiSnap && typeof apiSnap.gapToCarBehindSec === 'number'
+        ? apiSnap.gapToCarBehindSec
+        : 0,
+    paceDeltaAheadSec: isLive && lapFresh ? f1TelemetryState.paceDeltaAheadSec : 0,
+    paceDeltaBehindSec: isLive && lapFresh ? f1TelemetryState.paceDeltaBehindSec : 0,
+    visualTyreCompound:
+      isLive && apiSnap?.tyres.visualCompound ? apiSnap.tyres.visualCompound : '',
+    visualTyreLabelPt:
+      isLive && apiSnap?.tyres.visualLabelPt ? apiSnap.tyres.visualLabelPt : '',
+    tyresAgeLaps:
+      isLive && apiSnap && apiSnap.tyres.ageLaps !== null ? apiSnap.tyres.ageLaps : 0,
+    tyresWear:
+      isLive && wearAvail && apiSnap?.wear.tyres
+        ? {
+            rl: apiSnap.wear.tyres.rl,
+            rr: apiSnap.wear.tyres.rr,
+            fl: apiSnap.wear.tyres.fl,
+            fr: apiSnap.wear.tyres.fr,
+          }
+        : { rl: 0, rr: 0, fl: 0, fr: 0 },
+    maxTyreWear:
+      isLive && wearAvail && apiSnap?.wear.maxTyreWear !== null && apiSnap?.wear.maxTyreWear !== undefined
+        ? apiSnap.wear.maxTyreWear
+        : 0,
+    mostWornTyreLabelPt:
+      isLive && wearAvail && apiSnap?.wear.mostWornTyreLabelPt
+        ? apiSnap.wear.mostWornTyreLabelPt
+        : '',
+    tyresSurfaceTempC:
+      isLive && telemetryFresh && apiSnap?.temperatures.tyresSurfaceC
+        ? {
+            rl: apiSnap.temperatures.tyresSurfaceC.rl,
+            rr: apiSnap.temperatures.tyresSurfaceC.rr,
+            fl: apiSnap.temperatures.tyresSurfaceC.fl,
+            fr: apiSnap.temperatures.tyresSurfaceC.fr,
+          }
+        : { rl: 0, rr: 0, fl: 0, fr: 0 },
+    tyresInnerTempC:
+      isLive && telemetryFresh && apiSnap?.temperatures.tyresInnerC
+        ? {
+            rl: apiSnap.temperatures.tyresInnerC.rl,
+            rr: apiSnap.temperatures.tyresInnerC.rr,
+            fl: apiSnap.temperatures.tyresInnerC.fl,
+            fr: apiSnap.temperatures.tyresInnerC.fr,
+          }
+        : { rl: 0, rr: 0, fl: 0, fr: 0 },
+    engineTempC:
+      isLive && telemetryFresh && apiSnap?.temperatures.engineC !== null && apiSnap?.temperatures.engineC !== undefined
+        ? apiSnap.temperatures.engineC
+        : 0,
+    fuelInTankKg:
+      isLive && fuelAvail && apiSnap?.fuel.inTankKg !== null && apiSnap?.fuel.inTankKg !== undefined
+        ? apiSnap.fuel.inTankKg
+        : 0,
+    fuelRemainingLaps:
+      isLive && fuelAvail && apiSnap?.fuel.remainingLaps !== null && apiSnap?.fuel.remainingLaps !== undefined
+        ? apiSnap.fuel.remainingLaps
+        : 0,
+    fuelMix:
+      isLive && fuelAvail && apiSnap?.fuel.mix !== null && apiSnap?.fuel.mix !== undefined
+        ? apiSnap.fuel.mix
+        : 0,
+    ersBatteryPct:
+      isLive && ersAvail && apiSnap?.ers.batteryPct !== null && apiSnap?.ers.batteryPct !== undefined
+        ? apiSnap.ers.batteryPct
+        : 0,
+    ersDeployMode:
+      isLive && ersAvail && apiSnap?.ers.deployMode !== null && apiSnap?.ers.deployMode !== undefined
+        ? apiSnap.ers.deployMode
+        : 0,
+    frontLeftWingDamage:
+      isLive && dmgAvail && apiSnap?.damage.frontLeftWing !== null && apiSnap?.damage.frontLeftWing !== undefined
+        ? apiSnap.damage.frontLeftWing
+        : 0,
+    frontRightWingDamage:
+      isLive && dmgAvail && apiSnap?.damage.frontRightWing !== null && apiSnap?.damage.frontRightWing !== undefined
+        ? apiSnap.damage.frontRightWing
+        : 0,
+    rearWingDamage:
+      isLive && dmgAvail && apiSnap?.damage.rearWing !== null && apiSnap?.damage.rearWing !== undefined
+        ? apiSnap.damage.rearWing
+        : 0,
+    floorDamage:
+      isLive && dmgAvail && apiSnap?.damage.floor !== null && apiSnap?.damage.floor !== undefined
+        ? apiSnap.damage.floor
+        : 0,
+    safetyCarStatus:
+      isLive && sessionFresh && apiSnap?.safetyCarStatus !== null && apiSnap?.safetyCarStatus !== undefined
+        ? apiSnap.safetyCarStatus
+        : 0,
+    weatherStatus:
+      isLive && sessionFresh && apiSnap?.weatherStatus !== null && apiSnap?.weatherStatus !== undefined
+        ? apiSnap.weatherStatus
+        : 0,
+    trackTempC:
+      isLive && sessionFresh && apiSnap?.temperatures.trackC !== null && apiSnap?.temperatures.trackC !== undefined
+        ? apiSnap.temperatures.trackC
+        : 0,
+    airTempC:
+      isLive && sessionFresh && apiSnap?.temperatures.airC !== null && apiSnap?.temperatures.airC !== undefined
+        ? apiSnap.temperatures.airC
+        : 0,
+    penaltiesSec: isLive && apiSnap && lapFresh ? apiSnap.penaltiesSec : 0,
+    cornerWarnings: isLive && apiSnap && lapFresh ? apiSnap.cornerWarnings : 0,
     lastRadioText: validRadio ? validRadio.text : '',
     cars,
     mapMeta: {
@@ -911,6 +982,8 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     sessionType: apiSnap ? apiSnap.sessionType : null,
     sessionState: apiSnap ? apiSnap.sessionState : 'IDLE',
     raceControlState: apiSnap ? apiSnap.raceControlState : 'SESSION_INACTIVE',
+    raceControlDetailedState:
+      apiSnap?.raceControlIntelligence?.detailedState ?? null,
     combatStrategyAuthorized: Boolean(apiSnap?.combatStrategyAuthorized),
     safetyCarDeltaSec: apiSnap ? apiSnap.safetyCarDeltaSec : null,
     gapToCarAheadExactSec: apiSnap ? apiSnap.gapToCarAheadSec : null,
@@ -918,10 +991,10 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     gapToRaceLeaderExactSec: apiSnap ? apiSnap.gapToRaceLeaderSec : null,
     isLastPosition,
     dataStale,
-    fuelAvailable: Boolean(apiSnap?.fuel.available),
-    ersAvailable: Boolean(apiSnap?.ers.available),
-    damageAvailable: Boolean(apiSnap?.damage.available),
-    tempsAvailable: Boolean(apiSnap?.temperatures.available),
+    fuelAvailable: fuelAvail,
+    ersAvailable: ersAvail,
+    damageAvailable: dmgAvail,
+    tempsAvailable: Boolean(apiSnap?.temperatures.tyresAvailable),
     tyresDamage: apiSnap?.damage.tyres ? { ...apiSnap.damage.tyres } : null,
     brakesDamage: apiSnap?.damage.brakes ? { ...apiSnap.damage.brakes } : null,
     brakesTempC: apiSnap?.temperatures.brakesC
@@ -937,6 +1010,9 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     engineSeized: apiSnap?.faults.engineSeized ?? null,
     lastRadioCategory: validRadio ? validRadio.category : null,
     lastRadioValid: Boolean(validRadio),
+    snapshotGeneration: apiSnap?.snapshotGeneration ?? 0,
+    raceControlUnknownReason:
+      apiSnap?.telemetryDiagnostics?.raceControlUnknownReason ?? null,
   };
 }
 
@@ -2816,6 +2892,11 @@ export class StarkF1OverlayManager {
       this.lastError = null;
       this.clearReadyWatchdog();
       this.lastUpdatedAtMs = Date.now();
+      // INT-08: Limpa caches de push na reconexão READY para garantir entrega integral de geometria e snapshot
+      this.lastPushedTelemetryJson = '';
+      this.lastPushedTrackMapFullSig = '';
+      this.lastPushedTrackMapStructSig = '';
+      this.lastPushedTrackMapAtMs = 0;
       this.sendConfigToWorker();
       this.pushTrackMapGeometryNow(true);
       this.pushTelemetryNow(true);

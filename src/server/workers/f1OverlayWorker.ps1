@@ -1817,6 +1817,16 @@ function ResolveRaceControlVisual([string]$rcState, $scDeltaObj, [bool]$isActive
         LedHex = "#FB923C"
       }
     }
+    "VSC_ENDING" {
+      return @{
+        Label = "VSC A TERMINAR"
+        Sub = (if ($deltaStr) { "$deltaStr $SYM_DOT " } else { "" }) + "AGUARDA BANDEIRA VERDE$staleSuffix"
+        TextHex = "#FB923C"
+        BgHex = "#387C2D12"
+        BorderHex = "#DDF97316"
+        LedHex = "#FB923C"
+      }
+    }
     "RESTART_PENDING" {
       return @{
         Label = "RELARGADA IMINENTE"
@@ -2945,9 +2955,11 @@ $timer.Add_Tick({
         }
 
         $rcState = [string](GetJsonProp $msg "raceControlState" "SESSION_INACTIVE")
+        $rcDetailed = [string](GetJsonProp $msg "raceControlDetailedState" "")
         $scDelta = GetJsonProp $msg "safetyCarDeltaSec" $null
         $dataStale = [bool](GetJsonProp $msg "dataStale" $false)
-        $rcVis = ResolveRaceControlVisual $rcState $scDelta $active $dataStale
+        $rcEffectiveState = if ($rcState -eq "SAFETY_CAR_RETURNING" -and $rcDetailed -eq "VSC_ENDING") { "VSC_ENDING" } else { $rcState }
+        $rcVis = ResolveRaceControlVisual $rcEffectiveState $scDelta $active $dataStale
 
         $raceControlBar.Background = ToBrush($rcVis.BgHex)
         $raceControlBar.BorderBrush = ToBrush($rcVis.BorderHex)
