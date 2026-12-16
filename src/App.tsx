@@ -698,6 +698,7 @@ const LOCAL_STORAGE_PREF_KEYS_V5B3C = [
   STORAGE_KEY_TTS_ENABLED,
   STORAGE_KEY_F1_PINNED,
   STORAGE_KEY_DELETED_PC_ITEMS,
+  'stark_elevenlabs_voice_config_v1',
   'stark_hud_elevenlabs_v2',
 ] as const;
 
@@ -916,6 +917,39 @@ export function shouldAudioWatchdogFire(
   isSpeaking: boolean
 ): boolean {
   return isSpeaking && callbackSpeechGen === currentSpeechGen;
+}
+
+/**
+ * SV-06: Política de fallback local (window.speechSynthesis) independente do idioma STT do microfone.
+ * - Quando Duarte PT-PT está selecionado (ou default): fallback estritamente restrito a pt-PT.
+ * - Quando António PT-BR está explicitamente selecionado: respeita pt-BR.
+ * - Outras vozes (ex.: ElevenLabs): mantém proteção pt-PT estrita sem cair silenciosamente para pt-BR.
+ */
+export function resolveBrowserSpeechFallbackPolicy(params: {
+  requestedVoiceId?: string | null;
+}): {
+  isExplicitPtBrVoice: boolean;
+  isStrictPtPtMode: boolean;
+  utterLang: 'pt-PT' | 'pt-BR';
+} {
+  const voiceLower = String(params.requestedVoiceId || '')
+    .trim()
+    .toLowerCase();
+  if (
+    voiceLower === 'edge_antonio_neural' ||
+    voiceLower === 'pt-br-antonioneural'
+  ) {
+    return {
+      isExplicitPtBrVoice: true,
+      isStrictPtPtMode: false,
+      utterLang: 'pt-BR',
+    };
+  }
+  return {
+    isExplicitPtBrVoice: false,
+    isStrictPtPtMode: true,
+    utterLang: 'pt-PT',
+  };
 }
 
 export function isAutoplayPolicyError(err: unknown): boolean {
@@ -4974,10 +5008,8 @@ export default function App() {
       if (cfg.enabled) {
         const t0 = performance.now();
         try {
-          const { blob, fromCache } = await synthesizeElevenLabsSpeechBlob(
-            spokenText,
-            cfg
-          );
+          const { blob, fromCache, provider, actualVoiceId, fallbackUsed } =
+            await synthesizeElevenLabsSpeechBlob(spokenText, cfg);
           if (mySpeechGen !== speechGenerationIdRef.current) {
             return;
           }
@@ -5011,14 +5043,22 @@ export default function App() {
               }
             }
 
+            const ttsProviderTag =
+              provider === 'edge_neural' ? 'EDGE_NEURAL' : 'ELEVENLABS';
             appendLog(
               'INFO',
               fromCache
-                ? 'ELEVENLABS.CACHE_HIT(0ms)'
-                : `ELEVENLABS.STREAM(${cfg.modelId})`,
+                ? `${ttsProviderTag}.CACHE_HIT(0ms)`
+                : fallbackUsed
+                ? `${ttsProviderTag}.FALLBACK(${actualVoiceId})`
+                : `${ttsProviderTag}.STREAM(${
+                    provider === 'edge_neural' ? actualVoiceId : cfg.modelId
+                  })`,
               fromCache
                 ? `Reproduzido do cache instantâneo (0 créditos gastos): "${spokenText.slice(0, 48)}..."`
-                : `Voz neural sincronizada ao AnalyserNode em ${Math.round(performance.now() - t0)}ms.`,
+                : fallbackUsed
+                ? `Fallback temporário (${actualVoiceId}) sincronizado ao AnalyserNode em ${Math.round(performance.now() - t0)}ms.`
+                : `Voz neural (${actualVoiceId}) sincronizada ao AnalyserNode em ${Math.round(performance.now() - t0)}ms.`,
               fromCache ? 0 : Math.round(performance.now() - t0)
             );
 
@@ -5104,20 +5144,14 @@ export default function App() {
       try {
         setRealTtsAudioActive(false);
         const utter = new SpeechSynthesisUtterance(spokenText);
-        const activeSpeechLang = speechLangRef.current || 'pt-PT';
-        const activeSpeechLangLower = activeSpeechLang.toLowerCase().replace('_', '-');
-        const requestedVoiceIdLower = String(cfg?.voiceId || '').trim().toLowerCase();
-        const isExplicitPtBrManualChoice =
-          requestedVoiceIdLower === 'edge_antonio_neural' ||
-          requestedVoiceIdLower === 'pt-br-antonioneural' ||
-          activeSpeechLangLower === 'pt-br';
-        const isStrictPtPtMode =
-          !isExplicitPtBrManualChoice &&
-          (requestedVoiceIdLower === 'edge_duarte_neural' ||
-            requestedVoiceIdLower === 'pt-pt-duarteneural' ||
-            activeSpeechLangLower === 'pt-pt');
+        // SV-06: A política de idioma de saída TTS é estritamente independente do idioma STT do microfone (speechLangRef)
+        const fallbackPolicy = resolveBrowserSpeechFallbackPolicy({
+          requestedVoiceId: cfg?.voiceId,
+        });
+        const { isExplicitPtBrVoice, isStrictPtPtMode, utterLang } =
+          fallbackPolicy;
 
-        utter.lang = isExplicitPtBrManualChoice ? 'pt-BR' : activeSpeechLang;
+        utter.lang = utterLang;
         utter.rate = 1.08;
         utter.pitch = 0.95;
 
@@ -5154,9 +5188,7 @@ export default function App() {
             return;
           }
         } else {
-          const targetLang = isExplicitPtBrManualChoice
-            ? 'pt-br'
-            : activeSpeechLangLower;
+          const targetLang = isExplicitPtBrVoice ? 'pt-br' : 'pt-pt';
           selectedVoice =
             voices.find(
               (v) =>

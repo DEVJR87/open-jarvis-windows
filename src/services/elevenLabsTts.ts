@@ -75,6 +75,49 @@ export const DEFAULT_ELEVENLABS_CONFIG: ElevenLabsVoiceConfig = {
   useSpeakerBoost: true,
 };
 
+export const TTS_HEADER_REQUESTED_VOICE = 'X-Stark-TTS-Requested-Voice';
+export const TTS_HEADER_ACTUAL_VOICE = 'X-Stark-TTS-Actual-Voice';
+export const TTS_HEADER_PROVIDER = 'X-Stark-TTS-Provider';
+export const TTS_HEADER_FALLBACK = 'X-Stark-TTS-Fallback';
+export const TTS_HEADER_FALLBACK_REASON = 'X-Stark-TTS-Fallback-Reason';
+
+export const TTS_CLIENT_CACHE_KEY_VERSION = 'v2_strict_voice';
+
+export interface SynthesizedSpeechResult {
+  blob: Blob;
+  fromCache: boolean;
+  requestedVoiceId: string;
+  actualVoiceId: string;
+  provider: 'edge_neural' | 'elevenlabs' | 'unknown';
+  fallbackUsed: boolean;
+  fallbackReason?: string;
+}
+
+export function canonicalizeTtsVoiceId(rawVoiceId?: string | null): string {
+  const trimmed = String(rawVoiceId || '').trim();
+  if (!trimmed) {
+    return DEFAULT_ELEVENLABS_CONFIG.voiceId;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'edge_duarte_neural' || lower === 'pt-pt-duarteneural') {
+    return 'edge_duarte_neural';
+  }
+  if (lower === 'edge_antonio_neural' || lower === 'pt-br-antonioneural') {
+    return 'edge_antonio_neural';
+  }
+  return trimmed;
+}
+
+export function isEdgeFreeNeuralVoiceId(rawVoiceId?: string | null): boolean {
+  const canonical = canonicalizeTtsVoiceId(rawVoiceId);
+  const lower = canonical.toLowerCase();
+  return (
+    lower === 'edge_duarte_neural' ||
+    lower === 'edge_antonio_neural' ||
+    lower.startsWith('edge_')
+  );
+}
+
 const STORAGE_KEY_VOICE_CONFIG = 'stark_elevenlabs_voice_config_v1';
 const IDB_NAME = 'stark_jarvis_elevenlabs_cache_db';
 const IDB_STORE = 'audio_blobs';
@@ -127,13 +170,17 @@ function fnv1aHexFallback(input: string): string {
     .padStart(8, '0')}`;
 }
 
-async function buildCacheKey(
+export async function buildCacheKey(
   text: string,
-  config: ElevenLabsVoiceConfig
+  config: Pick<ElevenLabsVoiceConfig, 'voiceId' | 'modelId'>
 ): Promise<string> {
   const prepared = prepareTextForSpeechPt(text);
   const normText = prepared.trim().toLowerCase().replace(/\s+/g, ' ');
-  const payload = `${config.voiceId}::${config.modelId}::${normText}`;
+  const canonicalVoice = canonicalizeTtsVoiceId(config.voiceId);
+  const modelSegment = isEdgeFreeNeuralVoiceId(canonicalVoice)
+    ? 'edge_neural'
+    : String(config.modelId || 'eleven_flash_v2_5').trim();
+  const payload = `${TTS_CLIENT_CACHE_KEY_VERSION}::${canonicalVoice}::${modelSegment}::${normText}`;
   try {
     if (
       typeof window !== 'undefined' &&
@@ -147,12 +194,12 @@ async function buildCacheKey(
       const hex = Array.from(new Uint8Array(digest))
         .map((b) => b.toString(16).padStart(2, '0'))
         .join('');
-      return `sha256_${hex}`;
+      return `v2_sha256_${hex}`;
     }
   } catch {
     // fallback abaixo caso subtle não esteja disponível
   }
-  return fnv1aHexFallback(payload);
+  return `v2_${fnv1aHexFallback(payload)}`;
 }
 
 let cachedDbPromise: Promise<IDBDatabase | null> | null = null;
@@ -248,9 +295,9 @@ async function pruneIndexedDbCache(db: IDBDatabase): Promise<void> {
           typeof (val as CachedAudioEntry).cachedAt === 'number';
         const keyStr = String(cursor.key || '');
         const isHashedKey =
-          keyStr.startsWith('sha256_') || keyStr.startsWith('fnv_');
+          keyStr.startsWith('v2_sha256_') || keyStr.startsWith('v2_fnv_');
 
-        // Remove entradas legadas em texto claro ou expiradas
+        // Remove entradas legadas (v1 potencialmente contaminadas ou em texto claro) ou expiradas
         if (
           !isValidStructured ||
           !isHashedKey ||
@@ -364,15 +411,29 @@ export async function fetchElevenLabsVoices(
 export async function synthesizeElevenLabsSpeechBlob(
   text: string,
   config: ElevenLabsVoiceConfig
-): Promise<{ blob: Blob; fromCache: boolean }> {
+): Promise<SynthesizedSpeechResult> {
   const cleanText = prepareTextForSpeechPt(text);
-  const cleanKey = sanitizeElevenLabsApiKey(config.apiKey);
-  const voiceId = config.voiceId.trim() || DEFAULT_ELEVENLABS_CONFIG.voiceId;
+  const requestedVoiceId = canonicalizeTtsVoiceId(config.voiceId);
+  const isFreeEdge = isEdgeFreeNeuralVoiceId(requestedVoiceId);
+  const cleanKey = isFreeEdge ? '' : sanitizeElevenLabsApiKey(config.apiKey);
+  const requestedProvider: 'edge_neural' | 'elevenlabs' = isFreeEdge
+    ? 'edge_neural'
+    : 'elevenlabs';
 
-  const cacheKey = await buildCacheKey(cleanText, config);
+  const cacheKey = await buildCacheKey(cleanText, {
+    voiceId: requestedVoiceId,
+    modelId: config.modelId,
+  });
   const cached = await getCachedAudioBlob(cacheKey);
   if (cached) {
-    return { blob: cached, fromCache: true };
+    return {
+      blob: cached,
+      fromCache: true,
+      requestedVoiceId,
+      actualVoiceId: requestedVoiceId,
+      provider: requestedProvider,
+      fallbackUsed: false,
+    };
   }
 
   const response = await jarvisFetch('/api/jarvis/elevenlabs/tts', {
@@ -383,7 +444,7 @@ export async function synthesizeElevenLabsSpeechBlob(
     body: JSON.stringify({
       apiKey: cleanKey,
       text: cleanText,
-      voiceId,
+      voiceId: requestedVoiceId,
       modelId: config.modelId || 'eleven_flash_v2_5',
       stability: config.stability ?? 0.55,
       similarityBoost: config.similarityBoost ?? 0.8,
@@ -403,12 +464,47 @@ export async function synthesizeElevenLabsSpeechBlob(
     throw new Error(errDetail);
   }
 
+  const headerGet = (name: string): string => {
+    try {
+      return response.headers?.get?.(name)?.trim() || '';
+    } catch {
+      return '';
+    }
+  };
+
+  const actualVoiceHeader = headerGet(TTS_HEADER_ACTUAL_VOICE);
+  const actualVoiceId = actualVoiceHeader
+    ? canonicalizeTtsVoiceId(actualVoiceHeader)
+    : requestedVoiceId;
+  const fallbackHeader = headerGet(TTS_HEADER_FALLBACK).toLowerCase() === 'true';
+  const fallbackReason = headerGet(TTS_HEADER_FALLBACK_REASON) || undefined;
+  const providerHeader = headerGet(TTS_HEADER_PROVIDER).toLowerCase();
+  const provider: 'edge_neural' | 'elevenlabs' | 'unknown' =
+    providerHeader === 'edge_neural' || providerHeader === 'elevenlabs'
+      ? providerHeader
+      : isEdgeFreeNeuralVoiceId(actualVoiceId)
+      ? 'edge_neural'
+      : requestedProvider;
+
+  const isVoiceMismatch = actualVoiceId !== requestedVoiceId;
+  const fallbackUsed = fallbackHeader || isVoiceMismatch;
+
   const blob = await response.blob();
-  if (blob.size > 100) {
+  // SV-03: Nunca grava áudio de fallback temporário ou de voz substituta sob a chave da voz solicitada.
+  // Assim evita contaminação cruzada e permite recuperação real do fornecedor principal na chamada seguinte.
+  if (!fallbackUsed && blob.size > 100) {
     await setCachedAudioBlob(cacheKey, blob);
   }
 
-  return { blob, fromCache: false };
+  return {
+    blob,
+    fromCache: false,
+    requestedVoiceId,
+    actualVoiceId,
+    provider,
+    fallbackUsed,
+    ...(fallbackReason ? { fallbackReason } : {}),
+  };
 }
 
 /**

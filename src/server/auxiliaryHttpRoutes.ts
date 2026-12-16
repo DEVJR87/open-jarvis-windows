@@ -80,16 +80,103 @@ try { Start-Process -FilePath 'msedge.exe' -ArgumentList $u } catch { Start-Proc
   }
 }
 
+export const TTS_HEADER_REQUESTED_VOICE = 'X-Stark-TTS-Requested-Voice';
+export const TTS_HEADER_ACTUAL_VOICE = 'X-Stark-TTS-Actual-Voice';
+export const TTS_HEADER_PROVIDER = 'X-Stark-TTS-Provider';
+export const TTS_HEADER_FALLBACK = 'X-Stark-TTS-Fallback';
+export const TTS_HEADER_FALLBACK_REASON = 'X-Stark-TTS-Fallback-Reason';
+
+export function resolveCanonicalRequestedTtsVoiceId(rawVoiceId: unknown): string {
+  const trimmed = String(rawVoiceId ?? '').trim();
+  if (!trimmed) {
+    return 'edge_duarte_neural';
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'edge_duarte_neural' || lower === 'pt-pt-duarteneural') {
+    return 'edge_duarte_neural';
+  }
+  if (lower === 'edge_antonio_neural' || lower === 'pt-br-antonioneural') {
+    return 'edge_antonio_neural';
+  }
+  return trimmed;
+}
+
+export function resolveSafeFallbackEdgeVoiceId(params: {
+  requestedVoiceId?: unknown;
+  requestedVoiceLocale?: unknown;
+}): 'edge_duarte_neural' | 'edge_antonio_neural' {
+  const voiceLower = String(params.requestedVoiceId ?? '').trim().toLowerCase();
+  const localeLower = String(params.requestedVoiceLocale ?? '')
+    .trim()
+    .toLowerCase()
+    .replace('_', '-');
+  if (
+    voiceLower === 'edge_antonio_neural' ||
+    voiceLower === 'pt-br-antonioneural' ||
+    localeLower === 'pt-br'
+  ) {
+    return 'edge_antonio_neural';
+  }
+  return 'edge_duarte_neural';
+}
+
+export function resolveF1TerminalPrewarmVoiceId(
+  persistedVoiceId?: unknown
+): 'edge_duarte_neural' | 'edge_antonio_neural' | null {
+  const trimmed = String(persistedVoiceId ?? '').trim();
+  if (!trimmed) {
+    return 'edge_duarte_neural';
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower === 'edge_duarte_neural' || lower === 'pt-pt-duarteneural') {
+    return 'edge_duarte_neural';
+  }
+  if (lower === 'edge_antonio_neural' || lower === 'pt-br-antonioneural') {
+    return 'edge_antonio_neural';
+  }
+  // Voz externa (ex.: ElevenLabs) ou não gratuita: não dispara síntese paga nem aquece voz errada
+  return null;
+}
+
+function setTtsResponseMetadataHeaders(
+  res: express.Response,
+  meta: {
+    requestedVoiceId: string;
+    actualVoiceId: string;
+    provider: 'edge_neural' | 'elevenlabs';
+    fallbackUsed: boolean;
+    fallbackReason?: string;
+  }
+): void {
+  res.setHeader(TTS_HEADER_REQUESTED_VOICE, meta.requestedVoiceId);
+  res.setHeader(TTS_HEADER_ACTUAL_VOICE, meta.actualVoiceId);
+  res.setHeader(TTS_HEADER_PROVIDER, meta.provider);
+  res.setHeader(TTS_HEADER_FALLBACK, meta.fallbackUsed ? 'true' : 'false');
+  if (meta.fallbackUsed && meta.fallbackReason) {
+    res.setHeader(TTS_HEADER_FALLBACK_REASON, meta.fallbackReason);
+  }
+}
+
 export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
   app: express.Express
 ): void {
-  // Pré-aquece o comunicado terminal de fim de corrida em background no cache RAM de TTS neural (Section 3.6)
+  // SV-05: Pré-aquece o comunicado terminal de fim de corrida usando a voz gratuita ativa autoritativa
+  // (ou Duarte PT-PT por defeito), sem jamais usar António PT-BR involuntariamente nem síntese paga.
   registerF1TerminalTtsPrewarmHook((terminalText: string) => {
-    getOrSynthesizeFreeNeuralMp3(terminalText, 'edge_antonio_neural').catch(
-      () => {
-        // Ignora silenciosamente erros de rede no pré-aquecimento em background
-      }
-    );
+    let persistedVoiceId: unknown;
+    try {
+      persistedVoiceId =
+        buildGetJarvisStateResponse()?.preferences?.voiceProfile?.voiceId;
+    } catch {
+      persistedVoiceId = undefined;
+    }
+    const prewarmVoiceId = resolveF1TerminalPrewarmVoiceId(persistedVoiceId);
+    if (!prewarmVoiceId) {
+      return;
+    }
+    getOrSynthesizeFreeNeuralMp3(terminalText, prewarmVoiceId).catch(() => {
+      // Ignora silenciosamente erros de rede no pré-aquecimento em background
+    });
   });
 
   // Endpoint de Saudação Automática Inicial com Hora Humana + Temperatura Local Real
@@ -622,8 +709,13 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
   app.post('/api/jarvis/elevenlabs/tts', async (req, res) => {
     const cleanKey = sanitizeElevenLabsKey(req.body?.apiKey);
     const cleanText = String(req.body?.text || '').trim();
-    const requestedVoiceId =
-      String(req.body?.voiceId || '').trim() || 'edge_antonio_neural';
+    const requestedVoiceId = resolveCanonicalRequestedTtsVoiceId(
+      req.body?.voiceId
+    );
+    const requestedVoiceLocale =
+      typeof req.body?.voiceLocale === 'string'
+        ? req.body.voiceLocale
+        : undefined;
     const requestedModelId =
       String(req.body?.modelId || '').trim() || 'eleven_flash_v2_5';
     const stability = Number(req.body?.stability ?? 0.55);
@@ -636,28 +728,45 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
       return;
     }
 
+    const isFreeEdgeRequest =
+      requestedVoiceId === 'edge_duarte_neural' ||
+      requestedVoiceId === 'edge_antonio_neural' ||
+      requestedVoiceId.toLowerCase().startsWith('edge_');
+
+    const hasUsableElevenLabsKey =
+      Boolean(cleanKey) &&
+      !cleanKey.startsWith('AIza') &&
+      !cleanKey.startsWith('AQ.');
+
     const ramKey = getServerTtsCacheKey(requestedVoiceId, cleanText);
     const ramHit = getServerTtsRamCacheHit(ramKey);
-    if (ramHit) {
+    if (ramHit && (isFreeEdgeRequest || hasUsableElevenLabsKey)) {
       storeServerTtsRamCache(ramKey, ramHit);
+      setTtsResponseMetadataHeaders(res, {
+        requestedVoiceId,
+        actualVoiceId: requestedVoiceId,
+        provider: isFreeEdgeRequest ? 'edge_neural' : 'elevenlabs',
+        fallbackUsed: false,
+      });
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', ramHit.length);
       res.send(ramHit);
       return;
     }
 
-    // Se o usuário escolheu a Voz Neural Gratuita (Antônio Neural / Duarte Neural) OU não tem chave ElevenLabs:
-    if (
-      requestedVoiceId.startsWith('edge_') ||
-      !cleanKey ||
-      cleanKey.startsWith('AIza') ||
-      cleanKey.startsWith('AQ.')
-    ) {
+    // 1. Pedido explícito de Voz Neural Gratuita (Duarte PT-PT ou António PT-BR)
+    if (isFreeEdgeRequest) {
       try {
         const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
           cleanText,
           requestedVoiceId
         );
+        setTtsResponseMetadataHeaders(res, {
+          requestedVoiceId,
+          actualVoiceId: requestedVoiceId,
+          provider: 'edge_neural',
+          fallbackUsed: false,
+        });
         res.setHeader('Content-Type', 'audio/mpeg');
         res.setHeader('Content-Length', freeBuffer.length);
         res.send(freeBuffer);
@@ -671,6 +780,51 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
         });
         return;
       }
+    }
+
+    const fallbackEdgeVoiceId = resolveSafeFallbackEdgeVoiceId({
+      requestedVoiceId,
+      requestedVoiceLocale,
+    });
+    const fallbackEdgeLabel =
+      fallbackEdgeVoiceId === 'edge_antonio_neural'
+        ? 'António Neural PT-BR'
+        : 'Duarte Neural PT-PT';
+
+    const sendEdgeFallbackAudio = async (
+      fallbackReason: string
+    ): Promise<void> => {
+      try {
+        // SV-02 & SV-03: O áudio de fallback é guardado apenas sob a chave Edge real (em getOrSynthesizeFreeNeuralMp3),
+        // nunca sob a chave RAM da voz ElevenLabs originalmente pedida.
+        const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
+          cleanText,
+          fallbackEdgeVoiceId
+        );
+        setTtsResponseMetadataHeaders(res, {
+          requestedVoiceId,
+          actualVoiceId: fallbackEdgeVoiceId,
+          provider: 'edge_neural',
+          fallbackUsed: true,
+          fallbackReason,
+        });
+        res.setHeader('Content-Type', 'audio/mpeg');
+        res.setHeader('Content-Length', freeBuffer.length);
+        res.send(freeBuffer);
+      } catch (err: unknown) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Falha ao sintetizar voz.',
+        });
+      }
+    };
+
+    // 2. Voz ElevenLabs pedida sem chave válida -> fallback seguro identificado por headers
+    if (!hasUsableElevenLabsKey) {
+      await sendEdgeFallbackAudio('missing_or_invalid_api_key');
+      return;
     }
 
     const attemptSynthesize = async (
@@ -697,22 +851,32 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
         voiceId
       )}?output_format=mp3_44100_128`;
 
-      return fetch(url, {
-        method: 'POST',
-        headers: {
-          'xi-api-key': cleanKey,
-          'Content-Type': 'application/json',
-          Accept: 'audio/mpeg',
-        },
-        body: JSON.stringify({
-          text: cleanText,
-          model_id: modelId,
-          voice_settings: voiceSettings,
-        }),
-      });
+      const controller = new AbortController();
+      const timeoutHandle = setTimeout(() => controller.abort(), 12000);
+      try {
+        return await fetch(url, {
+          method: 'POST',
+          headers: {
+            'xi-api-key': cleanKey,
+            'Content-Type': 'application/json',
+            Accept: 'audio/mpeg',
+          },
+          body: JSON.stringify({
+            text: cleanText,
+            model_id: modelId,
+            voice_settings: voiceSettings,
+          }),
+          signal: controller.signal,
+        });
+      } finally {
+        clearTimeout(timeoutHandle);
+      }
     };
 
     try {
+      let actualSynthesizedVoiceId = requestedVoiceId;
+      let usedSubstituteVoice = false;
+
       let response = await attemptSynthesize(
         requestedVoiceId,
         requestedModelId,
@@ -732,51 +896,59 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
         (response.status === 400 || response.status === 404) &&
         requestedVoiceId !== 'onwK4e9ZLuTAKqWW03F9'
       ) {
+        actualSynthesizedVoiceId = 'onwK4e9ZLuTAKqWW03F9';
+        usedSubstituteVoice = true;
         response = await attemptSynthesize(
-          'onwK4e9ZLuTAKqWW03F9',
+          actualSynthesizedVoiceId,
           'eleven_flash_v2_5',
           true
         );
       }
 
-      // Se a conta ElevenLabs estiver sem créditos (401/402/429), cai automaticamente para Antônio Neural Gratuito sem deixar o Jarvis mudo!
+      // SV-02: Em falha da ElevenLabs (401/402/429/5xx), utiliza fallback seguro (Duarte PT-PT por defeito)
+      // com metadados explícitos nos headers HTTP e sem contaminar a cache nem alterar preferências.
       if (!response.ok) {
         console.log(
-          `[STARK TTS] ElevenLabs sem créditos ou indisponível (HTTP ${response.status}). Usando Antônio Neural Gratuito automaticamente!`
+          `[STARK TTS] ElevenLabs indisponível (HTTP ${response.status}). Usando fallback gratuito ${fallbackEdgeLabel}.`
         );
-        const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
-          cleanText,
-          'edge_antonio_neural'
-        );
-        res.setHeader('Content-Type', 'audio/mpeg');
-        res.setHeader('Content-Length', freeBuffer.length);
-        res.send(freeBuffer);
+        await sendEdgeFallbackAudio(`elevenlabs_http_${response.status}`);
         return;
       }
 
       const arrayBuffer = await response.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
-      storeServerTtsRamCache(ramKey, buffer);
+      // SV-03: Guarda na cache RAM do servidor exclusivamente sob a identidade da voz realmente sintetizada
+      const actualRamKey = getServerTtsCacheKey(
+        actualSynthesizedVoiceId,
+        cleanText
+      );
+      storeServerTtsRamCache(actualRamKey, buffer);
+      setTtsResponseMetadataHeaders(res, {
+        requestedVoiceId,
+        actualVoiceId: actualSynthesizedVoiceId,
+        provider: 'elevenlabs',
+        fallbackUsed: usedSubstituteVoice,
+        ...(usedSubstituteVoice
+          ? { fallbackReason: 'elevenlabs_voice_substitute' }
+          : {}),
+      });
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', buffer.length);
       res.send(buffer);
-    } catch {
-      try {
-        const freeBuffer = await getOrSynthesizeFreeNeuralMp3(
-          cleanText,
-          'edge_antonio_neural'
-        );
-        res.setHeader('Content-Type', 'audio/mpeg');
-        res.setHeader('Content-Length', freeBuffer.length);
-        res.send(freeBuffer);
-      } catch (err: unknown) {
-        res.status(500).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Falha ao sintetizar voz.',
-        });
-      }
+    } catch (err: unknown) {
+      const errName =
+        err && typeof err === 'object' && 'name' in err
+          ? String((err as { name?: unknown }).name || '')
+          : '';
+      const errMsg = err instanceof Error ? err.message : String(err || '');
+      const isTimeout =
+        /abort|timeout/i.test(errName) || /abort|timeout/i.test(errMsg);
+      console.log(
+        `[STARK TTS] Erro de ligação na ElevenLabs (${isTimeout ? 'timeout' : 'rede'}). Usando fallback gratuito ${fallbackEdgeLabel}.`
+      );
+      await sendEdgeFallbackAudio(
+        isTimeout ? 'elevenlabs_timeout' : 'elevenlabs_network_error'
+      );
     }
   });
 

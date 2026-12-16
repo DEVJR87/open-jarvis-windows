@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   Volume2,
@@ -20,13 +20,148 @@ import {
   ElevenLabsVoiceConfig,
   ElevenLabsModelId,
   ElevenLabsRemoteVoice,
+  DEFAULT_ELEVENLABS_CONFIG,
   PRESET_JARVIS_VOICES,
   fetchElevenLabsVoices,
   synthesizeElevenLabsSpeechBlob,
   clearElevenLabsAudioCache,
   getMemoryCacheCount,
   sanitizeElevenLabsApiKey,
+  canonicalizeTtsVoiceId,
+  isEdgeFreeNeuralVoiceId,
 } from '../services/elevenLabsTts';
+
+const VALID_ELEVENLABS_MODEL_IDS = new Set<ElevenLabsModelId>([
+  'eleven_flash_v2_5',
+  'eleven_turbo_v2_5',
+  'eleven_multilingual_v2',
+]);
+
+/**
+ * HF02: Normaliza parâmetros numéricos de calibração vocal no intervalo [0, 1].
+ * Trata undefined, null, NaN, Infinity, strings vazias e tipos inválidos usando o default oficial,
+ * preservando zeros legítimos (0) e limitando valores numéricos finitos fora do intervalo permitido.
+ */
+export function normalizeVoiceNumericParam(
+  value: unknown,
+  fallback: number,
+  min = 0,
+  max = 1
+): number {
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    return fallback;
+  }
+  if (typeof value === 'string' && value.trim() === '') {
+    return fallback;
+  }
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(parsed)) {
+    return fallback;
+  }
+  if (parsed < min) return min;
+  if (parsed > max) return max;
+  return parsed === 0 ? 0 : parsed;
+}
+
+/**
+ * HF02: Garante um contrato ElevenLabsVoiceConfig íntegro antes da renderização,
+ * reconciliando configurações parciais/legadas ou hidratadas com campos ausentes (ex.: style undefined)
+ * contra os defaults oficiais de DEFAULT_ELEVENLABS_CONFIG.
+ */
+export function normalizeVoiceModalConfig(
+  rawConfig?: Partial<ElevenLabsVoiceConfig> | null,
+  options?: { allowEmptyVoiceId?: boolean }
+): ElevenLabsVoiceConfig {
+  const raw = (
+    rawConfig && typeof rawConfig === 'object' ? rawConfig : {}
+  ) as Partial<ElevenLabsVoiceConfig> & { styleExaggeration?: unknown };
+
+  const rawVoiceId = typeof raw.voiceId === 'string' ? raw.voiceId.trim() : '';
+  const voiceId =
+    rawVoiceId || options?.allowEmptyVoiceId
+      ? rawVoiceId
+      : DEFAULT_ELEVENLABS_CONFIG.voiceId;
+
+  const rawVoiceName =
+    typeof raw.voiceName === 'string' ? raw.voiceName.trim() : '';
+  const matchedPreset = PRESET_JARVIS_VOICES.find((p) => p.id === voiceId);
+  const voiceName =
+    rawVoiceName || matchedPreset?.name || DEFAULT_ELEVENLABS_CONFIG.voiceName;
+
+  const rawModelId =
+    typeof raw.modelId === 'string' ? raw.modelId.trim() : '';
+  const modelId: ElevenLabsModelId = VALID_ELEVENLABS_MODEL_IDS.has(
+    rawModelId as ElevenLabsModelId
+  )
+    ? (rawModelId as ElevenLabsModelId)
+    : DEFAULT_ELEVENLABS_CONFIG.modelId;
+
+  const rawStyleSource =
+    raw.style !== undefined ? raw.style : raw.styleExaggeration;
+
+  return {
+    enabled:
+      typeof raw.enabled === 'boolean'
+        ? raw.enabled
+        : DEFAULT_ELEVENLABS_CONFIG.enabled,
+    apiKey:
+      typeof raw.apiKey === 'string'
+        ? raw.apiKey
+        : DEFAULT_ELEVENLABS_CONFIG.apiKey,
+    voiceId,
+    voiceName,
+    modelId,
+    stability: normalizeVoiceNumericParam(
+      raw.stability,
+      DEFAULT_ELEVENLABS_CONFIG.stability
+    ),
+    similarityBoost: normalizeVoiceNumericParam(
+      raw.similarityBoost,
+      DEFAULT_ELEVENLABS_CONFIG.similarityBoost
+    ),
+    style: normalizeVoiceNumericParam(
+      rawStyleSource,
+      DEFAULT_ELEVENLABS_CONFIG.style
+    ),
+    useSpeakerBoost:
+      typeof raw.useSpeakerBoost === 'boolean'
+        ? raw.useSpeakerBoost
+        : DEFAULT_ELEVENLABS_CONFIG.useSpeakerBoost,
+  };
+}
+
+/**
+ * SV-01 & HF02: Mescla com segurança a configuração autoritativa hidratada no draft do modal.
+ * - Normaliza sempre os valores recebidos e resultantes para impedir undefined/NaN/Infinity.
+ * - Com o modal fechado: sincroniza integralmente com a configuração autoritativa normalizada.
+ * - Com o modal aberto e sem alterações manuais (dirtyFields vazio): aplica a hidratação normalizada.
+ * - Com o modal aberto e alterações manuais em curso: preserva todos os campos editados
+ *   pelo utilizador e atualiza apenas os campos não editados.
+ */
+export function mergeHydratedConfigIntoVoiceModalDraft(params: {
+  currentDraft: Partial<ElevenLabsVoiceConfig> | null | undefined;
+  incomingConfig: Partial<ElevenLabsVoiceConfig> | null | undefined;
+  dirtyFields: ReadonlySet<keyof ElevenLabsVoiceConfig>;
+  isOpen: boolean;
+}): ElevenLabsVoiceConfig {
+  const { currentDraft, incomingConfig, dirtyFields, isOpen } = params;
+  const normalizedIncoming = normalizeVoiceModalConfig(incomingConfig);
+  if (!isOpen || dirtyFields.size === 0) {
+    return normalizedIncoming;
+  }
+  const allowEmptyVoiceId = dirtyFields.has('voiceId');
+  const normalizedCurrent = normalizeVoiceModalConfig(currentDraft, {
+    allowEmptyVoiceId,
+  });
+  const merged: ElevenLabsVoiceConfig = { ...normalizedIncoming };
+  const assignField = <K extends keyof ElevenLabsVoiceConfig>(key: K) => {
+    merged[key] = normalizedCurrent[key];
+  };
+  for (const field of dirtyFields) {
+    assignField(field);
+  }
+  return normalizeVoiceModalConfig(merged, { allowEmptyVoiceId });
+}
 
 export interface MicDeviceOption {
   deviceId: string;
@@ -149,7 +284,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   onChangeHudTheme,
 }) => {
   const [activeTab, setActiveTab] = useState<'ptt' | 'voice' | 'theme'>('ptt');
-  const [draft, setDraft] = useState<ElevenLabsVoiceConfig>(config);
+  const [draft, setDraft] = useState<ElevenLabsVoiceConfig>(() =>
+    normalizeVoiceModalConfig(config)
+  );
+  const dirtyFieldsRef = useRef<Set<keyof ElevenLabsVoiceConfig>>(new Set());
+  const wasOpenRef = useRef<boolean>(isOpen);
   const [showKey, setShowKey] = useState<boolean>(false);
   const [isBindingKey, setIsBindingKey] = useState<boolean>(false);
   const [keySavedFlash, setKeySavedFlash] = useState<boolean>(false);
@@ -173,9 +312,34 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) {
+      wasOpenRef.current = false;
+      dirtyFieldsRef.current.clear();
+      setDraft(normalizeVoiceModalConfig(config));
       setIsBindingKey(false);
+      setTestFeedback(null);
+      return;
     }
-  }, [isOpen]);
+
+    if (!wasOpenRef.current) {
+      // Abertura do modal: sincroniza sempre com a configuração autoritativa normalizada
+      wasOpenRef.current = true;
+      dirtyFieldsRef.current.clear();
+      setDraft(normalizeVoiceModalConfig(config));
+      setCacheCount(getMemoryCacheCount());
+      setTestFeedback(null);
+      return;
+    }
+
+    // Hidratação ou atualização externa enquanto o modal está aberto: preserva edições manuais ainda não guardadas
+    setDraft((prev) =>
+      mergeHydratedConfigIntoVoiceModalDraft({
+        currentDraft: prev,
+        incomingConfig: config,
+        dirtyFields: dirtyFieldsRef.current,
+        isOpen: true,
+      })
+    );
+  }, [isOpen, config]);
 
   useEffect(() => {
     if (!isOpen || !isBindingKey) return;
@@ -242,21 +406,37 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
 
   if (!isOpen) return null;
 
-  const updateDraftAndPersist = (
-    updater: (prev: ElevenLabsVoiceConfig) => ElevenLabsVoiceConfig
-  ) => {
-    setDraft((prev) => {
-      const next = updater(prev);
-      onSaveConfig(next);
-      return next;
-    });
+  const safeDraft = normalizeVoiceModalConfig(draft, {
+    allowEmptyVoiceId: dirtyFieldsRef.current.has('voiceId'),
+  });
+
+  const updateDraftFields = (patch: Partial<ElevenLabsVoiceConfig>) => {
+    for (const key of Object.keys(patch) as Array<keyof ElevenLabsVoiceConfig>) {
+      dirtyFieldsRef.current.add(key);
+    }
+    setDraft((prev) =>
+      normalizeVoiceModalConfig(
+        {
+          ...prev,
+          ...patch,
+        },
+        { allowEmptyVoiceId: dirtyFieldsRef.current.has('voiceId') }
+      )
+    );
+  };
+
+  const handleCancelClose = () => {
+    dirtyFieldsRef.current.clear();
+    setDraft(normalizeVoiceModalConfig(config));
+    setTestFeedback(null);
+    onClose();
   };
 
   const handleLoadMyVoices = async () => {
     setVoiceError('');
     setLoadingVoices(true);
     try {
-      const list = await fetchElevenLabsVoices(draft.apiKey);
+      const list = await fetchElevenLabsVoices(safeDraft.apiKey);
       setAccountVoices(list);
       if (list.length === 0) {
         setVoiceError('Nenhuma voz encontrada nesta conta ElevenLabs.');
@@ -273,10 +453,13 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
   };
 
   const handleSave = () => {
+    const normalized = normalizeVoiceModalConfig(safeDraft);
     const cleaned: ElevenLabsVoiceConfig = {
-      ...draft,
-      apiKey: sanitizeElevenLabsApiKey(draft.apiKey),
+      ...normalized,
+      voiceId: canonicalizeTtsVoiceId(normalized.voiceId),
+      apiKey: sanitizeElevenLabsApiKey(normalized.apiKey),
     };
+    dirtyFieldsRef.current.clear();
     setDraft(cleaned);
     onSaveConfig(cleaned);
     setSavedNotice(true);
@@ -290,37 +473,57 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
 
   const handleTestLiveVoice = async () => {
     setTestFeedback(null);
-    const cleaned: ElevenLabsVoiceConfig = {
-      ...draft,
-      apiKey: sanitizeElevenLabsApiKey(draft.apiKey),
-    };
-    setDraft(cleaned);
-    onSaveConfig(cleaned);
+    const normalized = normalizeVoiceModalConfig(safeDraft);
+    const resolvedVoiceId = canonicalizeTtsVoiceId(
+      normalized.voiceId || DEFAULT_ELEVENLABS_CONFIG.voiceId
+    );
+    const isFreeEdgeVoice = isEdgeFreeNeuralVoiceId(resolvedVoiceId);
+    const cleanedKey = sanitizeElevenLabsApiKey(normalized.apiKey);
 
-    if (!cleaned.apiKey) {
+    // SV-07: Edge Neural (Duarte / António) não exige chave ElevenLabs; ElevenLabs continua a exigir credenciais.
+    // O teste nunca altera a preferência persistente (não chama onSaveConfig).
+    if (!isFreeEdgeVoice && !cleanedKey) {
       setTestFeedback({
         ok: false,
-        msg: 'Cole sua chave da ElevenLabs (começa com sk_...) no Passo 1 acima para ouvir a voz neural.',
+        msg: 'Cole a sua chave da ElevenLabs (começa com sk_...) no Passo 1 acima para testar vozes ElevenLabs, ou selecione Duarte/António Neural gratuitos.',
       });
       return;
     }
 
+    const testConfig: ElevenLabsVoiceConfig = {
+      ...normalized,
+      enabled: true,
+      voiceId: resolvedVoiceId,
+      apiKey: isFreeEdgeVoice ? '' : cleanedKey,
+    };
+
     setTestingVoice(true);
     try {
-      // Pré-valida e armazena no cache o áudio da ElevenLabs antes de tocar na Esfera
-      await synthesizeElevenLabsSpeechBlob(samplePhrase, cleaned);
+      const synthResult = await synthesizeElevenLabsSpeechBlob(
+        samplePhrase,
+        testConfig
+      );
       setCacheCount(getMemoryCacheCount());
+      const providerLabel =
+        synthResult.provider === 'edge_neural'
+          ? 'Edge Neural (Grátis)'
+          : 'ElevenLabs';
+      const fallbackNote = synthResult.fallbackUsed
+        ? ` · Fallback temporário: ${synthResult.actualVoiceId}`
+        : '';
       setTestFeedback({
         ok: true,
-        msg: `✓ Áudio Neural ElevenLabs gerado com sucesso (${cleaned.voiceName || cleaned.voiceId})! Reproduzindo na esfera...`,
+        msg: `✓ Áudio ${providerLabel} gerado com sucesso (${testConfig.voiceName || resolvedVoiceId}${fallbackNote})! Reproduzindo na esfera...`,
       });
-      onTestVoice(cleaned, samplePhrase);
+      onTestVoice(testConfig, samplePhrase);
     } catch (err: unknown) {
       setTestFeedback({
         ok: false,
         msg:
           err instanceof Error
             ? err.message
+            : isFreeEdgeVoice
+            ? 'Erro ao sintetizar voz neural gratuita.'
             : 'Erro ao sintetizar voz na ElevenLabs.',
       });
     } finally {
@@ -348,7 +551,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleCancelClose}
             className="p-1.5 rounded-lg bg-[#02060d] text-cyan-300 hover:text-white border border-[#00f3ff]/25 hover:border-[#00f3ff]/60 transition-colors"
             title="Fechar"
           >
@@ -603,26 +806,23 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
               <label className="flex items-center gap-2 cursor-pointer font-mono text-xs text-cyan-200">
                 <input
                   type="checkbox"
-                  checked={draft.enabled}
+                  checked={safeDraft.enabled}
                   onChange={(e) =>
-                    updateDraftAndPersist((d) => ({
-                      ...d,
-                      enabled: e.target.checked,
-                    }))
+                    updateDraftFields({ enabled: e.target.checked })
                   }
                   className="accent-[#00f3ff]"
                 />
-                <span>Ativar Motor ElevenLabs</span>
+                <span>Ativar Motor Neural de Voz</span>
               </label>
             </div>
 
             <div className="flex items-center gap-2">
               <input
                 type={showKey ? 'text' : 'password'}
-                value={draft.apiKey}
+                value={safeDraft.apiKey}
                 onChange={(e) => {
                   const val = sanitizeElevenLabsApiKey(e.target.value);
-                  updateDraftAndPersist((d) => ({ ...d, apiKey: val }));
+                  updateDraftFields({ apiKey: val });
                 }}
                 placeholder="Cole aqui sua chave da ElevenLabs (começa com sk_...)"
                 className="flex-1 rounded-lg bg-[#040d1a] border border-[#00f3ff]/35 px-3.5 py-2 font-mono text-xs text-cyan-50 placeholder:text-cyan-500/40 focus:border-[#00f3ff] focus:outline-none"
@@ -689,17 +889,16 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   (CLIQUE PARA SELECIONAR):
                 </div>
                 <select
-                  value={draft.voiceId}
+                  value={safeDraft.voiceId}
                   onChange={(e) => {
                     const selected = accountVoices.find(
                       (v) => v.voice_id === e.target.value
                     );
                     if (selected) {
-                      updateDraftAndPersist((d) => ({
-                        ...d,
+                      updateDraftFields({
                         voiceId: selected.voice_id,
                         voiceName: selected.name,
-                      }));
+                      });
                     }
                   }}
                   className="w-full rounded bg-[#02060d] border border-[#00f3ff]/40 px-3 py-2 font-mono text-xs text-cyan-50 focus:outline-none"
@@ -716,17 +915,16 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
             {/* Presets Masculinos Profundos Recomendados */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {PRESET_JARVIS_VOICES.map((preset) => {
-                const isSelected = draft.voiceId === preset.id;
+                const isSelected = safeDraft.voiceId === preset.id;
                 return (
                   <button
                     key={preset.id}
                     type="button"
                     onClick={() =>
-                      updateDraftAndPersist((d) => ({
-                        ...d,
+                      updateDraftFields({
                         voiceId: preset.id,
                         voiceName: preset.name,
-                      }))
+                      })
                     }
                     className={`p-2.5 rounded-lg border text-left transition-colors ${
                       isSelected
@@ -758,12 +956,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                 </span>
                 <input
                   type="text"
-                  value={draft.voiceId}
+                  value={safeDraft.voiceId}
                   onChange={(e) =>
-                    updateDraftAndPersist((d) => ({
-                      ...d,
+                    updateDraftFields({
                       voiceId: e.target.value.trim(),
-                    }))
+                    })
                   }
                   placeholder="Ex: onwK4e9ZLuTAKqWW03F9"
                   className="w-full rounded bg-[#040d1a] border border-[#00f3ff]/30 px-3 py-1.5 font-mono text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
@@ -772,15 +969,14 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
 
               <div>
                 <span className="block font-mono text-[10px] text-cyan-400/80 mb-1">
-                  MODELO NEURAL PT-BR:
+                  MODELO NEURAL ELEVENLABS:
                 </span>
                 <select
-                  value={draft.modelId}
+                  value={safeDraft.modelId}
                   onChange={(e) =>
-                    updateDraftAndPersist((d) => ({
-                      ...d,
+                    updateDraftFields({
                       modelId: e.target.value as ElevenLabsModelId,
-                    }))
+                    })
                   }
                   className="w-full rounded bg-[#040d1a] border border-[#00f3ff]/30 px-3 py-1.5 font-mono text-xs text-cyan-50 focus:border-[#00f3ff] focus:outline-none"
                 >
@@ -810,7 +1006,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                 <div className="flex justify-between text-[11px] text-cyan-200 mb-1">
                   <span>Stability</span>
                   <span className="text-[#00f3ff] font-bold">
-                    {draft.stability.toFixed(2)}
+                    {safeDraft.stability.toFixed(2)}
                   </span>
                 </div>
                 <input
@@ -818,12 +1014,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   min={0}
                   max={1}
                   step={0.05}
-                  value={draft.stability}
+                  value={safeDraft.stability}
                   onChange={(e) =>
-                    updateDraftAndPersist((d) => ({
-                      ...d,
+                    updateDraftFields({
                       stability: parseFloat(e.target.value),
-                    }))
+                    })
                   }
                   className="w-full accent-[#00f3ff]"
                 />
@@ -833,7 +1028,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                 <div className="flex justify-between text-[11px] text-cyan-200 mb-1">
                   <span>Similarity Boost</span>
                   <span className="text-[#00f3ff] font-bold">
-                    {draft.similarityBoost.toFixed(2)}
+                    {safeDraft.similarityBoost.toFixed(2)}
                   </span>
                 </div>
                 <input
@@ -841,12 +1036,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   min={0}
                   max={1}
                   step={0.05}
-                  value={draft.similarityBoost}
+                  value={safeDraft.similarityBoost}
                   onChange={(e) =>
-                    updateDraftAndPersist((d) => ({
-                      ...d,
+                    updateDraftFields({
                       similarityBoost: parseFloat(e.target.value),
-                    }))
+                    })
                   }
                   className="w-full accent-[#00f3ff]"
                 />
@@ -856,7 +1050,7 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                 <div className="flex justify-between text-[11px] text-cyan-200 mb-1">
                   <span>Style Exaggeration</span>
                   <span className="text-[#00f3ff] font-bold">
-                    {draft.style.toFixed(2)}
+                    {safeDraft.style.toFixed(2)}
                   </span>
                 </div>
                 <input
@@ -864,12 +1058,11 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   min={0}
                   max={1}
                   step={0.05}
-                  value={draft.style}
+                  value={safeDraft.style}
                   onChange={(e) =>
-                    updateDraftAndPersist((d) => ({
-                      ...d,
+                    updateDraftFields({
                       style: parseFloat(e.target.value),
-                    }))
+                    })
                   }
                   className="w-full accent-[#00f3ff]"
                 />
@@ -931,7 +1124,9 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
                   />
                   <span>
                     {testingVoice
-                      ? 'SINTETIZANDO NA ELEVENLABS...'
+                      ? isEdgeFreeNeuralVoiceId(safeDraft.voiceId)
+                        ? 'SINTETIZANDO VOZ NEURAL...'
+                        : 'SINTETIZANDO NA ELEVENLABS...'
                       : 'TESTAR VOZ DO J.A.R.V.I.S.'}
                   </span>
                 </button>
@@ -1004,14 +1199,20 @@ export const ElevenLabsVoiceModal: React.FC<ElevenLabsVoiceModalProps> = ({
         {/* Rodapé */}
         <div className="px-5 py-3 border-t border-[#00f3ff]/25 bg-[#02060d] flex items-center justify-between">
           <div className="font-mono text-[11px] text-cyan-300/75">
-            {draft.apiKey.trim()
-              ? `Motor ElevenLabs pronto (${draft.modelId})`
-              : 'Sem chave configurada (Usando Fallback Nativo PT-BR)'}
+            {isEdgeFreeNeuralVoiceId(safeDraft.voiceId)
+              ? `Motor Edge Neural gratuito pronto (${
+                  canonicalizeTtsVoiceId(safeDraft.voiceId) === 'edge_antonio_neural'
+                    ? 'António PT-BR'
+                    : 'Duarte PT-PT'
+                })`
+              : safeDraft.apiKey.trim()
+              ? `Motor ElevenLabs pronto (${safeDraft.modelId})`
+              : 'Sem chave ElevenLabs (Fallback gratuito: Duarte PT-PT)'}
           </div>
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleCancelClose}
               className="px-3.5 py-1.5 rounded-lg border border-cyan-500/30 text-cyan-300 font-mono text-xs hover:text-white"
             >
               FECHAR
