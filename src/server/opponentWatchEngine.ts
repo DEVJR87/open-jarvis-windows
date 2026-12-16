@@ -3716,7 +3716,7 @@ export function isOpponentWatchListRequest(userMessage: string): boolean {
     return false;
   }
   const norm = normalizeText(userMessage);
-  return /\b((?:quem|o\s+que)\s+(?:e\s+que\s+)?estas\s+a\s+(?:monitorizar|acompanhar|vigiar)|que\s+(?:pilotos?|carros?|adversarios?)\s+(?:e\s+que\s+)?estas\s+a\s+(?:monitorizar|acompanhar|vigiar)|que\s+monitorizacoes\s+(?:tenho|temos|estao)\s+ativas?|quais\s+(?:sao\s+)?(?:as\s+(?:minhas\s+|nossas\s+)?monitorizacoes(?:\s+ativas|\s+pendentes)?|os\s+pilotos?\s+(?:que\s+)?estas\s+a\s+(?:monitorizar|acompanhar)|os\s+avisos\s+(?:de\s+corrida\s+|f1\s+)?ativos)|que\s+avisos\s+(?:estao|tens|tenho)\s+ativos|lista\s+(?:as\s+)?monitorizacoes(?:\s+ativas)?|estado\s+das\s+monitorizacoes|monitorizacoes\s+(?:ativas|pendentes))\b/.test(
+  return /\b((?:quem|o\s+que)\s+(?:e\s+que\s+)?estas\s+a\s+(?:monitorizar|acompanhar|vigiar)|que\s+(?:pilotos?|carros?|adversarios?)\s+(?:e\s+que\s+)?estas\s+a\s+(?:monitorizar|acompanhar|vigiar)|(?:que|quais)\s+monitorizacoes\s+(?:tens|tenho|temos|estao)\s+ativas?|quais\s+(?:sao\s+)?(?:as\s+(?:minhas\s+|nossas\s+)?monitorizacoes(?:\s+ativas|\s+pendentes)?|os\s+pilotos?\s+(?:que\s+)?estas\s+a\s+(?:monitorizar|acompanhar)|os\s+avisos\s+(?:de\s+corrida\s+|f1\s+)?ativos)|que\s+avisos\s+(?:estao|tens|tenho)\s+ativos|lista\s+(?:as\s+)?monitorizacoes(?:\s+ativas)?|estado\s+das\s+monitorizacoes|monitorizacoes\s+(?:ativas|pendentes))\b/.test(
     norm
   );
 }
@@ -3738,24 +3738,26 @@ export function isOpponentWatchCancelRequest(
   }
 
   const cancelAllPattern =
-    /\b((?:para|deixa)\s+de\s+(?:monitorizar|acompanhar|vigiar)\s+todos(?:\s+os\s+(?:pilotos?|carros?|adversarios?))?|(?:cancela(?:r)?|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?)\s+tod[oa]s?\s+(?:as\s+monitorizacoes|os\s+acompanhamentos|os\s+avisos(?:\s+(?:da\s+corrida|de\s+pilotos?|f1))?)|limpa(?:r)?\s+(?:as\s+)?monitorizacoes(?:\s+da\s+corrida)?|desativa(?:r)?\s+tod[oa]s?\s+(?:as\s+monitorizacoes|os\s+avisos\s+de\s+pilotos?))\b/;
+    /\b((?:para|deixa)\s+de\s+(?:monitorizar|acompanhar|vigiar)\s+todos(?:\s+os\s+(?:pilotos?|carros?|adversarios?))?|(?:cancela(?:r)?|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?)\s+tod[oa]s?\s+(?:as\s+(?:monitorizacoes|vigilancias)|os\s+acompanhamentos|os\s+avisos(?:\s+(?:da\s+corrida|de\s+pilotos?|f1))?)|limpa(?:r)?\s+(?:as\s+)?(?:monitorizacoes|vigilancias)(?:\s+da\s+corrida)?|desativa(?:r)?\s+tod[oa]s?\s+(?:as\s+(?:monitorizacoes|vigilancias)|os\s+avisos\s+de\s+pilotos?))\b/;
   if (cancelAllPattern.test(norm)) {
     return { isCancel: true, cancelAll: true };
   }
 
   const cancelSinglePattern =
-    /\b((?:deixa|para)\s+de\s+(?:acompanhar|monitorizar|vigiar|seguir)\b|(?:cancela(?:r)?|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?|tira(?:r)?|desativa(?:r)?)\s+(?:o\s+aviso|os\s+avisos|a\s+monitorizacao|as\s+monitorizacoes|o\s+acompanhamento|os\s+acompanhamentos|o\s+alerta)\s+(?:sobre|do|da|dos|das|de|ao|a|no|na|para)\b|(?:cancela(?:r)?|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?|tira(?:r)?|desativa(?:r)?)\s+(?:a\s+monitorizacao|as\s+monitorizacoes|o\s+acompanhamento|os\s+acompanhamentos)\b|nao\s+precisas\s+(?:mais\s+)?de\s+(?:acompanhar|monitorizar|vigiar|ficar\s+atento)|ja\s+nao\s+precisas\s+de\s+(?:acompanhar|monitorizar|vigiar|ficar\s+atento))\b/;
+    /\b((?:deixa|para)\s+de\s+(?:acompanhar|monitorizar|vigiar|seguir|ficar\s+de\s+olho\s+(?:no|na|em))\b|(?:cancela(?:r)?|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?|tira(?:r)?|desativa(?:r)?|para(?:r)?)\s+(?:o\s+aviso|os\s+avisos|a\s+(?:monitorizacao|vigilancia)|as\s+(?:monitorizacoes|vigilancias)|o\s+acompanhamento|os\s+acompanhamentos|o\s+alerta)\s+(?:sobre|do|da|dos|das|de|ao|a|no|na|para)\b|(?:cancela(?:r)?|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?|tira(?:r)?|desativa(?:r)?|para(?:r)?)\s+(?:a\s+(?:monitorizacao|vigilancia)|as\s+(?:monitorizacoes|vigilancias)|o\s+acompanhamento|os\s+acompanhamentos)\b|(?:tira(?:r)?|retira(?:r)?|remove(?:r)?)\s+(?:o\s+|a\s+)?[a-z]{3,20}\s+da\s+(?:vigilancia|monitorizacao|lista\s+de\s+monitorizacoes)|(?:ja\s+)?nao\s+(?:precisas|quero)(?:\s+mais)?\s+(?:de\s+)?(?:acompanhar|monitorizar|vigiar|ficar\s+atento|seguir))\b/;
   if (cancelSinglePattern.test(norm)) {
     return { isCancel: true, cancelAll: false };
   }
 
-  // Também aceita "cancela o aviso / alerta" quando há referência explícita a um piloto vigiado ou termo de corrida
+  // Também aceita "cancela o aviso / alerta / vigilância" quando há referência explícita a um piloto vigiado ou termo de corrida
+  const hasCancelVerb =
+    /\b(cancela(?:r)?|para(?:\s+(?:de|com))?|deixa\s+de|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?|tira(?:r)?|desativa(?:r)?|esquece)\b/.test(
+      norm
+    );
   if (
     state &&
-    /\b(cancela(?:r)?|para\s+de|deixa\s+de|remove(?:r)?|retira(?:r)?|apaga(?:r)?|elimina(?:r)?|tira(?:r)?|desativa(?:r)?)\b/.test(
-      norm
-    ) &&
-    /\b(monitorizacao|monitorizacoes|acompanhamento|aviso|avisos|alerta|alertas|atento)\b/.test(
+    hasCancelVerb &&
+    /\b(monitorizacao|monitorizacoes|vigilancia|vigilancias|acompanhamento|aviso|avisos|alerta|alertas|atento|olho)\b/.test(
       norm
     )
   ) {
@@ -3766,6 +3768,34 @@ export function isOpponentWatchCancelRequest(
       /\b(piloto|carro|frente|tras|corrida|box|boxes|penaliza)\b/.test(norm)
     ) {
       return { isCancel: true, cancelAll: false };
+    }
+  }
+
+  // INT-09 RE-11: Se existe uma monitorização ativa/suspensa para o piloto mencionado (incluindo correspondência fonética como Adger -> Hadjar)
+  // e o operador usa verbo explícito de cancelamento dirigido a esse piloto (mesmo com STT imperfeito sem a palavra "monitorização"),
+  // encaminha deterministicamente para cancelamento real em vez de deixar cair no Gemini.
+  if (state && hasCancelVerb) {
+    const resolved = resolveParticipantsMentionedInWatchQuery(norm, state);
+    if (resolved.matches.length > 0) {
+      const matchedIndices = new Set(resolved.matches.map((m) => m.carIdx));
+      let matchesActiveWatch = false;
+      for (const list of watchesByUser.values()) {
+        for (const w of list) {
+          if (
+            (!state.sessionUID || w.sessionUID === state.sessionUID) &&
+            (w.status === 'active' || w.status === 'suspended') &&
+            w.boundCarIdx !== null &&
+            matchedIndices.has(w.boundCarIdx)
+          ) {
+            matchesActiveWatch = true;
+            break;
+          }
+        }
+        if (matchesActiveWatch) break;
+      }
+      if (matchesActiveWatch) {
+        return { isCancel: true, cancelAll: false };
+      }
     }
   }
 
@@ -4213,13 +4243,17 @@ export function tryHandleF1OpponentWatchCommand(params: {
   const userKey = normalizeUserKey(params.userKey);
   const normMsg = normalizeText(userMessage);
 
-  // 0. CONSULTA DE CAPACIDADES DE MONITORIZAÇÃO SUPORTADAS (P2-01)
+  // 0. CONSULTA DE CAPACIDADES DE MONITORIZAÇÃO SUPORTADAS (P2-01 + INT-09 RE-14)
   if (isOpponentWatchCapabilitiesRequest(userMessage)) {
+    const baseReply =
+      'Consigo acompanhar os teus adversários e avisar-te sobre entradas e saídas das boxes, novas penalizações (tempo, Drive-Through e Stop-and-Go), aproximação a uma distância definida, alterações de posição e estados de abandono ou outros estados terminais suportados. Posso monitorizar um acontecimento único ou acompanhar continuamente determinadas condições. Não consigo monitorizar ERS, combustível, desgaste de pneus nem danos de carros adversários, porque a telemetria UDP só disponibiliza esses dados para o nosso próprio carro.';
+    const sessionScopeNote = !hasActiveSession
+      ? ' Estas operações requerem uma sessão de Fórmula 1 ativa com telemetria ligada; fora da corrida não consigo criar nem ativar monitorizações.'
+      : '';
     return {
       handled: true,
       action: 'capabilities',
-      reply:
-        'Consigo acompanhar os teus adversários e avisar-te sobre entradas e saídas das boxes, novas penalizações (tempo, Drive-Through e Stop-and-Go), aproximação a uma distância definida, alterações de posição e estados de abandono ou outros estados terminais suportados. Posso monitorizar um acontecimento único ou acompanhar continuamente determinadas condições. Não consigo monitorizar ERS, combustível, desgaste de pneus nem danos de carros adversários, porque a telemetria UDP só disponibiliza esses dados para o nosso próprio carro.',
+      reply: `${baseReply}${sessionScopeNote}`,
     };
   }
 

@@ -999,9 +999,12 @@ export function createJarvisApiAuthMiddleware(
       req.path === '/greeting' ||
       req.path.startsWith('/elevenlabs/') ||
       req.path.startsWith('/ptt/');
+    const isF1RadioAckRoute = req.path === '/f1/radio-ack';
 
     const allowed = isHighFrequencyRoute
       ? checkRateLimit(req, 'high-freq', 240)
+      : isF1RadioAckRoute
+      ? checkRateLimit(req, 'f1-radio-ack', 120)
       : checkRateLimit(req, 'control-ai', 60);
 
     if (!allowed) {

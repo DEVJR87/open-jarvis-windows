@@ -4,6 +4,7 @@ import os from 'os';
 import path from 'path';
 import {
   buildF1TelemetryApiSnapshot,
+  confirmF1RadioAlertClientDelivery,
   f1TelemetryState,
   popNextValidF1VoiceAlert,
   registerF1TerminalTtsPrewarmHook,
@@ -120,7 +121,7 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
     });
   });
 
-  app.get('/api/jarvis/telemetry', (_req, res) => {
+  app.get('/api/jarvis/telemetry', (req, res) => {
     // ZERO chamadas a powershell.exe aqui para proteger 100% os 1% Low FPS durante corridas no F1 25!
     const totalMem = os.totalmem();
     const freeMem = os.freemem();
@@ -129,7 +130,8 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
     const f1Active =
       f1TelemetryState.lastPacketAtMs > 0 &&
       nowMs - f1TelemetryState.lastPacketAtMs < 12000;
-    const nextAlertItem = popNextValidF1VoiceAlert(nowMs);
+    const callerSessionId = extractSessionIdFromRequestHeaders(req.headers);
+    const nextAlertItem = popNextValidF1VoiceAlert(nowMs, callerSessionId);
 
     res.json({
       cpuPct: getCpuDeltaPct(),
@@ -161,6 +163,71 @@ export function registerJarvisAuxiliaryHttpRoutesBeforeCommand(
         : null,
       f1VoiceAlertSessionUID: nextAlertItem ? nextAlertItem.sessionUID : null,
       f1VoiceAlertQueueEpoch: nextAlertItem ? nextAlertItem.queueEpoch : null,
+      f1VoiceAlertId: nextAlertItem ? nextAlertItem.alertId ?? null : null,
+      f1VoiceAlertArbiterTier: nextAlertItem
+        ? nextAlertItem.arbiterTier ?? null
+        : null,
+      f1VoiceAlertInterruptLowerPriority: nextAlertItem
+        ? Boolean(nextAlertItem.interruptLowerPriority)
+        : false,
+    });
+  });
+
+  // INT-07: Confirmação opcional e retrocompatível do ciclo de entrega de alertas F1
+  // (utiliza a autenticação e validação Host/Origin já aplicadas ao router `/api/jarvis/*`, sem polling extra).
+  app.post('/api/jarvis/f1/radio-ack', (req, res) => {
+    const body = req.body || {};
+    const alertId = typeof body.alertId === 'string' ? body.alertId.trim() : '';
+    const sessionUID =
+      typeof body.sessionUID === 'string' ? body.sessionUID.trim() : undefined;
+    const serverGenerationId =
+      typeof body.serverGenerationId === 'string'
+        ? body.serverGenerationId.trim()
+        : '';
+    const rawState =
+      typeof body.state === 'string' ? body.state.trim().toUpperCase() : '';
+    const allowedStates = new Set([
+      'ACCEPTED',
+      'PLAYING',
+      'PLAYED',
+      'INTERRUPTED',
+      'CANCELLED',
+      'EXPIRED',
+    ]);
+    if (!alertId || !serverGenerationId || !allowedStates.has(rawState)) {
+      res.status(400).json({ ok: false, reason: 'invalid_payload' });
+      return;
+    }
+    const callerSessionId = extractSessionIdFromRequestHeaders(req.headers);
+    const result = confirmF1RadioAlertClientDelivery({
+      alertId,
+      sessionUID,
+      serverGenerationId,
+      state: rawState as
+        | 'ACCEPTED'
+        | 'PLAYING'
+        | 'PLAYED'
+        | 'INTERRUPTED'
+        | 'CANCELLED'
+        | 'EXPIRED',
+      reason: typeof body.reason === 'string' ? body.reason.slice(0, 120) : undefined,
+      nowMs: Date.now(),
+      clientSessionId: callerSessionId,
+    });
+    if (!result.accepted && result.reason === 'client_session_mismatch') {
+      res.status(403).json({
+        ok: false,
+        duplicateIgnored: false,
+        reason: 'client_session_mismatch',
+        state: null,
+      });
+      return;
+    }
+    res.json({
+      ok: result.accepted,
+      duplicateIgnored: Boolean(result.duplicateIgnored),
+      reason: result.reason,
+      state: result.record?.state ?? null,
     });
   });
 

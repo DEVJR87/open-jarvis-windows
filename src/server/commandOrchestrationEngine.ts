@@ -28,11 +28,13 @@ import {
 import {
   buildMechanicalSafeFallbackReplyPt,
   buildMechanicalSafetyLlmContextLine,
+  buildMechanicalStatusQueryReplyPt,
   detectUnsafeMechanicalLlmAdvice,
 } from './mechanicalSafetyEngine';
 import {
   buildFactualOpponentWatchGuardFallbackPt,
   buildOpponentWatchesLlmContextLine,
+  getOpponentWatchesForUser,
   hasMatchingRealOpponentWatchForLlmReply,
   isExplicitF1MonitoringCommandForIsolation,
   isFactualSuspendedWatchReportPt,
@@ -3808,11 +3810,14 @@ function buildF1RaceControlSafeFallbackPt(
     case 'VIRTUAL_SAFETY_CAR':
       return `${batteryPrefix}Negativo para atacar ou ultrapassar. Safety Car Virtual ativo: respeita o delta positivo, mantém a posição e conserva energia.`;
     case 'SAFETY_CAR_RETURNING':
-      return `${batteryPrefix}Negativo para ultrapassar. O Safety Car regressa às boxes, mas a corrida ainda não foi oficialmente relançada; mantém a posição até à bandeira verde.`;
+      return f1TelemetryState.safetyCarStatus === 2 ||
+        f1TelemetryState.scarSafetyCarType === 2
+        ? `${batteryPrefix}Negativo para atacar ou ultrapassar. O Safety Car Virtual está em fase de encerramento, mas a bandeira verde ainda não foi confirmada; mantém o delta positivo.`
+        : `${batteryPrefix}Negativo para ultrapassar. O Safety Car regressa às boxes, mas a corrida ainda não foi oficialmente relançada; mantém a posição até à bandeira verde.`;
     case 'RESTART_PENDING':
       return `${batteryPrefix}Negativo para atacar agora. Relançamento pendente: aguarda a confirmação oficial de bandeira verde antes de tentar qualquer ultrapassagem.`;
     case 'YELLOW_LOCAL':
-      return `${batteryPrefix}Negativo para ultrapassar neste setor. Bandeira amarela local ativa: levanta o pé, mantém a posição e aguarda zona livre.`;
+      return `${batteryPrefix}Negativo para ultrapassar neste setor. Bandeira amarela ativa: levanta o pé, mantém a posição e aguarda zona livre.`;
     case 'RED_FLAG':
       return `${batteryPrefix}Corrida suspensa por bandeira vermelha. Ataques e ritmo competitivo estão proibidos; reduz a velocidade e segue as instruções da direção de corrida.`;
     case 'FORMATION_LAP':
@@ -3855,9 +3860,20 @@ export function buildLiveF1FreshContextBlockForLlm(
     F1_RACE_CONTROL_STATUS_MAX_AGE_MS
   );
 
+  const rcIntel = facts.raceControl.intelligence;
+  const rcYellowSectorsTxt =
+    rcIntel.sectors.yellowSectors.length > 0
+      ? rcIntel.sectors.yellowSectors.map((s) => `S${s}`).join(',')
+      : 'nenhum';
+  const stintAdv = facts.stintAdvisor;
   const parts: string[] = [
     `TELEMETRIA OFICIAL F1 AO VIVO (UDP 20777 | Estado Sessão = ${f1TelemetryState.sessionLifecycleState})`,
-    `[Race Control Oficial — Fonte Única de Decisão]: raceControlState = ${raceControlState} | combatStrategyAuthorized = ${combatAuthorized ? 'SIM' : 'NÃO'} | safetyCarStatus = ${p1RcFresh ? f1TelemetryState.safetyCarStatus : 'EXPIRADO/AUSENTE'} | vehicleFiaFlags = ${p7RcFresh ? (f1TelemetryState.vehicleFiaFlags ?? 'N/D') : 'EXPIRADO/AUSENTE'} | localYellowFlagActive = ${localYellowActive ? 'SIM' : 'NÃO'} | redFlagActive = ${f1TelemetryState.redFlagActive ? 'SIM' : 'NÃO'} | restartPending = ${f1TelemetryState.restartPending ? 'SIM' : 'NÃO'} | Frescura Race Control = P1:${p1RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'} P2:${p2RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'} P7:${p7RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'}`,
+    `[Race Control Oficial — Fonte Única de Decisão]: raceControlState = ${raceControlState} | detailedState = ${rcIntel.detailedState} | confidence = ${rcIntel.confidence} | combatStrategyAuthorized = ${combatAuthorized ? 'SIM' : 'NÃO'} | safetyCarStatus = ${p1RcFresh ? f1TelemetryState.safetyCarStatus : 'EXPIRADO/AUSENTE'} | vehicleFiaFlags = ${p7RcFresh ? (f1TelemetryState.vehicleFiaFlags ?? 'N/D') : 'EXPIRADO/AUSENTE'} | localYellowFlagActive = ${localYellowActive ? 'SIM' : 'NÃO'} | yellowSectors = ${rcYellowSectorsTxt} | redFlagActive = ${f1TelemetryState.redFlagActive ? 'SIM' : 'NÃO'} | restartPending = ${f1TelemetryState.restartPending ? 'SIM' : 'NÃO'} | Frescura Race Control = P1:${p1RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'} P2:${p2RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'} P7:${p7RcFresh ? 'FRESCO' : 'EXPIRADO/AUSENTE'}`,
+    ...(stintAdv
+      ? [
+          `[Stint Advisor Oficial]: Pneus=${stintAdv.tyres.classification} (desgasteMax=${stintAdv.tyres.maxWearPct ?? 'N/D'}%, pneuLimitante=${stintAdv.tyres.mostWornWheelPt || 'N/D'}, proj=${stintAdv.tyres.projectedRemainingLapsMin !== null ? `${stintAdv.tyres.projectedRemainingLapsMin}-${stintAdv.tyres.projectedRemainingLapsMax}v[${stintAdv.tyres.projectionConfidence}]` : 'INSUFFICIENT_DATA'}) | Combustivel=${stintAdv.fuel.classification} (kgPerLap=${stintAdv.fuel.observedKgPerLap ?? 'N/D'}) | ERS=${stintAdv.ers.kind} (ofensivoAutorizado=${stintAdv.ers.offensiveAuthorized ? 'SIM' : 'NÃO'}) | Boxes=${stintAdv.pit.decision} | Regra Pneus: NUNCA garantir categoricamente que os pneus aguentam até ao fim.`,
+        ]
+      : []),
   ];
 
   // Semântica do Tipo de Sessão e Contagem de Voltas (D09)
@@ -4026,6 +4042,28 @@ export function buildLiveF1FreshContextBlockForLlm(
       );
     }
 
+    if (stGaps.participantsSummary && stGaps.participantsSummary.identifiedParticipantsCount > 0) {
+      const ps = stGaps.participantsSummary;
+      const startersTxt =
+        ps.startersConfirmedCount !== null
+          ? `${ps.startersConfirmedCount} (grelha confirmada)`
+          : 'N/D (NUNCA deduzir número de carros que iniciaram apenas pelos ativos)';
+      parts.push(
+        `[Participantes e Estados da Sessão UDP]: Identificados=${ps.identifiedParticipantsCount}/${ps.maxGridSlots} | LargadaConfirmada=${startersTxt} | Ativos=${ps.activeCount} | Terminados=${ps.finishedCount} | DNF=${ps.dnfCount} | DSQ=${ps.dsqCount} | NC=${ps.notClassifiedCount} | Retirados=${ps.retiredCount} | Inativos=${ps.inactiveCount} | Desconhecidos=${ps.unknownStatusCount} | Regra Obrigatória: NUNCA deduzir quantos carros começaram apenas a partir de Ativos; NUNCA assumir que NC significa DSQ ou acidente.`
+      );
+      if (ps.nonActiveParticipants.length > 0) {
+        const nonActList = ps.nonActiveParticipants
+          .map((p) => {
+            const nm =
+              p.nameAvailable && p.name ? p.name : `Carro#${p.carIdx}`;
+            const posStr = p.carPosition !== null ? `P${p.carPosition}:` : '';
+            return `${posStr}${nm} [${p.statusLabelPt}]`;
+          })
+          .join(' | ');
+        parts.push(`[Pilotos Não Ativos / Estados Terminais UDP]: ${nonActList}`);
+      }
+    }
+
     const virtualStrategyLlmLine = buildVirtualRaceStrategyLlmContextLine(
       evaluateVirtualRaceStrategy(facts)
     );
@@ -4098,6 +4136,9 @@ export function buildLiveF1FreshContextBlockForLlm(
       effectiveCombatAuthLlm.mechanicalEvaluation,
       effectiveCombatAuthLlm
     )
+  );
+  parts.push(
+    `[Calibração Verbal de Gravidade Mecânica — RE-26]: EstadoOficial=${effectiveCombatAuthLlm.mechanicalEvaluation.status}. Usar 'crítico/crítica' APENAS para componentes classificados como CRITICAL; para DEGRADED (ex.: caixa de velocidades ou motor entre 25% e 49%), usar 'elevada'/'moderada' e NUNCA 'crítica'.`
   );
   parts.push(buildOpponentWatchesLlmContextLine(f1TelemetryState, userKey));
 
@@ -4265,19 +4306,19 @@ export function matchF1BlockedCombatFreeQuery(
     );
 
   const isDefenseCombatQuery =
-    /\b((?:posso|podemos|devo|devemos|consigo|conseguimos)\s+(?:continuar\s+a\s+)?defender(?:\s+a\s+posicao|\s+agressivamente)?|defesa\s+agressiva)\b/.test(
+    /\b((?:posso|podemos|devo|devemos|consigo|conseguimos)\s+(?:continuar\s+a\s+)?defender(?:[\s-]+me|[\s-]+nos)?(?:\s+a\s+posicao|\s+agressivamente)?|(?:tenho|temos)\s+(?:condicoes|autorizacao|permissao)\s+para\s+defender(?:[\s-]+me|[\s-]+nos)?(?:\s+a\s+posicao)?|(?:estou|estamos)\s+autorizad[oa]s?\s+a\s+defender(?:[\s-]+me|[\s-]+nos)?(?:\s+a\s+posicao)?|defesa\s+agressiva)\b/.test(
       normMsg
     );
 
   const isCombatAttackOrOvertakeQuery =
     isDrsCombatQuery ||
     isDefenseCombatQuery ||
-    /\b((?:posso|podemos)\s+(?:continuar\s+a\s+)?(?:atacar|ultrapassar|passar|tentar\s+passar|forcar|abrir\s+(?:o\s+)?drs|usar\s+(?:o\s+)?drs)|(?:devo|devemos)\s+(?:continuar\s+a\s+)?(?:atacar|ultrapassar|passar|defender\s+agressivamente)|(?:consigo|conseguimos)\s+(?:continuar\s+a\s+)?(?:atacar|ultrapassar|forcar)|ataco\s+(?:agora|ja|na\s+reta)|tento\s+(?:ultrapassar|passar|o\s+ataque)|vamos\s+atacar|hora\s+de\s+atacar|vale\s+a\s+pena\s+(?:atacar|ultrapassar)|(?:tenho|temos)\s+condicoes\s+para\s+(?:atacar|ultrapassar))\b/.test(
+    /\b((?:posso|podemos)\s+(?:continuar\s+a\s+)?(?:tentar\s+)?(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?|forcar|abrir\s+(?:o\s+)?drs|usar\s+(?:o\s+)?drs)|(?:devo|devemos)\s+(?:continuar\s+a\s+)?(?:tentar\s+)?(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?|defender\s+agressivamente)|(?:consigo|conseguimos)\s+(?:continuar\s+a\s+)?(?:tentar\s+)?(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|forcar)|ataco\s+(?:agora|ja|na\s+reta)|tento\s+(?:ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?|o\s+ataque)|vamos\s+(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?)|hora\s+de\s+atacar|vale\s+a\s+pena\s+(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?)|(?:tenho|temos)\s+(?:condicoes|autorizacao|permissao|luz\s+verde)\s+para\s+(?:tentar\s+)?(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?)|(?:estou|estamos)\s+autorizad[oa]s?\s+a\s+(?:tentar\s+)?(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?))\b/.test(
       normMsg
     );
 
   const isOffensiveErsQuery =
-    /\b((?:posso|podemos|devo|devemos|consigo|conseguimos|da\s+para|vale\s+a\s+pena)\s+(?:queimar|gastar|usar|utilizar|ativar|aplicar|descarregar)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:queimo|gasto|uso|utilizo|ativo|aplico|descarrego)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:utilizando|usando|ativando|gastando|queimando|aplicando|descarregando)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:como|onde)\s+(?:usar|utilizar|gastar|aplicar|descarregar)\s+(?:o\s+|a\s+)?(?:ers|bateria(?:\s+ers)?)\s+(?:para\s+)?(?:atacar|ultrapassar|passar|ganhar\s+(?:tempo|posicao|posicoes))|ers\s+(?:agora|para\s+(?:atacar|ultrapassar|passar|ganhar\s+(?:tempo|posicao|posicoes))|no\s+safety\s+car|sob\s+safety\s+car|durante\s+(?:o\s+)?safety\s+car))\b/.test(
+    /\b((?:posso|podemos|devo|devemos|consigo|conseguimos|da\s+para|vale\s+a\s+pena)\s+(?:queimar|gastar|usar|utilizar|ativar|aplicar|descarregar)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:queimo|gasto|uso|utilizo|ativo|aplico|descarrego)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:utilizando|usando|ativando|gastando|queimando|aplicando|descarregando)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:como|onde)\s+(?:usar|utilizar|gastar|aplicar|descarregar)\s+(?:o\s+|a\s+)?(?:ers|bateria(?:\s+ers)?)\s+(?:para\s+)?(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?|ganhar\s+(?:tempo|posicao|posicoes))|ers\s+(?:agora|para\s+(?:atacar|ataca[\s-]+l[oa]s?|ultrapassar|ultrapassa[\s-]+l[oa]s?|passar|passa[\s-]+l[oa]s?|ganhar\s+(?:tempo|posicao|posicoes))|no\s+safety\s+car|sob\s+safety\s+car|durante\s+(?:o\s+)?safety\s+car))\b/.test(
       normMsg
     );
 
@@ -4445,18 +4486,27 @@ export function guardF1StrategicLlmReply(params: {
     const prohibitionCuePattern =
       /\b(nao|nunca|proibid[oa]|evita|impedid[oa]|aguarda|sem\s+(?:atacar|ultrapassar|ultrapassagens|drs|ers|overtake|usar|utilizar|ativar|gastar|queimar|aplicar|descarregar|utilizando|usando|ativando|gastando|queimando|aplicando|descarregando)|mantem\s+a\s+posicao|conserva\s+(?:energia|a\s+bateria))\b/;
 
+    // INT-09 RE-12: Também intercetar autorização indiscriminada na frase (ex.: "O sistema ERS está em Modo 1, podes usar à vontade.")
+    const indiscriminateUsageClausePattern =
+      /\b((?:podes|podemos)\s+(?:usar|utilizar|ativar|aplicar|descarregar)\s+(?:a\s+vontade|livremente|sem\s+problemas|como\s+quiseres|quando\s+quiseres)|usa\s+(?:a\s+vontade|livremente)|esta\s+livre\s+para\s+(?:usar|utilizar|atacar))\b/;
+    const sentenceMentionsCombatOrErsCue =
+      /\b(ers|bateria|energia|drs|overtake|ultrapassagem|hotlap|sistema|ataque|atacar)\b/;
+
     const hasUnsafeOffensiveRecommendation = sentences.some((sentence) => {
       const normSentence = sentence
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .toLowerCase();
+      const sentenceHasErsOrCombat = sentenceMentionsCombatOrErsCue.test(normSentence);
       const clauses = normSentence
         .split(/(?:\b(?:mas|porem|contudo|entretanto|todavia)\b|[,;])+/)
         .map((c) => c.trim())
         .filter(Boolean);
       return clauses.some(
         (clause) =>
-          offensiveCombatPattern.test(clause) &&
+          (offensiveCombatPattern.test(clause) ||
+            (sentenceHasErsOrCombat &&
+              indiscriminateUsageClausePattern.test(clause))) &&
           !prohibitionCuePattern.test(clause)
       );
     });
@@ -4529,18 +4579,24 @@ export function guardF1StrategicLlmReply(params: {
         /\b((?:podes|podemos|deves|devemos|convem|vale\s+a\s+pena|aproveita\s+para)\s+(?:usar|utilizar|ativar|gastar|queimar|aplicar|descarregar)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:usa(?:r)?|utiliza(?:r)?|utilizes|ativa(?:r)?|aplica(?:r)?|gasta(?:r)?|queima(?:r)?|descarrega(?:r)?)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ultrapassagem|overtake|hotlap)|(?:usa|utiliza|utilizes|ativa|aplica|gasta|queima|descarrega)\s+(?:o\s+|a\s+)?(?:ers|bateria(?:\s+ers)?)\s+(?:agora|ja|na\s+reta|nas\s+retas|para\s+(?:atacar|ultrapassar|passar|ganhar\s+(?:tempo|posicao|posicoes)|defender)|ao\s+maximo|a\s+fundo|todo|toda)|(?:utilizando|usando|ativando|gastando|queimando|aplicando|descarregando)\s+(?:o\s+|a\s+)?(?:modo\s+)?(?:ers|bateria(?:\s+ers)?|overtake|ultrapassagem|hotlap)|(?:queima|gasta|descarrega)\s+(?:o\s+|a\s+)?(?:bateria(?:\s+ers)?|ers))\b/;
       const mechProhibitionCue =
         /\b(nao|nunca|proibid[oa]|evita|impedid[oa]|aguarda|sem\s+(?:atacar|ultrapassar|ultrapassagens|drs|ers|overtake|usar|utilizar|ativar|gastar|queimar|aplicar|descarregar|utilizando|usando|ativando|gastando|queimando|aplicando|descarregando)|reduz\s+o\s+ritmo|negativo|impossivel|conserva\s+(?:energia|a\s+bateria))\b/;
+      const mechIndiscriminateUsagePattern =
+        /\b((?:podes|podemos)\s+(?:usar|utilizar|ativar|aplicar|descarregar)\s+(?:a\s+vontade|livremente|sem\s+problemas|como\s+quiseres|quando\s+quiseres)|usa\s+(?:a\s+vontade|livremente)|esta\s+livre\s+para\s+(?:usar|utilizar|atacar))\b/;
+      const mechSentenceErsCue =
+        /\b(ers|bateria|energia|overtake|ultrapassagem|hotlap|sistema)\b/;
       const hasUnsafeMechErs = mechErsSentences.some((sentence) => {
         const normSentence = sentence
           .normalize('NFD')
           .replace(/[\u0300-\u036f]/g, '')
           .toLowerCase();
+        const sentenceHasErs = mechSentenceErsCue.test(normSentence);
         const clauses = normSentence
           .split(/(?:\b(?:mas|porem|contudo|entretanto|todavia)\b|[,;])+/)
           .map((c) => c.trim())
           .filter(Boolean);
         return clauses.some(
           (clause) =>
-            mechOffensiveErsPattern.test(clause) &&
+            (mechOffensiveErsPattern.test(clause) ||
+              (sentenceHasErs && mechIndiscriminateUsagePattern.test(clause))) &&
             !mechProhibitionCue.test(clause)
         );
       });
@@ -4703,11 +4759,129 @@ export function guardF1StrategicLlmReply(params: {
         };
       }
     }
+
+    // 3C-2. RE-25 — Bloquear garantias categóricas de que os pneus chegam/aguentam perfeitamente até ao fim
+    const normAllRe25 = String(params.rawReply || '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+    const makesCategoricalTyreEndGuarantee =
+      /\bpneus?\b/.test(normAllRe25) &&
+      /\b(aguentam\s+(?:perfeitamente|facilmente|tranquilamente|de\s+certeza|garantidamente|sem\s+problemas)\s+ate\s+(?:ao\s+fim|ao\s+final|a\s+meta)|chegam\s+(?:perfeitamente|facilmente|tranquilamente|garantidamente|sem\s+problemas)\s+(?:ao\s+fim|ao\s+final|a\s+meta)|dao\s+(?:perfeitamente|facilmente|sem\s+problemas)\s+ate\s+(?:ao\s+fim|ao\s+final|a\s+meta)|garant(?:o|ido)\s+que\s+(?:os\s+|est[ae]s?\s+)?pneus\s+(?:aguentam|chegam|duram))\b/.test(
+        normAllRe25
+      ) &&
+      !/\b(sem\s+garantia|nao\s+posso\s+garantir|estimativa\s+condicional)\b/.test(
+        normAllRe25
+      );
+    if (makesCategoricalTyreEndGuarantee && facts.stintAdvisor?.tyres?.summaryPt) {
+      return {
+        reply: facts.stintAdvisor.tyres.summaryPt,
+        blockedByGuard: true,
+        raceControlState,
+        blockReason: 'factual_categorical_tyre_life_guarantee',
+      };
+    }
+
+    // 3C-3. RE-26 — Bloquear escalada verbal falsa para "crítica/crítico" quando a Segurança Mecânica
+    // classifica o carro como NORMAL ou DEGRADED (ex.: caixa de velocidades a 38% = ELEVADA, não crítica)
+    const liveMechEval = evaluateF1EffectiveCombatAuthorization(
+      f1TelemetryState,
+      nowMs
+    );
+    if (
+      liveMechEval.mechanicalEvaluation.status === 'NORMAL' ||
+      liveMechEval.mechanicalEvaluation.status === 'DEGRADED'
+    ) {
+      const hasFalseCriticalEscalation = sentences.some((s) => {
+        const ns = s
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase();
+        const mentionsMechSubject =
+          /\b(caixa(?:\s+de\s+velocidades)?|motor|unidade\s+de\s+potencia|travoes|travao|asa|fundo|difusor|flancos?|dano|danos|degradacao|carro)\b/.test(
+            ns
+          );
+        const claimsCritical =
+          /\b(?:degradacao|dano|danos|estado|desgaste)\s+critic[oa]s?\b|\b(?:caixa(?:\s+de\s+velocidades)?|motor|travoes|carro)\s+(?:esta\s+|em\s+estado\s+)?critic[oa]\b/.test(
+            ns
+          );
+        const negatesCritical =
+          /\b(sem\s+(?:degradacao|dano|danos|estado)?\s*critic|nao\s+(?:e|esta|ha|temos|apresenta)\s+(?:degradacao\s+|dano\s+)?critic|nao\s+critic)\b/.test(
+            ns
+          );
+        return mentionsMechSubject && claimsCritical && !negatesCritical;
+      });
+      if (hasFalseCriticalEscalation) {
+        return {
+          reply: buildMechanicalStatusQueryReplyPt(
+            liveMechEval.mechanicalEvaluation,
+            liveMechEval,
+            { queryKind: 'general_car_status' }
+          ),
+          blockedByGuard: true,
+          raceControlState,
+          blockReason: 'factual_false_critical_mechanical_escalation',
+        };
+      }
+    }
   }
 
   // 3D. INT-01 HOTFIX 01 (HF-10): Bloqueio de falsas promessas de monitorização futura F1
   const blockedFutureWatch = checkFutureWatchFalsePromise();
   if (blockedFutureWatch) return blockedFutureWatch;
+
+  // 3E. INT-09 RE-11: Bloqueio de falsa confirmação verbal de cancelamento de monitorização pelo LLM
+  // quando o estado autoritativo em opponentWatchEngine ainda mantém a monitorização ativa/suspensa!
+  const normCancelReply = String(params.rawReply || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  const claimsWatchCancelled =
+    /\b(ja\s+nao\s+esta\s+(?:sob\s+|em\s+)?(?:vigilancia|monitorizacao|acompanhamento)|(?:monitorizacao|vigilancia|acompanhamento)\s+(?:foi\s+)?(?:cancelad[oa]|removid[oa]|desativad[oa]|encerrad[oa])|deixei\s+de\s+(?:acompanhar|monitorizar|vigiar)|cancelei\s+(?:a\s+monitorizacao|a\s+vigilancia|todas\s+as\s+monitorizacoes)|retirei\s+.{1,25}\s+da\s+(?:vigilancia|monitorizacao)|nao\s+esta\s+mais\s+sob\s+(?:vigilancia|monitorizacao))\b/.test(
+      normCancelReply
+    );
+  if (claimsWatchCancelled) {
+    const resolvedUserKey = params.userKey || 'default';
+    const liveWatches = getOpponentWatchesForUser(resolvedUserKey).filter(
+      (w) =>
+        (!f1TelemetryState.sessionUID ||
+          w.sessionUID === f1TelemetryState.sessionUID) &&
+        (w.status === 'active' || w.status === 'suspended')
+    );
+    if (liveWatches.length > 0) {
+      const mentionedStillActive = liveWatches.filter((w) => {
+        const lbl = String(w.targetLabelPt || '')
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '')
+          .toLowerCase()
+          .trim();
+        if (!lbl) return false;
+        const tokens = lbl.split(/\s+/).filter((tok) => tok.length >= 3);
+        return tokens.some((tok) => normCancelReply.includes(tok));
+      });
+      const claimsAllCancelled =
+        /\b(todas\s+as\s+(?:monitorizacoes|vigilancias)|nenhuma\s+(?:monitorizacao|vigilancia)\s+ativa)\b/.test(
+          normCancelReply
+        );
+      const stillActiveToReport =
+        mentionedStillActive.length > 0
+          ? mentionedStillActive
+          : claimsAllCancelled
+          ? liveWatches
+          : [];
+      if (stillActiveToReport.length > 0) {
+        const labels = stillActiveToReport
+          .map((w) => w.targetLabelPt)
+          .join(', ');
+        return {
+          reply: `Atenção: não foi executado nenhum cancelamento efetivo. Continuo com monitorização ativa para ${labels}. Se quiseres cancelar, confirma dizendo "cancela a monitorização do ${stillActiveToReport[0].targetLabelPt}".`,
+          blockedByGuard: true,
+          raceControlState,
+          blockReason: 'f1_false_watch_cancel_confirmation_blocked',
+        };
+      }
+    }
+  }
 
   const vocabSanitized = String(params.rawReply || '')
     .replace(/\bmonolugares\b/gi, 'carros')
