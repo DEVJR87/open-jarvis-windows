@@ -4,8 +4,9 @@
  * CRITICAL ENGINEERING POLICY:
  * - This suite is executed ONLY via `npm run test:diagnostics`, NEVER bundled into `npm run test:regression`.
  * - Each active test asserts the EXPECTED CORRECT behavior for a confirmed production defect.
- * - Because Phase B / HF01 strictly prohibits modifying production code (`src/**`), confirmed known bugs
- *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS.
+ * - Because this diagnostic suite tracks unresolved production defects (`P1-01`, `P1-02`, `P2-01`, `P2-02`), confirmed known bugs
+ *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`) are migrated
+ *   to permanent regression suites.
  * - Issues that cannot be reproduced offline without a real Windows capture or official spec are
  *   explicitly marked `KNOWN ISSUE — NOT YET REPRODUCED` using `t.todo(...)`.
  */
@@ -34,8 +35,6 @@ import {
   processF1UdpPacketBuffer,
   f1TelemetryState,
 } from '../../src/server/f1TelemetryEngine.ts';
-
-import { redactSensitiveText } from '../../src/server/aiEngine.ts';
 
 import {
   buildSessionPacket,
@@ -199,19 +198,6 @@ describe('STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zer
       true,
       `KNOWN ISSUE P2-02 REPRODUCED: Authentic official EA F1 24 Packet 8 FinalClassification (1020B, 45B/car) ` +
         `was rejected (reason=${outcome.reason}) because f1TelemetryEngine.ts hardcodes F1_FINAL_CLASSIFICATION_STRIDE_BYTES=46 (1042B) for all formats.`
-    );
-  });
-
-  it('[F-03 | KNOWN ISSUE — REPRODUCED] redactSensitiveText should redact the secret token in "Authorization: Bearer <token>" headers', () => {
-    const syntheticBearerSecret = 'SYNTHETIC_SECRET_BEARER_TOKEN_987654321';
-    const input = `HTTP 401 Authorization: Bearer ${syntheticBearerSecret} on request`;
-    const redacted = redactSensitiveText(input);
-
-    assert.equal(
-      redacted.includes(syntheticBearerSecret),
-      false,
-      `KNOWN ISSUE F-03 REPRODUCED: aiEngine.ts redactSensitiveText() left the Bearer token exposed when preceded by "Authorization: Bearer " ` +
-        `because regex /authorization\\s*[:=]\\s*[^\\s]+/ consumes "Authorization: Bearer" before the Bearer token rule runs.`
     );
   });
 

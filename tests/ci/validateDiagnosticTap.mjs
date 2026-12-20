@@ -70,22 +70,6 @@ export const EXPECTED_DIAGNOSTIC_CONTRACTS = [
       /reason=payload_truncated/,
     ],
   },
-  {
-    id: 'F-03',
-    titlePattern: /^\[F-03 \| KNOWN ISSUE — REPRODUCED\]/,
-    failureType: 'testCodeFailure',
-    name: 'AssertionError',
-    code: 'ERR_ASSERTION',
-    operator: 'strictEqual',
-    expected: false,
-    actual: true,
-    stackIncludes: ['known-issues.diagnostic.test.ts'],
-    errorPatterns: [
-      /KNOWN ISSUE F-03 REPRODUCED/,
-      /redactSensitiveText/,
-      /Authorization: Bearer/,
-    ],
-  },
 ];
 
 export const EXPECTED_DIAGNOSTIC_TODOS = [
@@ -571,7 +555,7 @@ export function runStrictDiagnosticTapValidation(repoRoot = process.cwd()) {
     }
   } else {
     console.log(
-      'Strict diagnostic TAP verdict PASSED (5/5 structured known failures verified, 2/2 individual TODOs, exitCode=1, complete TAP).'
+      `Strict diagnostic TAP verdict PASSED (${verdict.matchedKnownIds.length}/${verdict.expectedKnownCount} structured known failures verified, ${verdict.matchedTodos.length}/${verdict.expectedTodoCount} individual TODOs, exitCode=1, complete TAP).`
     );
   }
 

@@ -339,17 +339,97 @@ export interface GeminiEngineTelemetryEvent {
 const MAX_TELEMETRY_HISTORY = 40;
 const recentTelemetryEvents: GeminiEngineTelemetryEvent[] = [];
 
+function isAlreadyRedactedToken(token: string): boolean {
+  return /^\[REDACTED(?:_[A-Z0-9_]+)?\]$/i.test(token);
+}
+
+function splitTrailingTokenPunctuation(rawToken: string): { core: string; trailingPunct: string } {
+  const match = rawToken.match(/^(.*?)([.,;:!?]+)$/);
+  if (!match || !match[1]) return { core: rawToken, trailingPunct: '' };
+  return { core: match[1], trailingPunct: match[2] };
+}
+
+// Only preserve complete, known prose lines. A neighbouring word is not
+// evidence that an opaque value in an error message is safe to log.
+const SAFE_BEARER_MESSAGES = [
+  /^Bearer (?:[Aa]uthentication|token) is required(?: for playback)?[.!]?$/u,
+  /^Bearer [Aa]uthentication failed(?: on upstream check)?[.!]?$/u,
+  /^Bearer credentials are missing(?: from request context)?[.!]?$/u,
+  /^Bearer authorization header required(?: before playback)?[.!]?$/u,
+  /^Use Bearer authentication[.!]?$/u,
+  /^O protocolo Bearer autenticação obrigatória está ativo[.!]?$/u,
+  /^The bearer of telemetry updates reported HTTP [1-5][0-9]{2}(?: status=(?:ok|error))?(?: lap=[0-9]+)?[.!]?$/u,
+  /^O sistema bearer está operacional(?: sem erros de autenticação)?[.!]?$/u,
+];
+
+function looksLikeBareBearerCredential(
+  token: string,
+  context: { fullInput: string; matchStart: number; matchEnd: number }
+): boolean {
+  if (isAlreadyRedactedToken(token)) return false;
+  const { fullInput, matchStart, matchEnd } = context;
+  const start = fullInput.lastIndexOf('\n', matchStart - 1) + 1;
+  const end = fullInput.indexOf('\n', matchEnd);
+  const line = fullInput.slice(start, end === -1 ? undefined : end).trim();
+  return !SAFE_BEARER_MESSAGES.some(pattern => pattern.test(line));
+}
+
 export function redactSensitiveText(input: string): string {
   if (!input) return '';
   return input
-    .replace(/\bAIza[0-9A-Za-z_-]{10,}\b/g, '[REDACTED_API_KEY]')
-    .replace(/\bAQ\.[0-9A-Za-z._-]{10,}\b/g, '[REDACTED_API_KEY]')
+    // 1. Authorization: Bearer <token completo> antes das regras de prefixo API key para ocultar credenciais compostas integralmente
     .replace(
-      /(x-goog-api-key|authorization|api[_-]?key)\s*[:=]\s*[^\s,;'"}\]]+/gi,
-      '$1=[REDACTED]'
+      /(["']?\bauthorization\b["']?[ \t]*[:=][ \t]*["']?)\bbearer[ \t]+((?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;'"}\)\]])+)/gi,
+      (fullMatch, prefix: string, rawToken: string) => {
+        const { core, trailingPunct } = splitTrailingTokenPunctuation(rawToken);
+        if (isAlreadyRedactedToken(core)) return fullMatch;
+        return `${prefix}Bearer [REDACTED]${trailingPunct}`;
+      }
     )
-    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, 'Bearer [REDACTED]');
+    // 2. Cabeçalhos e parâmetros chave=valor (idempotentes para [REDACTED] e Bearer [REDACTED])
+    .replace(
+      /(\b(?:x-goog-api-key|authorization|api[_-]?key)\b)[ \t]*[:=][ \t]*(?:(bearer)[ \t]+)?((?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;'"}\)\]])+)/gi,
+      (
+        fullMatch,
+        headerName: string,
+        bearerWord: string | undefined,
+        rawToken: string
+      ) => {
+        const { core, trailingPunct } = splitTrailingTokenPunctuation(rawToken);
+        if (isAlreadyRedactedToken(core)) return fullMatch;
+        if (bearerWord) return `${headerName}=${bearerWord} [REDACTED]${trailingPunct}`;
+        return `${headerName}=[REDACTED]${trailingPunct}`;
+      }
+    )
+    .replace(
+      /([?&]key=)([^&\s]+)/gi,
+      (fullMatch, prefix: string, rawToken: string) => {
+        if (isAlreadyRedactedToken(rawToken)) return fullMatch;
+        return `${prefix}[REDACTED]`;
+      }
+    )
+    // 3. Bearer isolado sem cabeçalho Authorization: minimiza falsos positivos via contexto linguístico explícito
+    .replace(
+      /\b(Bearer)[ \t]+((?:\[REDACTED(?:_[A-Z0-9_]+)?\]|[^\s,;'"}\)\]])+)/gi,
+      (fullMatch, bearerWord: string, rawToken: string, offset: number, fullInput: string) => {
+        const { core, trailingPunct } = splitTrailingTokenPunctuation(rawToken);
+        if (
+          !looksLikeBareBearerCredential(core, {
+            fullInput,
+            matchStart: offset,
+            matchEnd: offset + fullMatch.length,
+          })
+        ) {
+          return fullMatch;
+        }
+        return `${bearerWord} [REDACTED]${trailingPunct}`;
+      }
+    )
+    // 4. Credenciais Google/Vertex autónomas ou compostas fora de cabeçalhos já redigidos
+    .replace(
+      /(?:[A-Za-z0-9_-]+[.:_-])?(?:AIza[0-9A-Za-z_-]{10,}|AQ\.[0-9A-Za-z._-]{10,})(?:[0-9A-Za-z._~+/=:-]*[A-Za-z0-9_~+/=-])?/g,
+      '[REDACTED_API_KEY]'
+    );
 }
 
 function extractTokenUsage(result: unknown): GeminiTokenUsageMetadata | undefined {

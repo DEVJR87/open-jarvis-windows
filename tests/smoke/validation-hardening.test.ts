@@ -106,50 +106,31 @@ function buildAuthenticDiagnosticTapFixture(): string {
         '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:197:12)',
       ].join('\n'),
     }),
-    buildDiagnosticLeafBlock({
-      index: 5,
-      title:
-        '[F-03 | KNOWN ISSUE — REPRODUCED] redactSensitiveText should redact the secret token in "Authorization: Bearer <token>" headers',
-      yamlBody: [
-        'duration_ms: 0.9',
-        "type: 'test'",
-        "failureType: 'testCodeFailure'",
-        'error: |-',
-        '  KNOWN ISSUE F-03 REPRODUCED: aiEngine.ts redactSensitiveText() left the Bearer token exposed when preceded by "Authorization: Bearer " because regex /authorization\\s*[:=]\\s*[^\\s]+/ consumes "Authorization: Bearer" before the Bearer token rule runs.',
-        "code: 'ERR_ASSERTION'",
-        "name: 'AssertionError'",
-        'expected: false',
-        'actual: true',
-        "operator: 'strictEqual'",
-        'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:210:12)',
-      ].join('\n'),
-    }),
     '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay',
-    '    ok 6 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
+    '    ok 5 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
     '      ---',
     '      duration_ms: 0.2',
     "      type: 'test'",
     '      ...',
     '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture',
-    '    ok 7 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
+    '    ok 6 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
     '      ---',
     '      duration_ms: 0.2',
     "      type: 'test'",
     '      ...',
-    '    1..7',
+    '    1..6',
     'not ok 1 - STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
     '  ---',
     '  duration_ms: 25.0',
     "  type: 'suite'",
     "  failureType: 'subtestsFailed'",
-    "  error: '5 subtests failed'",
+    "  error: '4 subtests failed'",
     '  ...',
     '1..1',
-    '# tests 7',
+    '# tests 6',
     '# suites 1',
     '# pass 0',
-    '# fail 5',
+    '# fail 4',
     '# cancelled 0',
     '# skipped 0',
     '# todo 2',
@@ -158,7 +139,7 @@ function buildAuthenticDiagnosticTapFixture(): string {
 }
 
 describe('Block 1 — Validation Hardening Negative & Completeness Controls', () => {
-  it('P1 positive & negative control: accepts genuine structured causes and REJECTS five unexpected TypeErrors sharing identical test names and counts', () => {
+  it('P1 positive & negative control: accepts genuine structured causes and REJECTS four unexpected TypeErrors sharing identical test names and counts', () => {
     const validTap = buildAuthenticDiagnosticTapFixture();
     const validVerdict = validateDiagnosticTapOutput({
       stdout: validTap,
@@ -169,8 +150,8 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
     });
     assert.equal(validVerdict.ok, true, `Expected genuine TAP to pass, got: ${validVerdict.errors.join('; ')}`);
 
-    // Reproduce exact false-positive scenario: 5 unexpected TypeErrors under identical diagnostic titles, counts, TODOs, and exitCode=1
-    const fiveTypeErrorTap = [
+    // Reproduce exact false-positive scenario: 4 unexpected TypeErrors under identical diagnostic titles, counts, TODOs, and exitCode=1
+    const fourTypeErrorTap = [
       'TAP version 13',
       '# Subtest: STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
       buildDiagnosticLeafBlock({
@@ -193,47 +174,42 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
         title: '[P2-02 | KNOWN ISSUE — REPRODUCED] Authentic 45-byte/car F1 24 (1020B) Packet 8 FinalClassification should be accepted without payload_truncated rejection',
         yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot convert undefined to object'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:189:5",
       }),
-      buildDiagnosticLeafBlock({
-        index: 5,
-        title: '[F-03 | KNOWN ISSUE — REPRODUCED] redactSensitiveText should redact the secret token in "Authorization: Bearer <token>" headers',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'redactSensitiveText is not a function'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:208:5",
-      }),
       '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay',
-      '    ok 6 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO',
+      '    ok 5 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO',
       '      ---',
       "      type: 'test'",
       '      ...',
       '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture',
-      '    ok 7 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO',
+      '    ok 6 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO',
       '      ---',
       "      type: 'test'",
       '      ...',
-      '    1..7',
+      '    1..6',
       'not ok 1 - STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
       '  ---',
       "  type: 'suite'",
       "  failureType: 'subtestsFailed'",
-      "  error: '5 subtests failed'",
+      "  error: '4 subtests failed'",
       '  ...',
       '1..1',
-      '# tests 7',
+      '# tests 6',
       '# suites 1',
       '# pass 0',
-      '# fail 5',
+      '# fail 4',
       '# cancelled 0',
       '# skipped 0',
       '# todo 2',
     ].join('\n');
 
     const rejectedVerdict = validateDiagnosticTapOutput({
-      stdout: fiveTypeErrorTap,
+      stdout: fourTypeErrorTap,
       stderr: '',
       status: 1,
       signal: null,
       error: null,
     });
     assert.equal(rejectedVerdict.ok, false);
-    for (const id of ['P1-01', 'P1-02', 'P2-01', 'P2-02', 'F-03']) {
+    for (const id of ['P1-01', 'P1-02', 'P2-01', 'P2-02']) {
       assert.ok(
         rejectedVerdict.errors.some(
           (e: string) => e.includes(id) && e.includes("TypeError")
