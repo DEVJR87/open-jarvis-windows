@@ -4,8 +4,8 @@
  * CRITICAL ENGINEERING POLICY:
  * - This suite is executed ONLY via `npm run test:diagnostics`, NEVER bundled into `npm run test:regression`.
  * - Each active test asserts the EXPECTED CORRECT behavior for a confirmed production defect.
- * - Because this diagnostic suite tracks unresolved production defects (`P1-02`, `P2-01`, `P2-02`), confirmed known bugs
- *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`, `P1-01`) are migrated
+ * - Because this diagnostic suite tracks unresolved production defects (`P2-01`, `P2-02`), confirmed known bugs
+ *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`, `P1-01`, `P1-02`) are migrated
  *   to permanent regression suites.
  * - Issues that cannot be reproduced offline without a real Windows capture or official spec are
  *   explicitly marked `KNOWN ISSUE — NOT YET REPRODUCED` using `t.todo(...)`.
@@ -38,36 +38,6 @@ describe('STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zer
 
   after(() => {
     restoreNetworkGuard();
-  });
-
-  it('[P1-02 | KNOWN ISSUE — REPRODUCED] Packet 2 LapData during grid/pit/box transition with carPosition === 0 should not be rejected as layout_unverified', () => {
-    const uid = 50505050505n;
-    const nowMs = 1_760_010_000_000;
-
-    // Establish valid session and lock LapData layout on frame 10
-    processF1UdpPacketBuffer(buildSessionPacket(2025, { sessionUID: uid, frameIdentifier: 1, overallFrameIdentifier: 1 }), nowMs);
-    const initialLap = processF1UdpPacketBuffer(
-      buildLapDataPacket(2025, { sessionUID: uid, frameIdentifier: 10, overallFrameIdentifier: 10 }, [
-        { carIndex: 0, carPosition: 5, currentLapNum: 1, pitStatus: 0 },
-      ]),
-      nowMs + 50
-    );
-    assert.equal(initialLap.accepted, true);
-
-    // Send valid transition Packet 2 with carPosition === 0 (box/grid/pit transition in F1 25)
-    const zeroPosLap = processF1UdpPacketBuffer(
-      buildLapDataPacket(2025, { sessionUID: uid, frameIdentifier: 11, overallFrameIdentifier: 11 }, [
-        { carIndex: 0, carPosition: 0, currentLapNum: 1, pitStatus: 2 },
-      ]),
-      nowMs + 100
-    );
-
-    assert.equal(
-      zeroPosLap.accepted,
-      true,
-      `KNOWN ISSUE P1-02 REPRODUCED: Valid Packet 2 LapData with carPosition=0 was rejected (reason=${zeroPosLap.reason}) ` +
-        `at f1TelemetryEngine.ts carPos < 1 guard.`
-    );
   });
 
   it('[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24', () => {

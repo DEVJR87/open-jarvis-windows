@@ -59,13 +59,14 @@ export const MANDATORY_SUITE_INVENTORY = {
       'f1/motorsAndContracts.test.ts',
       'f1/replayAndTrackMap.test.ts',
       'f1/udpFormatsAndScenarios.test.ts',
+      'f1/lapDataZeroPosition.test.ts',
     ],
-    minTests: 20,
+    minTests: 37,
   },
   diagnostics: {
     dir: 'diagnostics',
     requiredFiles: ['diagnostics/known-issues.diagnostic.test.ts'],
-    minTests: 5,
+    minTests: 4,
   },
 };
 
