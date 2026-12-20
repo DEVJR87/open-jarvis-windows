@@ -9,7 +9,18 @@
     "start": "node server.ts",
     "preview": "vite preview",
     "clean": "node -e \"const fs=require('fs');fs.rmSync('dist',{recursive:true,force:true});fs.rmSync('server.js',{force:true});\"",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test": "node tests/run-tests.mjs regression",
+    "test:smoke": "node tests/run-tests.mjs smoke",
+    "test:ai": "node tests/run-tests.mjs ai",
+    "test:memory": "node tests/run-tests.mjs memory",
+    "test:voice": "node tests/run-tests.mjs voice",
+    "test:automation": "node tests/run-tests.mjs automation",
+    "test:security": "node tests/run-tests.mjs security",
+    "test:tasks": "node tests/run-tests.mjs tasks",
+    "test:f1": "node tests/run-tests.mjs f1",
+    "test:regression": "node tests/run-tests.mjs regression",
+    "test:diagnostics": "node tests/run-tests.mjs diagnostics"
   },
   "dependencies": {
     "@google/genai": "^3.3.0",

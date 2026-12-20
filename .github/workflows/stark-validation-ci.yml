@@ -1,0 +1,238 @@
+# J.A.R.V.I.S. — STARK OS | STARK VALIDATION FOUNDATION — HF02 HARDENED CI
+# Offline deterministic CI workflow (zero paid API calls, zero secret exposure, least privilege).
+#
+# LOCKFILE CAVEAT (Protected Baseline Policy):
+#   This repository currently has no `package-lock.json` committed, and `bun.lock` has a known
+#   divergence between Google AI Studio and GitHub (`main` @ 6e886cb). Therefore, this workflow
+#   intentionally uses `npm install --no-audit --no-fund` without touching `bun.lock` or adding
+#   a new lockfile in HF02. Once `package-lock.json` is formally synchronized by the owner,
+#   these steps should be tightened to `npm ci`.
+
+name: STARK Validation CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stark-validation-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Enforce strictly offline / zero-cost execution: no paid API credentials in CI.
+  CI_OFFLINE_STRICT: "1"
+  GEMINI_API_KEY: ""
+  GOOGLE_API_KEY: ""
+  ELEVENLABS_API_KEY: ""
+
+jobs:
+  static-security-and-build:
+    name: Static Security, TypeScript & Vite Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies (no lockfile mutation)
+        run: npm install --no-audit --no-fund
+
+      - name: Static secret-leak hygiene scan (strict token-level, zero value echo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+          import crypto from "node:crypto";
+
+          // Strict credential patterns (no generic word/digit line-level exclusions).
+          // PEM header pattern is assembled programmatically to avoid self-matching this workflow.
+          const PEM_PATTERN = new RegExp(
+            "-----" + "BEGIN (?:RSA |EC |OPENSSH |PGP |DSA |ENCRYPTED )?PRIVATE KEY" + "-----",
+            "g"
+          );
+          const CREDENTIAL_RULES = [
+            { category: "PEM_PRIVATE_KEY", regex: PEM_PATTERN },
+            { category: "GEMINI_API_KEY", regex: /\bAIza[0-9A-Za-z_-]{20,}\b/g },
+            { category: "VERTEX_EXPRESS_KEY", regex: /\bAQ\.[A-Za-z0-9._-]{12,}\b/g },
+            { category: "ELEVENLABS_KEY", regex: /\bsk_(?:live_)?[A-Za-z0-9_-]{20,}\b/g },
+            { category: "GITHUB_PAT", regex: /\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g },
+          ];
+
+          // Strict, file-scoped, exact-token SHA-256 allowlist exclusively for known synthetic test fixtures.
+          // Any modification to a token, any real credential on the same line, or any match in production/docs/CI fails.
+          const SYNTHETIC_TOKEN_SHA256_ALLOWLIST = new Map([
+            [
+              "tests/ai/aiEngine.regression.test.ts",
+              new Set([
+                "547b68fd25d7c5228a31015a1d23fc7a4abd793a2f293f8177534bf24c57e188", // SYNTHETIC_VERTEX_KEY
+                "414bd239c0b9f343cb6af76ed415ba6248bf07fb121d45bc4f82226ff78c66b2", // SYNTHETIC_VERTEX_KEY_ALT
+                "8e53c112eccb57a453f05716521630eaa5dbd55f791c86436e5011e0bcb67d75", // SYNTHETIC_DEV_KEY
+                "779c998f4cf52377982a05f0737febdac819610c2efd63d18b480699070404b1", // SYNTHETIC_DEV_KEY_ALT
+                "7d115f7fec5fec57389fa551b70e00237a87b4f433bdacc125892217e36c3929", // LRU synthetic key prefix
+                "8e1f5ee22943d61d7f744f3469a3a1ed0101ec148e15a5e02f7f7f71e30a0cc8", // Local .env virtual test key
+                "e8c4c3d8e74d3795ac0a945985831e9613dd72cdc9932ba6496b32d03b4172b3", // Local .env.txt virtual test key
+              ]),
+            ],
+            [
+              "tests/memory/memoryAndState.test.ts",
+              new Set([
+                "c441efc700a2f68c37c2e2aab5ab30661547ce8c15b4719d932c7f1585251240", // Forbidden-secret sanitizer synthetic Gemini key
+                "e62d2fe67309352b5a6702229de65e57fab58095cc5c01c4624d89dcdfed7988", // Forbidden-secret sanitizer synthetic ElevenLabs key
+              ]),
+            ],
+          ]);
+
+          const SCAN_ROOTS = ["src", "tests", "docs", ".github", "server.ts", "package.json", "README.md", ".env.example", "Iniciar-Jarvis.bat"];
+          const SKIP_DIRS = new Set(["node_modules", ".git", ".aistudio", "dist"]);
+
+          function collectFiles(target) {
+            if (!fs.existsSync(target)) return [];
+            const stat = fs.statSync(target);
+            if (stat.isFile()) return [target.replace(/\\/g, "/")];
+            if (!stat.isDirectory()) return [];
+            const results = [];
+            for (const entry of fs.readdirSync(target, { withFileTypes: true })) {
+              if (SKIP_DIRS.has(entry.name)) continue;
+              const child = path.posix.join(target.replace(/\\/g, "/"), entry.name);
+              if (entry.isDirectory()) results.push(...collectFiles(child));
+              else if (entry.isFile()) results.push(child);
+            }
+            return results;
+          }
+
+          function sha256(value) {
+            return crypto.createHash("sha256").update(value, "utf8").digest("hex");
+          }
+
+          const filesToScan = [...new Set(SCAN_ROOTS.flatMap((r) => collectFiles(r)))].sort();
+          const findings = [];
+          let allowlistedSyntheticHits = 0;
+
+          for (const relPath of filesToScan) {
+            const raw = fs.readFileSync(relPath);
+            if (raw.includes(0)) continue; // Skip binary assets
+            const lines = raw.toString("utf8").split(/\r?\n/);
+            const allowedDigests = SYNTHETIC_TOKEN_SHA256_ALLOWLIST.get(relPath);
+
+            for (let i = 0; i < lines.length; i++) {
+              const line = lines[i];
+              for (const rule of CREDENTIAL_RULES) {
+                rule.regex.lastIndex = 0;
+                let match;
+                while ((match = rule.regex.exec(line)) !== null) {
+                  const tokenDigest = sha256(match[0]);
+                  if (allowedDigests && allowedDigests.has(tokenDigest)) {
+                    allowlistedSyntheticHits += 1;
+                    continue;
+                  }
+                  // NEVER print matched tokens, sensitive values, or full lines — ONLY path:line [CATEGORY].
+                  findings.push(`${relPath}:${i + 1} [${rule.category}]`);
+                }
+              }
+            }
+          }
+
+          if (findings.length > 0) {
+            console.error("::error::Potential real credential pattern detected (path, line, and category only; values suppressed):");
+            for (const finding of findings) {
+              console.error(`  ${finding}`);
+            }
+            process.exit(1);
+          }
+
+          console.log(
+            `Static secret-leak scan PASSED (filesScanned=${filesToScan.length}, realFindings=0, verifiedSyntheticAllowlistHits=${allowlistedSyntheticHits}).`
+          );
+          EOF
+
+      - name: TypeScript typecheck (npm run lint)
+        run: npm run lint
+
+      - name: Production frontend build (npm run build)
+        run: npm run build
+
+  deterministic-regression-ubuntu:
+    name: Offline Deterministic Regression Suite (Ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run mandatory regression suite
+        run: npm run test:regression
+
+  diagnostics-known-issues:
+    name: Known Issues Diagnostics (Structured Verdict — Fails on Crash or Unexpected Failure)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Run known-issues diagnostics with strict structured TAP verdict
+        run: node tests/ci/validateDiagnosticTap.mjs
+
+  windows-compat-smoke:
+    name: Windows Compatibility Regression (Node 22 / Windows)
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Verify Windows launcher integrity (Iniciar-Jarvis.bat)
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath "Iniciar-Jarvis.bat")) {
+            Write-Error "Missing Iniciar-Jarvis.bat launcher in repository root."
+            exit 1
+          }
+          $size = (Get-Item -LiteralPath "Iniciar-Jarvis.bat").Length
+          if ($size -lt 100) {
+            Write-Error "Iniciar-Jarvis.bat appears truncated ($size bytes)."
+            exit 1
+          }
+          Write-Host "Iniciar-Jarvis.bat verified ($size bytes)."
+
+      - name: Run TypeScript check on Windows
+        run: npm run lint
+
+      - name: Run full offline regression suite on Windows
+        run: npm run test:regression
