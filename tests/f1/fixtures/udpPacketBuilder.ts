@@ -108,6 +108,18 @@ export function buildMotionPacket(
   return buf;
 }
 
+export interface WeatherForecastSampleInput {
+  index?: number;
+  sessionType?: number;
+  timeOffset?: number;
+  weather?: number;
+  trackTemperature?: number;
+  trackTemperatureChange?: number;
+  airTemperature?: number;
+  airTemperatureChange?: number;
+  rainPercentage?: number;
+}
+
 export interface SessionPacketInput {
   weather?: number;
   trackTempC?: number;
@@ -123,6 +135,11 @@ export interface SessionPacketInput {
   gamePaused?: number;
   safetyCarStatus?: number; // 0=NONE, 1=FULL_SC, 2=VSC, 3=FORMATION_LAP
   marshalZones?: Array<{ zoneStart: number; zoneFlag: number }>;
+  numWeatherForecastSamples?: number;
+  weatherForecastSamples?: WeatherForecastSampleInput[];
+  numRedFlagPeriods?: number;
+  redFlagsSetting?: number; // m_redFlags rules setting (0=Off, 1=Reduced, 2=Standard, 3=Increased)
+  byteLengthOverride?: number;
 }
 
 export function buildSessionPacket(
@@ -132,8 +149,14 @@ export function buildSessionPacket(
 ): Buffer {
   const layout = getIndependentUdpLayout(format);
   const s = layout.session;
-  const buf = Buffer.alloc(s.packetSize, 0);
-  writeF1Header(buf, { ...header, packetFormat: format, packetId: 1 });
+  const targetSize = input.byteLengthOverride ?? s.packetSize;
+  const buf = Buffer.alloc(targetSize, 0);
+  if (targetSize >= layout.headerSize) {
+    writeF1Header(buf, { ...header, packetFormat: format, packetId: 1 });
+  }
+  if (targetSize < 44) {
+    return buf;
+  }
 
   buf.writeUInt8(input.weather ?? 0, 29);
   buf.writeInt8(input.trackTempC ?? 32, 30);
@@ -153,14 +176,59 @@ export function buildSessionPacket(
     { zoneStart: 0.35, zoneFlag: 1 },
     { zoneStart: 0.7, zoneFlag: 1 },
   ];
-  buf.writeUInt8(Math.min(21, zones.length), s.numMarshalZonesOffset);
+  if (targetSize > s.numMarshalZonesOffset) {
+    buf.writeUInt8(Math.min(21, zones.length), s.numMarshalZonesOffset);
+  }
   for (let i = 0; i < Math.min(21, zones.length); i++) {
     const zBase = s.marshalZonesStartOffset + i * s.marshalZoneStride;
+    if (zBase + s.marshalZoneStride > targetSize) break;
     buf.writeFloatLE(zones[i].zoneStart, zBase);
     buf.writeInt8(zones[i].zoneFlag, zBase + 4);
   }
 
-  buf.writeUInt8(input.safetyCarStatus ?? 0, s.safetyCarStatusOffset);
+  if (targetSize > s.safetyCarStatusOffset) {
+    buf.writeUInt8(input.safetyCarStatus ?? 0, s.safetyCarStatusOffset);
+  }
+
+  const samples = input.weatherForecastSamples ?? [];
+  if (targetSize > s.numWeatherForecastSamplesOffset) {
+    const sampleCount = Math.min(
+      s.weatherForecastCount,
+      input.numWeatherForecastSamples ?? samples.length
+    );
+    buf.writeUInt8(sampleCount, s.numWeatherForecastSamplesOffset);
+  }
+  for (let i = 0; i < samples.length; i++) {
+    const sample = samples[i];
+    const slot = sample.index ?? i;
+    if (slot < 0 || slot >= s.weatherForecastCount) continue;
+    const base = s.weatherForecastStartOffset + slot * s.weatherForecastStride;
+    if (base + s.weatherForecastStride > targetSize) continue;
+    buf.writeUInt8(sample.sessionType ?? 10, base + 0);
+    buf.writeUInt8(sample.timeOffset ?? 5, base + 1);
+    buf.writeUInt8(sample.weather ?? 0, base + 2);
+    buf.writeInt8(sample.trackTemperature ?? 32, base + 3);
+    buf.writeInt8(sample.trackTemperatureChange ?? 2, base + 4);
+    buf.writeInt8(sample.airTemperature ?? 24, base + 5);
+    buf.writeInt8(sample.airTemperatureChange ?? 2, base + 6);
+    buf.writeUInt8(sample.rainPercentage ?? 0, base + 7);
+  }
+
+  if (
+    input.numRedFlagPeriods !== undefined &&
+    targetSize > s.numRedFlagPeriodsOffset
+  ) {
+    buf.writeUInt8(input.numRedFlagPeriods, s.numRedFlagPeriodsOffset);
+  }
+
+  if (
+    input.redFlagsSetting !== undefined &&
+    s.redFlagsSettingOffset !== null &&
+    targetSize > s.redFlagsSettingOffset
+  ) {
+    buf.writeUInt8(input.redFlagsSetting, s.redFlagsSettingOffset);
+  }
+
   return buf;
 }
 
@@ -244,7 +312,7 @@ export interface EventPacketDetails {
 export function buildEventPacket(
   format: SupportedF1Format,
   header: Omit<F1HeaderOptions, 'packetId' | 'packetFormat'>,
-  eventCode: 'SSTA' | 'SEND' | 'CHQF' | 'FLBK' | 'RDFL' | 'SCAR' | 'PENA',
+  eventCode: 'SSTA' | 'SEND' | 'CHQF' | 'FLBK' | 'RDFL' | 'LGOT' | 'SCAR' | 'PENA',
   details?: EventPacketDetails
 ): Buffer {
   const layout = getIndependentUdpLayout(format);
