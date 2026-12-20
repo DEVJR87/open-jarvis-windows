@@ -3335,9 +3335,11 @@ export function buildF1TrackMapSnapshot(
 
   if (
     hasTelemetryState &&
-    (telemetryState.sessionUID !== trackMapState.sessionUID ||
+    (telemetryState.sessionUID === null ||
+      telemetryState.sessionUID !== trackMapState.sessionUID ||
       telemetryState.trackId !== trackMapState.trackId ||
-      telemetryState.trackLength !== trackMapState.trackLength)
+      telemetryState.trackLength !== trackMapState.trackLength ||
+      telemetryState.playerCarIndex !== trackMapState.referenceCarIdx)
   ) {
     return buildUnavailableF1TrackMapSnapshot(nowMs, telemetryState);
   }
@@ -3354,11 +3356,16 @@ export function buildF1TrackMapSnapshot(
   const hasConfirmedGeometry =
     trackMapState.geometryConfirmed || trackMapState.confirmedValidLaps >= 1;
 
+  // AUD-F1-03 (HF-F1-C): separar disponibilidade da geometria válida já recolhida na sessão ativa
+  // da frescura temporal da última amostra elegível (`sampleFresh`). Durante paragens nas boxes
+  // com sessão UDP ativa (`sessionFresh === true`), a geometria parcial válida permanece disponível
+  // (`available: true`, `source: 'player_live_partial'`) e é exposta como desatualizada
+  // (`fresh: false`) sem falsificar timestamps nem confirmar artificialmente a volta.
   const available =
+    sessionFresh &&
     observedBuckets > 0 &&
     trackMapState.trackId !== null &&
-    trackMapState.trackLength !== null &&
-    (hasConfirmedGeometry || sampleFresh);
+    trackMapState.trackLength !== null;
 
   if (!available) {
     return {
