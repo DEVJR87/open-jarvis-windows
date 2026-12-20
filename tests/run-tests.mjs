@@ -62,8 +62,9 @@ export const MANDATORY_SUITE_INVENTORY = {
       'f1/lapDataZeroPosition.test.ts',
       'f1/redFlagSessionPacket.test.ts',
       'f1/trackMapPitRetention.test.ts',
+      'f1/lapInvalidationContext.test.ts',
     ],
-    minTests: 74,
+    minTests: 84,
   },
   diagnostics: {
     dir: 'diagnostics',

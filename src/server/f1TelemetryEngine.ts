@@ -12661,8 +12661,27 @@ function processF1UdpPacketBufferInternal(
           }
         }
 
-        // 4. Transição 0 -> 1 de volta atual invalidada (m_currentLapInvalid) deduplicada por (sessionUID, lapNum) com suporte temporal de Flashback
-        if (lapInv === 1 && prevLapInv === 0 && lapNum >= 1) {
+        // 4. Transição 0 -> 1 de volta atual invalidada (m_currentLapInvalid) deduplicada por (sessionUID, lapNum) com suporte temporal de Flashback.
+        // AUD-F1-06: Elegibilidade estrita do anúncio automático por LapData usando os valores do pacote atual
+        // (sem referências obsoletas de pacotes anteriores), mantendo intacto o valor real de `currentLapInvalid`
+        // na telemetria/HUD/overlay e não criando registo de deduplicação quando suprimido por contexto.
+        const currentDriverStatus = playerLapRec ? playerLapRec.driverStatus : null;
+        const isLapInvalidationContextEligible =
+          (currentDriverStatus === 1 || currentDriverStatus === 4) &&
+          pitStat === 0 &&
+          carPos >= 1 &&
+          (parsedResultStatus === F1PlayerResultStatus.ACTIVE ||
+            parsedResultStatus === 0) &&
+          f1TelemetryState.safetyCarStatus !== F1SafetyCarStatus.FORMATION_LAP &&
+          !f1TelemetryState.redFlagActive &&
+          !isF1VehicleRedFlagActive(f1TelemetryState, nowMs);
+
+        if (
+          lapInv === 1 &&
+          prevLapInv === 0 &&
+          lapNum >= 1 &&
+          isLapInvalidationContextEligible
+        ) {
           if (!hasInvalidatedLapDedup(currentUid, lapNum)) {
             recordInvalidatedLapDedup({
               sessionUID: currentUid,
