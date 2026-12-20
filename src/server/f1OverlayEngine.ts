@@ -1,4 +1,4 @@
-import { spawn, ChildProcess } from 'child_process';
+import { spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -1915,6 +1915,58 @@ export interface F1OverlayPersistedWriteResult {
   reason: string;
 }
 
+export interface F1OverlayWorkerProcessLike {
+  pid?: number;
+  killed: boolean;
+  stdin: {
+    writable: boolean;
+    write(chunk: string | Uint8Array, encoding?: BufferEncoding): unknown;
+    end(): unknown;
+  } | null;
+  stdout: {
+    on(event: 'data', listener: (chunk: Buffer) => void): unknown;
+  } | null;
+  stderr: {
+    on(event: 'data', listener: (chunk: Buffer) => void): unknown;
+  } | null;
+  on(
+    event: 'exit',
+    listener: (code: number | null, signal: NodeJS.Signals | null) => void
+  ): unknown;
+  on(event: 'error', listener: (err: Error) => void): unknown;
+  kill(signal?: NodeJS.Signals | number): unknown;
+}
+
+export type F1OverlayWorkerSpawnerFn = (
+  command: string,
+  args: string[],
+  options: { windowsHide: boolean; stdio: ['pipe', 'pipe', 'pipe'] }
+) => F1OverlayWorkerProcessLike;
+
+export interface F1OverlayTestMock {
+  supported?: boolean;
+  spawnWorker?: F1OverlayWorkerSpawnerFn;
+  persistenceLocalAppDataOverride?: string;
+  enablePersistenceForTest?: boolean;
+  disableRealPersistedReads?: boolean;
+}
+
+export class F1OverlayIsolationViolationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'F1OverlayIsolationViolationError';
+  }
+}
+
+function isF1OverlayOfflineTestEnvironment(): boolean {
+  return (
+    process.env.NODE_ENV === 'test' &&
+    process.env.STARK_VALIDATION_OFFLINE === '1'
+  );
+}
+
+let activeF1OverlayTestMock: F1OverlayTestMock | null = null;
+
 export interface StarkF1OverlayManagerOptions {
   /** Exclusivo para testes isolados fora do workspace. Nunca aponta para o workspace. */
   persistenceLocalAppDataOverride?: string;
@@ -1926,6 +1978,12 @@ export interface StarkF1OverlayManagerOptions {
   persistenceMaxWaitMs?: number;
   /** Permite simular plataforma suportada em testes determinísticos sem lançar PowerShell. */
   supportedOverrideForTest?: boolean;
+  /** Permite injetar um spawner simulado em testes determinísticos sem executar powershell.exe. */
+  workerSpawnerForTest?: F1OverlayWorkerSpawnerFn;
+  /** Impede leitura de preferências reais do utilizador em disco durante testes. */
+  disableRealPersistedReadsForTest?: boolean;
+  /** Ignora o mock global do singleton ao instanciar gestores isolados em testes. */
+  ignoreGlobalTestMock?: boolean;
 }
 
 export function resolveF1OverlayPersistedConfigPath(
@@ -2321,7 +2379,7 @@ export function writeF1OverlayPersistedConfigAtomic(
 
 export class StarkF1OverlayManager {
   private config: F1OverlayConfig = { ...DEFAULT_OVERLAY_CONFIG };
-  private psProc: ChildProcess | null = null;
+  private psProc: F1OverlayWorkerProcessLike | null = null;
   private isWorkerReady = false;
   private isStoppingRequested = false;
   private readyWatchdogTimer: NodeJS.Timeout | null = null;
@@ -2345,11 +2403,14 @@ export class StarkF1OverlayManager {
   > = {};
   private cleanupRegistered = false;
   private processExitHandler: (() => void) | null = null;
-  private readonly persistenceLocalAppDataOverride?: string;
-  private readonly persistenceEnabled: boolean;
+  private persistenceLocalAppDataOverride?: string;
+  private persistenceEnabled: boolean;
   private readonly persistenceDebounceMs: number;
   private readonly persistenceMaxWaitMs: number;
-  private readonly supportedOverrideForTest?: boolean;
+  private supportedOverrideForTest?: boolean;
+  private workerSpawnerForTest?: F1OverlayWorkerSpawnerFn;
+  private disableRealPersistedReads: boolean;
+  private readonly ignoreGlobalTestMock: boolean;
   private hasPersistedConfigOnDisk = false;
   private persistenceTimer: NodeJS.Timeout | null = null;
   private persistenceFirstDirtyAtMs = 0;
@@ -2361,11 +2422,20 @@ export class StarkF1OverlayManager {
   private persistenceWriteCount = 0;
 
   constructor(options?: StarkF1OverlayManagerOptions) {
+    const offlineEnv = isF1OverlayOfflineTestEnvironment();
+    this.ignoreGlobalTestMock = Boolean(options?.ignoreGlobalTestMock);
+    this.workerSpawnerForTest = options?.workerSpawnerForTest;
     this.persistenceLocalAppDataOverride =
       options?.persistenceLocalAppDataOverride;
+    this.disableRealPersistedReads =
+      options?.disableRealPersistedReadsForTest ?? offlineEnv;
     this.persistenceEnabled =
       options?.enablePersistenceForTest === true
         ? Boolean(options.persistenceLocalAppDataOverride)
+        : options?.enablePersistenceForTest === false
+        ? false
+        : offlineEnv || this.disableRealPersistedReads
+        ? false
         : process.platform === 'win32';
     this.persistenceDebounceMs =
       typeof options?.persistenceDebounceMs === 'number' &&
@@ -2382,7 +2452,7 @@ export class StarkF1OverlayManager {
     this.supportedOverrideForTest = options?.supportedOverrideForTest;
 
     const loadedFromDedicatedDisk = this.loadPersistedOverlayConfigOnStartup();
-    if (!loadedFromDedicatedDisk) {
+    if (!loadedFromDedicatedDisk && !this.isRealPersistedReadsDisabled()) {
       const persisted = readPersistedStarkThemeAndEco();
       if (persisted.theme) {
         this.config.theme = persisted.theme;
@@ -2394,6 +2464,14 @@ export class StarkF1OverlayManager {
     // Fail-closed absoluto: a overlay NUNCA abre automaticamente no arranque
     this.config.enabled = false;
     this.registerProcessCleanup();
+  }
+
+  private isRealPersistedReadsDisabled(): boolean {
+    if (this.disableRealPersistedReads) return true;
+    if (!this.ignoreGlobalTestMock && activeF1OverlayTestMock) {
+      return activeF1OverlayTestMock.disableRealPersistedReads !== false;
+    }
+    return false;
   }
 
   private buildPersistedPayload(nowMs = Date.now()): F1OverlayPersistedConfigV1 {
@@ -2459,6 +2537,12 @@ export class StarkF1OverlayManager {
 
   private loadPersistedOverlayConfigOnStartup(): boolean {
     if (!this.persistenceEnabled) return false;
+    if (
+      this.isRealPersistedReadsDisabled() &&
+      !this.persistenceLocalAppDataOverride
+    ) {
+      return false;
+    }
     const loaded = readF1OverlayPersistedConfig(
       this.persistenceLocalAppDataOverride
     );
@@ -2616,6 +2700,12 @@ export class StarkF1OverlayManager {
     if (typeof this.supportedOverrideForTest === 'boolean') {
       return this.supportedOverrideForTest;
     }
+    if (
+      !this.ignoreGlobalTestMock &&
+      typeof activeF1OverlayTestMock?.supported === 'boolean'
+    ) {
+      return activeF1OverlayTestMock.supported;
+    }
     return process.platform === 'win32';
   }
 
@@ -2640,7 +2730,10 @@ export class StarkF1OverlayManager {
   }
 
   public getStatus(): F1OverlayStatus {
-    if (!this.hasExplicitSessionTheme || !this.hasExplicitSessionEco) {
+    if (
+      !this.isRealPersistedReadsDisabled() &&
+      (!this.hasExplicitSessionTheme || !this.hasExplicitSessionEco)
+    ) {
       const persisted = readPersistedStarkThemeAndEco();
       if (!this.hasExplicitSessionTheme && persisted.theme) {
         this.config.theme = persisted.theme;
@@ -2737,7 +2830,8 @@ export class StarkF1OverlayManager {
       }
     } else if (
       effectivePatch.theme === undefined &&
-      !this.hasExplicitSessionTheme
+      !this.hasExplicitSessionTheme &&
+      !this.isRealPersistedReadsDisabled()
     ) {
       const persisted = readPersistedStarkThemeAndEco();
       if (persisted.theme) {
@@ -2749,7 +2843,8 @@ export class StarkF1OverlayManager {
       this.hasExplicitSessionEco = true;
     } else if (
       effectivePatch.ecoMode === undefined &&
-      !this.hasExplicitSessionEco
+      !this.hasExplicitSessionEco &&
+      !this.isRealPersistedReadsDisabled()
     ) {
       const persisted = readPersistedStarkThemeAndEco();
       if (typeof persisted.ecoMode === 'boolean') {
@@ -3239,6 +3334,19 @@ export class StarkF1OverlayManager {
 
   private startWorker(): void {
     if (!this.isSupported() || this.circuitTripped) return;
+
+    const customSpawner =
+      this.workerSpawnerForTest ??
+      (!this.ignoreGlobalTestMock
+        ? activeF1OverlayTestMock?.spawnWorker
+        : undefined);
+
+    if (!customSpawner && isF1OverlayOfflineTestEnvironment()) {
+      throw new F1OverlayIsolationViolationError(
+        'STARK_ISOLATION_GUARD: tentativa de lançar powershell.exe real em modo de teste offline sem mock de worker.'
+      );
+    }
+
     this.stopWorker();
 
     try {
@@ -3246,10 +3354,15 @@ export class StarkF1OverlayManager {
       const workerScriptPath = resolveF1OverlayWorkerScriptPath();
       const spawnArgs = buildF1OverlaySpawnArgs(workerScriptPath, process.pid);
 
-      const child = spawn('powershell.exe', spawnArgs, {
-        windowsHide: true,
-        stdio: ['pipe', 'pipe', 'pipe'],
-      });
+      const child: F1OverlayWorkerProcessLike = customSpawner
+        ? customSpawner('powershell.exe', spawnArgs, {
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          })
+        : spawn('powershell.exe', spawnArgs, {
+            windowsHide: true,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
 
       this.psProc = child;
       this.isWorkerReady = false;
@@ -3405,10 +3518,74 @@ export class StarkF1OverlayManager {
     this.flushPersistedConfigNow(true);
     this.config.enabled = false;
     this.stopWorker();
+    this.clearPersistenceTimer();
     if (this.processExitHandler) {
       process.off('exit', this.processExitHandler);
       this.processExitHandler = null;
       this.cleanupRegistered = false;
+    }
+  }
+
+  /**
+   * Repõe integralmente o estado do gestor em testes determinísticos,
+   * encerrando qualquer worker ativo e limpando timers/preferências reais.
+   */
+  public resetForTest(options?: {
+    supportedOverrideForTest?: boolean;
+    workerSpawnerForTest?: F1OverlayWorkerSpawnerFn;
+    persistenceLocalAppDataOverride?: string;
+    enablePersistenceForTest?: boolean;
+    disableRealPersistedReadsForTest?: boolean;
+  }): void {
+    this.config = { ...DEFAULT_OVERLAY_CONFIG, enabled: false };
+    this.stopWorker();
+    this.clearPersistenceTimer();
+    this.isStoppingRequested = false;
+    this.lastPushedTelemetryJson = '';
+    this.lastPushedTrackMapFullSig = '';
+    this.lastPushedTrackMapStructSig = '';
+    this.lastPushedTrackMapAtMs = 0;
+    this.consecutiveFailures = 0;
+    this.circuitTripped = false;
+    this.lastError = null;
+    this.lastUpdatedAtMs = Date.now();
+    this.hasExplicitSessionTheme = false;
+    this.hasExplicitSessionEco = false;
+    this.hasSessionCustomization = false;
+    this.requestedRevision = 0;
+    this.appliedRevision = 0;
+    this.appliedConfig = null;
+    this.modeCustomSizes = {};
+    this.hasPersistedConfigOnDisk = false;
+    this.persistenceFirstDirtyAtMs = 0;
+    this.persistenceDirty = false;
+    this.persistenceWriteInProgress = false;
+    this.persistenceWritePending = false;
+    this.lastPersistedSemanticSig = '';
+    this.lastPersistenceError = null;
+    this.persistenceWriteCount = 0;
+
+    const offlineEnv = isF1OverlayOfflineTestEnvironment();
+    this.supportedOverrideForTest = options?.supportedOverrideForTest;
+    this.workerSpawnerForTest = options?.workerSpawnerForTest;
+    this.persistenceLocalAppDataOverride =
+      options?.persistenceLocalAppDataOverride;
+    this.disableRealPersistedReads =
+      options?.disableRealPersistedReadsForTest ?? offlineEnv;
+    this.persistenceEnabled =
+      options?.enablePersistenceForTest === true
+        ? Boolean(options.persistenceLocalAppDataOverride)
+        : options?.enablePersistenceForTest === false
+        ? false
+        : offlineEnv || this.disableRealPersistedReads
+        ? false
+        : options
+        ? false
+        : process.platform === 'win32';
+
+    if (this.persistenceEnabled && this.persistenceLocalAppDataOverride) {
+      this.loadPersistedOverlayConfigOnStartup();
+      this.config.enabled = false;
     }
   }
 }
@@ -3819,6 +3996,30 @@ export function clearF1OverlaySessionContext(sessionId?: string | null): void {
 export function clearAllF1OverlaySessionContexts(): void {
   activeF1OverlaySessionContexts.clear();
   f1OverlaySessionEpochs.clear();
+}
+
+/**
+ * Configura ou limpa o mock determinístico global para testes da STARK F1 OVERLAY.
+ * Quando chamado com `null`, encerra recursos pendentes e repõe o estado limpo do singleton.
+ */
+export function setF1OverlayTestMock(mock: F1OverlayTestMock | null): void {
+  activeF1OverlayTestMock = mock;
+  clearAllPendingF1OverlayClarifications();
+  clearAllF1OverlaySessionContexts();
+
+  if (mock === null) {
+    starkF1OverlayManager.resetForTest();
+    starkF1OverlayManager.shutdown();
+    return;
+  }
+
+  starkF1OverlayManager.resetForTest({
+    supportedOverrideForTest: mock.supported,
+    workerSpawnerForTest: mock.spawnWorker,
+    persistenceLocalAppDataOverride: mock.persistenceLocalAppDataOverride,
+    enablePersistenceForTest: mock.enablePersistenceForTest,
+    disableRealPersistedReadsForTest: mock.disableRealPersistedReads ?? true,
+  });
 }
 
 const F1_OVERLAY_EXTERNAL_DOMAIN_OR_TOPIC_CHANGE_RE =
