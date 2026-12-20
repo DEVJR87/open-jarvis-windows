@@ -4,23 +4,6 @@ import { pathToFileURL } from 'node:url';
 
 export const EXPECTED_DIAGNOSTIC_CONTRACTS = [
   {
-    id: 'P1-01',
-    titlePattern: /^\[P1-01 \| KNOWN ISSUE — REPRODUCED\]/,
-    failureType: 'testCodeFailure',
-    name: 'AssertionError',
-    code: 'ERR_ASSERTION',
-    operator: 'strictEqual',
-    expected: -1,
-    actual: 61,
-    stackIncludes: ['known-issues.diagnostic.test.ts'],
-    errorPatterns: [
-      /KNOWN ISSUE P1-01 REPRODUCED/,
-      /HTTP 429/,
-      /request #61/,
-      /control-ai/,
-    ],
-  },
-  {
     id: 'P1-02',
     titlePattern: /^\[P1-02 \| KNOWN ISSUE — REPRODUCED\]/,
     failureType: 'testCodeFailure',

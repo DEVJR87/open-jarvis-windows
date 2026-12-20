@@ -33,25 +33,6 @@ function buildAuthenticDiagnosticTapFixture(): string {
     buildDiagnosticLeafBlock({
       index: 1,
       title:
-        '[P1-01 | KNOWN ISSUE — REPRODUCED] GET /api/jarvis/f1-overlay/status should not hit HTTP 429 control-ai bucket (60 req/min) under live HUD polling',
-      yamlBody: [
-        'duration_ms: 12.5',
-        "type: 'test'",
-        "failureType: 'testCodeFailure'",
-        'error: |-',
-        '  KNOWN ISSUE P1-01 REPRODUCED: GET /api/jarvis/f1-overlay/status hit HTTP 429 at request #61 because securityMiddleware.ts routes it into the 60 req/min control-ai bucket instead of high-freq.',
-        "code: 'ERR_ASSERTION'",
-        "name: 'AssertionError'",
-        'expected: -1',
-        'actual: 61',
-        "operator: 'strictEqual'",
-        'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:107:14)',
-      ].join('\n'),
-    }),
-    buildDiagnosticLeafBlock({
-      index: 2,
-      title:
         '[P1-02 | KNOWN ISSUE — REPRODUCED] Packet 2 LapData during grid/pit/box transition with carPosition === 0 should not be rejected as layout_unverified',
       yamlBody: [
         'duration_ms: 4.1',
@@ -65,11 +46,11 @@ function buildAuthenticDiagnosticTapFixture(): string {
         'actual: false',
         "operator: 'strictEqual'",
         'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:141:12)',
+        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:68:12)',
       ].join('\n'),
     }),
     buildDiagnosticLeafBlock({
-      index: 3,
+      index: 2,
       title:
         '[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24',
       yamlBody: [
@@ -84,11 +65,11 @@ function buildAuthenticDiagnosticTapFixture(): string {
         'actual: 0',
         "operator: 'strictEqual'",
         'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:173:12)',
+        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:100:12)',
       ].join('\n'),
     }),
     buildDiagnosticLeafBlock({
-      index: 4,
+      index: 3,
       title:
         '[P2-02 | KNOWN ISSUE — REPRODUCED] Authentic 45-byte/car F1 24 (1020B) Packet 8 FinalClassification should be accepted without payload_truncated rejection',
       yamlBody: [
@@ -103,34 +84,34 @@ function buildAuthenticDiagnosticTapFixture(): string {
         'actual: false',
         "operator: 'strictEqual'",
         'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:197:12)',
+        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:124:12)',
       ].join('\n'),
     }),
     '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay',
-    '    ok 5 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
+    '    ok 4 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
     '      ---',
     '      duration_ms: 0.2',
     "      type: 'test'",
     '      ...',
     '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture',
-    '    ok 6 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
+    '    ok 5 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
     '      ---',
     '      duration_ms: 0.2',
     "      type: 'test'",
     '      ...',
-    '    1..6',
+    '    1..5',
     'not ok 1 - STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
     '  ---',
     '  duration_ms: 25.0',
     "  type: 'suite'",
     "  failureType: 'subtestsFailed'",
-    "  error: '4 subtests failed'",
+    "  error: '3 subtests failed'",
     '  ...',
     '1..1',
-    '# tests 6',
+    '# tests 5',
     '# suites 1',
     '# pass 0',
-    '# fail 4',
+    '# fail 3',
     '# cancelled 0',
     '# skipped 0',
     '# todo 2',
@@ -139,7 +120,7 @@ function buildAuthenticDiagnosticTapFixture(): string {
 }
 
 describe('Block 1 — Validation Hardening Negative & Completeness Controls', () => {
-  it('P1 positive & negative control: accepts genuine structured causes and REJECTS four unexpected TypeErrors sharing identical test names and counts', () => {
+  it('P1 positive & negative control: accepts genuine structured causes and REJECTS three unexpected TypeErrors sharing identical test names and counts', () => {
     const validTap = buildAuthenticDiagnosticTapFixture();
     const validVerdict = validateDiagnosticTapOutput({
       stdout: validTap,
@@ -150,66 +131,61 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
     });
     assert.equal(validVerdict.ok, true, `Expected genuine TAP to pass, got: ${validVerdict.errors.join('; ')}`);
 
-    // Reproduce exact false-positive scenario: 4 unexpected TypeErrors under identical diagnostic titles, counts, TODOs, and exitCode=1
-    const fourTypeErrorTap = [
+    // Reproduce exact false-positive scenario: 3 unexpected TypeErrors under identical diagnostic titles, counts, TODOs, and exitCode=1
+    const threeTypeErrorTap = [
       'TAP version 13',
       '# Subtest: STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
       buildDiagnosticLeafBlock({
         index: 1,
-        title: '[P1-01 | KNOWN ISSUE — REPRODUCED] GET /api/jarvis/f1-overlay/status should not hit HTTP 429 control-ai bucket (60 req/min) under live HUD polling',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot read properties of undefined'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:60:5",
+        title: '[P1-02 | KNOWN ISSUE — REPRODUCED] Packet 2 LapData during grid/pit/box transition with carPosition === 0 should not be rejected as layout_unverified',
+        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'buildLapDataPacket is not a function'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:53:5",
       }),
       buildDiagnosticLeafBlock({
         index: 2,
-        title: '[P1-02 | KNOWN ISSUE — REPRODUCED] Packet 2 LapData during grid/pit/box transition with carPosition === 0 should not be rejected as layout_unverified',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'buildLapDataPacket is not a function'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:125:5",
+        title: '[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24',
+        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot read properties of null'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:84:5",
       }),
       buildDiagnosticLeafBlock({
         index: 3,
-        title: '[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot read properties of null'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:156:5",
-      }),
-      buildDiagnosticLeafBlock({
-        index: 4,
         title: '[P2-02 | KNOWN ISSUE — REPRODUCED] Authentic 45-byte/car F1 24 (1020B) Packet 8 FinalClassification should be accepted without payload_truncated rejection',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot convert undefined to object'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:189:5",
+        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot convert undefined to object'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:117:5",
       }),
       '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay',
-      '    ok 5 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO',
+      '    ok 4 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO',
       '      ---',
       "      type: 'test'",
       '      ...',
       '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture',
-      '    ok 6 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO',
+      '    ok 5 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO',
       '      ---',
       "      type: 'test'",
       '      ...',
-      '    1..6',
+      '    1..5',
       'not ok 1 - STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
       '  ---',
       "  type: 'suite'",
       "  failureType: 'subtestsFailed'",
-      "  error: '4 subtests failed'",
+      "  error: '3 subtests failed'",
       '  ...',
       '1..1',
-      '# tests 6',
+      '# tests 5',
       '# suites 1',
       '# pass 0',
-      '# fail 4',
+      '# fail 3',
       '# cancelled 0',
       '# skipped 0',
       '# todo 2',
     ].join('\n');
 
     const rejectedVerdict = validateDiagnosticTapOutput({
-      stdout: fourTypeErrorTap,
+      stdout: threeTypeErrorTap,
       stderr: '',
       status: 1,
       signal: null,
       error: null,
     });
     assert.equal(rejectedVerdict.ok, false);
-    for (const id of ['P1-01', 'P1-02', 'P2-01', 'P2-02']) {
+    for (const id of ['P1-02', 'P2-01', 'P2-02']) {
       assert.ok(
         rejectedVerdict.errors.some(
           (e: string) => e.includes(id) && e.includes("TypeError")
@@ -221,7 +197,7 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
 
   it('P1 negative control: rejects wrong assertion expectations, wrong error cause, and hook/cleanup failures', () => {
     const wrongCauseTap = buildAuthenticDiagnosticTapFixture()
-      .replace('actual: 61', 'actual: 1')
+      .replace('actual: 0', 'actual: 99')
       .replace('reason=layout_unverified', 'reason=unexpected_setup_error')
       .replace(
         "  failureType: 'subtestsFailed'",
@@ -236,7 +212,7 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
       error: null,
     });
     assert.equal(verdict.ok, false);
-    assert.ok(verdict.errors.some((e: string) => e.includes('P1-01') && e.includes('actual=1')));
+    assert.ok(verdict.errors.some((e: string) => e.includes('P2-01') && e.includes('actual=99')));
     assert.ok(verdict.errors.some((e: string) => e.includes('P1-02') && e.includes('layout_unverified')));
     assert.ok(verdict.errors.some((e: string) => e.includes('hookFailed') || e.includes('Hook/cleanup')));
   });

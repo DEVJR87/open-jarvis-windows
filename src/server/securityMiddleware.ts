@@ -239,6 +239,7 @@ export function clearAllSecurityStateForTest(): void {
   cloudBootChallenges.clear();
   localBootstrapRecord = null;
   localLaunchTicketRecord = null;
+  rateBuckets.clear();
 }
 
 export function getActiveSessionCount(): number {
@@ -999,10 +1000,14 @@ export function createJarvisApiAuthMiddleware(
       req.path === '/greeting' ||
       req.path.startsWith('/elevenlabs/') ||
       req.path.startsWith('/ptt/');
+    const isF1OverlayStatusRoute =
+      method === 'GET' && req.path === '/f1-overlay/status';
     const isF1RadioAckRoute = req.path === '/f1/radio-ack';
 
     const allowed = isHighFrequencyRoute
       ? checkRateLimit(req, 'high-freq', 240)
+      : isF1OverlayStatusRoute
+      ? checkRateLimit(req, 'f1-overlay-status', 240)
       : isF1RadioAckRoute
       ? checkRateLimit(req, 'f1-radio-ack', 120)
       : checkRateLimit(req, 'control-ai', 60);

@@ -46,7 +46,7 @@ export const MANDATORY_SUITE_INVENTORY = {
   security: {
     dir: 'security',
     requiredFiles: ['security/securityMiddleware.test.ts'],
-    minTests: 3,
+    minTests: 5,
   },
   tasks: {
     dir: 'tasks',
@@ -65,7 +65,7 @@ export const MANDATORY_SUITE_INVENTORY = {
   diagnostics: {
     dir: 'diagnostics',
     requiredFiles: ['diagnostics/known-issues.diagnostic.test.ts'],
-    minTests: 6,
+    minTests: 5,
   },
 };
 
