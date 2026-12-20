@@ -4,8 +4,8 @@
  * CRITICAL ENGINEERING POLICY:
  * - This suite is executed ONLY via `npm run test:diagnostics`, NEVER bundled into `npm run test:regression`.
  * - Each active test asserts the EXPECTED CORRECT behavior for a confirmed production defect.
- * - Because this diagnostic suite tracks unresolved production defects (`P1-01`, `P1-02`, `P2-01`, `P2-02`), confirmed known bugs
- *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`) are migrated
+ * - Because this diagnostic suite tracks unresolved production defects (`P1-02`, `P2-01`, `P2-02`), confirmed known bugs
+ *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`, `P1-01`) are migrated
  *   to permanent regression suites.
  * - Issues that cannot be reproduced offline without a real Windows capture or official spec are
  *   explicitly marked `KNOWN ISSUE — NOT YET REPRODUCED` using `t.todo(...)`.
@@ -13,23 +13,11 @@
 
 import { describe, it, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import http from 'node:http';
-import express from 'express';
 
 import {
   installStrictNetworkGuard,
   restoreNetworkGuard,
-  allowLoopbackPort,
 } from '../helpers/networkGuard.ts';
-
-import {
-  createSecurityHeadersMiddleware,
-  createHostAndSessionBootstrapMiddleware,
-  createJarvisApiAuthMiddleware,
-  registerJarvisSecurityRoutes,
-  registerEphemeralBootstrapForTest,
-  clearAllSecurityStateForTest,
-} from '../../src/server/securityMiddleware.ts';
 
 import {
   processF1UdpPacketBuffer,
@@ -49,70 +37,7 @@ describe('STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zer
   });
 
   after(() => {
-    clearAllSecurityStateForTest();
     restoreNetworkGuard();
-  });
-
-  it('[P1-01 | KNOWN ISSUE — REPRODUCED] GET /api/jarvis/f1-overlay/status should not hit HTTP 429 control-ai bucket (60 req/min) under live HUD polling', async () => {
-    clearAllSecurityStateForTest();
-    const env: NodeJS.ProcessEnv = { NODE_ENV: 'test' };
-    const app = express();
-    app.use(express.json());
-
-    let boundPort = 0;
-    app.use((req, res, next) => createSecurityHeadersMiddleware(env, 'win32')(req, res, next));
-    app.use((req, res, next) => createHostAndSessionBootstrapMiddleware(boundPort, env, 'win32')(req, res, next));
-    app.use('/api/jarvis', (req, res, next) => createJarvisApiAuthMiddleware(boundPort, env, 'win32')(req, res, next));
-
-    const server = http.createServer(app);
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-    const addr = server.address();
-    assert.ok(addr && typeof addr === 'object');
-    boundPort = addr.port;
-    const revokePort = allowLoopbackPort(boundPort);
-
-    registerJarvisSecurityRoutes(app, boundPort, env, 'win32');
-    app.get('/api/jarvis/f1-overlay/status', (_req, res) => {
-      res.json({ ok: true, active: true });
-    });
-
-    try {
-      const baseUrl = `http://127.0.0.1:${boundPort}`;
-      registerEphemeralBootstrapForTest('diag-p1-01-bootstrap-secret', 60_000);
-      const bootRes = await fetch(`${baseUrl}/api/jarvis/session/bootstrap`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', origin: baseUrl },
-        body: JSON.stringify({ bootstrapToken: 'diag-p1-01-bootstrap-secret' }),
-      });
-      const bootJson = (await bootRes.json()) as { token: string };
-      const cookie = bootRes.headers
-        .getSetCookie()
-        .map((c) => c.split(';')[0])
-        .join('; ');
-
-      // Live HUD polls /f1-overlay/status repeatedly; sending 65 authenticated reads within 1 minute
-      // reproduces collision with the 60 req/min `control-ai` rate-limiter bucket (returns HTTP 429).
-      let first429At = -1;
-      for (let i = 1; i <= 65; i++) {
-        const res = await fetch(`${baseUrl}/api/jarvis/f1-overlay/status`, {
-          headers: { cookie, 'x-jarvis-token': bootJson.token },
-        });
-        if (res.status === 429) {
-          first429At = i;
-          break;
-        }
-      }
-
-      assert.equal(
-        first429At,
-        -1,
-        `KNOWN ISSUE P1-01 REPRODUCED: GET /api/jarvis/f1-overlay/status hit HTTP 429 at request #${first429At} ` +
-          `because securityMiddleware.ts routes it into the 60 req/min control-ai bucket instead of high-freq.`
-      );
-    } finally {
-      revokePort();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
-    }
   });
 
   it('[P1-02 | KNOWN ISSUE — REPRODUCED] Packet 2 LapData during grid/pit/box transition with carPosition === 0 should not be rejected as layout_unverified', () => {

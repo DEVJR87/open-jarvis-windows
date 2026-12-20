@@ -10,6 +10,7 @@ import {
   getNetworkGuardMetrics,
   resetNetworkGuardCounters,
 } from '../helpers/networkGuard.ts';
+import { createMockClock } from '../helpers/mockClock.ts';
 
 import {
   detectRuntimeEnvironment,
@@ -56,6 +57,24 @@ async function startLocalSecurityApp(
   });
   app.post('/api/jarvis/command', (_req, res) => {
     res.json({ ok: true, executed: 'mocked-command' });
+  });
+  app.get('/api/jarvis/f1-overlay/status', (_req, res) => {
+    res.json({ ok: true, active: true });
+  });
+  app.post('/api/jarvis/f1-overlay/status', (_req, res) => {
+    res.json({ ok: true, method: 'POST' });
+  });
+  app.get('/api/jarvis/f1-overlay/status/extra', (_req, res) => {
+    res.json({ ok: true, extra: true });
+  });
+  app.get('/api/jarvis/f1-overlay/config', (_req, res) => {
+    res.json({ ok: true, route: 'config-get' });
+  });
+  app.post('/api/jarvis/f1-overlay/config', (_req, res) => {
+    res.json({ ok: true, route: 'config-post' });
+  });
+  app.post('/api/jarvis/f1/radio-ack', (_req, res) => {
+    res.json({ ok: true, acked: true });
   });
 
   const revokePort = allowLoopbackPort(boundPort);
@@ -300,6 +319,263 @@ describe('Block 3 — B10: Security Middleware, Sessions, Host/Origin & Rate Lim
       });
       assert.equal(statusCode, 403);
     } finally {
+      await srv.close();
+    }
+  });
+
+  async function bootstrapTestSession(
+    srv: EphemeralServer,
+    secretToken: string
+  ): Promise<{ cookieHeader: string; token: string }> {
+    registerEphemeralBootstrapForTest(secretToken, 60_000);
+    const bootRes = await fetch(`${srv.baseUrl}/api/jarvis/session/bootstrap`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: srv.baseUrl,
+      },
+      body: JSON.stringify({ bootstrapToken: secretToken }),
+    });
+    assert.equal(bootRes.status, 200);
+    const bootBody = (await bootRes.json()) as { ok: boolean; token?: string };
+    assert.equal(bootBody.ok, true);
+    assert.ok(bootBody.token);
+    const cookieHeader = extractCookieHeader(bootRes.headers.getSetCookie());
+    assert.ok(cookieHeader.length > 0);
+    return { cookieHeader, token: bootBody.token };
+  }
+
+  it('P1-01 regression: GET /api/jarvis/f1-overlay/status permits 65, 100, and 240 authenticated polls, limits #241 with HTTP 429, blocks unauthenticated requests, and recovers after 60s window expiration', async () => {
+    const clock = createMockClock(1_760_100_000_000);
+    clock.installDateNow();
+    const srv = await startLocalSecurityApp({ NODE_ENV: 'test' }, 'win32');
+    try {
+      // Pedidos sem autenticação continuam bloqueados (HTTP 401)
+      const unauthBefore = await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`);
+      assert.equal(unauthBefore.status, 401);
+
+      const { cookieHeader, token } = await bootstrapTestSession(
+        srv,
+        'p1-01-overlay-limit-bootstrap-0001'
+      );
+      const authHeaders = {
+        cookie: cookieHeader,
+        'x-jarvis-token': token,
+      };
+
+      // 240 consultas autenticadas permitidas na mesma janela (65, 100 e 240 todas HTTP 200)
+      for (let i = 1; i <= 240; i++) {
+        const res = await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, {
+          headers: authHeaders,
+        });
+        assert.equal(res.status, 200, `Expected HTTP 200 at overlay status poll #${i}, got ${res.status}`);
+        if (i === 65 || i === 100 || i === 240) {
+          const payload = (await res.json()) as { ok: boolean; active?: boolean };
+          assert.equal(payload.ok, true);
+        }
+      }
+
+      // Pedido #241 na mesma janela é corretamente limitado com HTTP 429
+      const limitedRes = await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, {
+        headers: authHeaders,
+      });
+      assert.equal(limitedRes.status, 429);
+
+      // Pedido sem autenticação continua bloqueado com HTTP 401 mesmo com bucket esgotado
+      const unauthExhausted = await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`);
+      assert.equal(unauthExhausted.status, 401);
+
+      // Recuperação imediata após expiração determinística da janela de 60s via relógio controlado
+      clock.advance(60_000);
+      const recoveredRes = await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, {
+        headers: authHeaders,
+      });
+      assert.equal(recoveredRes.status, 200);
+    } finally {
+      clock.restoreDateNow();
+      await srv.close();
+    }
+  });
+
+  it('P1-01 regression: isolates f1-overlay-status (240/min) from control-ai (60/min), high-freq (240/min), f1-radio-ack (120/min), and non-GET/non-exact overlay routes', async () => {
+    const clock = createMockClock(1_760_200_000_000);
+    clock.installDateNow();
+    const srv = await startLocalSecurityApp({ NODE_ENV: 'test' }, 'win32');
+    try {
+      const { cookieHeader, token } = await bootstrapTestSession(
+        srv,
+        'p1-01-overlay-isolation-bootstrap-0002'
+      );
+      const getHeaders = {
+        cookie: cookieHeader,
+        'x-jarvis-token': token,
+      };
+      const postHeaders = {
+        'content-type': 'application/json',
+        origin: srv.baseUrl,
+        cookie: cookieHeader,
+        'x-jarvis-token': token,
+      };
+
+      // 1. Esgotar f1-overlay-status (240/min) não pode afetar control-ai, high-freq, f1-radio-ack nem POST /f1-overlay/config
+      for (let i = 1; i <= 240; i++) {
+        const res = await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, { headers: getHeaders });
+        assert.equal(res.status, 200);
+      }
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, { headers: getHeaders })).status,
+        429
+      );
+
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/command`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({ message: 'ping' }),
+          })
+        ).status,
+        200
+      );
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/config`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({ mode: 'compact' }),
+          })
+        ).status,
+        200
+      );
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/state`, { headers: getHeaders })).status,
+        200
+      );
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/f1/radio-ack`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({ alertId: 'a1' }),
+          })
+        ).status,
+        200
+      );
+
+      // 2. Avançar janela e esgotar control-ai (60/min): GET /f1-overlay/status deve continuar HTTP 200
+      clock.advance(60_000);
+      for (let i = 1; i <= 60; i++) {
+        const res = await fetch(`${srv.baseUrl}/api/jarvis/command`, {
+          method: 'POST',
+          headers: postHeaders,
+          body: JSON.stringify({ cmd: i }),
+        });
+        assert.equal(res.status, 200, `Expected control-ai #${i} to return 200`);
+      }
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/command`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({ cmd: 61 }),
+          })
+        ).status,
+        429
+      );
+      // Independência: overlay continua a responder 200 mesmo com control-ai esgotado
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, { headers: getHeaders })).status,
+        200
+      );
+      // POST /f1-overlay/config partilha control-ai e NÃO recebeu o limite de 240/min
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/config`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({ mode: 'race' }),
+          })
+        ).status,
+        429
+      );
+
+      // 3. Avançar janela e esgotar high-freq (/state, 240/min): GET /f1-overlay/status continua independente (HTTP 200)
+      clock.advance(60_000);
+      for (let i = 1; i <= 240; i++) {
+        const res = await fetch(`${srv.baseUrl}/api/jarvis/state`, { headers: getHeaders });
+        assert.equal(res.status, 200);
+      }
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/state`, { headers: getHeaders })).status,
+        429
+      );
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, { headers: getHeaders })).status,
+        200
+      );
+
+      // 4. Preservação de f1-radio-ack (120/min) e isolamento de método/caminho não elegível
+      clock.advance(60_000);
+      for (let i = 1; i <= 120; i++) {
+        const res = await fetch(`${srv.baseUrl}/api/jarvis/f1/radio-ack`, {
+          method: 'POST',
+          headers: postHeaders,
+          body: JSON.stringify({ seq: i }),
+        });
+        assert.equal(res.status, 200);
+      }
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/f1/radio-ack`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({ seq: 121 }),
+          })
+        ).status,
+        429
+      );
+
+      // Métodos/caminhos diferentes continuam restritos ao bucket control-ai (60/min), nunca 240/min
+      for (let i = 1; i <= 20; i++) {
+        assert.equal(
+          (
+            await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, {
+              method: 'POST',
+              headers: postHeaders,
+              body: JSON.stringify({}),
+            })
+          ).status,
+          200
+        );
+        assert.equal(
+          (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/config`, { headers: getHeaders })).status,
+          200
+        );
+        assert.equal(
+          (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status/extra`, { headers: getHeaders })).status,
+          200
+        );
+      }
+      assert.equal(
+        (
+          await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status`, {
+            method: 'POST',
+            headers: postHeaders,
+            body: JSON.stringify({}),
+          })
+        ).status,
+        429
+      );
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/config`, { headers: getHeaders })).status,
+        429
+      );
+      assert.equal(
+        (await fetch(`${srv.baseUrl}/api/jarvis/f1-overlay/status/extra`, { headers: getHeaders })).status,
+        429
+      );
+    } finally {
+      clock.restoreDateNow();
       await srv.close();
     }
   });
