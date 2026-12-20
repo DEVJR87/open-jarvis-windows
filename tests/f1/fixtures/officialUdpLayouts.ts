@@ -55,6 +55,12 @@ export interface IndependentF1UdpLayoutSpec {
     readonly marshalZonesStartOffset: number;
     readonly marshalZoneStride: number;
     readonly safetyCarStatusOffset: number;
+    readonly numWeatherForecastSamplesOffset: number;
+    readonly weatherForecastStartOffset: number;
+    readonly weatherForecastCount: number;
+    readonly weatherForecastStride: number;
+    readonly numRedFlagPeriodsOffset: number;
+    readonly redFlagsSettingOffset: number | null;
   };
   readonly lapData: {
     readonly stride: number;
@@ -151,6 +157,12 @@ export const OFFICIAL_EA_UDP_LAYOUTS: Readonly<Record<OfficialEaF1Format, Indepe
       marshalZonesStartOffset: 48,
       marshalZoneStride: 5,
       safetyCarStatusOffset: 153,
+      numWeatherForecastSamplesOffset: 155,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 56,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 643,
+      redFlagsSettingOffset: null,
     },
     lapData: {
       stride: 50,
@@ -246,6 +258,12 @@ export const OFFICIAL_EA_UDP_LAYOUTS: Readonly<Record<OfficialEaF1Format, Indepe
       marshalZonesStartOffset: 48,
       marshalZoneStride: 5,
       safetyCarStatusOffset: 153,
+      numWeatherForecastSamplesOffset: 155,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 64,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 707,
+      redFlagsSettingOffset: 729,
     },
     lapData: {
       stride: 57,
@@ -341,6 +359,12 @@ export const OFFICIAL_EA_UDP_LAYOUTS: Readonly<Record<OfficialEaF1Format, Indepe
       marshalZonesStartOffset: 48,
       marshalZoneStride: 5,
       safetyCarStatusOffset: 153,
+      numWeatherForecastSamplesOffset: 155,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 64,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 707,
+      redFlagsSettingOffset: 729,
     },
     lapData: {
       stride: 57,
@@ -439,11 +463,17 @@ export const INFERRED_UDP_2026_LAYOUT: IndependentF1UdpLayoutSpec = {
     rollOffset: 50,
   },
   session: {
-    packetSize: 753,
+    packetSize: 926,
     numMarshalZonesOffset: 47,
     marshalZonesStartOffset: 48,
     marshalZoneStride: 5,
     safetyCarStatusOffset: 153,
+    numWeatherForecastSamplesOffset: 155,
+    weatherForecastStartOffset: 156,
+    weatherForecastCount: 64,
+    weatherForecastStride: 8,
+    numRedFlagPeriodsOffset: 707,
+    redFlagsSettingOffset: 729,
   },
   lapData: {
     stride: 57,

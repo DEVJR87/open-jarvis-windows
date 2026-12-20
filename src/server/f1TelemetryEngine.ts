@@ -224,11 +224,17 @@ export interface F1UdpFormatSpec {
   };
   sessionPacket: {
     minLength: number;
+    officialPacketSize: number;
     preMarshalFieldsBytes: number;
     marshalZoneCount: number;
     marshalZoneStride: number;
     numMarshalZonesOffset: number;
     safetyCarStatusOffset: number;
+    weatherForecastStartOffset: number;
+    weatherForecastCount: number;
+    weatherForecastStride: number;
+    numRedFlagPeriodsOffset: number;
+    redFlagsSettingOffset: number | null;
   };
   lapDataPacket: {
     minStride: number;
@@ -325,11 +331,17 @@ export const SUPPORTED_F1_UDP_FORMAT_SPECS: Readonly<
     },
     sessionPacket: {
       minLength: 154,
+      officialPacketSize: 644,
       preMarshalFieldsBytes: 19,
       marshalZoneCount: 21,
       marshalZoneStride: 5,
       numMarshalZonesOffset: 47,
       safetyCarStatusOffset: 153,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 56,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 643,
+      redFlagsSettingOffset: null,
     },
     lapDataPacket: {
       minStride: 48,
@@ -405,11 +417,17 @@ export const SUPPORTED_F1_UDP_FORMAT_SPECS: Readonly<
     },
     sessionPacket: {
       minLength: 154,
+      officialPacketSize: 753,
       preMarshalFieldsBytes: 19,
       marshalZoneCount: 21,
       marshalZoneStride: 5,
       numMarshalZonesOffset: 47,
       safetyCarStatusOffset: 153,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 64,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 707,
+      redFlagsSettingOffset: 729,
     },
     lapDataPacket: {
       minStride: 50,
@@ -485,11 +503,17 @@ export const SUPPORTED_F1_UDP_FORMAT_SPECS: Readonly<
     },
     sessionPacket: {
       minLength: 154,
+      officialPacketSize: 753,
       preMarshalFieldsBytes: 19,
       marshalZoneCount: 21,
       marshalZoneStride: 5,
       numMarshalZonesOffset: 47,
       safetyCarStatusOffset: 153,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 64,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 707,
+      redFlagsSettingOffset: 729,
     },
     lapDataPacket: {
       minStride: 50,
@@ -565,11 +589,17 @@ export const SUPPORTED_F1_UDP_FORMAT_SPECS: Readonly<
     },
     sessionPacket: {
       minLength: 154,
+      officialPacketSize: 926,
       preMarshalFieldsBytes: 19,
       marshalZoneCount: 21,
       marshalZoneStride: 5,
       numMarshalZonesOffset: 47,
       safetyCarStatusOffset: 153,
+      weatherForecastStartOffset: 156,
+      weatherForecastCount: 64,
+      weatherForecastStride: 8,
+      numRedFlagPeriodsOffset: 707,
+      redFlagsSettingOffset: 729,
     },
     lapDataPacket: {
       minStride: 50,
@@ -2007,6 +2037,9 @@ export interface F1LiveTelemetryState {
   numMarshalZones: number;
   marshalZones: F1MarshalZoneRecord[];
   numRedFlags: number | null;
+  redFlagCounterRecalibrationPending: boolean;
+  rdflPendingCounterFloor: number | null;
+  rdflEndedAtOverallFrame: number | null;
   redFlagActive: boolean;
   redFlagActivatedAtFrame: number | null;
   redFlagActivatedAtOverallFrame: number | null;
@@ -2243,6 +2276,9 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   numMarshalZones: 0,
   marshalZones: [],
   numRedFlags: null,
+  redFlagCounterRecalibrationPending: false,
+  rdflPendingCounterFloor: null,
+  rdflEndedAtOverallFrame: null,
   redFlagActive: false,
   redFlagActivatedAtFrame: null,
   redFlagActivatedAtOverallFrame: null,
@@ -2438,6 +2474,9 @@ interface F1RaceStateFrameSnapshot {
   overallFrameIdentifier: number;
   recordedAtMs: number;
   safetyCarStatus: number;
+  numRedFlags: number | null;
+  rdflPendingCounterFloor: number | null;
+  rdflEndedAtOverallFrame: number | null;
   redFlagActive: boolean;
   scarSafetyCarType: number | null;
   scarEventType: number | null;
@@ -2688,6 +2727,9 @@ function recordF1RaceStateFrameSnapshot(
     lastSnap.sessionUID === state.sessionUID &&
     lastSnap.frameIdentifier === normFrame &&
     lastSnap.safetyCarStatus === state.safetyCarStatus &&
+    lastSnap.numRedFlags === state.numRedFlags &&
+    lastSnap.rdflPendingCounterFloor === state.rdflPendingCounterFloor &&
+    lastSnap.rdflEndedAtOverallFrame === state.rdflEndedAtOverallFrame &&
     lastSnap.redFlagActive === state.redFlagActive &&
     lastSnap.scarSafetyCarType === state.scarSafetyCarType &&
     lastSnap.scarEventType === state.scarEventType &&
@@ -2704,6 +2746,9 @@ function recordF1RaceStateFrameSnapshot(
     overallFrameIdentifier: normOverall,
     recordedAtMs: nowMs,
     safetyCarStatus: state.safetyCarStatus,
+    numRedFlags: state.numRedFlags,
+    rdflPendingCounterFloor: state.rdflPendingCounterFloor,
+    rdflEndedAtOverallFrame: state.rdflEndedAtOverallFrame,
     redFlagActive: state.redFlagActive,
     scarSafetyCarType: state.scarSafetyCarType,
     scarEventType: state.scarEventType,
@@ -2955,6 +3000,26 @@ function pruneF1DeduplicationOnFlashback(
       f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
     }
     f1TelemetryState.scarContradictionActive = false;
+  }
+
+  // HF-F1-B / HF-F1-B.1 / HF-F1-B.2: Mantém o contador histórico `numRedFlags` e o estado de reconciliação
+  // das 3 fontes (Packet 1, RDFL e Packet 7) coerentes com o instante sobrevivente do Flashback.
+  if (
+    redFlagWasUndone ||
+    vehicleRedFlagWasUndone ||
+    sessionPacketWasUndone ||
+    undoneNeutralizationSnapshot
+  ) {
+    const latestSurvivingSnapForRedFlags =
+      raceStateFrameHistory.length > 0
+        ? raceStateFrameHistory[raceStateFrameHistory.length - 1]
+        : null;
+    f1TelemetryState.numRedFlags =
+      latestSurvivingSnapForRedFlags?.numRedFlags ?? null;
+    f1TelemetryState.rdflPendingCounterFloor =
+      latestSurvivingSnapForRedFlags?.rdflPendingCounterFloor ?? null;
+    f1TelemetryState.rdflEndedAtOverallFrame =
+      latestSurvivingSnapForRedFlags?.rdflEndedAtOverallFrame ?? null;
   }
 
   // DEF-04: Fail-closed obrigatório após qualquer Flashback — combate permanece bloqueado
@@ -7285,6 +7350,10 @@ export function invalidateF1FormatDependentState(nextFormat = 0): void {
   f1TelemetryState.carLapDataByIndex = {};
   f1TelemetryState.carStatusBriefByIndex = {};
   f1TelemetryState.numActiveCars = null;
+  f1TelemetryState.numRedFlags = null;
+  f1TelemetryState.redFlagCounterRecalibrationPending = false;
+  f1TelemetryState.rdflPendingCounterFloor = null;
+  f1TelemetryState.rdflEndedAtOverallFrame = null;
   f1TelemetryState.lastOverallFrameByPacketId = {};
   f1TelemetryState.lastFrameByPacketId = {};
   invalidateF1PlayerCarTelemetryState(f1TelemetryState.playerCarIndex);
@@ -7420,6 +7489,9 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.numMarshalZones = 0;
   f1TelemetryState.marshalZones = [];
   f1TelemetryState.numRedFlags = null;
+  f1TelemetryState.redFlagCounterRecalibrationPending = false;
+  f1TelemetryState.rdflPendingCounterFloor = null;
+  f1TelemetryState.rdflEndedAtOverallFrame = null;
   f1TelemetryState.redFlagActive = false;
   f1TelemetryState.redFlagActivatedAtFrame = null;
   f1TelemetryState.redFlagActivatedAtOverallFrame = null;
@@ -8013,6 +8085,28 @@ function processF1UdpPacketBufferInternal(
     }
   }
 
+  // HF-F1-B.1 / HF-F1-B.2: Deteção central de corte global de telemetria (>20s sem qualquer pacote UDP na mesma sessão).
+  // Preserva a necessidade de recalibrar m_numRedFlagPeriods até chegar a primeira amostra válida do contador
+  // em Packet 1, mesmo que cheguem primeiro outros pacotes (ex.: Packet 6) ou Packet 1 curto sem contador,
+  // e limpa observação obsoleta de Packet 7 (vehicleRedFlagObserved) anterior ao corte.
+  if (
+    !sessionResetTriggered &&
+    !formatChanged &&
+    f1TelemetryState.lastPacketAtMs > 0 &&
+    nowMs - f1TelemetryState.lastPacketAtMs > 20000
+  ) {
+    if (f1TelemetryState.numRedFlags !== null) {
+      f1TelemetryState.redFlagCounterRecalibrationPending = true;
+    }
+    if (f1TelemetryState.vehicleRedFlagObserved) {
+      f1TelemetryState.vehicleRedFlagObserved = false;
+      f1TelemetryState.vehicleRedFlagObservedAtFrame = null;
+      f1TelemetryState.vehicleRedFlagObservedAtOverallFrame = null;
+      f1TelemetryState.vehicleRedFlagContradictionPending = false;
+      f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
+    }
+  }
+
   // Helper seguro de resolução de Stride para pacotes por carro usando a especificação explícita do formato
   // Prioriza o officialStride do formato ativo antes de aceitar strides alternativos dentro de [minStride, maxStride].
   const resolveCarPacketBase = (
@@ -8396,6 +8490,8 @@ function processF1UdpPacketBufferInternal(
 
     // DEF-04: Apenas Packet 1 pós-Flashback (com overallFrameIdentifier >= lastFlashbackOverallFrame)
     // pode confirmar o estado global da sessão e limpar `raceStateInvalidatedByFlashback`.
+    const wasRaceStateInvalidatedByFlashback =
+      f1TelemetryState.raceStateInvalidatedByFlashback;
     if (
       f1TelemetryState.raceStateInvalidatedByFlashback &&
       (f1TelemetryState.lastFlashbackOverallFrame === null ||
@@ -8407,15 +8503,70 @@ function processF1UdpPacketBufferInternal(
       f1TelemetryState.raceStateInvalidatedByFlashback = false;
     }
 
-    // Acesso protegido ao contador numRedFlags (offset 667): apenas utilizado em sentido conservador
-    // (para bloquear combate em caso de aumento), nunca para autorizar combate.
-    if (msg.length >= 668) {
-      const rawNumRedFlags = msg.readUInt8(667);
-      if (f1TelemetryState.numRedFlags === null) {
+    // HF-F1-B / HF-F1-B.1 / HF-F1-B.2 (AUD-F1-02): Leitura format-aware do contador histórico m_numRedFlagPeriods (uint8)
+    // e reconciliação unificada das três fontes de Bandeira Vermelha (Packet 1, RDFL e Packet 7 vehicleFiaFlags === 4):
+    // - UDP 2023 (644B): offset 643 (após m_weatherForecastSamples[56] em 156..603)
+    // - UDP 2024/2025 (753B) e UDP 2026 (926B): offset 707 (m_weatherForecastSamples[64] ocupa 156..667;
+    //   offset 667 é m_weatherForecastSamples[63].m_rainPercentage; offset 729 é a definição m_redFlags).
+    // Nunca lê fora de limites nem interpreta bytes de previsão meteorológica como Direção de Corrida.
+    // Regras de segurança e reconciliação:
+    // 1) Primeira leitura ou recalibração pendente após corte global (>20s sem qualquer pacote UDP):
+    //    calibra a linha de base sem ativar suspensão nem emitir alerta falso (preserva suspensão genuína ativa).
+    // 2) Reconciliação unificada (RDFL ou Packet 7 flag=4) -> Packet 1 (durante suspensão ou pós-LGOT):
+    //    absorve apenas até rdflPendingCounterFloor; durante suspensão ativa via Packet 7 promove redFlagActive=true
+    //    sem duplicar anúncio; pós-LGOT não reativa redFlagActive; valores acima do floor ou incrementos subsequentes
+    //    disparam normalmente.
+    // 3) Robustez a descidas anómalas na mesma sessão/formato sem Flashback/recalibração:
+    //    não reduz a referência monotónica do contador (preserva recuo legítimo em Flashback/reset/recalibração).
+    const redFlagCounterOffset = sSpec.numRedFlagPeriodsOffset;
+    if (msg.length >= redFlagCounterOffset + 1) {
+      const rawNumRedFlags = msg.readUInt8(redFlagCounterOffset);
+      const pendingFloor = f1TelemetryState.rdflPendingCounterFloor;
+      const isPostLgotSample =
+        !f1TelemetryState.redFlagActive &&
+        !f1TelemetryState.vehicleRedFlagObserved &&
+        f1TelemetryState.rdflEndedAtOverallFrame !== null &&
+        compareUint32FrameOrder(
+          header.overallFrameIdentifier,
+          f1TelemetryState.rdflEndedAtOverallFrame
+        ) === 'newer';
+
+      if (
+        f1TelemetryState.numRedFlags === null ||
+        f1TelemetryState.redFlagCounterRecalibrationPending
+      ) {
+        const hadActiveSuspensionWithoutCounter =
+          !f1TelemetryState.redFlagCounterRecalibrationPending &&
+          (f1TelemetryState.redFlagActive ||
+            f1TelemetryState.vehicleRedFlagObserved);
         f1TelemetryState.numRedFlags = rawNumRedFlags;
+        f1TelemetryState.redFlagCounterRecalibrationPending = false;
+        f1TelemetryState.rdflPendingCounterFloor =
+          hadActiveSuspensionWithoutCounter && rawNumRedFlags === 0 ? 1 : null;
+        f1TelemetryState.rdflEndedAtOverallFrame = null;
       } else if (rawNumRedFlags > f1TelemetryState.numRedFlags) {
+        const reconciledByPendingRedFlag =
+          pendingFloor !== null && rawNumRedFlags <= pendingFloor;
         f1TelemetryState.numRedFlags = rawNumRedFlags;
-        if (!f1TelemetryState.redFlagActive) {
+        if (pendingFloor !== null && rawNumRedFlags >= pendingFloor) {
+          f1TelemetryState.rdflPendingCounterFloor = null;
+          f1TelemetryState.rdflEndedAtOverallFrame = null;
+        }
+        if (reconciledByPendingRedFlag) {
+          if (
+            f1TelemetryState.vehicleRedFlagObserved &&
+            !f1TelemetryState.redFlagActive
+          ) {
+            f1TelemetryState.redFlagActive = true;
+            f1TelemetryState.redFlagActivatedAtFrame = header.frameIdentifier;
+            f1TelemetryState.redFlagActivatedAtOverallFrame =
+              header.overallFrameIdentifier;
+            f1TelemetryState.restartPending = false;
+            f1TelemetryState.restartPendingSinceOverallFrame = null;
+            f1TelemetryState.scarContradictionActive = false;
+            purgeObsoleteF1CombatAlerts('red_flag_packet1', nowMs);
+          }
+        } else if (!f1TelemetryState.redFlagActive) {
           f1TelemetryState.redFlagActive = true;
           f1TelemetryState.redFlagActivatedAtFrame = header.frameIdentifier;
           f1TelemetryState.redFlagActivatedAtOverallFrame =
@@ -8440,8 +8591,20 @@ function processF1UdpPacketBufferInternal(
             );
           }
         }
-      } else {
-        f1TelemetryState.numRedFlags = rawNumRedFlags;
+      } else if (rawNumRedFlags < f1TelemetryState.numRedFlags) {
+        if (flashbackDetected || wasRaceStateInvalidatedByFlashback) {
+          f1TelemetryState.numRedFlags = rawNumRedFlags;
+          f1TelemetryState.rdflPendingCounterFloor = null;
+          f1TelemetryState.rdflEndedAtOverallFrame = null;
+        }
+      }
+
+      if (
+        isPostLgotSample &&
+        f1TelemetryState.rdflPendingCounterFloor !== null
+      ) {
+        f1TelemetryState.rdflPendingCounterFloor = null;
+        f1TelemetryState.rdflEndedAtOverallFrame = null;
       }
     }
 
@@ -9082,6 +9245,8 @@ function processF1UdpPacketBufferInternal(
       f1TelemetryState.redFlagActive = false;
       f1TelemetryState.redFlagActivatedAtFrame = null;
       f1TelemetryState.redFlagActivatedAtOverallFrame = null;
+      f1TelemetryState.rdflPendingCounterFloor = null;
+      f1TelemetryState.rdflEndedAtOverallFrame = null;
       f1TelemetryState.vehicleRedFlagObserved = false;
       f1TelemetryState.vehicleRedFlagObservedAtFrame = null;
       f1TelemetryState.vehicleRedFlagObservedAtOverallFrame = null;
@@ -9118,6 +9283,10 @@ function processF1UdpPacketBufferInternal(
         f1TelemetryState.redFlagActive = false;
         f1TelemetryState.redFlagActivatedAtFrame = null;
         f1TelemetryState.redFlagActivatedAtOverallFrame = null;
+        if (f1TelemetryState.rdflPendingCounterFloor !== null) {
+          f1TelemetryState.rdflEndedAtOverallFrame =
+            header.overallFrameIdentifier;
+        }
         f1TelemetryState.vehicleRedFlagObserved = false;
         f1TelemetryState.vehicleRedFlagObservedAtFrame = null;
         f1TelemetryState.vehicleRedFlagObservedAtOverallFrame = null;
@@ -9315,6 +9484,13 @@ function processF1UdpPacketBufferInternal(
             isCoherentWithVehicleRedFlag
           ) {
             f1TelemetryState.safetyCarStatus = F1SafetyCarStatus.NONE;
+            if (
+              f1TelemetryState.vehicleRedFlagObserved &&
+              f1TelemetryState.rdflPendingCounterFloor !== null
+            ) {
+              f1TelemetryState.rdflEndedAtOverallFrame =
+                header.overallFrameIdentifier;
+            }
             f1TelemetryState.vehicleRedFlagObserved = false;
             f1TelemetryState.vehicleRedFlagObservedAtFrame = null;
             f1TelemetryState.vehicleRedFlagObservedAtOverallFrame = null;
@@ -9364,15 +9540,40 @@ function processF1UdpPacketBufferInternal(
         );
       }
     } else if (eventCode === 'RDFL') {
+      const wasAlreadyRedFlagActive = f1TelemetryState.redFlagActive;
+      const wasAlreadyInRedFlagSuspension =
+        f1TelemetryState.redFlagActive ||
+        f1TelemetryState.vehicleRedFlagObserved;
       f1TelemetryState.redFlagActive = true;
-      f1TelemetryState.redFlagActivatedAtFrame = header.frameIdentifier;
-      f1TelemetryState.redFlagActivatedAtOverallFrame =
-        header.overallFrameIdentifier;
+      if (
+        !wasAlreadyRedFlagActive ||
+        f1TelemetryState.redFlagActivatedAtFrame === null
+      ) {
+        f1TelemetryState.redFlagActivatedAtFrame = header.frameIdentifier;
+        f1TelemetryState.redFlagActivatedAtOverallFrame =
+          header.overallFrameIdentifier;
+      }
+      if (
+        !wasAlreadyInRedFlagSuspension &&
+        f1TelemetryState.numRedFlags !== null &&
+        !f1TelemetryState.redFlagCounterRecalibrationPending
+      ) {
+        const expectedMinCounter = f1TelemetryState.numRedFlags + 1;
+        f1TelemetryState.rdflPendingCounterFloor =
+          f1TelemetryState.rdflPendingCounterFloor === null
+            ? expectedMinCounter
+            : Math.max(
+                f1TelemetryState.rdflPendingCounterFloor,
+                expectedMinCounter
+              );
+        f1TelemetryState.rdflEndedAtOverallFrame = null;
+      }
       f1TelemetryState.restartPending = false;
       f1TelemetryState.restartPendingSinceOverallFrame = null;
       f1TelemetryState.scarContradictionActive = false;
       purgeObsoleteF1CombatAlerts('event_RDFL', nowMs);
       if (
+        !wasAlreadyInRedFlagSuspension &&
         !isF1SessionInTerminalState(f1TelemetryState) &&
         f1TelemetryState.alertsEnabled
       ) {
@@ -10165,10 +10366,10 @@ function processF1UdpPacketBufferInternal(
     f1TelemetryState.packetReceivedAtMs[7] = nowMs;
     f1TelemetryState.hasCarStatusPacket = true;
     f1TelemetryState.lastCarStatusPacketAtMs = nowMs;
-    const wasEffectivelyRedFlagBefore = isF1EffectiveRedFlagActive(
-      f1TelemetryState,
-      nowMs
-    );
+    const wasAlreadyInRedFlagSuspension =
+      f1TelemetryState.redFlagActive ||
+      f1TelemetryState.vehicleRedFlagObserved ||
+      isF1EffectiveRedFlagActive(f1TelemetryState, nowMs);
     f1TelemetryState.vehicleFiaFlags = rawFiaFlag;
     f1TelemetryState.vehicleFiaFlagsLastFrame = header.frameIdentifier;
     f1TelemetryState.vehicleFiaFlagsLastOverallFrame =
@@ -10176,8 +10377,9 @@ function processF1UdpPacketBufferInternal(
     f1TelemetryState.vehicleFiaFlagsSessionUID = f1TelemetryState.sessionUID;
     // DEF-02 & DEF-04: Packet 7 (CarStatus) NUNCA limpa `raceStateInvalidatedByFlashback`, `redFlagActive` (RDFL/Packet 1),
     // `restartPending`, `scarContradictionActive`, nem sintetiza `scarEventType = 3` a partir de `vehicleFiaFlags === 1`.
-    // P1-01 (F1.6-B HF01): `vehicleFiaFlags === 4` (Bandeira Vermelha) é integrado na avaliação autoritativa de Race Control,
-    // purga imediatamente alertas ofensivos e exige reconciliação coerente antes de regressar a GREEN.
+    // P1-01 (F1.6-B HF01) & HF-F1-B.2: `vehicleFiaFlags === 4` (Bandeira Vermelha) participa na reconciliação unificada
+    // das 3 fontes (Packet 1, RDFL e Packet 7), purga imediatamente alertas ofensivos, regista o teto de contador
+    // pendente da mesma suspensão e exige reconciliação coerente antes de regressar a GREEN.
     if (rawFiaFlag === 4) {
       f1TelemetryState.vehicleRedFlagObserved = true;
       f1TelemetryState.vehicleRedFlagObservedAtFrame = header.frameIdentifier;
@@ -10185,9 +10387,24 @@ function processF1UdpPacketBufferInternal(
         header.overallFrameIdentifier;
       f1TelemetryState.vehicleRedFlagContradictionPending = false;
       f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
+      if (
+        !wasAlreadyInRedFlagSuspension &&
+        f1TelemetryState.numRedFlags !== null &&
+        !f1TelemetryState.redFlagCounterRecalibrationPending
+      ) {
+        const expectedMinCounter = f1TelemetryState.numRedFlags + 1;
+        f1TelemetryState.rdflPendingCounterFloor =
+          f1TelemetryState.rdflPendingCounterFloor === null
+            ? expectedMinCounter
+            : Math.max(
+                f1TelemetryState.rdflPendingCounterFloor,
+                expectedMinCounter
+              );
+        f1TelemetryState.rdflEndedAtOverallFrame = null;
+      }
       purgeObsoleteF1CombatAlerts('vehicle_fia_red', nowMs);
       if (
-        !wasEffectivelyRedFlagBefore &&
+        !wasAlreadyInRedFlagSuspension &&
         !isF1SessionInTerminalState(f1TelemetryState) &&
         f1TelemetryState.alertsEnabled
       ) {
@@ -10239,6 +10456,10 @@ function processF1UdpPacketBufferInternal(
       if (rawFiaFlag === 1 && hasNewerCoherentGreenSession) {
         f1TelemetryState.vehicleRedFlagGreenConfirmCount += 1;
         if (f1TelemetryState.vehicleRedFlagGreenConfirmCount >= 2) {
+          if (f1TelemetryState.rdflPendingCounterFloor !== null) {
+            f1TelemetryState.rdflEndedAtOverallFrame =
+              header.overallFrameIdentifier;
+          }
           f1TelemetryState.vehicleRedFlagObserved = false;
           f1TelemetryState.vehicleRedFlagObservedAtFrame = null;
           f1TelemetryState.vehicleRedFlagObservedAtOverallFrame = null;
