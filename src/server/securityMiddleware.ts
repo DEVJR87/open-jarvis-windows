@@ -993,8 +993,9 @@ export function createJarvisApiAuthMiddleware(
     }
 
     // 4. Rate limiting por categoria de endpoint
+    const isF1TelemetryPollRoute =
+      method === 'GET' && req.path === '/telemetry';
     const isHighFrequencyRoute =
-      req.path === '/telemetry' ||
       req.path === '/state' ||
       req.path === '/pc-catalog' ||
       req.path === '/greeting' ||
@@ -1004,7 +1005,9 @@ export function createJarvisApiAuthMiddleware(
       method === 'GET' && req.path === '/f1-overlay/status';
     const isF1RadioAckRoute = req.path === '/f1/radio-ack';
 
-    const allowed = isHighFrequencyRoute
+    const allowed = isF1TelemetryPollRoute
+      ? checkRateLimit(req, 'f1-telemetry-poll', 420)
+      : isHighFrequencyRoute
       ? checkRateLimit(req, 'high-freq', 240)
       : isF1OverlayStatusRoute
       ? checkRateLimit(req, 'f1-overlay-status', 240)
