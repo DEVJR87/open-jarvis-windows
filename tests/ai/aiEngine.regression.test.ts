@@ -821,6 +821,212 @@ describe('Block 2 — STARK CORE HF03 Regression Shield (aiEngine.ts)', () => {
     assert.deepEqual(triedModels, ['gemini-3-flash-preview']);
   });
 
+  it('F-03 migration (positive): redacts Authorization Bearer tokens across casing, spacing, separators, quotes, and multiple headers while preserving other API key protections', () => {
+    const tok1 = 'SYNTHETIC_SECRET_BEARER_TOKEN_987654321';
+    const tok2 = 'syn_jwt_hdr.syn_jwt_payload.syn_jwt_sig';
+    const tok3 = 'shortTok1';
+    const tok4 = 'SYNTHETIC_HEADER_QUOTED_99';
+
+    // Exact F-03 bug scenario: Authorization: Bearer <token>
+    const singleHeader = redactSensitiveText(`HTTP 401 Authorization: Bearer ${tok1} on request`);
+    assert.equal(singleHeader.includes(tok1), false);
+    assert.ok(singleHeader.includes('Bearer [REDACTED]'));
+    assert.ok(singleHeader.includes('HTTP 401'));
+    assert.ok(singleHeader.includes('on request'));
+
+    // Variations: casing, tabs/extra spaces, "=" separator, quoted JSON header, short token, multiple headers on one & multiple lines
+    const multiHeaderInput = [
+      `authorization=bearer   ${tok2};`,
+      `AUTHORIZATION : \t BeArEr ${tok3}`,
+      `{"Authorization": "Bearer ${tok4}", "x-goog-api-key": "${SYNTHETIC_VERTEX_KEY}"}`,
+      `url=https://example.invalid/v1?key=${SYNTHETIC_DEV_KEY}&ok=1 api_key=SYNTHETIC_PLAIN_APIKEY`,
+    ].join('\n');
+
+    const redactedMulti = redactSensitiveText(multiHeaderInput);
+    for (const secret of [tok2, tok3, tok4, SYNTHETIC_VERTEX_KEY, SYNTHETIC_DEV_KEY, 'SYNTHETIC_PLAIN_APIKEY']) {
+      assert.equal(redactedMulti.includes(secret), false, `Expected secret to be redacted: ${secret}`);
+    }
+    assert.ok(redactedMulti.includes('&ok=1'));
+    assert.ok(redactedMulti.includes('https://example.invalid/v1?key=[REDACTED]&ok=1'));
+    assert.ok(redactedMulti.includes('{"Authorization": "Bearer [REDACTED]"'));
+
+    // Ensure non-Bearer Authorization opaque value and bare Bearer remain redacted
+    const mixedInput = 'Authorization: SYNTHETIC_OPAQUE_AUTH Bearer synBareToken_887766';
+    const mixedRedacted = redactSensitiveText(mixedInput);
+    assert.equal(mixedRedacted.includes('SYNTHETIC_OPAQUE_AUTH'), false);
+    assert.equal(mixedRedacted.includes('synBareToken_887766'), false);
+
+    // Ensure GeminiEngineError constructor and classifyGeminiError also redact Authorization: Bearer
+    const thrown = new GeminiEngineError(
+      `Upstream failed Authorization: Bearer ${tok1}`,
+      'auth_invalid',
+      401
+    );
+    assert.equal(thrown.message.includes(tok1), false);
+    assert.ok(thrown.message.includes('Bearer [REDACTED]'));
+  });
+
+  it('F-03 migration (negative & non-over-redaction): preserves non-sensitive prose, newline boundaries, and safe diagnostics', () => {
+    assert.equal(redactSensitiveText(''), '');
+
+    const safeProse = 'The bearer of telemetry updates reported HTTP 200 status=ok lap=5';
+    assert.equal(redactSensitiveText(safeProse), safeProse);
+
+    const safePt = 'O sistema bearer está operacional sem erros de autenticação.';
+    assert.equal(redactSensitiveText(safePt), safePt);
+
+    // Horizontal whitespace guard: malformed header ending at newline must not swallow next line
+    const newlineSeparated = 'Authorization: Bearer\nHost: localhost.invalid\nStatus: 401';
+    const newlineRedacted = redactSensitiveText(newlineSeparated);
+    assert.ok(newlineRedacted.includes('Host: localhost.invalid'));
+    assert.ok(newlineRedacted.includes('Status: 401'));
+  });
+
+  it('F-03.1 idempotency: repeated invocations produce byte-identical output without extra brackets across Bearer, headers, query, and API keys', () => {
+    const samples = [
+      'Authorization: Bearer SYNTHETIC_SECRET_BEARER_TOKEN_987654321',
+      'HTTP 401 Authorization: Bearer syn_tok_123.',
+      '{"Authorization": "Bearer syn_json_tok_456"}',
+      `x-goog-api-key: ${SYNTHETIC_VERTEX_KEY} api_key=SYNTHETIC_RAW_KEY`,
+      `https://example.invalid/v1?key=${SYNTHETIC_DEV_KEY}&ok=1`,
+      'Authorization: SYNTHETIC_OPAQUE_AUTH Bearer synBareToken_887766',
+      'Bearer authentication is required.',
+      `Standalone ${SYNTHETIC_DEV_KEY} and ${SYNTHETIC_VERTEX_KEY}.`,
+    ];
+
+    for (const sample of samples) {
+      const pass1 = redactSensitiveText(sample);
+      const pass2 = redactSensitiveText(pass1);
+      const pass3 = redactSensitiveText(pass2);
+      assert.equal(pass2, pass1, `Expected 2nd pass idempotency for: ${sample}`);
+      assert.equal(pass3, pass1, `Expected 3rd pass idempotency for: ${sample}`);
+      assert.equal(pass1.includes('[REDACTED]]'), false, `Unexpected double bracket in: ${pass1}`);
+    }
+  });
+
+  it('F-03.1 composite credentials: redacts composite Bearer and API-key payloads completely with zero remaining fragments or suffixes', () => {
+    const cases = [
+      {
+        input: `Authorization: Bearer ${SYNTHETIC_DEV_KEY}.extraSuffix/tail+123==`,
+        forbidden: [SYNTHETIC_DEV_KEY, 'extraSuffix', 'tail+123=='],
+      },
+      {
+        input: `Authorization: Bearer synPrefix.${SYNTHETIC_VERTEX_KEY}.synSuffix_99`,
+        forbidden: ['synPrefix', SYNTHETIC_VERTEX_KEY, 'synSuffix_99'],
+      },
+      {
+        input: `x-goog-api-key: ${SYNTHETIC_VERTEX_KEY}.compositeTail_42`,
+        forbidden: [SYNTHETIC_VERTEX_KEY, 'compositeTail_42'],
+      },
+      {
+        input: `https://example.invalid/v1?key=${SYNTHETIC_DEV_KEY}~comp.suffix_77&safe=ok`,
+        forbidden: [SYNTHETIC_DEV_KEY, 'comp.suffix_77'],
+        required: ['&safe=ok'],
+      },
+      {
+        input: `Bearer ${SYNTHETIC_DEV_KEY}:subPart/abc+def==`,
+        forbidden: [SYNTHETIC_DEV_KEY, 'subPart', 'abc+def=='],
+      },
+      {
+        input: `Standalone synWrap_${SYNTHETIC_DEV_KEY}.tailPart99.`,
+        forbidden: ['synWrap_', SYNTHETIC_DEV_KEY, 'tailPart99'],
+        required: ['Standalone [REDACTED_API_KEY].'],
+      },
+    ];
+
+    for (const tc of cases) {
+      const out = redactSensitiveText(tc.input);
+      assert.equal(redactSensitiveText(out), out, `Composite output must also be idempotent: ${out}`);
+      for (const fragment of tc.forbidden) {
+        assert.equal(out.includes(fragment), false, `Exposed fragment '${fragment}' in: ${out}`);
+      }
+      for (const req of tc.required ?? []) {
+        assert.ok(out.includes(req), `Missing expected preserved text '${req}' in: ${out}`);
+      }
+    }
+  });
+
+  it('F-03.1 prose preservation & security priority: keeps legitimate Bearer messages intact while redacting ambiguous or real credentials', () => {
+    const legitimateSamples = [
+      'Bearer authentication is required.',
+      'Bearer Authentication failed on upstream check.',
+      'Bearer credentials are missing from request context.',
+      'Bearer authorization header required before playback.',
+      'O protocolo Bearer autenticação obrigatória está ativo.',
+    ];
+    for (const msg of legitimateSamples) {
+      assert.equal(redactSensitiveText(msg), msg, `False positive redaction on: ${msg}`);
+    }
+
+    // Security priority: explicit Authorization: Bearer redacts any token (even pure lowercase),
+    // and bare Bearer redacts ambiguous credentials (mixed-case, ALL_CAPS, digits, symbols, >=20 chars)
+    const mustRedact = [
+      { input: 'Authorization: Bearer lowercasevalue', secret: 'lowercasevalue' },
+      { input: 'Bearer ALLCAPSTOKENSECRET', secret: 'ALLCAPSTOKENSECRET' },
+      { input: 'Bearer MixedCaseSecretTok', secret: 'MixedCaseSecretTok' },
+      { input: 'Bearer token-with-hyphens', secret: 'token-with-hyphens' },
+      { input: 'Bearer tok_with_underscores', secret: 'tok_with_underscores' },
+      { input: 'Bearer superlongopaquelowercasetoken', secret: 'superlongopaquelowercasetoken' },
+    ];
+    for (const tc of mustRedact) {
+      const out = redactSensitiveText(tc.input);
+      assert.equal(out.includes(tc.secret), false, `Failed to redact '${tc.secret}' in: ${out}`);
+      assert.ok(out.includes('Bearer [REDACTED]'));
+    }
+  });
+
+  it('F-03.2 ambiguous bare Bearer protection: redacts alphabetic, short, and isolated ambiguous tokens while preserving explicit linguistic prose', () => {
+    const ambiguousAlphabeticAndShort = [
+      { input: 'Bearer abcdefghij', secret: 'abcdefghij' },
+      { input: 'Bearer secretalphabetictoken', secret: 'secretalphabetictoken' },
+      { input: 'Bearer Lowercasealpha', secret: 'Lowercasealpha' },
+      { input: 'Bearer mybearersecret', secret: 'mybearersecret' },
+      { input: 'HTTP 401 Bearer secretvalue on request', secret: 'secretvalue' },
+      { input: 'Bearer tok', secret: 'tok' },
+      { input: 'Bearer abc123', secret: 'abc123' },
+      { input: 'Bearer token', secret: 'token' },
+      { input: 'Bearer status', secret: 'status' },
+      { input: 'Bearer AUTHENTICATION', secret: 'AUTHENTICATION' },
+      { input: 'Authorization: Bearer authentication', secret: 'authentication' },
+    ];
+
+    for (const tc of ambiguousAlphabeticAndShort) {
+      const pass1 = redactSensitiveText(tc.input);
+      const pass2 = redactSensitiveText(pass1);
+      assert.equal(pass2, pass1, `Expected idempotency for: ${tc.input}`);
+      assert.equal(pass1.includes(tc.secret), false, `Leaked ambiguous secret '${tc.secret}' in: ${pass1}`);
+      assert.ok(pass1.includes('Bearer [REDACTED]'), `Expected Bearer [REDACTED] in: ${pass1}`);
+    }
+
+    const explicitLinguisticProse = [
+      'Bearer authentication is required.',
+      'Use Bearer authentication.',
+      'Bearer token is required for playback.',
+      'The bearer of telemetry updates reported HTTP 200 status=ok lap=5',
+      'O sistema bearer está operacional sem erros de autenticação.',
+      'O protocolo Bearer autenticação obrigatória está ativo.',
+    ];
+    for (const msg of explicitLinguisticProse) {
+      const pass1 = redactSensitiveText(msg);
+      assert.equal(pass1, msg, `False positive redaction on explicit prose: ${msg}`);
+      assert.equal(redactSensitiveText(pass1), msg);
+    }
+  });
+
+  it('F-03.3: surrounding words never qualify an ambiguous HTTP error as safe prose', () => {
+    for (const word of ['status', 'authentication', 'token', 'in', 'required']) {
+      const expected = 'HTTP 401 Bearer [REDACTED] on request';
+      const out = redactSensitiveText(`HTTP 401 Bearer ${word} on request`);
+      assert.equal(out, expected);
+      assert.equal(redactSensitiveText(out), expected);
+    }
+    const prose = 'Bearer authentication is required.';
+    assert.equal(redactSensitiveText(prose + '\r\nAuthorization: Bearer status'),
+      prose + '\r\nAuthorization: Bearer [REDACTED]');
+    assert.equal(redactSensitiveText('HTTP 401 Bearer token is invalid'),
+      'HTTP 401 Bearer [REDACTED] is invalid');
+  });
+
   it('negative control: confirms zero unauthorized external network attempts occurred across entire AI suite', () => {
     const metrics = getNetworkGuardMetrics();
     assert.equal(metrics.blockedExternalAttempts, 0);

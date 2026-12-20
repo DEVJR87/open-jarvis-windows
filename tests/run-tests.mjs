@@ -26,7 +26,7 @@ export const MANDATORY_SUITE_INVENTORY = {
   ai: {
     dir: 'ai',
     requiredFiles: ['ai/aiEngine.regression.test.ts'],
-    minTests: 19,
+    minTests: 26,
   },
   memory: {
     dir: 'memory',
@@ -65,7 +65,7 @@ export const MANDATORY_SUITE_INVENTORY = {
   diagnostics: {
     dir: 'diagnostics',
     requiredFiles: ['diagnostics/known-issues.diagnostic.test.ts'],
-    minTests: 7,
+    minTests: 6,
   },
 };
 
