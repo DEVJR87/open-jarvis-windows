@@ -76,6 +76,7 @@ describe('Block 4 — B12 & B16: Permanent Offline JSONL Replays, Track Map Clos
     let sawFullScCombatBlocked = false;
     let sawPitEntry = false;
     let sawInPit = false;
+    let sawPitCarPosZeroTransition = false;
     let sawPitExitRecovery = false;
     let sawGapRecovery = false;
     let sawPenaltyRecorded = false;
@@ -133,6 +134,14 @@ describe('Block 4 — B12 & B16: Permanent Offline JSONL Replays, Track Map Clos
         assert.equal(outcome.accepted, true);
         assert.equal(f1TelemetryState.pitStatus, 2);
         sawInPit = true;
+      }
+
+      if (scenario === 'pit_car_pos_zero_transition') {
+        assert.equal(outcome.accepted, true);
+        assert.equal(outcome.reason, 'none');
+        assert.equal(f1TelemetryState.pitStatus, 2);
+        assert.equal(f1TelemetryState.position, 0);
+        sawPitCarPosZeroTransition = true;
       }
 
       if (scenario === 'pit_exit_recovery') {
@@ -216,6 +225,7 @@ describe('Block 4 — B12 & B16: Permanent Offline JSONL Replays, Track Map Clos
     assert.equal(sawFullScCombatBlocked, true);
     assert.equal(sawPitEntry, true);
     assert.equal(sawInPit, true);
+    assert.equal(sawPitCarPosZeroTransition, true);
     assert.equal(sawPitExitRecovery, true);
     assert.equal(sawGapRecovery, true);
     assert.equal(sawPenaltyRecorded, true);
@@ -224,8 +234,8 @@ describe('Block 4 — B12 & B16: Permanent Offline JSONL Replays, Track Map Clos
     assert.equal(sawFinalClassificationCoherence, true);
     assert.equal(sawSessionSwitchReset, true);
 
-    // Verify expected rejections occurred deterministically
-    assert.equal(rejectedByScenario['pit_car_pos_zero_transition'], 'layout_unverified');
+    // Verify expected acceptances and rejections occurred deterministically (P1-02 fixed seq 18)
+    assert.equal(rejectedByScenario['pit_car_pos_zero_transition'], undefined);
     assert.equal(rejectedByScenario['duplicate_frame_test'], 'duplicate_frame');
     assert.equal(rejectedByScenario['out_of_order_frame_test'], 'out_of_order_frame');
     assert.ok(seenScenarios.size >= 12);
@@ -233,11 +243,11 @@ describe('Block 4 — B12 & B16: Permanent Offline JSONL Replays, Track Map Clos
     // Also verify batch helper `replayUdpPacketsOffline` produces identical totals
     const batchSummary = replayUdpPacketsOffline(records, 1_760_150_000_000);
     assert.equal(batchSummary.totalPackets, 30);
-    assert.equal(batchSummary.acceptedPackets, 27);
-    assert.equal(batchSummary.rejectedPackets, 3);
+    assert.equal(batchSummary.acceptedPackets, 28);
+    assert.equal(batchSummary.rejectedPackets, 2);
     assert.equal(batchSummary.rejectReasons['duplicate_frame'], 1);
     assert.equal(batchSummary.rejectReasons['out_of_order_frame'], 1);
-    assert.equal(batchSummary.rejectReasons['layout_unverified'], 1);
+    assert.equal(batchSummary.rejectReasons['layout_unverified'] ?? 0, 0);
   });
 
   it('replays permanent UDP 2026 (inferred) multi-lap JSONL verifying Track Map closure, Flashback pending pruning, post-Flashback recovery, and HUD/Overlay coherence', () => {

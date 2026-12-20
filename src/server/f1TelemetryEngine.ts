@@ -1458,14 +1458,17 @@ interface F1TrackedPositionAlert {
   targetPosition: number;
   sessionUID: string;
   queueEpoch: number;
+  positionEpoch: number;
   queuedAtMs: number;
   kind: 'lock' | 'pit_exit' | 'lap_summary' | 'position_change';
 }
 
 const F1_MAX_TRACKED_POSITION_ALERTS = 24;
 let trackedPositionAlerts: F1TrackedPositionAlert[] = [];
+let positionReferenceEpoch = 0;
 
 function clearF1TrackedPositionAlerts(resetConfirmedBaseline = true): void {
+  positionReferenceEpoch += 1;
   trackedPositionAlerts = [];
   f1TelemetryState.lastQueuedPosition = 0;
   f1TelemetryState.positionReferenceAmbiguous = false;
@@ -1486,6 +1489,7 @@ function recordF1TrackedPositionAlert(
     targetPosition,
     sessionUID: f1TelemetryState.sessionUID,
     queueEpoch: f1TelemetryState.radioQueueEpoch,
+    positionEpoch: positionReferenceEpoch,
     queuedAtMs: nowMs,
     kind,
   });
@@ -1493,6 +1497,51 @@ function recordF1TrackedPositionAlert(
     trackedPositionAlerts.shift();
   }
   f1TelemetryState.lastQueuedPosition = targetPosition;
+}
+
+function invalidateStalePositionBaselineOnSilentSync(
+  syncedCarPos: number,
+  nowMs: number,
+  options?: { preserveMatchingCurrentTickAlerts?: boolean }
+): void {
+  if (syncedCarPos < 1) return;
+  const activeUid = f1TelemetryState.sessionUID;
+  const confirmedDiverges =
+    f1TelemetryState.lastAnnouncedPosition > 0 &&
+    f1TelemetryState.lastAnnouncedPosition !== syncedCarPos;
+  const trackedDiverges = trackedPositionAlerts.some(
+    (entry) =>
+      entry.positionEpoch === positionReferenceEpoch &&
+      (!activeUid || !entry.sessionUID || entry.sessionUID === activeUid) &&
+      entry.targetPosition !== syncedCarPos
+  );
+  if (!confirmedDiverges && !trackedDiverges) {
+    return;
+  }
+
+  cancelSupersededQueuedPositionAlerts(syncedCarPos, nowMs);
+  const nextEpoch = positionReferenceEpoch + 1;
+  positionReferenceEpoch = nextEpoch;
+
+  if (options?.preserveMatchingCurrentTickAlerts) {
+    const kept: F1TrackedPositionAlert[] = [];
+    for (const entry of trackedPositionAlerts) {
+      if (
+        entry.targetPosition === syncedCarPos &&
+        entry.queuedAtMs === nowMs &&
+        (!activeUid || !entry.sessionUID || entry.sessionUID === activeUid)
+      ) {
+        kept.push({ ...entry, positionEpoch: nextEpoch });
+      }
+    }
+    trackedPositionAlerts = kept;
+  } else {
+    trackedPositionAlerts = [];
+  }
+
+  // P1-02.1: Invalidar referência obsoleta sem nunca promover posição silenciosa não reproduzida a PLAYED
+  f1TelemetryState.lastAnnouncedPosition = 0;
+  f1TelemetryState.positionReferenceAmbiguous = true;
 }
 
 function applyF1RadioDeliveryAckToPositionTracker(
@@ -1513,6 +1562,10 @@ function applyF1RadioDeliveryAckToPositionTracker(
   );
   if (idx === -1) return;
   const entry = trackedPositionAlerts[idx];
+  if (entry.positionEpoch !== positionReferenceEpoch) {
+    trackedPositionAlerts.splice(idx, 1);
+    return;
+  }
   if (rec.state === 'PLAYED') {
     f1TelemetryState.lastAnnouncedPosition = entry.targetPosition;
     f1TelemetryState.positionReferenceAmbiguous = false;
@@ -1582,6 +1635,9 @@ function reconcileF1PositionAnnouncementReference(nowMs = Date.now()): {
 
   for (const entry of trackedPositionAlerts) {
     if (activeUid && entry.sessionUID && entry.sessionUID !== activeUid) {
+      continue;
+    }
+    if (entry.positionEpoch !== positionReferenceEpoch) {
       continue;
     }
     const rec = getRadioAlertDeliveryRecord(entry.alertId, nowMs);
@@ -2056,6 +2112,9 @@ export interface F1LiveTelemetryState {
   lockedHeaderSize: number;
   lockedCarStride: number;
   lockedPosOffset: number;
+  lockedLapNumCars: number;
+  lockedLapTrailBytes: number;
+  lockedLapMinBytes: number;
   pendingVoiceAlerts: F1VoiceAlertItem[];
   lastEnqueuedAlertText: string;
   lastEnqueuedAlertAtMs: number;
@@ -2285,6 +2344,9 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   lockedHeaderSize: -1,
   lockedCarStride: -1,
   lockedPosOffset: -1,
+  lockedLapNumCars: -1,
+  lockedLapTrailBytes: -1,
+  lockedLapMinBytes: -1,
   pendingVoiceAlerts: [],
   lastEnqueuedAlertText: '',
   lastEnqueuedAlertAtMs: 0,
@@ -6563,6 +6625,246 @@ function pickF1NeutralPositionCallout(
   );
 }
 
+interface LapDataGridValidationResult {
+  valid: boolean;
+  reason?: 'payload_truncated' | 'layout_unverified';
+  playerPos: number;
+  playerLap: number;
+  playerPit: number;
+  playerStops: number;
+  playerSector: number;
+  playerInvalid: number;
+  otherPositionedCars: number;
+  hasZeroPosStructuralCorroboration: boolean;
+}
+
+function validateLapDataGridStructure(
+  msg: Buffer,
+  formatSpec: F1UdpFormatSpec,
+  headerSize: number,
+  carStride: number,
+  posOffset: number,
+  playerCarIdx: number,
+  expectedNumCars?: number,
+  expectedMinPacketBytes?: number
+): LapDataGridValidationResult {
+  const resolvedNumCars =
+    typeof expectedNumCars === 'number' && expectedNumCars > 0
+      ? Math.min(formatSpec.maxCars, expectedNumCars)
+      : formatSpec.maxCars;
+
+  if (playerCarIdx < 0 || playerCarIdx >= resolvedNumCars) {
+    return {
+      valid: false,
+      reason: 'layout_unverified',
+      playerPos: 0,
+      playerLap: 0,
+      playerPit: 0,
+      playerStops: 0,
+      playerSector: 0,
+      playerInvalid: 0,
+      otherPositionedCars: 0,
+      hasZeroPosStructuralCorroboration: false,
+    };
+  }
+
+  const officialExpectedLen =
+    formatSpec.headerSize +
+    formatSpec.maxCars * formatSpec.lapDataPacket.officialStride +
+    2;
+  const resolvedMinPacketBytes =
+    typeof expectedMinPacketBytes === 'number' && expectedMinPacketBytes > 0
+      ? expectedMinPacketBytes
+      : headerSize + resolvedNumCars * carStride;
+
+  if (msg.length < resolvedMinPacketBytes) {
+    return {
+      valid: false,
+      reason: 'payload_truncated',
+      playerPos: 0,
+      playerLap: 0,
+      playerPit: 0,
+      playerStops: 0,
+      playerSector: 0,
+      playerInvalid: 0,
+      otherPositionedCars: 0,
+      hasZeroPosStructuralCorroboration: false,
+    };
+  }
+
+  const playerBase = headerSize + playerCarIdx * carStride;
+  if (
+    playerBase + carStride > msg.length ||
+    playerBase + posOffset + 5 >= msg.length
+  ) {
+    return {
+      valid: false,
+      reason: 'payload_truncated',
+      playerPos: 0,
+      playerLap: 0,
+      playerPit: 0,
+      playerStops: 0,
+      playerSector: 0,
+      playerInvalid: 0,
+      otherPositionedCars: 0,
+      hasZeroPosStructuralCorroboration: false,
+    };
+  }
+
+  const playerPos = msg.readUInt8(playerBase + posOffset);
+  const playerLap = msg.readUInt8(playerBase + posOffset + 1);
+  const playerPit = msg.readUInt8(playerBase + posOffset + 2);
+  const playerStops = msg.readUInt8(playerBase + posOffset + 3);
+  const playerSector = msg.readUInt8(playerBase + posOffset + 4);
+  const playerInvalid = msg.readUInt8(playerBase + posOffset + 5);
+  const playerGridPos =
+    playerBase + posOffset + 11 < msg.length
+      ? msg.readUInt8(playerBase + posOffset + 11)
+      : 0;
+  const playerDriverStatus =
+    playerBase + posOffset + 12 < msg.length
+      ? msg.readUInt8(playerBase + posOffset + 12)
+      : 255;
+  const playerResultStatus =
+    playerBase + posOffset + 13 < msg.length
+      ? msg.readUInt8(playerBase + posOffset + 13)
+      : 255;
+
+  if (
+    playerPos < 0 ||
+    playerPos > resolvedNumCars ||
+    playerLap > 200 ||
+    playerPit > 3 ||
+    playerStops > 25 ||
+    playerSector > 3 ||
+    playerInvalid > 1
+  ) {
+    return {
+      valid: false,
+      reason: 'layout_unverified',
+      playerPos,
+      playerLap,
+      playerPit,
+      playerStops,
+      playerSector,
+      playerInvalid,
+      otherPositionedCars: 0,
+      hasZeroPosStructuralCorroboration: false,
+    };
+  }
+
+  const isOfficialExactLen = msg.length === officialExpectedLen;
+  const expectedCarsToValidate = resolvedNumCars;
+
+  if (expectedCarsToValidate <= playerCarIdx) {
+    return {
+      valid: false,
+      reason: 'layout_unverified',
+      playerPos,
+      playerLap,
+      playerPit,
+      playerStops,
+      playerSector,
+      playerInvalid,
+      otherPositionedCars: 0,
+      hasZeroPosStructuralCorroboration: false,
+    };
+  }
+
+  let otherPositionedCars = 0;
+  for (let c = 0; c < expectedCarsToValidate; c++) {
+    const base = headerSize + c * carStride;
+    if (base + carStride > msg.length || base + posOffset + 5 >= msg.length) {
+      return {
+        valid: false,
+        reason: 'payload_truncated',
+        playerPos,
+        playerLap,
+        playerPit,
+        playerStops,
+        playerSector,
+        playerInvalid,
+        otherPositionedCars,
+        hasZeroPosStructuralCorroboration: false,
+      };
+    }
+    const p = msg.readUInt8(base + posOffset);
+    const l = msg.readUInt8(base + posOffset + 1);
+    const pit = msg.readUInt8(base + posOffset + 2);
+    const stops = msg.readUInt8(base + posOffset + 3);
+    const sec = msg.readUInt8(base + posOffset + 4);
+    const inv = msg.readUInt8(base + posOffset + 5);
+    if (
+      p > resolvedNumCars ||
+      l > 200 ||
+      pit > 3 ||
+      stops > 25 ||
+      sec > 3 ||
+      inv > 1
+    ) {
+      return {
+        valid: false,
+        reason: 'layout_unverified',
+        playerPos,
+        playerLap,
+        playerPit,
+        playerStops,
+        playerSector,
+        playerInvalid,
+        otherPositionedCars,
+        hasZeroPosStructuralCorroboration: false,
+      };
+    }
+    if (c !== playerCarIdx && p >= 1) {
+      otherPositionedCars += 1;
+    }
+  }
+
+  // P1-02 + P1-02.1: Se playerPos === 0, exigir corroboração estrutural multi-campo ou multi-carro
+  // tanto antes como depois do layout lock (rejeita payloads zerados mesmo com tamanho oficial).
+  const hasOfficialZeroPosCorroboration =
+    playerPos >= 1 ||
+    otherPositionedCars >= 1 ||
+    ((playerBase + posOffset + 12 >= msg.length || playerDriverStatus <= 4) &&
+      playerResultStatus >= 1 &&
+      playerResultStatus <= 7 &&
+      (playerLap >= 1 ||
+        playerPit >= 1 ||
+        (playerGridPos >= 1 && playerGridPos <= formatSpec.maxCars)));
+  const hasZeroPosStructuralCorroboration = isOfficialExactLen
+    ? hasOfficialZeroPosCorroboration
+    : playerPos >= 1
+    ? true
+    : otherPositionedCars >= 2;
+
+  if (!hasZeroPosStructuralCorroboration) {
+    return {
+      valid: false,
+      reason: 'layout_unverified',
+      playerPos,
+      playerLap,
+      playerPit,
+      playerStops,
+      playerSector,
+      playerInvalid,
+      otherPositionedCars,
+      hasZeroPosStructuralCorroboration: false,
+    };
+  }
+
+  return {
+    valid: true,
+    playerPos,
+    playerLap,
+    playerPit,
+    playerStops,
+    playerSector,
+    playerInvalid,
+    otherPositionedCars,
+    hasZeroPosStructuralCorroboration: true,
+  };
+}
+
 function detectLapDataLayout(
   msg: Buffer,
   formatSpec: F1UdpFormatSpec
@@ -6572,6 +6874,8 @@ function detectLapDataLayout(
   posOffset: number;
   playerCarIdx: number;
   numCars: number;
+  trailBytes: number;
+  minPacketBytes: number;
 } | null {
   const candidateCarCounts = formatSpec.candidateCarCounts;
   const candidateHeaders = [formatSpec.headerSize, 28, 30, 24, 31, 32];
@@ -6590,57 +6894,29 @@ function detectLapDataLayout(
     const stride = formatSpec.lapDataPacket.officialStride;
     const off = formatSpec.lapDataPacket.officialPosOffset;
     const numCars = formatSpec.maxCars;
+    const trailBytes = 2;
+    const minPacketBytes = h + numCars * stride + trailBytes;
     const pIdx = msg.readUInt8(27);
-    if (pIdx < numCars) {
-      const playerBase = h + pIdx * stride;
-      if (playerBase + off + 5 < msg.length) {
-        const playerPos = msg.readUInt8(playerBase + off);
-        const playerLap = msg.readUInt8(playerBase + off + 1);
-        const playerPit = msg.readUInt8(playerBase + off + 2);
-        const playerStops = msg.readUInt8(playerBase + off + 3);
-        const playerSector = msg.readUInt8(playerBase + off + 4);
-        const playerInvalid = msg.readUInt8(playerBase + off + 5);
-        if (
-          playerPos >= 1 &&
-          playerPos <= numCars &&
-          playerLap <= 200 &&
-          playerPit <= 3 &&
-          playerStops <= 25 &&
-          playerSector <= 3 &&
-          playerInvalid <= 1
-        ) {
-          // INT-01 HOTFIX 02 (H2-P2-02): Separa a validação estrutural do layout binário
-          // da consistência transitória da classificação. Um carPosition duplicado num pacote
-          // de tamanho/formato oficial (ex.: arranque Volta 1 / transição de boxes) NÃO invalida
-          // o layout binário; a ambiguidade posicional é tratada a jusante sem inventar posições.
-          let validOfficialGrid = true;
-          for (let c = 0; c < numCars; c++) {
-            const base = h + c * stride;
-            if (base + off + 5 >= msg.length) {
-              validOfficialGrid = false;
-              break;
-            }
-            const p = msg.readUInt8(base + off);
-            if (p === 0) continue;
-            const pit = msg.readUInt8(base + off + 2);
-            const sec = msg.readUInt8(base + off + 4);
-            const inv = msg.readUInt8(base + off + 5);
-            if (p > numCars || pit > 3 || sec > 3 || inv > 1) {
-              validOfficialGrid = false;
-              break;
-            }
-          }
-          if (validOfficialGrid) {
-            return {
-              headerSize: h,
-              carStride: stride,
-              posOffset: off,
-              playerCarIdx: pIdx,
-              numCars,
-            };
-          }
-        }
-      }
+    const gridValidation = validateLapDataGridStructure(
+      msg,
+      formatSpec,
+      h,
+      stride,
+      off,
+      pIdx,
+      numCars,
+      minPacketBytes
+    );
+    if (gridValidation.valid) {
+      return {
+        headerSize: h,
+        carStride: stride,
+        posOffset: off,
+        playerCarIdx: pIdx,
+        numCars,
+        trailBytes,
+        minPacketBytes,
+      };
     }
     // Nos pacotes oficiais completos de 2023 (50B/carro, posOffset=30) e 2024/2025/2026
     // (57B/carro, posOffset=32), o tamanho e o formato identificam deterministicamente a estrutura
@@ -6661,6 +6937,8 @@ function detectLapDataLayout(
     posOffset: number;
     playerCarIdx: number;
     numCars: number;
+    trailBytes: number;
+    minPacketBytes: number;
     score: number;
   } | null = null;
 
@@ -6701,14 +6979,22 @@ function detectLapDataLayout(
           const playerSector = msg.readUInt8(playerBase + off + 4);
           const playerInvalid = msg.readUInt8(playerBase + off + 5);
 
+          // Em heurísticas de tamanho não oficial, só tolera playerPos === 0 quando alinhado
+          // exatamente com os metadados oficiais de header/stride/offset/trail e corroborado por >=2 carros ativos.
+          const allowHeuristicZeroPos =
+            h === formatSpec.headerSize &&
+            stride === formatSpec.lapDataPacket.officialStride &&
+            off === formatSpec.lapDataPacket.officialPosOffset &&
+            trail === 2;
+
           // Valida os 6 bytes consecutivos reais da estrutura LapData da EA Sports:
-          // [0]=carPosition(1..numCars), [1]=currentLapNum(0..200), [2]=pitStatus(0..2),
+          // [0]=carPosition(0..numCars), [1]=currentLapNum(0..200), [2]=pitStatus(0..3),
           // [3]=numPitStops(0..25), [4]=sector(0..2), [5]=currentLapInvalid(0..1)
           if (
-            playerPos < 1 ||
+            (playerPos < 1 && !(allowHeuristicZeroPos && playerPos === 0)) ||
             playerPos > numCars ||
             playerLap > 200 ||
-            playerPit > 2 ||
+            playerPit > 3 ||
             playerStops > 25 ||
             playerSector > 2 ||
             playerInvalid > 1
@@ -6748,7 +7034,7 @@ function detectLapDataLayout(
             activeCars++;
           }
 
-          if (!validGrid || activeCars < 1) continue;
+          if (!validGrid || activeCars < (playerPos === 0 ? 2 : 1)) continue;
 
           let score = activeCars * 15;
           if (seenPositions.has(1)) score += 25;
@@ -6773,6 +7059,8 @@ function detectLapDataLayout(
               posOffset: off,
               playerCarIdx: pIdx,
               numCars,
+              trailBytes: trail,
+              minPacketBytes: h + numCars * stride + trail,
               score,
             };
           }
@@ -6789,9 +7077,11 @@ function detectLapDataLayout(
   ) {
     const h = formatSpec.headerSize;
     let numCars = formatSpec.maxCars;
+    let trailBytes = 0;
     for (const candidateCars of formatSpec.candidateCarCounts) {
       if ((msg.length - h - 2) % candidateCars === 0) {
         numCars = candidateCars;
+        trailBytes = 2;
         break;
       }
     }
@@ -6802,6 +7092,7 @@ function detectLapDataLayout(
     ) {
       const pIdx = msg.readUInt8(27) < numCars ? msg.readUInt8(27) : 0;
       const playerBase = h + pIdx * stride;
+      const minPacketBytes = h + numCars * stride + trailBytes;
 
       for (const off of formatSpec.lapDataPacket.priorityPosOffsets) {
         if (playerBase + off + 5 < msg.length) {
@@ -6816,6 +7107,8 @@ function detectLapDataLayout(
               posOffset: off,
               playerCarIdx: pIdx,
               numCars,
+              trailBytes,
+              minPacketBytes,
             };
           }
         }
@@ -6979,6 +7272,9 @@ export function invalidateF1FormatDependentState(nextFormat = 0): void {
   f1TelemetryState.lockedHeaderSize = -1;
   f1TelemetryState.lockedCarStride = -1;
   f1TelemetryState.lockedPosOffset = -1;
+  f1TelemetryState.lockedLapNumCars = -1;
+  f1TelemetryState.lockedLapTrailBytes = -1;
+  f1TelemetryState.lockedLapMinBytes = -1;
   f1TelemetryState.hasLoggedLapPacket = false;
   f1TelemetryState.hasMotionPacket = false;
   f1TelemetryState.hasParticipantsPacket = false;
@@ -7224,6 +7520,9 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.lockedHeaderSize = -1;
   f1TelemetryState.lockedCarStride = -1;
   f1TelemetryState.lockedPosOffset = -1;
+  f1TelemetryState.lockedLapNumCars = -1;
+  f1TelemetryState.lockedLapTrailBytes = -1;
+  f1TelemetryState.lockedLapMinBytes = -1;
   f1TelemetryState.hasLoggedLapPacket = false;
 
   f1TelemetryState.pendingVoiceAlerts = [];
@@ -7612,6 +7911,26 @@ function processF1UdpPacketBufferInternal(
     formatChanged = true;
   } else if (f1TelemetryState.lockedPacketFormat === 0) {
     f1TelemetryState.lockedPacketFormat = packetFormat;
+  }
+
+  // Rejeição antecipada de Packet 2 truncado após bloqueio de layout da sessão/formato atual,
+  // antes de mutar playerCarIndex, ordenação de frames ou deduplicação de Flashback.
+  if (
+    packetId === 2 &&
+    f1TelemetryState.lockedLapMinBytes > 0 &&
+    msg.length < f1TelemetryState.lockedLapMinBytes
+  ) {
+    return {
+      accepted: false,
+      reason: 'payload_truncated',
+      packetId,
+      packetFormat,
+      sessionUID: f1TelemetryState.sessionUID,
+      sessionResetTriggered,
+      playerCarChanged: false,
+      formatChanged,
+      flashbackDetected: false,
+    };
   }
 
   // 3. Deteção de mudança de playerCarIndex -> invalida dados associados ao carro anterior
@@ -11296,9 +11615,17 @@ function processF1UdpPacketBufferInternal(
     let headerSize = f1TelemetryState.lockedHeaderSize;
     let carStride = f1TelemetryState.lockedCarStride;
     let posOffset = f1TelemetryState.lockedPosOffset;
+    let expectedNumCars = f1TelemetryState.lockedLapNumCars;
+    let expectedMinBytes = f1TelemetryState.lockedLapMinBytes;
     let playerCarIdx = header.playerCarIndex;
 
-    if (headerSize < 0 || carStride < 0 || posOffset < 0) {
+    if (
+      headerSize < 0 ||
+      carStride < 0 ||
+      posOffset < 0 ||
+      expectedNumCars <= 0 ||
+      expectedMinBytes <= 0
+    ) {
       const layout = detectLapDataLayout(msg, formatSpec);
       if (!layout) {
         if (!f1TelemetryState.hasLoggedLapPacket) {
@@ -11322,21 +11649,36 @@ function processF1UdpPacketBufferInternal(
       headerSize = layout.headerSize;
       carStride = layout.carStride;
       posOffset = layout.posOffset;
+      expectedNumCars = layout.numCars;
+      expectedMinBytes = layout.minPacketBytes;
       playerCarIdx = header.playerCarIndex;
 
       f1TelemetryState.lockedHeaderSize = headerSize;
       f1TelemetryState.lockedCarStride = carStride;
       f1TelemetryState.lockedPosOffset = posOffset;
+      f1TelemetryState.lockedLapNumCars = expectedNumCars;
+      f1TelemetryState.lockedLapTrailBytes = layout.trailBytes;
+      f1TelemetryState.lockedLapMinBytes = expectedMinBytes;
       console.log(
-        `[STARK F1 UDP] Grelha LapData (ID=2) TRAVADA com sucesso! (Tam=${msg.length}B, Carros=${layout.numCars}, Header=${headerSize}, Stride=${carStride}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
+        `[STARK F1 UDP] Grelha LapData (ID=2) TRAVADA com sucesso! (Tam=${msg.length}B, Carros=${layout.numCars}, Header=${headerSize}, Stride=${carStride}, Trail=${layout.trailBytes}, MinBytes=${expectedMinBytes}, Offset=${posOffset}, PlayerIdx=${playerCarIdx})`
       );
     }
 
     const carBaseOffset = headerSize + playerCarIdx * carStride;
-    if (carBaseOffset + posOffset + 2 >= msg.length) {
+    const lockedGridCheck = validateLapDataGridStructure(
+      msg,
+      formatSpec,
+      headerSize,
+      carStride,
+      posOffset,
+      playerCarIdx,
+      expectedNumCars,
+      expectedMinBytes
+    );
+    if (!lockedGridCheck.valid) {
       return {
         accepted: false,
-        reason: 'payload_truncated',
+        reason: lockedGridCheck.reason || 'layout_unverified',
         packetId,
         packetFormat,
         sessionUID: f1TelemetryState.sessionUID,
@@ -11347,23 +11689,9 @@ function processF1UdpPacketBufferInternal(
       };
     }
 
-    const carPos = msg.readUInt8(carBaseOffset + posOffset);
-    const lapNum = msg.readUInt8(carBaseOffset + posOffset + 1);
-    const pitStat = msg.readUInt8(carBaseOffset + posOffset + 2);
-
-    if (carPos < 1 || carPos > formatSpec.maxCars || pitStat > 3) {
-      return {
-        accepted: false,
-        reason: 'layout_unverified',
-        packetId,
-        packetFormat,
-        sessionUID: f1TelemetryState.sessionUID,
-        sessionResetTriggered,
-        playerCarChanged,
-        formatChanged,
-        flashbackDetected,
-      };
-    }
+    const carPos = lockedGridCheck.playerPos;
+    const lapNum = lockedGridCheck.playerLap;
+    const pitStat = lockedGridCheck.playerPit;
 
     // INT-01 HOTFIX 02 (H2-P1-02): Rejeita qualquer Packet 2 atrasado com overallFrameIdentifier
     // anterior ao último Flashback aplicado, garantindo que pacotes pré-Flashback nunca contaminem o estado.
@@ -11446,11 +11774,14 @@ function processF1UdpPacketBufferInternal(
     const parsedResultStatus =
       rawResultStatus >= 1 && rawResultStatus <= 7 ? rawResultStatus : 0;
 
-    // Extrai dados individuais completos de LapData para todos os carros da grelha (22 em 2025, 24 em 2026)
-    const maxCarsInLapPacket = Math.min(
-      formatSpec.maxCars,
-      Math.floor((msg.length - headerSize) / carStride)
-    );
+    // Extrai dados individuais completos de LapData para todos os carros confirmados do layout da sessão
+    const maxCarsInLapPacket =
+      expectedNumCars > 0
+        ? Math.min(formatSpec.maxCars, expectedNumCars)
+        : Math.min(
+            formatSpec.maxCars,
+            Math.floor((msg.length - headerSize) / carStride)
+          );
     const parsedLapByIndex: Record<number, F1CarLapDataRecord> = {};
     for (let c = 0; c < maxCarsInLapPacket; c++) {
       const cBase = headerSize + c * carStride;
@@ -11653,7 +11984,7 @@ function processF1UdpPacketBufferInternal(
       parsedResultStatus <= F1PlayerResultStatus.RETIRED
     ) {
       f1TelemetryState.position = carPos;
-      f1TelemetryState.lastAnnouncedPosition = carPos;
+      f1TelemetryState.lastAnnouncedPosition = carPos > 0 ? carPos : 0;
       f1TelemetryState.candidatePosition = carPos;
       f1TelemetryState.candidatePositionSinceMs = nowMs;
       f1TelemetryState.currentLap = lapNum;
@@ -12296,66 +12627,86 @@ function processF1UdpPacketBufferInternal(
     );
 
     // Define a posição inicial imediatamente ao entrar na pista e inicializa lastLapSummaryLap de forma coerente
-    // INT-09 RE-15 + HF03 P2-04: Distinguir início real (grelha/volta 1) de reconexão a meio da corrida,
-    // troca de carro ou pós-Flashback, sem promover lastAnnouncedPosition antes de confirmação PLAYED.
-    if (f1TelemetryState.position === 0) {
+    // INT-09 RE-15 + HF03 P2-04 + P1-02: Distinguir início real (grelha/volta 1), reconexão a meio da corrida,
+    // troca de carro, pós-Flashback e recuperação de indisponibilidade temporária (carPosition === 0),
+    // nunca anunciando P0 nem disparando falsas mensagens de arranque/reconexão a meio da corrida.
+    if (f1TelemetryState.position === 0 && carPos >= 1) {
       const lockCtx = f1TelemetryState.lastPositionLockContext;
       const alreadyAnnouncedInSession = f1TelemetryState.hasAnnouncedSessionRadioLock;
+      const recoveringFromTemporaryZero =
+        alreadyAnnouncedInSession &&
+        lockCtx !== 'player_change' &&
+        lockCtx !== 'reconnect' &&
+        lockCtx !== 'flashback';
+
       f1TelemetryState.position = carPos;
       f1TelemetryState.candidatePosition = carPos;
       f1TelemetryState.candidatePositionSinceMs = nowMs;
       f1TelemetryState.lastPositionLockContext = 'initial';
-      f1TelemetryState.lastLapSummaryLap = lapNum > 0 ? lapNum : 1;
-      maxLapSummarizedInSession = lapNum > 0 ? lapNum : 1;
-      console.log(
-        `[STARK F1 PISTA] Posicao Inicial: P${carPos} | Volta: ${lapNum} | Contexto: ${lockCtx}`
-      );
-      if (f1TelemetryState.alertsEnabled) {
-        if (lockCtx === 'flashback') {
-          // Pós-Flashback na mesma sessão: restaura posição silenciosamente sem repetir mensagem de arranque
-          f1TelemetryState.hasAnnouncedSessionRadioLock = true;
-        } else if (!alreadyAnnouncedInSession && lapNum <= 1) {
-          // Início real da corrida (grelha ou volta 1)
-          f1TelemetryState.hasAnnouncedSessionRadioLock = true;
-          f1TelemetryState.lastAlertAtMs = nowMs;
-          const lapInitTxt =
-            lapNum >= 1 ? ` na volta ${lapNum}` : ' na grelha de partida';
-          enqueueF1VoiceAlert(
-            `Rádio ligado, P${carPos}${lapInitTxt}. Tudo pronto, foco no arranque.`,
-            3,
-            nowMs,
-            {
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'lock',
-            }
-          );
-        } else if (!alreadyAnnouncedInSession || lockCtx === 'player_change' || lockCtx === 'reconnect') {
-          // Ligação ou reconexão a meio da corrida (volta > 1) — NUNCA anunciar arranque da corrida!
-          f1TelemetryState.hasAnnouncedSessionRadioLock = true;
-          f1TelemetryState.lastAlertAtMs = nowMs;
-          const lapMidTxt = lapNum >= 1 ? ` na volta ${lapNum}` : '';
-          enqueueF1VoiceAlert(
-            `Rádio reconectado em P${carPos}${lapMidTxt}. Telemetria operacional.`,
-            3,
-            nowMs,
-            {
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'lock',
-            }
-          );
-        }
+
+      if (recoveringFromTemporaryZero) {
+        invalidateStalePositionBaselineOnSilentSync(carPos, nowMs, {
+          preserveMatchingCurrentTickAlerts: false,
+        });
       }
-      return {
-        accepted: true,
-        reason: 'none',
-        packetId,
-        packetFormat,
-        sessionUID: f1TelemetryState.sessionUID,
-        sessionResetTriggered,
-        playerCarChanged,
-        formatChanged,
-        flashbackDetected,
-      };
+
+      if (!recoveringFromTemporaryZero) {
+        f1TelemetryState.lastLapSummaryLap = lapNum > 0 ? lapNum : 1;
+        maxLapSummarizedInSession = lapNum > 0 ? lapNum : 1;
+        console.log(
+          `[STARK F1 PISTA] Posicao Inicial: P${carPos} | Volta: ${lapNum} | Contexto: ${lockCtx}`
+        );
+        if (f1TelemetryState.alertsEnabled) {
+          if (lockCtx === 'flashback') {
+            // Pós-Flashback na mesma sessão: restaura posição silenciosamente sem repetir mensagem de arranque
+            f1TelemetryState.hasAnnouncedSessionRadioLock = true;
+          } else if (!alreadyAnnouncedInSession && lapNum <= 1) {
+            // Início real da corrida (grelha ou volta 1)
+            f1TelemetryState.hasAnnouncedSessionRadioLock = true;
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            const lapInitTxt =
+              lapNum >= 1 ? ` na volta ${lapNum}` : ' na grelha de partida';
+            enqueueF1VoiceAlert(
+              `Rádio ligado, P${carPos}${lapInitTxt}. Tudo pronto, foco no arranque.`,
+              3,
+              nowMs,
+              {
+                announcedPositionTarget: carPos,
+                positionAlertKind: 'lock',
+              }
+            );
+          } else if (
+            !alreadyAnnouncedInSession ||
+            lockCtx === 'player_change' ||
+            lockCtx === 'reconnect'
+          ) {
+            // Ligação ou reconexão a meio da corrida (volta > 1) — NUNCA anunciar arranque da corrida!
+            f1TelemetryState.hasAnnouncedSessionRadioLock = true;
+            f1TelemetryState.lastAlertAtMs = nowMs;
+            const lapMidTxt = lapNum >= 1 ? ` na volta ${lapNum}` : '';
+            enqueueF1VoiceAlert(
+              `Rádio reconectado em P${carPos}${lapMidTxt}. Telemetria operacional.`,
+              3,
+              nowMs,
+              {
+                announcedPositionTarget: carPos,
+                positionAlertKind: 'lock',
+              }
+            );
+          }
+        }
+        return {
+          accepted: true,
+          reason: 'none',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected,
+        };
+      }
     }
 
     // Se a sessão começou na grelha (lapNum === 0) e passou para a volta 1, garante baseline de resumo na volta 1
@@ -12391,28 +12742,26 @@ function processF1UdpPacketBufferInternal(
         const stillHasUnservedPenalty =
           f1TelemetryState.unservedDriveThroughPens > 0 ||
           f1TelemetryState.unservedStopGoPens > 0;
+        const pitExitMeta =
+          carPos >= 1
+            ? {
+                category: 'pit' as const,
+                announcedPositionTarget: carPos,
+                positionAlertKind: 'pit_exit' as const,
+              }
+            : { category: 'pit' as const };
         if (stillHasUnservedPenalty) {
-          enqueueF1VoiceAlert(
-            `Saída da box em P${carPos}. Atenção: a penalização continua por cumprir.`,
-            3,
-            nowMs,
-            {
-              category: 'pit',
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'pit_exit',
-            }
-          );
+          const pitExitPenMsg =
+            carPos >= 1
+              ? `Saída da box em P${carPos}. Atenção: a penalização continua por cumprir.`
+              : 'Saída da box. Atenção: a penalização continua por cumprir.';
+          enqueueF1VoiceAlert(pitExitPenMsg, 3, nowMs, pitExitMeta);
         } else {
-          enqueueF1VoiceAlert(
-            `Saída da box limpa, P${carPos} na pista. Aquece os pneus nas primeiras travagens.`,
-            3,
-            nowMs,
-            {
-              category: 'pit',
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'pit_exit',
-            }
-          );
+          const pitExitCleanMsg =
+            carPos >= 1
+              ? `Saída da box limpa, P${carPos} na pista. Aquece os pneus nas primeiras travagens.`
+              : 'Saída da box limpa, de volta à pista. Aquece os pneus nas primeiras travagens.';
+          enqueueF1VoiceAlert(pitExitCleanMsg, 3, nowMs, pitExitMeta);
         }
       }
     }
@@ -12467,6 +12816,7 @@ function processF1UdpPacketBufferInternal(
     if (
       f1TelemetryState.alertsEnabled &&
       effectiveAuthLap.effectiveCombatAuthorized &&
+      carPos >= 1 &&
       lapNum >= 2 &&
       pitStat === 0 &&
       f1TelemetryState.gapToCarBehindSec >= 0.15 &&
@@ -12516,7 +12866,8 @@ function processF1UdpPacketBufferInternal(
         (carPos > 1 &&
           f1TelemetryState.gapToCarAheadSec >= 0.15 &&
           f1TelemetryState.gapToCarAheadSec <= 1.2) ||
-        (f1TelemetryState.gapToCarBehindSec >= 0.15 &&
+        (carPos >= 1 &&
+          f1TelemetryState.gapToCarBehindSec >= 0.15 &&
           f1TelemetryState.gapToCarBehindSec <= 1.2);
       const hasFreshSessionForLaps =
         isF1PacketCategoryFresh('session', nowMs) &&
@@ -12547,6 +12898,14 @@ function processF1UdpPacketBufferInternal(
         if (lapNum > maxLapSummarizedInSession) {
           maxLapSummarizedInSession = lapNum;
         }
+        const posLapSuffix = carPos >= 1 ? `, P${carPos}` : '';
+        const lapSummaryMeta =
+          carPos >= 1
+            ? {
+                announcedPositionTarget: carPos,
+                positionAlertKind: 'lap_summary' as const,
+              }
+            : undefined;
         const gapLapTxt =
           carPos > 1 &&
           f1TelemetryState.gapToCarAheadSec > 0.1 &&
@@ -12562,36 +12921,27 @@ function processF1UdpPacketBufferInternal(
 
         if (isRaceMilestone && lapNum === f1TelemetryState.totalLaps) {
           enqueueF1VoiceAlert(
-            `Última volta, P${carPos}.${gapLapTxt} Mantém o foco até à bandeira.`,
+            `Última volta${posLapSuffix}.${gapLapTxt} Mantém o foco até à bandeira.`,
             1,
             nowMs,
-            {
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'lap_summary',
-            }
+            lapSummaryMeta
           );
         } else if (
           isRaceMilestone &&
           (remainingLaps === 5 || remainingLaps === 3)
         ) {
           enqueueF1VoiceAlert(
-            `Volta ${lapNum}, faltam ${remainingLaps} voltas, P${carPos}.${gapLapTxt}${trendTxt}`,
+            `Volta ${lapNum}, faltam ${remainingLaps} voltas${posLapSuffix}.${gapLapTxt}${trendTxt}`,
             1,
             nowMs,
-            {
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'lap_summary',
-            }
+            lapSummaryMeta
           );
         } else {
           enqueueF1VoiceAlert(
-            `Volta ${lapNum}, P${carPos}.${gapLapTxt}${trendTxt}`,
+            `Volta ${lapNum}${posLapSuffix}.${gapLapTxt}${trendTxt}`,
             1,
             nowMs,
-            {
-              announcedPositionTarget: carPos,
-              positionAlertKind: 'lap_summary',
-            }
+            lapSummaryMeta
           );
         }
       }
@@ -12601,20 +12951,43 @@ function processF1UdpPacketBufferInternal(
     // Em permanência (pitStat === 1 ou 2) ou em transições de entrada/saída (pitStat !== prevPit),
     // atualiza silenciosamente position e candidatePosition para que alterações ocorridas no pit lane
     // não sobrevivam como candidatos pendentes para depois da saída da box.
-    // HF03 P2-04: Nunca promover lastAnnouncedPosition sem confirmação PLAYED; se a posição mudou no pit lane,
-    // invalida a referência falada anterior para que o alerta de saída da box (quando PLAYED) a reestabeleça.
+    // HF03 P2-04 + P1-02: Nunca promover lastAnnouncedPosition sem confirmação PLAYED; e nunca invalidar
+    // a referência anterior apenas por indisponibilidade transitória (carPos === 0).
     if (pitStat !== 0 || prevPit !== 0) {
       f1TelemetryState.position = carPos;
-      if (
-        (pitStat === 1 || pitStat === 2) &&
-        f1TelemetryState.lastAnnouncedPosition > 0 &&
-        f1TelemetryState.lastAnnouncedPosition !== carPos
-      ) {
-        f1TelemetryState.lastAnnouncedPosition = 0;
-        f1TelemetryState.positionReferenceAmbiguous = false;
+      if (carPos >= 1) {
+        invalidateStalePositionBaselineOnSilentSync(carPos, nowMs, {
+          preserveMatchingCurrentTickAlerts: pitStat === 0,
+        });
       }
       f1TelemetryState.candidatePosition = carPos;
       f1TelemetryState.candidatePositionSinceMs = nowMs;
+      return {
+        accepted: true,
+        reason: 'none',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered,
+        playerCarChanged,
+        formatChanged,
+        flashbackDetected,
+      };
+    }
+
+    // P1-02: Se carPos === 0 ocorre em pista/grelha (pitStat === 0), marca a posição atual como
+    // temporariamente indisponível sem reter posição antiga obsoleta, sem anunciar P0 e sem
+    // acionar o estabilizador de ultrapassagem/perda sobre zero.
+    if (carPos === 0) {
+      if (f1TelemetryState.position !== 0) {
+        console.log(
+          `[STARK F1 PISTA] Posicao temporariamente indisponivel (anterior P${f1TelemetryState.position}) | Volta: ${lapNum}`
+        );
+      }
+      f1TelemetryState.position = 0;
+      f1TelemetryState.candidatePosition = 0;
+      f1TelemetryState.candidatePositionSinceMs = nowMs;
+      recordF1StintAdvisorSampleFromState(f1TelemetryState, nowMs);
       return {
         accepted: true,
         reason: 'none',
@@ -12652,22 +13025,36 @@ function processF1UdpPacketBufferInternal(
       const prevPos = f1TelemetryState.position;
       f1TelemetryState.position = carPos;
 
-      // HF03 P2-04 (RE-23): Cancela alertas de mudança de posição ainda em fila (não extraídos)
-      // tornados obsoletos e reconcilia a última posição efetivamente CONFIRMADA como PLAYED.
+      // HF03 P2-04 (RE-23) + P1-02.1: Cancela alertas de mudança de posição ainda em fila (não extraídos)
+      // tornados obsoletos e reconcilia a última posição efetivamente CONFIRMADA como PLAYED com coerência direcional.
       cancelSupersededQueuedPositionAlerts(carPos, nowMs);
       purgeExpiredF1VoiceAlerts(nowMs, F1_VOICE_ALERT_MAX_AGE_MS);
       const posRef = reconcileF1PositionAnnouncementReference(nowMs);
-      const hasUnambiguousBaseline =
-        posRef.confirmedPos > 0 && !posRef.ambiguous;
+      const hasRawBaseline = posRef.confirmedPos > 0 && !posRef.ambiguous;
+      const telemetryDeltaSign = prevPos > 0 ? Math.sign(carPos - prevPos) : 0;
+      const confirmedDeltaSign = hasRawBaseline
+        ? Math.sign(carPos - posRef.confirmedPos)
+        : 0;
+      const hasDirectionalConflict =
+        hasRawBaseline &&
+        prevPos > 0 &&
+        telemetryDeltaSign !== 0 &&
+        confirmedDeltaSign !== 0 &&
+        telemetryDeltaSign !== confirmedDeltaSign;
+      const hasUnambiguousBaseline = hasRawBaseline && !hasDirectionalConflict;
 
       console.log(
         `[STARK F1 PISTA] Posicao Confirmada: P${prevPos} -> P${carPos} (ref. PLAYED: ${
           posRef.confirmedPos > 0 ? `P${posRef.confirmedPos}` : 'N/D'
-        }${posRef.ambiguous ? ' [AMBIGUA]' : ''}) | Volta: ${lapNum}`
+        }${
+          posRef.ambiguous || hasDirectionalConflict ? ' [AMBIGUA]' : ''
+        }) | Volta: ${lapNum}`
       );
 
       const shouldEmitPositionAlert = hasUnambiguousBaseline
         ? carPos !== posRef.confirmedPos
+        : prevPos > 0
+        ? carPos !== prevPos
         : true;
 
       if (
@@ -12683,8 +13070,9 @@ function processF1UdpPacketBufferInternal(
           !posEffectiveAuth.raceControlAuthorized ? 'race_control' : 'damage';
         let announced = false;
         if (!hasUnambiguousBaseline) {
-          // Referência falada inexistente ou ambígua (EXTRACTED/ACCEPTED/PLAYING sem ACK, INTERRUPTED,
-          // ou EXPIRED pós-extração): NUNCA inventar ganho ou perda — emitir comunicado factual neutro.
+          // Referência falada inexistente, invalidada após transição silenciosa, conflituosa com o delta físico
+          // ou ambígua (EXTRACTED/ACCEPTED/PLAYING sem ACK, INTERRUPTED, EXPIRED pós-extração):
+          // NUNCA inventar ganho ou perda — emitir comunicado factual neutro.
           announced = enqueueF1VoiceAlert(
             pickF1NeutralPositionCallout(carPos, lapNum, nowMs),
             2,
@@ -12698,7 +13086,10 @@ function processF1UdpPacketBufferInternal(
               positionAlertKind: 'position_change',
             }
           );
-        } else if (carPos > posRef.confirmedPos) {
+        } else if (
+          carPos > posRef.confirmedPos &&
+          (prevPos === 0 || carPos > prevPos)
+        ) {
           announced = enqueueF1VoiceAlert(
             pickF1PositionLossCallout(
               posRef.confirmedPos,
@@ -12717,7 +13108,10 @@ function processF1UdpPacketBufferInternal(
               positionAlertKind: 'position_change',
             }
           );
-        } else if (carPos < posRef.confirmedPos) {
+        } else if (
+          carPos < posRef.confirmedPos &&
+          (prevPos === 0 || carPos < prevPos)
+        ) {
           announced = enqueueF1VoiceAlert(
             pickF1OvertakeCallout(
               posRef.confirmedPos,
@@ -12890,8 +13284,9 @@ function buildPostRaceFullSummaryReply(
   summary: F1FinalClassificationSummary
 ): string {
   if (
-    summary.resultStatus === F1PlayerResultStatus.FINISHED ||
-    (summary.position > 0 && summary.resultStatus <= 3)
+    (summary.resultStatus === F1PlayerResultStatus.FINISHED ||
+      summary.resultStatus <= 3) &&
+    summary.position > 0
   ) {
     const gridClause =
       summary.gridPosition > 0
@@ -12909,6 +13304,25 @@ function buildPostRaceFullSummaryReply(
         ? ` Penalizações totais: ${summary.penaltiesTimeSec}s.`
         : '';
     return `A corrida terminou. Fechámos em P${summary.position}${gridClause}. ${lapsClause}${bestLapClause}${pointsClause}${penaltiesClause}`;
+  }
+
+  if (summary.resultStatus === F1PlayerResultStatus.FINISHED) {
+    const gridClause =
+      summary.gridPosition > 0
+        ? ` (arrancámos de P${summary.gridPosition})`
+        : '';
+    const lapsClause = `Completámos ${summary.numLaps} ${summary.numLaps === 1 ? 'volta' : 'voltas'} com ${summary.numPitStops} ${summary.numPitStops === 1 ? 'paragem' : 'paragens'} na box.`;
+    const bestLapClause = summary.bestLapTimeFormatted
+      ? ` Melhor volta em ${summary.bestLapTimeFormatted}.`
+      : '';
+    const pointsClause = summary.isOfficial
+      ? ` Somámos ${summary.points} ${summary.points === 1 ? 'ponto' : 'pontos'}.`
+      : '';
+    const penaltiesClause =
+      summary.penaltiesTimeSec > 0
+        ? ` Penalizações totais: ${summary.penaltiesTimeSec}s.`
+        : '';
+    return `A corrida terminou (${summary.resultStatusLabelPt}), sem posição final confirmada${gridClause}. ${lapsClause}${bestLapClause}${pointsClause}${penaltiesClause}`;
   }
 
   const reasonClause =
@@ -15618,19 +16032,27 @@ export function matchF1RadioLocalQuery(
 
     if (isAskingPostRacePoints && summary) {
       if (summary.isOfficial) {
+        const finishPosPhrase =
+          summary.position > 0 ? ` em P${summary.position}` : '';
         const ptsReply =
           summary.points > 0
-            ? `Terminámos em P${summary.position} e somámos ${summary.points} ${summary.points === 1 ? 'ponto' : 'pontos'} na classificação oficial.`
-            : `Terminámos ${summary.resultStatus >= 4 ? `com ${summary.resultStatusLabelPt}` : `em P${summary.position}`}, fora da zona de pontuação, com zero pontos.`;
+            ? `Terminámos${finishPosPhrase} e somámos ${summary.points} ${summary.points === 1 ? 'ponto' : 'pontos'} na classificação oficial.`
+            : `Terminámos ${summary.resultStatus >= 4 ? `com ${summary.resultStatusLabelPt}` : summary.position > 0 ? `em P${summary.position}` : 'a corrida'}, fora da zona de pontuação, com zero pontos.`;
         return {
           reply: sanitizeFn(ptsReply),
           functionCalls: [],
           searchSources: [],
         };
       }
+      const provisionalFinishLabel =
+        summary.resultStatus >= 4
+          ? summary.resultStatusLabelPt
+          : summary.position > 0
+          ? `P${summary.position}`
+          : summary.resultStatusLabelPt;
       return {
         reply: sanitizeFn(
-          `A corrida terminou (${summary.resultStatus >= 4 ? summary.resultStatusLabelPt : `P${summary.position}`}). Ainda a aguardar a tabela oficial de classificação para confirmar os pontos.`
+          `A corrida terminou (${provisionalFinishLabel}). Ainda a aguardar a tabela oficial de classificação para confirmar os pontos.`
         ),
         functionCalls: [],
         searchSources: [],
@@ -17275,7 +17697,11 @@ export function matchF1RadioLocalQuery(
     }
 
     const stGaps = facts.standings;
-    const pos = stGaps.playerPosition ?? f1TelemetryState.position;
+    const pos =
+      stGaps.playerPosition ??
+      (stGaps.hasFreshLap && f1TelemetryState.position > 0
+        ? f1TelemetryState.position
+        : 0);
     const gapAhead = stGaps.gapToCarAheadSec;
     const gapBehind = stGaps.gapToCarBehindSec;
     const gapLeader = stGaps.gapToLeaderSec;
@@ -17439,9 +17865,13 @@ export function matchF1RadioLocalQuery(
         };
       }
       if (gapLeader === null) {
+        const posLeadPrefix =
+          pos > 0
+            ? `Estás em P${pos}, mas`
+            : 'A tua posição atual está temporariamente indisponível e';
         return {
           reply: sanitizeFn(
-            `Estás em P${pos}, mas o intervalo temporal para o líder não está disponível na telemetria atual.${rcTail}`
+            `${posLeadPrefix} o intervalo temporal para o líder não está disponível na telemetria atual.${rcTail}`
           ),
           functionCalls: [],
           searchSources: [],
@@ -17451,9 +17881,11 @@ export function matchF1RadioLocalQuery(
         stGaps.leader?.nameAvailable && stGaps.leader.name
           ? ` (${stGaps.leader.name})`
           : '';
+      const posLeadActivePrefix =
+        pos > 0 ? `Estás em P${pos}, a` : 'Estás a';
       return {
         reply: sanitizeFn(
-          `Estás em P${pos}, a ${formatGapPrecisePt(gapLeader)} segundos do líder${leaderName}.${rcTail}`
+          `${posLeadActivePrefix} ${formatGapPrecisePt(gapLeader)} segundos do líder${leaderName}.${rcTail}`
         ),
         functionCalls: [],
         searchSources: [],
@@ -17564,6 +17996,15 @@ export function matchF1RadioLocalQuery(
       } else if (
         /\b(?:atras(?:\s+de\s+(?:mim|nos))?|vem\s+atras|de\s+tras)\b/.test(normMsg)
       ) {
+        if (pos <= 0) {
+          return {
+            reply: sanitizeFn(
+              `A nossa posição na classificação está temporariamente indisponível na telemetria, pelo que não é possível identificar o carro atrás neste momento.${rcTail}`
+            ),
+            functionCalls: [],
+            searchSources: [],
+          };
+        }
         if (stGaps.isLastPlace) {
           return {
             reply: sanitizeFn(
@@ -17581,6 +18022,15 @@ export function matchF1RadioLocalQuery(
           normMsg
         )
       ) {
+        if (pos <= 0) {
+          return {
+            reply: sanitizeFn(
+              `A nossa posição na classificação está temporariamente indisponível na telemetria, pelo que não é possível identificar o carro à frente neste momento.${rcTail}`
+            ),
+            functionCalls: [],
+            searchSources: [],
+          };
+        }
         if (stGaps.isLeader) {
           const lappedNote = stGaps.nearbyLappedCarAhead
             ? ` O carro fisicamente à frente (${formatOppName(stGaps.nearbyLappedCarAhead)}) é um retardatário com ${stGaps.nearbyLappedCarAhead.lapsBehindPlayer} ${stGaps.nearbyLappedCarAhead.lapsBehindPlayer === 1 ? 'volta' : 'voltas'} de atraso, não o adversário pela posição.`
@@ -17597,6 +18047,15 @@ export function matchF1RadioLocalQuery(
         targetOpp = stGaps.carAheadByPosition;
         targetRoleLabel = `o carro à nossa frente (P${pos - 1})`;
       } else if (/\badversario\s+direto\b/.test(normMsg)) {
+        if (pos <= 0) {
+          return {
+            reply: sanitizeFn(
+              `A nossa posição na classificação está temporariamente indisponível na telemetria, pelo que não é possível identificar o adversário direto neste momento.${rcTail}`
+            ),
+            functionCalls: [],
+            searchSources: [],
+          };
+        }
         if (stGaps.isLeader) {
           requestedPosNum = 2;
           targetOpp = stGaps.p2;
@@ -17744,11 +18203,15 @@ export function matchF1RadioLocalQuery(
     const aheadOppLabel =
       aheadOpp && aheadOpp.nameAvailable && aheadOpp.name
         ? `${aheadOpp.name} (P${aheadOpp.carPosition})`
-        : `P${Math.max(1, pos - 1)}`;
+        : pos > 1
+        ? `P${pos - 1}`
+        : 'o carro da frente';
     const behindOppLabel =
       behindOpp && behindOpp.nameAvailable && behindOpp.name
         ? `${behindOpp.name} (P${behindOpp.carPosition})`
-        : `P${pos + 1}`;
+        : pos >= 1
+        ? `P${pos + 1}`
+        : 'o carro de trás';
 
     if (!combatAuthorized) {
       if (isAskingGapBehind && !isAskingGapAhead) {
