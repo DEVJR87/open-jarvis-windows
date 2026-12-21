@@ -431,9 +431,11 @@ export function buildCarTelemetryPacket(
 }
 
 export interface CarStatusInput {
+  fuelMix?: number; // 0=lean, 1=standard, 2=rich, 3=max
   fuelInTank?: number;
   fuelRemainingLaps?: number;
-  drsAllowed?: number;
+  maxGears?: number; // uint8 at +21 (typically 8 in F1)
+  drsAllowed?: number; // uint8 at +22 (0=not allowed, 1=allowed)
   actualTyreCompound?: number;
   visualTyreCompound?: number; // 16=soft, 17=medium, 18=hard, 7=inter, 8=wet
   tyresAgeLaps?: number;
@@ -454,9 +456,11 @@ export function buildCarStatusPacket(
 
   const playerIdx = header.playerCarIndex ?? 0;
   const base = layout.headerSize + playerIdx * st.stride;
+  buf.writeUInt8(playerData.fuelMix ?? 1, base + 2);
   buf.writeFloatLE(playerData.fuelInTank ?? 18.5, base + 5);
   buf.writeFloatLE(playerData.fuelRemainingLaps ?? 1.4, base + 13);
-  buf.writeUInt8(playerData.drsAllowed ?? 1, base + 21);
+  buf.writeUInt8(playerData.maxGears ?? 8, base + st.maxGearsOffset);
+  buf.writeUInt8(playerData.drsAllowed ?? 1, base + st.drsAllowedOffset);
   buf.writeUInt8(playerData.actualTyreCompound ?? 17, base + 25);
   buf.writeUInt8(playerData.visualTyreCompound ?? 17, base + 26);
   buf.writeUInt8(playerData.tyresAgeLaps ?? 8, base + 27);

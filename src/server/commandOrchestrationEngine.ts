@@ -3,6 +3,8 @@ import os from 'os';
 import {
   f1TelemetryState,
   isF1PacketCategoryFresh,
+  isF1CarStatusFieldFresh,
+  isF1CarStatusAnyDataFieldFresh,
   matchF1RadioLocalQuery,
   evaluateF1RaceControlState,
   isF1CombatStrategyAuthorized,
@@ -3794,13 +3796,13 @@ function buildF1RaceControlSafeFallbackPt(
   includeBatteryHint = false,
   nowMs = Date.now()
 ): string {
-  const hasFreshStatus = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFreshErsBattery = isF1CarStatusFieldFresh(
+    'ersBatteryPct',
     nowMs,
     F1_RACE_CONTROL_STATUS_MAX_AGE_MS
   );
   const batteryPrefix =
-    includeBatteryHint && hasFreshStatus
+    includeBatteryHint && hasFreshErsBattery
       ? `Bateria ERS em ${f1TelemetryState.ersBatteryPct}%. `
       : '';
 
@@ -4082,20 +4084,43 @@ export function buildLiveF1FreshContextBlockForLlm(
     parts.push('[Packet 6 CarTelemetry: SEM DADOS FRESCOS]');
   }
 
-  if (isF1PacketCategoryFresh('carStatus', nowF1Ms)) {
+  if (isF1CarStatusAnyDataFieldFresh(nowF1Ms)) {
     const fuelSem = facts.fuel;
+    const drsAllowedTxt = isF1CarStatusFieldFresh('drsAllowed', nowF1Ms)
+      ? f1TelemetryState.drsAllowed
+        ? 'DISPONÍVEL'
+        : 'INDISPONÍVEL'
+      : 'N/D';
+    const tyreCompTxt =
+      isF1CarStatusFieldFresh('visualTyreCompound', nowF1Ms) &&
+      f1TelemetryState.visualTyreLabelPt
+        ? f1TelemetryState.visualTyreLabelPt
+        : 'N/D';
+    const tyreAgeTxt = isF1CarStatusFieldFresh('tyresAgeLaps', nowF1Ms)
+      ? `${f1TelemetryState.tyresAgeLaps} voltas`
+      : 'idade N/D';
+    const fuelTankTxt =
+      fuelSem.fuelInTankKg !== null ? `${fuelSem.fuelInTankKg} kg` : 'N/D';
     const fuelSigned =
       fuelSem.fuelMarginLaps !== null
         ? `${fuelSem.fuelMarginLaps >= 0 ? '+' : ''}${fuelSem.fuelMarginLaps}`
         : 'N/D';
     const fuelMeaningTxt =
-      fuelSem.marginSemanticsKind === 'race_finish_margin'
+      fuelSem.fuelMarginLaps === null
+        ? 'margem indisponível/inválida — NÃO assumir 0 nem défice'
+        : fuelSem.marginSemanticsKind === 'race_finish_margin'
         ? `MARGEM RELATIVA AO FINAL DA CORRIDA (${fuelSem.marginKind === 'surplus' ? 'excedente' : fuelSem.marginKind === 'deficit' ? 'défice' : 'margem zero'}) — NÃO É AUTONOMIA TOTAL EM VOLTAS! | Reabastecimento nas Boxes = PROIBIDO EM CORRIDA/SPRINT DE F1`
         : fuelSem.marginSemanticsKind === 'run_estimate'
         ? `autonomia estimada em voltas para a saída atual em ${sess.sessionKindLabelPt} (diferente da margem de corrida) | Regresso às boxes para abastecer = PERMITIDO`
         : 'tipo de sessão desconhecido — NÃO inventar permissão de reabastecimento nem autonomia fechada';
+    const ersPctTxt =
+      facts.ers.batteryPct !== null ? `${facts.ers.batteryPct}%` : 'N/D';
+    const ersModeTxt =
+      facts.ers.deployMode !== null
+        ? `Modo ${facts.ers.deployMode} (${facts.ers.deployLabelPt})`
+        : 'Modo N/D';
     parts.push(
-      `[Packet 7 CarStatus FRESCO${p7RcFresh ? '' : ' (EXPIRADO PARA RACE CONTROL)'}]: DRS Permitido = ${f1TelemetryState.drsAllowed ? 'DISPONÍVEL' : 'INDISPONÍVEL'} | Composto = ${f1TelemetryState.visualTyreLabelPt} (${f1TelemetryState.tyresAgeLaps} voltas) | Combustível Físico = ${f1TelemetryState.fuelInTankKg} kg | Campo m_fuelRemainingLaps = ${fuelSigned} voltas [${fuelMeaningTxt}] | Bateria ERS = ${f1TelemetryState.ersBatteryPct}% (Modo ${f1TelemetryState.ersDeployMode})`
+      `[Packet 7 CarStatus FRESCO${p7RcFresh ? '' : ' (EXPIRADO PARA RACE CONTROL)'}]: DRS Permitido = ${drsAllowedTxt} | Composto = ${tyreCompTxt} (${tyreAgeTxt}) | Combustível Físico = ${fuelTankTxt} | Campo m_fuelRemainingLaps = ${fuelSigned} voltas [${fuelMeaningTxt}] | Bateria ERS = ${ersPctTxt} (${ersModeTxt})`
     );
   } else {
     parts.push('[Packet 7 CarStatus: SEM DADOS FRESCOS]');

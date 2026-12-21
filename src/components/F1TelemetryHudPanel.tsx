@@ -39,12 +39,13 @@ export interface F1ClientTelemetryData {
   engineRpm: number;
   drsActive: boolean;
   drsAllowed: boolean;
+  drsAllowedAvailable?: boolean;
   gapToCarAheadSec: number | null;
   gapToCarBehindSec?: number | null;
   gapToRaceLeaderSec?: number | null;
   visualTyreCompound: string;
   visualTyreLabelPt: string;
-  tyresAgeLaps: number;
+  tyresAgeLaps: number | null;
   tyresWear: F1ClientTyresFour;
   maxTyreWear: number;
   mostWornTyreLabelPt: string;
@@ -59,11 +60,11 @@ export interface F1ClientTelemetryData {
   trackTempC?: number | null;
   airTempC?: number | null;
   weatherStatus?: number | null;
-  fuelInTankKg: number;
-  fuelRemainingLaps: number;
-  fuelMix: number;
-  ersBatteryPct: number;
-  ersDeployMode: number;
+  fuelInTankKg: number | null;
+  fuelRemainingLaps: number | null;
+  fuelMix: number | null;
+  ersBatteryPct: number | null;
+  ersDeployMode: number | null;
   frontLeftWingDamage: number;
   frontRightWingDamage: number;
   rearWingDamage: number;
@@ -769,16 +770,22 @@ export function resolveF1FuelDisplay(
 ): F1FuelVisual {
   const isLive = Boolean(telemetry?.active);
   const fuelBlock = telemetry?.fuel;
-  const hasFuelData =
-    isLive &&
-    (fuelBlock
-      ? fuelBlock.available &&
-        fuelBlock.inTankKg !== null &&
-        Number.isFinite(fuelBlock.inTankKg)
-      : typeof telemetry?.fuelInTankKg === 'number' &&
-        Number.isFinite(telemetry.fuelInTankKg));
+  const rawTankKg = fuelBlock
+    ? fuelBlock.available
+      ? fuelBlock.inTankKg
+      : null
+    : telemetry?.fuelInTankKg ?? null;
+  const rawRemLaps = fuelBlock
+    ? fuelBlock.available
+      ? fuelBlock.remainingLaps
+      : null
+    : telemetry?.fuelRemainingLaps ?? null;
+  const hasTank =
+    isLive && typeof rawTankKg === 'number' && Number.isFinite(rawTankKg);
+  const hasRem =
+    isLive && typeof rawRemLaps === 'number' && Number.isFinite(rawRemLaps);
 
-  if (!hasFuelData || !telemetry) {
+  if ((!hasTank && !hasRem) || !telemetry) {
     return {
       available: false,
       tankKgText: '-- kg',
@@ -790,10 +797,9 @@ export function resolveF1FuelDisplay(
     };
   }
 
-  const tankKg = fuelBlock?.inTankKg ?? telemetry.fuelInTankKg;
-  const remLaps = fuelBlock?.remainingLaps ?? telemetry.fuelRemainingLaps;
-  const hasRem = typeof remLaps === 'number' && Number.isFinite(remLaps);
-  const tankKgText = `${tankKg.toFixed(1).replace('.', ',')} kg`;
+  const tankKgText = hasTank
+    ? `${rawTankKg.toFixed(1).replace('.', ',')} kg`
+    : '-- kg';
 
   const lapMeta = formatF1SessionLapLabel({
     sessionType: telemetry.sessionType ?? null,
@@ -808,14 +814,22 @@ export function resolveF1FuelDisplay(
     lapMeta.sessionKind === 'TIME_TRIAL';
 
   if (isTimed) {
-    const estVal = hasRem && remLaps >= 0 ? `~${remLaps.toFixed(1).replace('.', ',')} V` : '--';
-    const isLowQualy = tankKg <= 1.5 || (hasRem && remLaps <= 1.0);
+    const estVal =
+      hasRem && rawRemLaps >= 0
+        ? `~${rawRemLaps.toFixed(1).replace('.', ',')} V`
+        : '--';
+    const isLowQualy =
+      (hasTank && rawTankKg <= 1.5) || (hasRem && rawRemLaps <= 1.0);
     return {
       available: true,
       tankKgText,
       secondaryValueText: estVal,
       secondaryLabelPt: 'ESTIMATIVA SAÍDA',
-      statusLabelPt: isLowQualy ? 'NÍVEL BAIXO NA SAÍDA' : 'DEPÓSITO OK',
+      statusLabelPt: isLowQualy
+        ? 'NÍVEL BAIXO NA SAÍDA'
+        : hasTank
+        ? 'DEPÓSITO OK'
+        : 'DEPÓSITO N/D',
       toneClass: isLowQualy ? 'text-amber-300' : 'stark-text-primary',
       cardClass: isLowQualy
         ? 'border-amber-400/60 bg-amber-950/35 text-amber-100'
@@ -836,10 +850,10 @@ export function resolveF1FuelDisplay(
     };
   }
 
-  const sign = remLaps >= 0 ? '+' : '-';
-  const marginText = `${sign}${Math.abs(remLaps).toFixed(2).replace('.', ',')} V`;
-  const isNegative = remLaps < 0;
-  const isTight = !isNegative && remLaps < 0.4;
+  const sign = rawRemLaps >= 0 ? '+' : '-';
+  const marginText = `${sign}${Math.abs(rawRemLaps).toFixed(2).replace('.', ',')} V`;
+  const isNegative = rawRemLaps < 0;
+  const isTight = !isNegative && rawRemLaps < 0.4;
 
   return {
     available: true,
@@ -866,23 +880,37 @@ export function resolveF1FuelDisplay(
 
 /**
  * Semântica visual de ERS: nunca gera recomendações ofensivas na camada visual,
- * nunca apresenta 0% falso quando `ers.available === false`.
+ * nunca apresenta 0% falso quando `ers.batteryPct` não está disponível e preserva modo válido individualmente.
  */
 export function resolveF1ErsDisplay(
   telemetry: F1ClientTelemetryData | null
 ): F1ErsVisual {
   const isLive = Boolean(telemetry?.active);
   const ersBlock = telemetry?.ers;
-  const hasErs =
-    isLive &&
-    (ersBlock
-      ? ersBlock.available &&
-        ersBlock.batteryPct !== null &&
-        Number.isFinite(ersBlock.batteryPct)
-      : typeof telemetry?.ersBatteryPct === 'number' &&
-        Number.isFinite(telemetry.ersBatteryPct));
+  const rawBatteryPct = ersBlock
+    ? ersBlock.available
+      ? ersBlock.batteryPct
+      : null
+    : telemetry?.ersBatteryPct ?? null;
+  const rawDeployMode = ersBlock
+    ? ersBlock.available
+      ? ersBlock.deployMode
+      : null
+    : telemetry?.ersDeployMode ?? null;
 
-  if (!hasErs || !telemetry) {
+  const hasBattery =
+    isLive &&
+    typeof rawBatteryPct === 'number' &&
+    Number.isFinite(rawBatteryPct);
+  const modeLabels = ['OFF', 'MÉDIO', 'HOTLAP', 'OVERTAKE'];
+  const hasMode =
+    isLive &&
+    typeof rawDeployMode === 'number' &&
+    Number.isFinite(rawDeployMode) &&
+    rawDeployMode >= 0 &&
+    rawDeployMode < modeLabels.length;
+
+  if ((!hasBattery && !hasMode) || !telemetry) {
     return {
       available: false,
       pct: null,
@@ -893,14 +921,19 @@ export function resolveF1ErsDisplay(
     };
   }
 
-  const pct = Math.min(100, Math.max(0, Math.round(ersBlock?.batteryPct ?? telemetry.ersBatteryPct)));
-  const modeNum = ersBlock?.deployMode ?? telemetry.ersDeployMode;
-  const modeLabels = ['OFF', 'MÉDIO', 'HOTLAP', 'OVERTAKE'];
-  const modeText =
-    typeof modeNum === 'number' && modeNum >= 0 && modeNum < modeLabels.length
-      ? modeLabels[modeNum]
-      : 'N/D';
+  const modeText = hasMode ? modeLabels[rawDeployMode] : 'N/D';
+  if (!hasBattery) {
+    return {
+      available: false,
+      pct: null,
+      pctText: '--%',
+      modeText,
+      barWidthPct: 0,
+      barClass: 'stark-meter-fill',
+    };
+  }
 
+  const pct = Math.min(100, Math.max(0, Math.round(rawBatteryPct)));
   return {
     available: true,
     pct,
@@ -2021,15 +2054,25 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
 
   const rawCompound =
     (isLive &&
-      (f1Telemetry?.tyres?.visualCompound ?? f1Telemetry?.visualTyreCompound)) ||
+      (f1Telemetry?.tyres
+        ? f1Telemetry.tyres.visualCompound ?? ''
+        : f1Telemetry?.visualTyreCompound ?? '')) ||
     '';
   const rawCompoundLabelPt =
     (isLive &&
-      (f1Telemetry?.tyres?.visualLabelPt ?? f1Telemetry?.visualTyreLabelPt)) ||
+      (f1Telemetry?.tyres
+        ? f1Telemetry.tyres.visualLabelPt ?? ''
+        : f1Telemetry?.visualTyreLabelPt ?? '')) ||
     '';
-  const tyreAge =
+  const rawTyreAge =
     isLive && f1Telemetry
-      ? f1Telemetry.tyres?.ageLaps ?? f1Telemetry.tyresAgeLaps
+      ? f1Telemetry.tyres
+        ? f1Telemetry.tyres.ageLaps
+        : f1Telemetry.tyresAgeLaps ?? null
+      : null;
+  const tyreAge =
+    typeof rawTyreAge === 'number' && Number.isFinite(rawTyreAge)
+      ? rawTyreAge
       : null;
 
   const compoundToneClass = !rawCompound
@@ -2282,6 +2325,8 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
               ? 'DRS ATIVO'
               : f1Telemetry.drsAllowed
               ? 'DRS PRONTO'
+              : f1Telemetry.drsAllowedAvailable === false
+              ? 'DRS --'
               : 'DRS OFF'}
           </span>
         </div>
@@ -2602,9 +2647,11 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
                 </span>
                 <span className={`font-bold tabular-nums ${compoundToneClass}`}>
                   {rawCompound
-                    ? `${rawCompound} · ${(rawCompoundLabelPt || rawCompound).toUpperCase()}${
-                        tyreAge !== null ? ` · ${tyreAge}V` : ''
+                    ? `${rawCompound} · ${(rawCompoundLabelPt || rawCompound).toUpperCase()} · ${
+                        tyreAge !== null ? `${tyreAge}V` : 'N/D'
                       }`
+                    : tyreAge !== null
+                    ? `COMPOSTO N/D · ${tyreAge}V`
                     : 'COMPOSTO N/D'}
                 </span>
               </div>

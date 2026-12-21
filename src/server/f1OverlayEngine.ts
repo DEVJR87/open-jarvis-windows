@@ -153,24 +153,27 @@ export interface F1OverlayTelemetryReadOnlySnapshot {
   engineRpm: number;
   drsActive: boolean;
   drsAllowed: boolean;
+  drsAllowedAvailable: boolean;
   gapToCarAheadSec: number;
   gapToCarBehindSec: number;
   paceDeltaAheadSec: number;
   paceDeltaBehindSec: number;
   visualTyreCompound: string;
   visualTyreLabelPt: string;
-  tyresAgeLaps: number;
+  tyresCompoundAvailable: boolean;
+  tyresAgeLaps: number | null;
+  tyresAgeAvailable: boolean;
   tyresWear: { rl: number; rr: number; fl: number; fr: number };
   maxTyreWear: number;
   mostWornTyreLabelPt: string;
   tyresSurfaceTempC: { rl: number; rr: number; fl: number; fr: number };
   tyresInnerTempC: { rl: number; rr: number; fl: number; fr: number };
   engineTempC: number;
-  fuelInTankKg: number;
-  fuelRemainingLaps: number;
-  fuelMix: number;
-  ersBatteryPct: number;
-  ersDeployMode: number;
+  fuelInTankKg: number | null;
+  fuelRemainingLaps: number | null;
+  fuelMix: number | null;
+  ersBatteryPct: number | null;
+  ersDeployMode: number | null;
   frontLeftWingDamage: number;
   frontRightWingDamage: number;
   rearWingDamage: number;
@@ -198,7 +201,12 @@ export interface F1OverlayTelemetryReadOnlySnapshot {
   isLastPosition: boolean;
   dataStale: boolean;
   fuelAvailable: boolean;
+  fuelInTankAvailable: boolean;
+  fuelRemainingLapsAvailable: boolean;
+  fuelMixAvailable: boolean;
   ersAvailable: boolean;
+  ersBatteryAvailable: boolean;
+  ersDeployModeAvailable: boolean;
   damageAvailable: boolean;
   tempsAvailable: boolean;
   tyresDamage: { rl: number; rr: number; fl: number; fr: number } | null;
@@ -822,8 +830,61 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
   const lapFresh = Boolean(apiSnap?.freshness.lap.fresh);
   const telemetryFresh = Boolean(apiSnap?.freshness.carTelemetry.fresh);
   const sessionFresh = Boolean(apiSnap?.freshness.session.fresh);
-  const fuelAvail = Boolean(apiSnap?.fuel.available);
-  const ersAvail = Boolean(apiSnap?.ers.available);
+  const fuelInTankVal =
+    isLive &&
+    apiSnap &&
+    typeof apiSnap.fuel.inTankKg === 'number' &&
+    Number.isFinite(apiSnap.fuel.inTankKg)
+      ? apiSnap.fuel.inTankKg
+      : null;
+  const fuelRemainingLapsVal =
+    isLive &&
+    apiSnap &&
+    typeof apiSnap.fuel.remainingLaps === 'number' &&
+    Number.isFinite(apiSnap.fuel.remainingLaps)
+      ? apiSnap.fuel.remainingLaps
+      : null;
+  const fuelMixVal =
+    isLive &&
+    apiSnap &&
+    typeof apiSnap.fuel.mix === 'number' &&
+    Number.isFinite(apiSnap.fuel.mix)
+      ? apiSnap.fuel.mix
+      : null;
+  const fuelInTankAvail = fuelInTankVal !== null;
+  const fuelRemainingLapsAvail = fuelRemainingLapsVal !== null;
+  const fuelMixAvail = fuelMixVal !== null;
+  const fuelAvail = fuelInTankAvail || fuelRemainingLapsAvail || fuelMixAvail;
+
+  const ersBatteryVal =
+    isLive &&
+    apiSnap &&
+    typeof apiSnap.ers.batteryPct === 'number' &&
+    Number.isFinite(apiSnap.ers.batteryPct)
+      ? apiSnap.ers.batteryPct
+      : null;
+  const ersDeployModeVal =
+    isLive &&
+    apiSnap &&
+    typeof apiSnap.ers.deployMode === 'number' &&
+    Number.isFinite(apiSnap.ers.deployMode)
+      ? apiSnap.ers.deployMode
+      : null;
+  const ersBatteryAvail = ersBatteryVal !== null;
+  const ersDeployModeAvail = ersDeployModeVal !== null;
+  const ersAvail = ersBatteryAvail || ersDeployModeAvail;
+
+  const drsAllowedAvail = Boolean(isLive && apiSnap?.drsAllowedAvailable);
+  const tyresCompoundAvail = Boolean(isLive && apiSnap?.tyres.visualCompound);
+  const tyresAgeVal =
+    isLive &&
+    apiSnap &&
+    typeof apiSnap.tyres.ageLaps === 'number' &&
+    Number.isFinite(apiSnap.tyres.ageLaps)
+      ? apiSnap.tyres.ageLaps
+      : null;
+  const tyresAgeAvail = tyresAgeVal !== null;
+
   const dmgAvail = Boolean(apiSnap?.damage.available);
   const wearAvail = Boolean(apiSnap?.wear.available);
   const posNow = isLive && apiSnap && lapFresh ? apiSnap.position : 0;
@@ -853,7 +914,8 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     gear: isLive && apiSnap && telemetryFresh ? apiSnap.gear : 0,
     engineRpm: isLive && apiSnap && telemetryFresh ? apiSnap.engineRpm : 0,
     drsActive: isLive && apiSnap && telemetryFresh ? Boolean(apiSnap.drsActive) : false,
-    drsAllowed: isLive && apiSnap && ersAvail ? Boolean(apiSnap.drsAllowed) : false,
+    drsAllowed: drsAllowedAvail && apiSnap ? Boolean(apiSnap.drsAllowed) : false,
+    drsAllowedAvailable: drsAllowedAvail,
     gapToCarAheadSec:
       isLive && apiSnap && typeof apiSnap.gapToCarAheadSec === 'number'
         ? apiSnap.gapToCarAheadSec
@@ -865,11 +927,12 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     paceDeltaAheadSec: isLive && lapFresh ? f1TelemetryState.paceDeltaAheadSec : 0,
     paceDeltaBehindSec: isLive && lapFresh ? f1TelemetryState.paceDeltaBehindSec : 0,
     visualTyreCompound:
-      isLive && apiSnap?.tyres.visualCompound ? apiSnap.tyres.visualCompound : '',
+      tyresCompoundAvail && apiSnap?.tyres.visualCompound ? apiSnap.tyres.visualCompound : '',
     visualTyreLabelPt:
-      isLive && apiSnap?.tyres.visualLabelPt ? apiSnap.tyres.visualLabelPt : '',
-    tyresAgeLaps:
-      isLive && apiSnap && apiSnap.tyres.ageLaps !== null ? apiSnap.tyres.ageLaps : 0,
+      tyresCompoundAvail && apiSnap?.tyres.visualLabelPt ? apiSnap.tyres.visualLabelPt : '',
+    tyresCompoundAvailable: tyresCompoundAvail,
+    tyresAgeLaps: tyresAgeVal,
+    tyresAgeAvailable: tyresAgeAvail,
     tyresWear:
       isLive && wearAvail && apiSnap?.wear.tyres
         ? {
@@ -909,26 +972,11 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
       isLive && telemetryFresh && apiSnap?.temperatures.engineC !== null && apiSnap?.temperatures.engineC !== undefined
         ? apiSnap.temperatures.engineC
         : 0,
-    fuelInTankKg:
-      isLive && fuelAvail && apiSnap?.fuel.inTankKg !== null && apiSnap?.fuel.inTankKg !== undefined
-        ? apiSnap.fuel.inTankKg
-        : 0,
-    fuelRemainingLaps:
-      isLive && fuelAvail && apiSnap?.fuel.remainingLaps !== null && apiSnap?.fuel.remainingLaps !== undefined
-        ? apiSnap.fuel.remainingLaps
-        : 0,
-    fuelMix:
-      isLive && fuelAvail && apiSnap?.fuel.mix !== null && apiSnap?.fuel.mix !== undefined
-        ? apiSnap.fuel.mix
-        : 0,
-    ersBatteryPct:
-      isLive && ersAvail && apiSnap?.ers.batteryPct !== null && apiSnap?.ers.batteryPct !== undefined
-        ? apiSnap.ers.batteryPct
-        : 0,
-    ersDeployMode:
-      isLive && ersAvail && apiSnap?.ers.deployMode !== null && apiSnap?.ers.deployMode !== undefined
-        ? apiSnap.ers.deployMode
-        : 0,
+    fuelInTankKg: fuelInTankVal,
+    fuelRemainingLaps: fuelRemainingLapsVal,
+    fuelMix: fuelMixVal,
+    ersBatteryPct: ersBatteryVal,
+    ersDeployMode: ersDeployModeVal,
     frontLeftWingDamage:
       isLive && dmgAvail && apiSnap?.damage.frontLeftWing !== null && apiSnap?.damage.frontLeftWing !== undefined
         ? apiSnap.damage.frontLeftWing
@@ -992,7 +1040,12 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     isLastPosition,
     dataStale,
     fuelAvailable: fuelAvail,
+    fuelInTankAvailable: fuelInTankAvail,
+    fuelRemainingLapsAvailable: fuelRemainingLapsAvail,
+    fuelMixAvailable: fuelMixAvail,
     ersAvailable: ersAvail,
+    ersBatteryAvailable: ersBatteryAvail,
+    ersDeployModeAvailable: ersDeployModeAvail,
     damageAvailable: dmgAvail,
     tempsAvailable: Boolean(apiSnap?.temperatures.tyresAvailable),
     tyresDamage: apiSnap?.damage.tyres ? { ...apiSnap.damage.tyres } : null,
@@ -1597,12 +1650,16 @@ $timer.Add_Tick({
 
           $drsAct = [bool]$msg["drsActive"]
           $drsAll = [bool]$msg["drsAllowed"]
+          $drsAllAvail = if ($null -ne $msg["drsAllowedAvailable"]) { [bool]$msg["drsAllowedAvailable"] } else { $true }
           if ($drsAct) {
             $drsText.Text = "DRS ATIVO"
             $drsText.Foreground = ToBrush("#34D399")
-          } elseif ($drsAll) {
+          } elseif ($drsAllAvail -and $drsAll) {
             $drsText.Text = "DRS PRONTO"
             $drsText.Foreground = ToBrush("#FF9900")
+          } elseif (-not $drsAllAvail) {
+            $drsText.Text = "DRS --"
+            $drsText.Foreground = ToBrush("#88A5F3FC")
           } else {
             $drsText.Text = "DRS OFF"
             $drsText.Foreground = ToBrush("#88A5F3FC")
@@ -1615,11 +1672,13 @@ $timer.Add_Tick({
           $speedGearRpmText.Text = "$spd KM/H · M$grStr · $rpm RPM"
 
           $comp = [string]$msg["visualTyreCompound"]
-          $age = [int]$msg["tyresAgeLaps"]
+          $ageRaw = $msg["tyresAgeLaps"]
+          $ageStr = if ($null -ne $ageRaw) { "$([int]$ageRaw)V" } else { "--" }
           $maxW = [int]$msg["maxTyreWear"]
-          $ersPct = [int]$msg["ersBatteryPct"]
-          $compStr = if ($comp) { "$comp ($($age)V)" } else { "PNEU --" }
-          $compoundCompactText.Text = "$compStr | MAX $maxW% | ERS $ersPct%"
+          $ersPctRaw = $msg["ersBatteryPct"]
+          $ersPctStr = if ($null -ne $ersPctRaw) { "$([int]$ersPctRaw)%" } else { "--%" }
+          $compStr = if ($comp) { "$comp ($ageStr)" } else { "PNEU --" }
+          $compoundCompactText.Text = "$compStr | MAX $maxW% | ERS $ersPctStr"
 
           $tw = $msg["tyresWear"]
           $ti = $msg["tyresInnerTempC"]
@@ -1634,17 +1693,23 @@ $timer.Add_Tick({
           $tyreRlHead.Text = "RL $($iRl)°C"; $tyreRlWear.Text = "$wRl%"; $tyreRlWear.Foreground = ToBrush((WearColorHex $wRl))
           $tyreRrHead.Text = "RR $($iRr)°C"; $tyreRrWear.Text = "$wRr%"; $tyreRrWear.Foreground = ToBrush((WearColorHex $wRr))
 
-          $fKg = [double]$msg["fuelInTankKg"]
-          $fLaps = [double]$msg["fuelRemainingLaps"]
-          $fSign = if ($fLaps -ge 0) { "+" } else { "" }
-          $fuelHeadText.Text = ("COMB: " + $fKg.ToString("0.0") + " kg")
-          $fuelLapsText.Text = ($fSign + $fLaps.ToString("0.00") + " VOLTAS")
-          $fuelLapsText.Foreground = if ($fLaps -lt 0.4) { ToBrush("#F87171") } else { ToBrush("#F0FDFF") }
+          $fKgRaw = $msg["fuelInTankKg"]
+          $fLapsRaw = $msg["fuelRemainingLaps"]
+          $fuelHeadText.Text = if ($null -ne $fKgRaw) { ("COMB: " + ([double]$fKgRaw).ToString("0.0") + " kg") } else { "COMB: -- kg" }
+          if ($null -ne $fLapsRaw) {
+            $fLaps = [double]$fLapsRaw
+            $fSign = if ($fLaps -ge 0) { "+" } else { "" }
+            $fuelLapsText.Text = ($fSign + $fLaps.ToString("0.00") + " VOLTAS")
+            $fuelLapsText.Foreground = if ($fLaps -lt 0.4) { ToBrush("#F87171") } else { ToBrush("#F0FDFF") }
+          } else {
+            $fuelLapsText.Text = "-- VOLTAS"
+            $fuelLapsText.Foreground = ToBrush("#94A3B8")
+          }
 
-          $ersMode = [int]$msg["ersDeployMode"]
+          $ersModeRaw = $msg["ersDeployMode"]
           $ersLabels = @("OFF", "MED", "HOTLAP", "OVERTAKE")
-          $ersLbl = if ($ersMode -ge 0 -and $ersMode -lt 4) { $ersLabels[$ersMode] } else { "MED" }
-          $ersHeadText.Text = "ERS ($ersLbl): $ersPct%"
+          $ersLbl = if ($null -ne $ersModeRaw -and ([int]$ersModeRaw) -ge 0 -and ([int]$ersModeRaw) -lt 4) { $ersLabels[[int]$ersModeRaw] } else { "N/D" }
+          $ersHeadText.Text = "ERS ($ersLbl): $ersPctStr"
 
           $dFl = [int]$msg["frontLeftWingDamage"]
           $dFr = [int]$msg["frontRightWingDamage"]
