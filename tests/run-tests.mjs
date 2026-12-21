@@ -67,8 +67,9 @@ export const MANDATORY_SUITE_INVENTORY = {
       'f1/carDamage2024Accuracy.test.ts',
       'f1/carStatusDataIntegrity.test.ts',
       'f1/carStatusEndToEndIntegrity.test.ts',
+      'f1/trackMapPitExitRetention.test.ts',
     ],
-    minTests: 119,
+    minTests: 141,
   },
   diagnostics: {
     dir: 'diagnostics',

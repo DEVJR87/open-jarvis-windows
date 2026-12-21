@@ -2311,6 +2311,21 @@ export function ingestF1TrackMapSample(
     };
   }
 
+  // 14b. HF-2026-PIT-EXIT — Validar driverStatus ANTES de qualquer transição/limpeza destrutiva
+  // de volta (clearPendingLapBuffers). Rejeita garagem (0), in-lap (2) e out-lap (3) preservando
+  // integralmente a geometria parcial pendente até o carro regressar a flying lap (1) ou on track (4).
+  if (lap.driverStatus !== 1 && lap.driverStatus !== 4) {
+    if (shouldReplaceLastProvisional) {
+      rollbackLastProvisionalUndo();
+    }
+    return {
+      accepted: false,
+      reason: 'invalid_driver_status',
+      bucketIndex: null,
+      lapConfirmed: false,
+    };
+  }
+
   // 15. Correção 5 — Guarda estrita de transição de volta contra pares provisórios desalinhados:
   // Nunca iniciar commit/harvest/limpeza de volta com frameDelta > 0.
   const preRollbackIsNewLap =
@@ -2385,16 +2400,6 @@ export function ingestF1TrackMapSample(
     }
     clearPendingLapBuffers();
     resetLiveProgressionTrackers();
-  }
-
-  // 16. Rejeitar garagem (0), in-lap (2), out-lap (3); aceitar apenas flying lap (1) ou on track (4)
-  if (lap.driverStatus !== 1 && lap.driverStatus !== 4) {
-    return {
-      accepted: false,
-      reason: 'invalid_driver_status',
-      bucketIndex: null,
-      lapConfirmed,
-    };
   }
 
   // 17. Correção 2 — Separar invalidação desportiva (currentLapInvalid !== 0) da validade geométrica:
@@ -3112,6 +3117,33 @@ function getCombinedBucketPoint(bucketIdx: number): {
     if (pCount > 0 && pTrusted) {
       const pMeanX = pendingSumX[bucketIdx] / pCount;
       const pMeanZ = pendingSumZ[bucketIdx] / pCount;
+      if (Math.hypot(pMeanX - sMeanX, pMeanZ - sMeanZ) <= pMaxDiv) {
+        const total = sCount + pCount;
+        return {
+          x: (stagedSumX[bucketIdx] + pendingSumX[bucketIdx]) / total,
+          z: (stagedSumZ[bucketIdx] + pendingSumZ[bucketIdx]) / total,
+        };
+      }
+    }
+    return { x: sMeanX, z: sMeanZ };
+  }
+
+  // HF-2026-PIT-EXIT: separar disponibilidade visual parcial (player_live_partial) da
+  // confirmação definitiva (isStagedBucketTrusted / tryPromoteStagedToConfirmed / confirmedValidLaps).
+  // Buckets presentes em `staged` já passaram validação geométrica estrita (buildValidatedPendingMask),
+  // continuidade local <= 12 m e filtro de micro-ilhas; mantêm-se visíveis após transição
+  // pending -> staged na saída das boxes sem nunca relaxar promoção nem confirmação definitiva.
+  if (sCount > 0) {
+    const sMeanX = stagedSumX[bucketIdx] / sCount;
+    const sMeanZ = stagedSumZ[bucketIdx] / sCount;
+    if (pCount > 0 && pTrusted) {
+      const pMeanX = pendingSumX[bucketIdx] / pCount;
+      const pMeanZ = pendingSumZ[bucketIdx] / pCount;
+      // Uma trajetória limpa atual nunca se funde nem fica subordinada a um bucket staged
+      // vindo de 1 única passagem invalidada (coerência com harvestPendingLapIntoStaged).
+      if (pIsClean) {
+        return { x: pMeanX, z: pMeanZ };
+      }
       if (Math.hypot(pMeanX - sMeanX, pMeanZ - sMeanZ) <= pMaxDiv) {
         const total = sCount + pCount;
         return {
