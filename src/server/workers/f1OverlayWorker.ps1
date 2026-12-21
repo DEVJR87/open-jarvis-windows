@@ -905,6 +905,14 @@ $script:trackMapFresh = $false
 $script:trackRotationKey = ""
 $script:trackRotationLocked = $false
 $script:trackRotationDeg = 0
+$script:retainedTrackBounds = $null
+$script:retainedTrackBoundsKey = ""
+$script:retainedTrackSessionTrackKey = ""
+$script:retainedTrackUnsupportedTicks = 0
+$script:lastKnownPlayerCarIdx = ""
+$script:lastTrackObservedBuckets = 0
+$script:lastTrackGeomBounds = $null
+$script:lastTrackCurrentLap = 0
 $script:trackPolylinesMain = New-Object System.Collections.Generic.List[System.Windows.Shapes.Shape]
 $script:trackPolylinesCasing = New-Object System.Collections.Generic.List[System.Windows.Shapes.Shape]
 $script:trackStartLineShape = $null
@@ -2041,7 +2049,259 @@ function ProjectTrackPoint([double]$wx, [double]$wz, $tf) {
   return @(($halfW + $dx * $sc), ($halfH + $dz * $sc))
 }
 
-function ComputeTrackTransform($boundsObj, $segmentsArr, [double]$trackLen, [bool]$closedFlag, [double]$coverageVal, [string]$rotKey) {
+function DistancePointToRect([double]$px, [double]$pz, [double]$minX, [double]$maxX, [double]$minZ, [double]$maxZ) {
+  $dx = if ($px -lt $minX) { $minX - $px } elseif ($px -gt $maxX) { $px - $maxX } else { 0.0 }
+  $dz = if ($pz -lt $minZ) { $minZ - $pz } elseif ($pz -gt $maxZ) { $pz - $maxZ } else { 0.0 }
+  return [Math]::Sqrt(($dx * $dx) + ($dz * $dz))
+}
+
+function ResetOverlayFramingRetention([bool]$clearPlayerIdentity = $false) {
+  $script:retainedTrackBounds = $null
+  $script:retainedTrackBoundsKey = ""
+  $script:retainedTrackUnsupportedTicks = 0
+  $script:lastTrackObservedBuckets = 0
+  $script:lastTrackGeomBounds = $null
+  $script:lastTrackCurrentLap = 0
+  if ($clearPlayerIdentity) {
+    $script:lastKnownPlayerCarIdx = ""
+    $script:retainedTrackSessionTrackKey = ""
+  }
+}
+
+# HF-2026-PIT-EXIT.1: resolve identidade real do jogador a partir dos dados IPC existentes (cars[].p e cars[].i)
+function ResolveOverlayPlayerCarIdx($carsArr) {
+  if ($null -eq $carsArr) { return "" }
+  $carList = if ($carsArr -is [System.Array] -or $carsArr -is [System.Collections.IList]) { $carsArr } else { @($carsArr) }
+  foreach ($car in $carList) {
+    if ($null -eq $car) { continue }
+    if ([bool](GetJsonProp $car "p" $false)) {
+      $idxRaw = GetJsonProp $car "i" $null
+      if ($null -ne $idxRaw) {
+        try {
+          $idxInt = [int]$idxRaw
+          if ($idxInt -ge 0 -and $idxInt -lt 24) {
+            return "$idxInt"
+          }
+        } catch {}
+      }
+    }
+  }
+  return ""
+}
+
+function UpdateOverlayPlayerIdentity($carsArr) {
+  $obsPlayer = ResolveOverlayPlayerCarIdx $carsArr
+  if ([string]::IsNullOrWhiteSpace($obsPlayer)) {
+    return $false
+  }
+  if ((-not [string]::IsNullOrWhiteSpace($script:lastKnownPlayerCarIdx)) -and ($script:lastKnownPlayerCarIdx -ne $obsPlayer)) {
+    ResetOverlayFramingRetention $false
+    $script:lastKnownPlayerCarIdx = $obsPlayer
+    return $true
+  }
+  $script:lastKnownPlayerCarIdx = $obsPlayer
+  return $false
+}
+
+function IsOverlayBoundsContracted($prevBounds, [double]$cMinX, [double]$cMaxX, [double]$cMinZ, [double]$cMaxZ, [double]$epsM = 5.0) {
+  if ($null -eq $prevBounds) { return $false }
+  return (
+    ($cMinX -gt ([double]$prevBounds.MinX + $epsM)) -or
+    ($cMaxX -lt ([double]$prevBounds.MaxX - $epsM)) -or
+    ($cMinZ -gt ([double]$prevBounds.MinZ + $epsM)) -or
+    ($cMaxZ -lt ([double]$prevBounds.MaxZ - $epsM))
+  )
+}
+
+# HF-2026-PIT-EXIT + HF-2026-PIT-EXIT.1: criterio unificado de enquadramento (paridade exata com F1TrackMapPanel.tsx)
+function ResolveEffectiveTrackBounds([double]$gMinX, [double]$gMaxX, [double]$gMinZ, [double]$gMaxZ, [double]$trackLen, [bool]$closedFlag, [double]$coverageVal, [string]$sourceStr, [string]$framingKey, $carsArr, [bool]$advanceDecay = $true) {
+  if ($framingKey -ne $script:retainedTrackBoundsKey) {
+    $script:retainedTrackBoundsKey = $framingKey
+    $script:retainedTrackBounds = $null
+    $script:retainedTrackUnsupportedTicks = 0
+  }
+
+  $isConfirmedComplete = $closedFlag -or (($sourceStr -eq "player_confirmed") -and ($coverageVal -ge 0.85))
+  if ($isConfirmedComplete) {
+    $confirmedBox = @{ MinX = $gMinX; MaxX = $gMaxX; MinZ = $gMinZ; MaxZ = $gMaxZ }
+    $script:retainedTrackBounds = $confirmedBox
+    $script:retainedTrackUnsupportedTicks = 0
+    return $confirmedBox
+  }
+
+  $maxAbsCoord = 25000.0
+  $originEps = 0.01
+  $effTrackLen = if (($trackLen -gt 200.0) -and ($trackLen -le $maxAbsCoord)) { $trackLen } else { 6000.0 }
+  $maxDistFromGeom = [Math]::Max(900.0, [Math]::Min(3200.0, $effTrackLen * 0.45))
+  $maxSumSpan = [Math]::Max(1500.0, [Math]::Min(5200.0, $effTrackLen * 0.74))
+  $maxDirectDist = [Math]::Max(850.0, [Math]::Min(2100.0, $effTrackLen * 0.35))
+  $maxBridgeStep = [Math]::Max(600.0, [Math]::Min(1300.0, $effTrackLen * 0.24))
+  $retainedMarginM = 25.0
+  $maxUnsupportedFrames = 8
+
+  $candidates = New-Object System.Collections.Generic.List[object]
+  if ($null -ne $carsArr) {
+    $carList = if ($carsArr -is [System.Array] -or $carsArr -is [System.Collections.IList]) { $carsArr } else { @($carsArr) }
+    foreach ($car in $carList) {
+      if ($null -eq $car) { continue }
+      if ([bool](GetJsonProp $car "out" $false)) { continue }
+      $wx = [double]::NaN
+      $wz = [double]::NaN
+      try {
+        $wx = [double](GetJsonProp $car "x" ([double]::NaN))
+        $wz = [double](GetJsonProp $car "z" ([double]::NaN))
+      } catch {
+        continue
+      }
+      if ([double]::IsNaN($wx) -or [double]::IsInfinity($wx) -or [double]::IsNaN($wz) -or [double]::IsInfinity($wz)) { continue }
+      if (([Math]::Abs($wx) -gt $maxAbsCoord) -or ([Math]::Abs($wz) -gt $maxAbsCoord)) { continue }
+      if (([Math]::Abs($wx) -lt $originEps) -and ([Math]::Abs($wz) -lt $originEps)) { continue }
+      $dGeom = DistancePointToRect $wx $wz $gMinX $gMaxX $gMinZ $gMaxZ
+      if ($dGeom -gt $maxDistFromGeom) { continue }
+      $candSpanX = [Math]::Max($gMaxX, $wx) - [Math]::Min($gMinX, $wx)
+      $candSpanZ = [Math]::Max($gMaxZ, $wz) - [Math]::Min($gMinZ, $wz)
+      if (($candSpanX -gt $maxDistFromGeom) -or ($candSpanZ -gt $maxDistFromGeom) -or (($candSpanX + $candSpanZ) -gt $maxSumSpan)) { continue }
+      [void]$candidates.Add(@{ X = $wx; Z = $wz; DGeom = $dGeom })
+    }
+  }
+
+  # Conectividade BFS ancorada na geometria real (nao depende de existirem >= 4 carros)
+  $candCount = $candidates.Count
+  $anchored = New-Object bool[] $candCount
+  $queue = New-Object System.Collections.Generic.List[int]
+  for ($i = 0; $i -lt $candCount; $i++) {
+    if ([double]$candidates[$i].DGeom -le $maxDirectDist) {
+      $anchored[$i] = $true
+      [void]$queue.Add($i)
+    }
+  }
+  $qHead = 0
+  while ($qHead -lt $queue.Count) {
+    $u = $queue[$qHead]
+    $qHead++
+    $cu = $candidates[$u]
+    $cuX = [double]$cu.X
+    $cuZ = [double]$cu.Z
+    for ($v = 0; $v -lt $candCount; $v++) {
+      if ($anchored[$v]) { continue }
+      $cv = $candidates[$v]
+      $ddx = $cuX - [double]$cv.X
+      $ddz = $cuZ - [double]$cv.Z
+      if ([Math]::Sqrt(($ddx * $ddx) + ($ddz * $ddz)) -le $maxBridgeStep) {
+        $anchored[$v] = $true
+        [void]$queue.Add($v)
+      }
+    }
+  }
+
+  $reachable = New-Object System.Collections.Generic.List[object]
+  for ($i = 0; $i -lt $candCount; $i++) {
+    if ($anchored[$i]) {
+      [void]$reachable.Add($candidates[$i])
+    }
+  }
+
+  # Ordenacao deterministica por distancia a geometria (insertion sort seguro em PS 5.1)
+  for ($i = 1; $i -lt $reachable.Count; $i++) {
+    $keyItem = $reachable[$i]
+    $kD = [double]$keyItem.DGeom
+    $kX = [double]$keyItem.X
+    $kZ = [double]$keyItem.Z
+    $j = $i - 1
+    while ($j -ge 0) {
+      $cmpItem = $reachable[$j]
+      $cD = [double]$cmpItem.DGeom
+      $cX = [double]$cmpItem.X
+      $cZ = [double]$cmpItem.Z
+      $isGreater = ($cD -gt $kD) -or (($cD -eq $kD) -and (($cX -gt $kX) -or (($cX -eq $kX) -and ($cZ -gt $kZ))))
+      if (-not $isGreater) { break }
+      $reachable[$j + 1] = $cmpItem
+      $j--
+    }
+    $reachable[$j + 1] = $keyItem
+  }
+
+  $liveMinX = $gMinX
+  $liveMaxX = $gMaxX
+  $liveMinZ = $gMinZ
+  $liveMaxZ = $gMaxZ
+  $acceptedCars = 0
+
+  for ($i = 0; $i -lt $reachable.Count; $i++) {
+    $c = $reachable[$i]
+    $cx = [double]$c.X
+    $cz = [double]$c.Z
+    $nMinX = if ($cx -lt $liveMinX) { $cx } else { $liveMinX }
+    $nMaxX = if ($cx -gt $liveMaxX) { $cx } else { $liveMaxX }
+    $nMinZ = if ($cz -lt $liveMinZ) { $cz } else { $liveMinZ }
+    $nMaxZ = if ($cz -gt $liveMaxZ) { $cz } else { $liveMaxZ }
+    $nSpanX = $nMaxX - $nMinX
+    $nSpanZ = $nMaxZ - $nMinZ
+    if (($nSpanX -gt $maxDistFromGeom) -or ($nSpanZ -gt $maxDistFromGeom) -or (($nSpanX + $nSpanZ) -gt $maxSumSpan)) {
+      continue
+    }
+    $liveMinX = $nMinX
+    $liveMaxX = $nMaxX
+    $liveMinZ = $nMinZ
+    $liveMaxZ = $nMaxZ
+    $acceptedCars++
+  }
+
+  $effMinX = $liveMinX
+  $effMaxX = $liveMaxX
+  $effMinZ = $liveMinZ
+  $effMaxZ = $liveMaxZ
+
+  if ($null -ne $script:retainedTrackBounds) {
+    $rb = $script:retainedTrackBounds
+    $rMinX = [double]$rb.MinX; $rMaxX = [double]$rb.MaxX
+    $rMinZ = [double]$rb.MinZ; $rMaxZ = [double]$rb.MaxZ
+    $rCx = ($rMinX + $rMaxX) / 2.0
+    $rCz = ($rMinZ + $rMaxZ) / 2.0
+    $rSpanX = $rMaxX - $rMinX
+    $rSpanZ = $rMaxZ - $rMinZ
+    $uSpanX = [Math]::Max($gMaxX, $rMaxX) - [Math]::Min($gMinX, $rMinX)
+    $uSpanZ = [Math]::Max($gMaxZ, $rMaxZ) - [Math]::Min($gMinZ, $rMinZ)
+    $dRet = DistancePointToRect $rCx $rCz $gMinX $gMaxX $gMinZ $gMaxZ
+    $retainedPlausible = ($dRet -le $maxDistFromGeom) -and ($rSpanX -le $maxDistFromGeom) -and ($rSpanZ -le $maxDistFromGeom) -and (($rSpanX + $rSpanZ) -le $maxSumSpan) -and ($uSpanX -le $maxDistFromGeom) -and ($uSpanZ -le $maxDistFromGeom) -and (($uSpanX + $uSpanZ) -le $maxSumSpan)
+
+    if (-not $retainedPlausible) {
+      $script:retainedTrackUnsupportedTicks = 0
+    } else {
+      $exceedsLive = ($rMinX -lt ($liveMinX - $retainedMarginM)) -or ($rMaxX -gt ($liveMaxX + $retainedMarginM)) -or ($rMinZ -lt ($liveMinZ - $retainedMarginM)) -or ($rMaxZ -gt ($liveMaxZ + $retainedMarginM))
+      if (-not $exceedsLive) {
+        $script:retainedTrackUnsupportedTicks = 0
+        if ($rMinX -lt $effMinX) { $effMinX = $rMinX }
+        if ($rMaxX -gt $effMaxX) { $effMaxX = $rMaxX }
+        if ($rMinZ -lt $effMinZ) { $effMinZ = $rMinZ }
+        if ($rMaxZ -gt $effMaxZ) { $effMaxZ = $rMaxZ }
+      } elseif ($acceptedCars -eq 0) {
+        # Sem carros ativos (ex.: perda temporaria de Motion Data): preservar sem decair
+        if ($rMinX -lt $effMinX) { $effMinX = $rMinX }
+        if ($rMaxX -gt $effMaxX) { $effMaxX = $rMaxX }
+        if ($rMinZ -lt $effMinZ) { $effMinZ = $rMinZ }
+        if ($rMaxZ -gt $effMaxZ) { $effMaxZ = $rMaxZ }
+      } else {
+        $nextTicks = if ($advanceDecay) { $script:retainedTrackUnsupportedTicks + 1 } else { $script:retainedTrackUnsupportedTicks }
+        if ($nextTicks -ge $maxUnsupportedFrames) {
+          $script:retainedTrackUnsupportedTicks = 0
+        } else {
+          $script:retainedTrackUnsupportedTicks = $nextTicks
+          if ($rMinX -lt $effMinX) { $effMinX = $rMinX }
+          if ($rMaxX -gt $effMaxX) { $effMaxX = $rMaxX }
+          if ($rMinZ -lt $effMinZ) { $effMinZ = $rMinZ }
+          if ($rMaxZ -gt $effMaxZ) { $effMaxZ = $rMaxZ }
+        }
+      }
+    }
+  }
+
+  $effBox = @{ MinX = $effMinX; MaxX = $effMaxX; MinZ = $effMinZ; MaxZ = $effMaxZ }
+  $script:retainedTrackBounds = $effBox
+  return $effBox
+}
+
+function ComputeTrackTransform($boundsObj, $segmentsArr, [double]$trackLen, [bool]$closedFlag, [double]$coverageVal, [string]$rotKey, [string]$sourceStr = "none", $carsArr = $null, [bool]$advanceDecay = $true) {
   $minX = [double]::PositiveInfinity
   $maxX = [double]::NegativeInfinity
   $minZ = [double]::PositiveInfinity
@@ -2076,6 +2336,14 @@ function ComputeTrackTransform($boundsObj, $segmentsArr, [double]$trackLen, [boo
     return $null
   }
 
+  $playerKey = if (-not [string]::IsNullOrWhiteSpace($script:lastKnownPlayerCarIdx)) { $script:lastKnownPlayerCarIdx } else { "nop" }
+  $framingKey = "$rotKey|$([int][Math]::Round($trackLen))|$playerKey"
+  $effBounds = ResolveEffectiveTrackBounds $minX $maxX $minZ $maxZ $trackLen $closedFlag $coverageVal $sourceStr $framingKey $carsArr $advanceDecay
+  $minX = [double]$effBounds.MinX
+  $maxX = [double]$effBounds.MaxX
+  $minZ = [double]$effBounds.MinZ
+  $maxZ = [double]$effBounds.MaxZ
+
   $rawSpanX = [Math]::Max(0.0, $maxX - $minX)
   $rawSpanZ = [Math]::Max(0.0, $maxZ - $minZ)
   $isEarly = (-not $closedFlag) -and ($coverageVal -lt 0.35)
@@ -2107,6 +2375,10 @@ function ComputeTrackTransform($boundsObj, $segmentsArr, [double]$trackLen, [boo
   }
 
   return @{
+    MinX = $minX
+    MaxX = $maxX
+    MinZ = $minZ
+    MaxZ = $maxZ
     CenterX = ($minX + $maxX) / 2.0
     CenterZ = ($minZ + $maxZ) / 2.0
     Scale = $scale
@@ -2462,6 +2734,13 @@ function UpdateTrackMapCars($carsArr, [int]$reportedCars = -1) {
       $rFar = $r + 12.0
       $sx = [double]$e.Sx
       $sy = [double]$e.Sy
+      # HF-2026-PIT-EXIT: nunca acumular etiquetas de adversarios fora do viewport nas margens (paridade com F1TrackMapPanel.tsx)
+      $edgePad = 4.0
+      if ((-not $e.IsPlayer) -and (($sx -lt $edgePad) -or ($sx -gt ($viewW - $edgePad)) -or ($sy -lt $edgePad) -or ($sy -gt ($viewH - $edgePad)))) {
+        $slot.LabelBox.Visibility = [System.Windows.Visibility]::Collapsed
+        $slot.Leader.Visibility = [System.Windows.Visibility]::Collapsed
+        continue
+      }
 
       $candidates = @(
         @(($sx + $r), ($sy - ($lblH / 2.0))),
@@ -2595,7 +2874,7 @@ function UpdateTrackMapCars($carsArr, [int]$reportedCars = -1) {
   EmitTrackMapStatsDiagnostic $script:lastTrackMapStats
 }
 
-function RenderTrackMapGeometry($msg) {
+function RenderTrackMapGeometry($msg, [bool]$advanceDecay = $true) {
   $script:lastTrackGeomMsg = $msg
   if ($null -ne $trackMapCanvasHost -and $trackMapCanvasHost.ActualWidth -gt 60.0 -and $trackMapCanvasHost.ActualHeight -gt 45.0) {
     $script:trackCanvasW = [double]$trackMapCanvasHost.ActualWidth
@@ -2612,6 +2891,7 @@ function RenderTrackMapGeometry($msg) {
   $closedFlag = [bool](GetJsonProp $msg "closed" $false)
   $source = [string](GetJsonProp $msg "source" "none")
   $coverageVal = [double](GetJsonProp $msg "coverage" 0.0)
+  $obsBuckets = [int](GetJsonProp $msg "observedBuckets" 0)
   $trackLen = [double](GetJsonProp $msg "trackLength" 0.0)
   $trackName = [string](GetJsonProp $msg "trackName" "CIRCUITO INDISPONIVEL")
   $sessionUID = [string](GetJsonProp $msg "sessionUID" "")
@@ -2623,14 +2903,46 @@ function RenderTrackMapGeometry($msg) {
   $script:trackMapAvailable = $available
   $script:trackMapFresh = $fresh
   $rotKey = "$sessionUID|$trackIdVal"
+  $sessionTrackKey = "$rotKey|$([int][Math]::Round($trackLen))"
 
-  # Mudanca de sessao real limpa imediatamente carros anteriores (impede marcadores fantasma)
+  # Mudanca de sessao ou circuito limpa imediatamente carros anteriores e retencao visual
   if ((-not [string]::IsNullOrWhiteSpace($sessionUID)) -and (-not [string]::IsNullOrWhiteSpace($script:lastTrackSessionUID)) -and ($sessionUID -ne $script:lastTrackSessionUID)) {
     $script:lastTrackCars = @()
+    ResetOverlayFramingRetention $true
     HideAllTrackMapCars
+  } elseif ((-not [string]::IsNullOrWhiteSpace($script:retainedTrackSessionTrackKey)) -and ($sessionTrackKey -ne $script:retainedTrackSessionTrackKey)) {
+    ResetOverlayFramingRetention $true
   }
   if (-not [string]::IsNullOrWhiteSpace($sessionUID)) {
     $script:lastTrackSessionUID = $sessionUID
+  }
+  $script:retainedTrackSessionTrackKey = $sessionTrackKey
+
+  # Sincroniza identidade real do jogador dos carros atuais (invalida retencao se mudou)
+  [void](UpdateOverlayPlayerIdentity $script:lastTrackCars)
+
+  # HF-2026-PIT-EXIT.1: detetar poda de Flashback na geometria (observedBuckets diminuiu ou bounds contrairam > 5m)
+  $gbMinX = [double]::NaN; $gbMaxX = [double]::NaN; $gbMinZ = [double]::NaN; $gbMaxZ = [double]::NaN
+  $hasValidGeomBounds = $false
+  if ($null -ne $boundsObj) {
+    $gbMinX = [double](GetJsonProp $boundsObj "minX" ([double]::NaN))
+    $gbMaxX = [double](GetJsonProp $boundsObj "maxX" ([double]::NaN))
+    $gbMinZ = [double](GetJsonProp $boundsObj "minZ" ([double]::NaN))
+    $gbMaxZ = [double](GetJsonProp $boundsObj "maxZ" ([double]::NaN))
+    if ((-not [double]::IsNaN($gbMinX)) -and (-not [double]::IsNaN($gbMaxX)) -and (-not [double]::IsNaN($gbMinZ)) -and (-not [double]::IsNaN($gbMaxZ)) -and ($gbMaxX -ge $gbMinX) -and ($gbMaxZ -ge $gbMinZ)) {
+      $hasValidGeomBounds = $true
+    }
+  }
+  if ($available -and $hasValidGeomBounds) {
+    $geomPruned = ($script:lastTrackObservedBuckets -gt 0 -and $obsBuckets -gt 0 -and $obsBuckets -lt $script:lastTrackObservedBuckets) -or (IsOverlayBoundsContracted $script:lastTrackGeomBounds $gbMinX $gbMaxX $gbMinZ $gbMaxZ 5.0)
+    if ($geomPruned) {
+      $script:retainedTrackBounds = $null
+      $script:retainedTrackUnsupportedTicks = 0
+    }
+    if ($obsBuckets -gt 0) {
+      $script:lastTrackObservedBuckets = $obsBuckets
+    }
+    $script:lastTrackGeomBounds = @{ MinX = $gbMinX; MaxX = $gbMaxX; MinZ = $gbMinZ; MaxZ = $gbMaxZ }
   }
 
   $covPct = [int][Math]::Min(100, [Math]::Max(0, [Math]::Round($coverageVal * 100.0)))
@@ -2653,7 +2965,7 @@ function RenderTrackMapGeometry($msg) {
     return
   }
 
-  $tf = ComputeTrackTransform $boundsObj $validSegments $trackLen $closedFlag $coverageVal $rotKey
+  $tf = ComputeTrackTransform $boundsObj $validSegments $trackLen $closedFlag $coverageVal $rotKey $source $script:lastTrackCars $advanceDecay
   if ($null -eq $tf) {
     $script:trackTransform = $null
     $trackMapEmptyText.Visibility = [System.Windows.Visibility]::Visible
@@ -3031,6 +3343,7 @@ $timer.Add_Tick({
           $engTrackText.Text = "PISTA --$SYM_DEG $SYM_DOT AR --$SYM_DEG $SYM_DOT CLIMA $WORD_INDISPONIVEL $SYM_DOT PEN -- $SYM_DOT AV --"
 
           $script:lastTrackCars = @()
+          ResetOverlayFramingRetention $true
           try {
             HideAllTrackMapCars
             $mMeta = GetJsonProp $msg "mapMeta" $null
@@ -3410,7 +3723,66 @@ $timer.Add_Tick({
             }
             $activeCarsCnt = if ($null -ne $script:lastTrackCars -and ($script:lastTrackCars -is [System.Array] -or $script:lastTrackCars -is [System.Collections.ICollection])) { [int]$script:lastTrackCars.Count } else { 0 }
             $reportedCarsCnt = if ($null -ne $mMeta) { [int](GetJsonProp $mMeta "activeCars" $activeCarsCnt) } else { $activeCarsCnt }
-            UpdateTrackMapCars $script:lastTrackCars $reportedCarsCnt
+            # HF-2026-PIT-EXIT.1: identidade do jogador (cars[].p + cars[].i) e detecao de Flashback (regressao de volta / poda observedBuckets)
+            $playerChanged = UpdateOverlayPlayerIdentity $script:lastTrackCars
+            $flashbackInvalidated = $false
+            if ($lap -gt 0 -and $script:lastTrackCurrentLap -gt 0 -and $lap -lt $script:lastTrackCurrentLap) {
+              $flashbackInvalidated = $true
+            }
+            if ($null -ne $mMeta) {
+              $metaAvail = [bool](GetJsonProp $mMeta "available" $false)
+              $metaObs = [int](GetJsonProp $mMeta "observedBuckets" 0)
+              if ($metaAvail -and $metaObs -gt 0 -and $script:lastTrackObservedBuckets -gt 0 -and $metaObs -lt $script:lastTrackObservedBuckets) {
+                $flashbackInvalidated = $true
+              }
+            }
+            if ($lap -gt 0) {
+              $script:lastTrackCurrentLap = $lap
+            }
+            if ($flashbackInvalidated) {
+              $script:retainedTrackBounds = $null
+              $script:retainedTrackUnsupportedTicks = 0
+            }
+
+            # HF-2026-PIT-EXIT + HF-2026-PIT-EXIT.1:
+            # Em geometria parcial (ou apos mudanca de jogador / Flashback / recuperacao de bounds),
+            # recalcular geometria + transformacao em conjunto sempre que qualquer lado varie > 1 m (expansao ou recuperacao)
+            $didReframe = $false
+            if ($null -ne $script:lastTrackGeomMsg -and $null -ne $script:trackTransform) {
+              if ($playerChanged -or $flashbackInvalidated) {
+                RenderTrackMapGeometry $script:lastTrackGeomMsg $false
+                $didReframe = $true
+              } elseif ($activeCarsCnt -gt 0) {
+                $gClosed = [bool](GetJsonProp $script:lastTrackGeomMsg "closed" $false)
+                $gSource = [string](GetJsonProp $script:lastTrackGeomMsg "source" "none")
+                $gCov = [double](GetJsonProp $script:lastTrackGeomMsg "coverage" 0.0)
+                if ((-not $gClosed) -and (-not (($gSource -eq "player_confirmed") -and ($gCov -ge 0.85)))) {
+                  $gBounds = GetJsonProp $script:lastTrackGeomMsg "bounds" $null
+                  $gLen = [double](GetJsonProp $script:lastTrackGeomMsg "trackLength" 0.0)
+                  $gSess = [string](GetJsonProp $script:lastTrackGeomMsg "sessionUID" "")
+                  $gTrk = GetJsonProp $script:lastTrackGeomMsg "trackId" $null
+                  if ($null -ne $gBounds) {
+                    $bMinX = [double](GetJsonProp $gBounds "minX" ([double]::NaN))
+                    $bMaxX = [double](GetJsonProp $gBounds "maxX" ([double]::NaN))
+                    $bMinZ = [double](GetJsonProp $gBounds "minZ" ([double]::NaN))
+                    $bMaxZ = [double](GetJsonProp $gBounds "maxZ" ([double]::NaN))
+                    if ((-not [double]::IsNaN($bMinX)) -and (-not [double]::IsNaN($bMaxX)) -and (-not [double]::IsNaN($bMinZ)) -and (-not [double]::IsNaN($bMaxZ))) {
+                      $pKey = if (-not [string]::IsNullOrWhiteSpace($script:lastKnownPlayerCarIdx)) { $script:lastKnownPlayerCarIdx } else { "nop" }
+                      $fKey = "$gSess|$gTrk|$([int][Math]::Round($gLen))|$pKey"
+                      $nextBox = ResolveEffectiveTrackBounds $bMinX $bMaxX $bMinZ $bMaxZ $gLen $gClosed $gCov $gSource $fKey $script:lastTrackCars $true
+                      $curTf = $script:trackTransform
+                      if (([Math]::Abs([double]$nextBox.MinX - [double]$curTf.MinX) -gt 1.0) -or ([Math]::Abs([double]$nextBox.MaxX - [double]$curTf.MaxX) -gt 1.0) -or ([Math]::Abs([double]$nextBox.MinZ - [double]$curTf.MinZ) -gt 1.0) -or ([Math]::Abs([double]$nextBox.MaxZ - [double]$curTf.MaxZ) -gt 1.0)) {
+                        RenderTrackMapGeometry $script:lastTrackGeomMsg $false
+                        $didReframe = $true
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if (-not $didReframe) {
+              UpdateTrackMapCars $script:lastTrackCars $reportedCarsCnt
+            }
           } catch {
             ReportTrackMapDiagnostic "telemetry" "UpdateTrackMapCars" $_
           }

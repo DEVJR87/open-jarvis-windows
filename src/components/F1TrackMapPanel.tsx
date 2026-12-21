@@ -633,6 +633,733 @@ export function selectStableTrackMapRotation(params: {
   return 0;
 }
 
+export interface F1TrackMapFramingCarPoint {
+  worldPositionX: number;
+  worldPositionZ: number;
+  isOut?: boolean;
+  isPlayer?: boolean;
+  carIdx?: number;
+}
+
+export interface F1TrackMapFramingResolution {
+  bounds: F1TrackMapClientBounds;
+  nextRetainedBounds: F1TrackMapClientBounds;
+  nextRetainedUnsupportedFrames: number;
+  expandedByCars: boolean;
+  usedRetainedBounds: boolean;
+  recoveredFromStaleRetained: boolean;
+  acceptedCars: number;
+  rejectedOutliers: number;
+}
+
+export interface F1TrackMapFramingRetentionState {
+  framingKey: string | null;
+  sessionTrackKey: string | null;
+  lastKnownPlayerCarIdx: number | null;
+  retainedBounds: F1TrackMapClientBounds | null;
+  retainedUnsupportedFrames: number;
+  lastObservedBuckets: number;
+  lastGeomBounds: F1TrackMapClientBounds | null;
+  lastCurrentLap: number;
+  lastSessionTime: number | null;
+  lastFrameIdentifier: number | null;
+}
+
+export type F1TrackMapFramingInvalidationReason =
+  | 'none'
+  | 'inactive'
+  | 'context_change'
+  | 'player_change'
+  | 'flashback_pruned'
+  | 'flashback_temporal'
+  | 'flashback_lap'
+  | 'stale_recovery';
+
+export const F1_TRACK_MAP_FRAMING_MAX_ABS_COORD_M = 25000;
+export const F1_TRACK_MAP_FRAMING_ORIGIN_EPS_M = 0.01;
+export const F1_TRACK_MAP_FRAMING_CONFIRMED_COVERAGE = 0.85;
+export const F1_TRACK_MAP_FRAMING_DEFAULT_TRACK_LEN_M = 6000;
+export const F1_TRACK_MAP_FRAMING_RETAINED_MARGIN_M = 25;
+export const F1_TRACK_MAP_FRAMING_MAX_UNSUPPORTED_FRAMES = 8;
+export const F1_TRACK_MAP_FRAMING_GEOM_CONTRACTION_EPS_M = 5;
+export const F1_TRACK_MAP_FRAMING_SESSION_TIME_REGRESSION_EPS_S = 0.15;
+
+export function createInitialTrackMapFramingRetentionState(): F1TrackMapFramingRetentionState {
+  return {
+    framingKey: null,
+    sessionTrackKey: null,
+    lastKnownPlayerCarIdx: null,
+    retainedBounds: null,
+    retainedUnsupportedFrames: 0,
+    lastObservedBuckets: 0,
+    lastGeomBounds: null,
+    lastCurrentLap: 0,
+    lastSessionTime: null,
+    lastFrameIdentifier: null,
+  };
+}
+
+function isValidCarIdx(val: unknown): val is number {
+  return (
+    typeof val === 'number' &&
+    Number.isInteger(val) &&
+    val >= 0 &&
+    val < F1_TRACK_MAP_MAX_CARS
+  );
+}
+
+/**
+ * Resolve a identidade real do jogador a partir dos contratos existentes
+ * (playerCarIndex, playerMotion.carIdx, activeCars[].isPlayer/carIdx, referenceCarIdx)
+ * sem nunca inventar identificadores.
+ */
+export function resolvePlayerIdentityFromTrackMapInputs(params: {
+  playerCarIndex?: number | null;
+  playerMotionCarIdx?: number | null;
+  activeCars?: ReadonlyArray<{ isPlayer?: boolean; carIdx?: number }> | null;
+  referenceCarIdx?: number | null;
+}): number | null {
+  if (isValidCarIdx(params.playerCarIndex)) {
+    return params.playerCarIndex;
+  }
+  if (isValidCarIdx(params.playerMotionCarIdx)) {
+    return params.playerMotionCarIdx;
+  }
+  if (Array.isArray(params.activeCars)) {
+    for (let i = 0; i < params.activeCars.length; i++) {
+      const c = params.activeCars[i];
+      if (c && c.isPlayer && isValidCarIdx(c.carIdx)) {
+        return c.carIdx;
+      }
+    }
+  }
+  if (isValidCarIdx(params.referenceCarIdx)) {
+    return params.referenceCarIdx;
+  }
+  return null;
+}
+
+function distancePointToBounds(
+  x: number,
+  z: number,
+  rect: { minX: number; maxX: number; minZ: number; maxZ: number }
+): number {
+  const dx = x < rect.minX ? rect.minX - x : x > rect.maxX ? x - rect.maxX : 0;
+  const dz = z < rect.minZ ? rect.minZ - z : z > rect.maxZ ? z - rect.maxZ : 0;
+  return Math.hypot(dx, dz);
+}
+
+function isBoundsContracted(
+  prev: F1TrackMapClientBounds | null,
+  curr: F1TrackMapClientBounds | null,
+  epsM = F1_TRACK_MAP_FRAMING_GEOM_CONTRACTION_EPS_M
+): boolean {
+  if (!prev || !curr) return false;
+  return (
+    curr.minX > prev.minX + epsM ||
+    curr.maxX < prev.maxX - epsM ||
+    curr.minZ > prev.minZ + epsM ||
+    curr.maxZ < prev.maxZ - epsM
+  );
+}
+
+/**
+ * HF-2026-PIT-EXIT + HF-2026-PIT-EXIT.1 — Critério unificado de enquadramento
+ * (paridade exata com f1OverlayWorker.ps1):
+ * - Em geometria confirmada completa (`closed` ou `player_confirmed` com coverage >= 85%),
+ *   usa diretamente os bounds reais do circuito (sem distorção por carros fora de pista).
+ * - Em geometria parcial, aplica limites físicos de circuito fechado (diâmetro <= 0.45*L,
+ *   semi-perímetro W+H <= 0.74*L) e alcance conectado (BFS) a partir da geometria real
+ *   (`maxDirectDist = clamp(0.35*L, 850, 2100)`, `maxBridgeStep = clamp(0.24*L, 600, 1300)`):
+ *   * Não depende de existirem >= 4 carros para rejeitar coordenadas anómalas (funciona com 1, 2, 3 e 4+ carros);
+ *   * Rejeita pares de outliers concordantes desconectados da geometria do circuito;
+ *   * Preserva adversários legítimos isolados dentro do envelope físico plausível do circuito;
+ *   * Impede contaminação permanente de `retainedBounds` validando coerência física imediata
+ *     e recuperando automaticamente após 8 frames consecutivos sem suporte de geometria nem carros ativos
+ *     (preservando durante perdas temporárias de Motion com 0 carros ativos ou paragens nas boxes).
+ * - Nunca inventa posições de carros nem segmentos de circuito fictícios.
+ */
+export function resolveEffectiveTrackMapFramingBounds(params: {
+  geomBounds: F1TrackMapClientBounds | null | undefined;
+  closed?: boolean;
+  coverage?: number;
+  source?: string | null;
+  trackLength?: number | null;
+  activeCars?: ReadonlyArray<F1TrackMapFramingCarPoint> | null;
+  retainedBounds?: F1TrackMapClientBounds | null;
+  retainedUnsupportedFrames?: number;
+  advanceRetainedDecay?: boolean;
+}): F1TrackMapFramingResolution | null {
+  const {
+    geomBounds,
+    closed = false,
+    coverage = 0,
+    source = null,
+    trackLength = null,
+    activeCars = null,
+    retainedBounds = null,
+    retainedUnsupportedFrames = 0,
+    advanceRetainedDecay = true,
+  } = params;
+
+  if (
+    !geomBounds ||
+    !Number.isFinite(geomBounds.minX) ||
+    !Number.isFinite(geomBounds.maxX) ||
+    !Number.isFinite(geomBounds.minZ) ||
+    !Number.isFinite(geomBounds.maxZ) ||
+    geomBounds.maxX < geomBounds.minX ||
+    geomBounds.maxZ < geomBounds.minZ
+  ) {
+    return null;
+  }
+
+  const baseBounds: F1TrackMapClientBounds = {
+    minX: geomBounds.minX,
+    maxX: geomBounds.maxX,
+    minZ: geomBounds.minZ,
+    maxZ: geomBounds.maxZ,
+    width: Math.max(0, geomBounds.maxX - geomBounds.minX),
+    height: Math.max(0, geomBounds.maxZ - geomBounds.minZ),
+  };
+
+  const safeCov = Number.isFinite(coverage) ? coverage : 0;
+  const isConfirmedComplete =
+    Boolean(closed) ||
+    (source === 'player_confirmed' &&
+      safeCov >= F1_TRACK_MAP_FRAMING_CONFIRMED_COVERAGE);
+
+  if (isConfirmedComplete) {
+    return {
+      bounds: baseBounds,
+      nextRetainedBounds: baseBounds,
+      nextRetainedUnsupportedFrames: 0,
+      expandedByCars: false,
+      usedRetainedBounds: false,
+      recoveredFromStaleRetained: false,
+      acceptedCars: 0,
+      rejectedOutliers: 0,
+    };
+  }
+
+  const effTrackLen =
+    typeof trackLength === 'number' &&
+    Number.isFinite(trackLength) &&
+    trackLength > 200 &&
+    trackLength <= F1_TRACK_MAP_FRAMING_MAX_ABS_COORD_M
+      ? trackLength
+      : F1_TRACK_MAP_FRAMING_DEFAULT_TRACK_LEN_M;
+
+  // Limites físicos conservadores de circuito fechado de perímetro L:
+  // Qualquer curva fechada de perímetro L tem diâmetro <= 0.50*L e W+H <= L/sqrt(2) (~0.707*L).
+  const maxDistFromGeom = Math.max(900, Math.min(3200, effTrackLen * 0.45));
+  const maxSumSpan = Math.max(1500, Math.min(5200, effTrackLen * 0.74));
+  const maxDirectDist = Math.max(850, Math.min(2100, effTrackLen * 0.35));
+  const maxBridgeStep = Math.max(600, Math.min(1300, effTrackLen * 0.24));
+
+  const candidates: Array<{ x: number; z: number; dGeom: number }> = [];
+  let rejectedOutliers = 0;
+
+  if (Array.isArray(activeCars) && activeCars.length > 0) {
+    for (let i = 0; i < activeCars.length; i++) {
+      const car = activeCars[i];
+      if (!car || car.isOut) continue;
+      const wx = car.worldPositionX;
+      const wz = car.worldPositionZ;
+      if (
+        !Number.isFinite(wx) ||
+        !Number.isFinite(wz) ||
+        Math.abs(wx) > F1_TRACK_MAP_FRAMING_MAX_ABS_COORD_M ||
+        Math.abs(wz) > F1_TRACK_MAP_FRAMING_MAX_ABS_COORD_M ||
+        (Math.abs(wx) < F1_TRACK_MAP_FRAMING_ORIGIN_EPS_M &&
+          Math.abs(wz) < F1_TRACK_MAP_FRAMING_ORIGIN_EPS_M)
+      ) {
+        rejectedOutliers += 1;
+        continue;
+      }
+      const dGeom = distancePointToBounds(wx, wz, baseBounds);
+      if (dGeom > maxDistFromGeom) {
+        rejectedOutliers += 1;
+        continue;
+      }
+      const candSpanX = Math.max(baseBounds.maxX, wx) - Math.min(baseBounds.minX, wx);
+      const candSpanZ = Math.max(baseBounds.maxZ, wz) - Math.min(baseBounds.minZ, wz);
+      if (
+        candSpanX > maxDistFromGeom ||
+        candSpanZ > maxDistFromGeom ||
+        candSpanX + candSpanZ > maxSumSpan
+      ) {
+        rejectedOutliers += 1;
+        continue;
+      }
+      candidates.push({ x: wx, z: wz, dGeom });
+    }
+  }
+
+  // Conectividade a partir da geometria real (BFS):
+  // - Carros até maxDirectDist (0.35*L) ficam ancorados diretamente (preserva adversário legítimo isolado).
+  // - Carros entre maxDirectDist e maxDistFromGeom exigem ponte conectada de carros (passo <= maxBridgeStep)
+  //   a partir da geometria real — rejeita outliers isolados e pares concordantes desconectados, com 1, 2, 3 ou 4+ carros.
+  const anchored = new Array<boolean>(candidates.length).fill(false);
+  const queue: number[] = [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (candidates[i].dGeom <= maxDirectDist) {
+      anchored[i] = true;
+      queue.push(i);
+    }
+  }
+  let qHead = 0;
+  while (qHead < queue.length) {
+    const u = queue[qHead++];
+    const cu = candidates[u];
+    for (let v = 0; v < candidates.length; v++) {
+      if (anchored[v]) continue;
+      const cv = candidates[v];
+      if (Math.hypot(cu.x - cv.x, cu.z - cv.z) <= maxBridgeStep) {
+        anchored[v] = true;
+        queue.push(v);
+      }
+    }
+  }
+
+  const reachable: Array<{ x: number; z: number; dGeom: number }> = [];
+  for (let i = 0; i < candidates.length; i++) {
+    if (anchored[i]) {
+      reachable.push(candidates[i]);
+    } else {
+      rejectedOutliers += 1;
+    }
+  }
+
+  // Ordem determinística do mais próximo ao mais distante da geometria real
+  reachable.sort((a, b) => {
+    if (a.dGeom !== b.dGeom) return a.dGeom - b.dGeom;
+    if (a.x !== b.x) return a.x - b.x;
+    return a.z - b.z;
+  });
+
+  let liveMinX = baseBounds.minX;
+  let liveMaxX = baseBounds.maxX;
+  let liveMinZ = baseBounds.minZ;
+  let liveMaxZ = baseBounds.maxZ;
+  let expandedByCars = false;
+  let acceptedCars = 0;
+
+  for (let i = 0; i < reachable.length; i++) {
+    const c = reachable[i];
+    const nextMinX = c.x < liveMinX ? c.x : liveMinX;
+    const nextMaxX = c.x > liveMaxX ? c.x : liveMaxX;
+    const nextMinZ = c.z < liveMinZ ? c.z : liveMinZ;
+    const nextMaxZ = c.z > liveMaxZ ? c.z : liveMaxZ;
+    const nSpanX = nextMaxX - nextMinX;
+    const nSpanZ = nextMaxZ - nextMinZ;
+    if (
+      nSpanX > maxDistFromGeom ||
+      nSpanZ > maxDistFromGeom ||
+      nSpanX + nSpanZ > maxSumSpan
+    ) {
+      rejectedOutliers += 1;
+      continue;
+    }
+    if (
+      nextMinX < liveMinX ||
+      nextMaxX > liveMaxX ||
+      nextMinZ < liveMinZ ||
+      nextMaxZ > liveMaxZ
+    ) {
+      expandedByCars = true;
+    }
+    liveMinX = nextMinX;
+    liveMaxX = nextMaxX;
+    liveMinZ = nextMinZ;
+    liveMaxZ = nextMaxZ;
+    acceptedCars += 1;
+  }
+
+  let effMinX = liveMinX;
+  let effMaxX = liveMaxX;
+  let effMinZ = liveMinZ;
+  let effMaxZ = liveMaxZ;
+  let usedRetainedBounds = false;
+  let recoveredFromStaleRetained = false;
+  const prevUnsupported =
+    Number.isFinite(retainedUnsupportedFrames) && retainedUnsupportedFrames > 0
+      ? Math.trunc(retainedUnsupportedFrames)
+      : 0;
+  let nextRetainedUnsupportedFrames = 0;
+
+  if (
+    retainedBounds &&
+    Number.isFinite(retainedBounds.minX) &&
+    Number.isFinite(retainedBounds.maxX) &&
+    Number.isFinite(retainedBounds.minZ) &&
+    Number.isFinite(retainedBounds.maxZ) &&
+    retainedBounds.maxX >= retainedBounds.minX &&
+    retainedBounds.maxZ >= retainedBounds.minZ
+  ) {
+    const rCx = (retainedBounds.minX + retainedBounds.maxX) / 2;
+    const rCz = (retainedBounds.minZ + retainedBounds.maxZ) / 2;
+    const rSpanX = retainedBounds.maxX - retainedBounds.minX;
+    const rSpanZ = retainedBounds.maxZ - retainedBounds.minZ;
+    const uSpanX =
+      Math.max(baseBounds.maxX, retainedBounds.maxX) -
+      Math.min(baseBounds.minX, retainedBounds.minX);
+    const uSpanZ =
+      Math.max(baseBounds.maxZ, retainedBounds.maxZ) -
+      Math.min(baseBounds.minZ, retainedBounds.minZ);
+
+    const retainedPhysicallyPlausible =
+      distancePointToBounds(rCx, rCz, baseBounds) <= maxDistFromGeom &&
+      rSpanX <= maxDistFromGeom &&
+      rSpanZ <= maxDistFromGeom &&
+      rSpanX + rSpanZ <= maxSumSpan &&
+      uSpanX <= maxDistFromGeom &&
+      uSpanZ <= maxDistFromGeom &&
+      uSpanX + uSpanZ <= maxSumSpan;
+
+    if (!retainedPhysicallyPlausible) {
+      // Bounds retidos fisicamente impossíveis ou de outra região são descartados imediatamente
+      recoveredFromStaleRetained = true;
+      nextRetainedUnsupportedFrames = 0;
+    } else {
+      const exceedsLive =
+        retainedBounds.minX < liveMinX - F1_TRACK_MAP_FRAMING_RETAINED_MARGIN_M ||
+        retainedBounds.maxX > liveMaxX + F1_TRACK_MAP_FRAMING_RETAINED_MARGIN_M ||
+        retainedBounds.minZ < liveMinZ - F1_TRACK_MAP_FRAMING_RETAINED_MARGIN_M ||
+        retainedBounds.maxZ > liveMaxZ + F1_TRACK_MAP_FRAMING_RETAINED_MARGIN_M;
+
+      if (!exceedsLive) {
+        nextRetainedUnsupportedFrames = 0;
+        if (retainedBounds.minX < effMinX) {
+          effMinX = retainedBounds.minX;
+          usedRetainedBounds = true;
+        }
+        if (retainedBounds.maxX > effMaxX) {
+          effMaxX = retainedBounds.maxX;
+          usedRetainedBounds = true;
+        }
+        if (retainedBounds.minZ < effMinZ) {
+          effMinZ = retainedBounds.minZ;
+          usedRetainedBounds = true;
+        }
+        if (retainedBounds.maxZ > effMaxZ) {
+          effMaxZ = retainedBounds.maxZ;
+          usedRetainedBounds = true;
+        }
+      } else if (acceptedCars === 0) {
+        // Sem carros ativos neste frame (ex.: perda temporária de Motion Data): preservar sem decair
+        nextRetainedUnsupportedFrames = prevUnsupported;
+        if (retainedBounds.minX < effMinX) {
+          effMinX = retainedBounds.minX;
+          usedRetainedBounds = true;
+        }
+        if (retainedBounds.maxX > effMaxX) {
+          effMaxX = retainedBounds.maxX;
+          usedRetainedBounds = true;
+        }
+        if (retainedBounds.minZ < effMinZ) {
+          effMinZ = retainedBounds.minZ;
+          usedRetainedBounds = true;
+        }
+        if (retainedBounds.maxZ > effMaxZ) {
+          effMaxZ = retainedBounds.maxZ;
+          usedRetainedBounds = true;
+        }
+      } else {
+        // Carros ativos presentes não corroboram a expansão retida:
+        // tolera breves oscilações (< 8 frames), mas recupera automaticamente se a anomalia desapareceu
+        const candidateCount = advanceRetainedDecay
+          ? prevUnsupported + 1
+          : prevUnsupported;
+        if (candidateCount >= F1_TRACK_MAP_FRAMING_MAX_UNSUPPORTED_FRAMES) {
+          recoveredFromStaleRetained = true;
+          nextRetainedUnsupportedFrames = 0;
+        } else {
+          nextRetainedUnsupportedFrames = candidateCount;
+          if (retainedBounds.minX < effMinX) {
+            effMinX = retainedBounds.minX;
+            usedRetainedBounds = true;
+          }
+          if (retainedBounds.maxX > effMaxX) {
+            effMaxX = retainedBounds.maxX;
+            usedRetainedBounds = true;
+          }
+          if (retainedBounds.minZ < effMinZ) {
+            effMinZ = retainedBounds.minZ;
+            usedRetainedBounds = true;
+          }
+          if (retainedBounds.maxZ > effMaxZ) {
+            effMaxZ = retainedBounds.maxZ;
+            usedRetainedBounds = true;
+          }
+        }
+      }
+    }
+  }
+
+  const effectiveBounds: F1TrackMapClientBounds = {
+    minX: effMinX,
+    maxX: effMaxX,
+    minZ: effMinZ,
+    maxZ: effMaxZ,
+    width: Math.max(0, effMaxX - effMinX),
+    height: Math.max(0, effMaxZ - effMinZ),
+  };
+
+  return {
+    bounds: effectiveBounds,
+    nextRetainedBounds: effectiveBounds,
+    nextRetainedUnsupportedFrames,
+    expandedByCars,
+    usedRetainedBounds,
+    recoveredFromStaleRetained,
+    acceptedCars,
+    rejectedOutliers,
+  };
+}
+
+/**
+ * Ciclo determinístico de retenção visual de enquadramento (HF-2026-PIT-EXIT.1):
+ * - Invalida imediatamente em: inatividade, mudança de sessão/circuito/comprimento,
+ *   mudança de identidade do jogador (mesmo sem mudar de sessão/circuito),
+ *   e Flashback (poda de observedBuckets, contração de bounds da geometria, regressão de
+ *   sessionTime / frameIdentifier, ou regressão de currentLap).
+ * - NÃO confunde Flashback com entrada/permanência/saída das boxes, Drive Through,
+ *   perda temporária de Motion Data ou redução legítima do número de carros ativos.
+ */
+export function stepTrackMapFramingRetentionState(
+  prev: F1TrackMapFramingRetentionState,
+  input: {
+    telemetryActive: boolean;
+    sessionUID?: string | null;
+    trackId?: number | null;
+    trackLength?: number | null;
+    playerCarIndex?: number | null;
+    playerMotionCarIdx?: number | null;
+    playerSessionTime?: number | null;
+    playerFrameIdentifier?: number | null;
+    currentLap?: number | null;
+    trackMapAvailable?: boolean;
+    geomBounds: F1TrackMapClientBounds | null | undefined;
+    observedBuckets?: number;
+    closed?: boolean;
+    coverage?: number;
+    source?: string | null;
+    referenceCarIdx?: number | null;
+    activeCars?: ReadonlyArray<F1TrackMapFramingCarPoint> | null;
+    advanceRetainedDecay?: boolean;
+  }
+): {
+  state: F1TrackMapFramingRetentionState;
+  bounds: F1TrackMapClientBounds | null;
+  resolution: F1TrackMapFramingResolution | null;
+  invalidatedReason: F1TrackMapFramingInvalidationReason;
+} {
+  if (!input.telemetryActive) {
+    return {
+      state: createInitialTrackMapFramingRetentionState(),
+      bounds: null,
+      resolution: null,
+      invalidatedReason: prev.retainedBounds ? 'inactive' : 'none',
+    };
+  }
+
+  const sessStr = input.sessionUID || 'nosess';
+  const trkStr = input.trackId ?? 'notrk';
+  const lenStr =
+    typeof input.trackLength === 'number' && Number.isFinite(input.trackLength)
+      ? Math.round(input.trackLength)
+      : 'nolen';
+  const sessionTrackKey = `${sessStr}|${trkStr}|${lenStr}`;
+
+  let state: F1TrackMapFramingRetentionState = { ...prev };
+  let invalidatedReason: F1TrackMapFramingInvalidationReason = 'none';
+
+  // 1. Mudança de sessão / circuito / comprimento limpa retenção e identidade anterior
+  if (state.sessionTrackKey !== null && state.sessionTrackKey !== sessionTrackKey) {
+    state = createInitialTrackMapFramingRetentionState();
+    invalidatedReason = 'context_change';
+  }
+  state.sessionTrackKey = sessionTrackKey;
+
+  // 2. Identidade real do jogador (nunca inventada; ausências temporárias preservam último jogador da sessão)
+  const observedPlayerIdx = resolvePlayerIdentityFromTrackMapInputs({
+    playerCarIndex: input.playerCarIndex,
+    playerMotionCarIdx: input.playerMotionCarIdx,
+    activeCars: input.activeCars,
+    referenceCarIdx: input.referenceCarIdx,
+  });
+
+  if (observedPlayerIdx !== null) {
+    if (
+      state.lastKnownPlayerCarIdx !== null &&
+      state.lastKnownPlayerCarIdx !== observedPlayerIdx
+    ) {
+      state.retainedBounds = null;
+      state.retainedUnsupportedFrames = 0;
+      state.lastObservedBuckets = 0;
+      state.lastGeomBounds = null;
+      state.lastCurrentLap = 0;
+      state.lastSessionTime = null;
+      state.lastFrameIdentifier = null;
+      invalidatedReason = 'player_change';
+    }
+    state.lastKnownPlayerCarIdx = observedPlayerIdx;
+  }
+
+  const playerKey =
+    state.lastKnownPlayerCarIdx !== null ? String(state.lastKnownPlayerCarIdx) : 'nop';
+  const framingKey = `${sessionTrackKey}|${playerKey}`;
+  if (state.framingKey !== null && state.framingKey !== framingKey) {
+    state.retainedBounds = null;
+    state.retainedUnsupportedFrames = 0;
+    if (invalidatedReason === 'none') {
+      invalidatedReason = 'context_change';
+    }
+  }
+  state.framingKey = framingKey;
+
+  // 3. Deteção de Flashback nos contratos existentes (antes de resolver enquadramento)
+  const obsBuckets =
+    typeof input.observedBuckets === 'number' && Number.isFinite(input.observedBuckets)
+      ? Math.max(0, Math.trunc(input.observedBuckets))
+      : 0;
+  const hasGeom = Boolean(
+    input.trackMapAvailable !== false &&
+      input.geomBounds &&
+      Number.isFinite(input.geomBounds.minX) &&
+      Number.isFinite(input.geomBounds.maxX) &&
+      Number.isFinite(input.geomBounds.minZ) &&
+      Number.isFinite(input.geomBounds.maxZ)
+  );
+  const currLap =
+    typeof input.currentLap === 'number' && Number.isFinite(input.currentLap) && input.currentLap > 0
+      ? Math.trunc(input.currentLap)
+      : 0;
+  const currSessionTime =
+    typeof input.playerSessionTime === 'number' &&
+    Number.isFinite(input.playerSessionTime) &&
+    input.playerSessionTime >= 0
+      ? input.playerSessionTime
+      : null;
+  const currFrameId =
+    typeof input.playerFrameIdentifier === 'number' &&
+    Number.isFinite(input.playerFrameIdentifier) &&
+    input.playerFrameIdentifier >= 0
+      ? input.playerFrameIdentifier >>> 0
+      : null;
+
+  let flashbackDetected: F1TrackMapFramingInvalidationReason = 'none';
+
+  // 3a. Poda geométrica do motor Track Map (observedBuckets diminuiu ou bounds contraíram > 5m)
+  if (
+    hasGeom &&
+    state.lastObservedBuckets > 0 &&
+    obsBuckets > 0 &&
+    obsBuckets < state.lastObservedBuckets
+  ) {
+    flashbackDetected = 'flashback_pruned';
+  } else if (
+    hasGeom &&
+    state.lastGeomBounds &&
+    input.geomBounds &&
+    isBoundsContracted(state.lastGeomBounds, input.geomBounds)
+  ) {
+    flashbackDetected = 'flashback_pruned';
+  }
+
+  // 3b. Regressão temporal explícita (sessionTime ou frameIdentifier recuaram)
+  if (flashbackDetected === 'none' && currSessionTime !== null && state.lastSessionTime !== null) {
+    if (
+      currSessionTime <
+      state.lastSessionTime - F1_TRACK_MAP_FRAMING_SESSION_TIME_REGRESSION_EPS_S
+    ) {
+      flashbackDetected = 'flashback_temporal';
+    }
+  }
+  if (flashbackDetected === 'none' && currFrameId !== null && state.lastFrameIdentifier !== null) {
+    const backDiff = (state.lastFrameIdentifier - currFrameId) >>> 0;
+    if (currFrameId !== state.lastFrameIdentifier && backDiff > 0 && backDiff < 0x80000000) {
+      flashbackDetected = 'flashback_temporal';
+    }
+  }
+
+  // 3c. Regressão explícita do número de volta (ex.: Flashback através da linha de meta)
+  if (flashbackDetected === 'none' && currLap > 0 && state.lastCurrentLap > 0 && currLap < state.lastCurrentLap) {
+    flashbackDetected = 'flashback_lap';
+  }
+
+  if (flashbackDetected !== 'none') {
+    state.retainedBounds = null;
+    state.retainedUnsupportedFrames = 0;
+    invalidatedReason = flashbackDetected;
+  }
+
+  // Atualizar marcadores de progressão (apenas com dados válidos; nunca apagar em pausas transitórias)
+  if (hasGeom && obsBuckets > 0 && input.geomBounds) {
+    state.lastObservedBuckets = obsBuckets;
+    state.lastGeomBounds = {
+      minX: input.geomBounds.minX,
+      maxX: input.geomBounds.maxX,
+      minZ: input.geomBounds.minZ,
+      maxZ: input.geomBounds.maxZ,
+      width: Math.max(0, input.geomBounds.maxX - input.geomBounds.minX),
+      height: Math.max(0, input.geomBounds.maxZ - input.geomBounds.minZ),
+    };
+  }
+  if (currLap > 0) {
+    state.lastCurrentLap = currLap;
+  }
+  if (currSessionTime !== null) {
+    state.lastSessionTime = currSessionTime;
+  }
+  if (currFrameId !== null) {
+    state.lastFrameIdentifier = currFrameId;
+  }
+
+  if (!hasGeom || !input.geomBounds) {
+    return {
+      state,
+      bounds: null,
+      resolution: null,
+      invalidatedReason,
+    };
+  }
+
+  const resolution = resolveEffectiveTrackMapFramingBounds({
+    geomBounds: input.geomBounds,
+    closed: input.closed,
+    coverage: input.coverage,
+    source: input.source,
+    trackLength: input.trackLength,
+    activeCars: input.activeCars,
+    retainedBounds: state.retainedBounds,
+    retainedUnsupportedFrames: state.retainedUnsupportedFrames,
+    advanceRetainedDecay: input.advanceRetainedDecay ?? true,
+  });
+
+  if (resolution) {
+    state.retainedBounds = resolution.nextRetainedBounds;
+    state.retainedUnsupportedFrames = resolution.nextRetainedUnsupportedFrames;
+    if (resolution.recoveredFromStaleRetained && invalidatedReason === 'none') {
+      invalidatedReason = 'stale_recovery';
+    }
+    return {
+      state,
+      bounds: resolution.bounds,
+      resolution,
+      invalidatedReason,
+    };
+  }
+
+  return {
+    state,
+    bounds: input.geomBounds,
+    resolution: null,
+    invalidatedReason,
+  };
+}
+
 /**
  * Calcula a transformação 2D determinística (mundo -> viewport SVG) preservando
  * rigorosamente a proporção real (aspect ratio 1:1), centragem simétrica, rotação
@@ -648,6 +1375,9 @@ export function computeTrackMapTransform(params: {
   trackLength?: number | null;
   closed?: boolean;
   coverage?: number;
+  source?: string | null;
+  activeCars?: ReadonlyArray<F1TrackMapFramingCarPoint> | null;
+  retainedBounds?: F1TrackMapClientBounds | null;
   zoom?: number;
   preferredRotationDeg?: F1TrackMapRotationDeg | null;
   allowAutoRotate?: boolean;
@@ -661,6 +1391,9 @@ export function computeTrackMapTransform(params: {
     trackLength = null,
     closed = false,
     coverage = 0,
+    source = null,
+    activeCars = null,
+    retainedBounds = null,
     zoom = 1.0,
     preferredRotationDeg = null,
     allowAutoRotate = true,
@@ -709,6 +1442,35 @@ export function computeTrackMapTransform(params: {
     !Number.isFinite(maxZ)
   ) {
     return null;
+  }
+
+  // HF-2026-PIT-EXIT: enquadramento parcial estável com carros ativos válidos e bounds retidos
+  if (
+    (Array.isArray(activeCars) && activeCars.length > 0) ||
+    retainedBounds !== null
+  ) {
+    const framing = resolveEffectiveTrackMapFramingBounds({
+      geomBounds: {
+        minX,
+        maxX,
+        minZ,
+        maxZ,
+        width: Math.max(0, maxX - minX),
+        height: Math.max(0, maxZ - minZ),
+      },
+      closed,
+      coverage,
+      source,
+      trackLength,
+      activeCars,
+      retainedBounds,
+    });
+    if (framing) {
+      minX = framing.bounds.minX;
+      maxX = framing.bounds.maxX;
+      minZ = framing.bounds.minZ;
+      maxZ = framing.bounds.maxZ;
+    }
   }
 
   const rawSpanX = Math.max(0, maxX - minX);
@@ -1716,6 +2478,9 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
     sessionKey: string;
     rotationDeg: F1TrackMapRotationDeg;
   } | null>(null);
+  const framingRetentionRef = useRef<F1TrackMapFramingRetentionState>(
+    createInitialTrackMapFramingRetentionState()
+  );
 
   const [viewport, setViewport] = useState<{ width: number; height: number }>({
     width: fillContainer ? 440 : 560,
@@ -1754,6 +2519,8 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
   const telemetryActive = Boolean(f1Telemetry?.active);
 
   const effectiveTrackId = trackMap?.trackId ?? f1Telemetry?.trackId ?? null;
+  const effectiveTrackLength =
+    trackMap?.trackLength ?? f1Telemetry?.trackLength ?? null;
   const trackName = useMemo(
     () => resolveF1TrackNamePt(effectiveTrackId),
     [effectiveTrackId]
@@ -1769,6 +2536,115 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
   );
 
   const sessionKey = `${f1Telemetry?.sessionUID || 'nosess'}|${effectiveTrackId ?? 'notrk'}`;
+
+  const activeCars = useMemo(() => {
+    if (!telemetryActive && !f1Telemetry?.playerMotion) return [];
+    return resolveActiveTrackMapCars({
+      opponents: f1Telemetry?.opponents ?? null,
+      playerMotion: f1Telemetry?.playerMotion ?? null,
+      playerCarIndex: f1Telemetry?.playerCarIndex ?? null,
+      playerPosition: f1Telemetry?.position ?? null,
+      playerPitStatus: f1Telemetry?.pitStatus ?? null,
+      sessionUID: f1Telemetry?.sessionUID ?? null,
+      fallbackPlayerHex: palette.playerFill,
+    });
+  }, [
+    telemetryActive,
+    f1Telemetry?.opponents,
+    f1Telemetry?.playerMotion,
+    f1Telemetry?.playerCarIndex,
+    f1Telemetry?.position,
+    f1Telemetry?.pitStatus,
+    f1Telemetry?.sessionUID,
+    palette.playerFill,
+  ]);
+
+  // HF-2026-PIT-EXIT + HF-2026-PIT-EXIT.1:
+  // Retenção visual determinística com invalidação em mudança de jogador e Flashback,
+  // validação física + conectividade independente do nº de carros e recuperação automática.
+  const effectiveFramingBounds = useMemo(() => {
+    let baseGeomBounds: F1TrackMapClientBounds | null = trackMap?.bounds ?? null;
+    if (
+      !baseGeomBounds &&
+      trackMap &&
+      Array.isArray(trackMap.segments) &&
+      trackMap.segments.length > 0
+    ) {
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minZ = Infinity;
+      let maxZ = -Infinity;
+      for (const seg of trackMap.segments) {
+        if (!Array.isArray(seg)) continue;
+        for (const pt of seg) {
+          if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.z)) continue;
+          if (pt.x < minX) minX = pt.x;
+          if (pt.x > maxX) maxX = pt.x;
+          if (pt.z < minZ) minZ = pt.z;
+          if (pt.z > maxZ) maxZ = pt.z;
+        }
+      }
+      if (
+        Number.isFinite(minX) &&
+        Number.isFinite(maxX) &&
+        Number.isFinite(minZ) &&
+        Number.isFinite(maxZ)
+      ) {
+        baseGeomBounds = {
+          minX,
+          maxX,
+          minZ,
+          maxZ,
+          width: Math.max(0, maxX - minX),
+          height: Math.max(0, maxZ - minZ),
+        };
+      }
+    }
+
+    const hasSegments = Boolean(
+      trackMap && Array.isArray(trackMap.segments) && trackMap.segments.length > 0
+    );
+
+    const stepRes = stepTrackMapFramingRetentionState(framingRetentionRef.current, {
+      telemetryActive,
+      sessionUID: f1Telemetry?.sessionUID ?? null,
+      trackId: effectiveTrackId,
+      trackLength: effectiveTrackLength,
+      playerCarIndex: f1Telemetry?.playerCarIndex ?? null,
+      playerMotionCarIdx: f1Telemetry?.playerMotion?.carIdx ?? null,
+      playerSessionTime: f1Telemetry?.playerMotion?.sessionTime ?? null,
+      playerFrameIdentifier: f1Telemetry?.playerMotion?.frameIdentifier ?? null,
+      currentLap: f1Telemetry?.currentLap ?? null,
+      trackMapAvailable: Boolean(trackMap?.available && hasSegments),
+      geomBounds: hasSegments ? baseGeomBounds : null,
+      observedBuckets: trackMap?.observedBuckets ?? 0,
+      closed: trackMap?.closed ?? false,
+      coverage: trackMap?.coverage ?? 0,
+      source: trackMap?.source ?? null,
+      referenceCarIdx: trackMap?.referenceCarIdx ?? null,
+      activeCars,
+      advanceRetainedDecay: true,
+    });
+
+    framingRetentionRef.current = stepRes.state;
+    return stepRes.bounds;
+  }, [
+    telemetryActive,
+    f1Telemetry?.sessionUID,
+    f1Telemetry?.playerCarIndex,
+    f1Telemetry?.playerMotion?.carIdx,
+    f1Telemetry?.playerMotion?.sessionTime,
+    f1Telemetry?.playerMotion?.frameIdentifier,
+    f1Telemetry?.currentLap,
+    effectiveTrackId,
+    effectiveTrackLength,
+    trackMap,
+    activeCars,
+  ]);
+
+  const effectiveFramingSignature = effectiveFramingBounds
+    ? `${Math.round(effectiveFramingBounds.minX)},${Math.round(effectiveFramingBounds.maxX)},${Math.round(effectiveFramingBounds.minZ)},${Math.round(effectiveFramingBounds.maxZ)}`
+    : 'none';
 
   const geometrySignature = useMemo(() => {
     if (!trackMap) return 'none';
@@ -1797,14 +2673,15 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
         : null;
 
     const transform = computeTrackMapTransform({
-      bounds: trackMap.bounds,
+      bounds: effectiveFramingBounds ?? trackMap.bounds,
       segments: trackMap.segments,
       viewportWidth: viewport.width,
       viewportHeight: viewport.height,
       padding: isCompact ? 14 : fillContainer ? 18 : 24,
-      trackLength: trackMap.trackLength ?? f1Telemetry?.trackLength ?? null,
+      trackLength: effectiveTrackLength,
       closed: trackMap.closed,
       coverage: trackMap.coverage,
+      source: trackMap.source,
       zoom: mapZoom,
       preferredRotationDeg: prevRot,
       allowAutoRotate: true,
@@ -1827,35 +2704,14 @@ export const F1TrackMapPanel: React.FC<F1TrackMapPanelProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     geometrySignature,
+    effectiveFramingSignature,
     sessionKey,
     viewport.width,
     viewport.height,
-    f1Telemetry?.trackLength,
+    effectiveTrackLength,
     mapZoom,
     isCompact,
     fillContainer,
-  ]);
-
-  const activeCars = useMemo(() => {
-    if (!telemetryActive && !f1Telemetry?.playerMotion) return [];
-    return resolveActiveTrackMapCars({
-      opponents: f1Telemetry?.opponents ?? null,
-      playerMotion: f1Telemetry?.playerMotion ?? null,
-      playerCarIndex: f1Telemetry?.playerCarIndex ?? null,
-      playerPosition: f1Telemetry?.position ?? null,
-      playerPitStatus: f1Telemetry?.pitStatus ?? null,
-      sessionUID: f1Telemetry?.sessionUID ?? null,
-      fallbackPlayerHex: palette.playerFill,
-    });
-  }, [
-    telemetryActive,
-    f1Telemetry?.opponents,
-    f1Telemetry?.playerMotion,
-    f1Telemetry?.playerCarIndex,
-    f1Telemetry?.position,
-    f1Telemetry?.pitStatus,
-    f1Telemetry?.sessionUID,
-    palette.playerFill,
   ]);
 
   const lapMeta = useMemo(
