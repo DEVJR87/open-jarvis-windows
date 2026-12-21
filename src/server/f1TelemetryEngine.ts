@@ -7807,10 +7807,9 @@ function processF1UdpPacketBufferInternal(
       };
     }
   } else if (packetId === 6) {
-    if (
-      msg.length <
-      formatSpec.headerSize + 20 * formatSpec.carTelemetryPacket.minStride
-    ) {
+    const expectedCarTelemetrySize =
+      formatSpec.carTelemetryPacket.officialPacketSize;
+    if (msg.length < expectedCarTelemetrySize) {
       return {
         accepted: false,
         reason: 'payload_truncated',
@@ -7823,14 +7822,38 @@ function processF1UdpPacketBufferInternal(
         flashbackDetected: false,
       };
     }
+    if (msg.length !== expectedCarTelemetrySize) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
   } else if (packetId === 7) {
-    if (
-      msg.length <
-      formatSpec.headerSize + 20 * formatSpec.carStatusPacket.minStride
-    ) {
+    const expectedCarStatusSize = formatSpec.carStatusPacket.officialPacketSize;
+    if (msg.length < expectedCarStatusSize) {
       return {
         accepted: false,
         reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+    if (msg.length !== expectedCarStatusSize) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
         packetId,
         packetFormat,
         sessionUID: f1TelemetryState.sessionUID,
@@ -7886,10 +7909,14 @@ function processF1UdpPacketBufferInternal(
       };
     }
   } else if (packetId === 10) {
-    const expectedOfficialDamageSize =
-      formatSpec.headerSize +
-      formatSpec.maxCars * F1_CAR_DAMAGE_OFFICIAL_STRIDE_BYTES;
-    if (packetFormat === 2025 || packetFormat === 2026) {
+    if (
+      packetFormat === 2023 ||
+      packetFormat === 2025 ||
+      packetFormat === 2026
+    ) {
+      const expectedOfficialDamageSize =
+        formatSpec.headerSize +
+        formatSpec.maxCars * formatSpec.carDamagePacket.officialStride;
       if (msg.length < expectedOfficialDamageSize) {
         return {
           accepted: false,
@@ -8107,64 +8134,59 @@ function processF1UdpPacketBufferInternal(
     }
   }
 
-  // Helper seguro de resolução de Stride para pacotes por carro usando a especificação explícita do formato
-  // Prioriza o officialStride do formato ativo antes de aceitar strides alternativos dentro de [minStride, maxStride].
-  const resolveCarPacketBase = (
-    trailCandidates: readonly number[],
-    minStride: number,
-    maxStride: number,
-    officialStride: number
+  // HF-F1-E (AUD-F1-04): Resolução estritamente determinística do offset base por carro.
+  // Sem strides alternativos, sem grelhas reduzidas, sem divisão inteira heurística e
+  // NUNCA substitui um playerCarIndex inválido pelo índice 0.
+  const resolveStrictCarPacketBase = (
+    officialStride: number,
+    officialTrailingBytes: number
   ): { base: number; stride: number; numCars: number } | null => {
     const headerLen = formatSpec.headerSize;
-    if (msg.length <= headerLen + 20 * minStride) return null;
-    const carCounts = formatSpec.candidateCarCounts;
+    const numCars = formatSpec.maxCars;
+    const expectedSize =
+      headerLen + numCars * officialStride + officialTrailingBytes;
+    if (msg.length !== expectedSize) return null;
+    if (
+      !Number.isInteger(header.playerCarIndex) ||
+      header.playerCarIndex < 0 ||
+      header.playerCarIndex >= numCars
+    ) {
+      return null;
+    }
+    const base = headerLen + header.playerCarIndex * officialStride;
+    if (base + officialStride > msg.length - officialTrailingBytes) {
+      return null;
+    }
+    return { base, stride: officialStride, numCars };
+  };
 
-    // 1.ª passagem: correspondência exata com o officialStride do formato validado
-    for (const nCars of carCounts) {
-      for (const trail of trailCandidates) {
-        const rem = msg.length - headerLen - trail;
-        if (rem > 0 && rem % nCars === 0) {
-          const s = rem / nCars;
-          if (s === officialStride) {
-            const rawIdx =
-              header.playerCarIndex < nCars ? header.playerCarIndex : 0;
-            const base = headerLen + rawIdx * s;
-            if (base + s <= msg.length) {
-              return { base, stride: s, numCars: nCars };
-            }
-          }
-        }
-      }
+  // Caminho isolado exclusivo para Packet 10 UDP 2024 (P2-01 pendente — não alterado em HF-F1-E).
+  const resolveLegacy2024CarDamageBase = (): {
+    base: number;
+    stride: number;
+    numCars: number;
+  } | null => {
+    const headerLen = formatSpec.headerSize;
+    const numCars = formatSpec.maxCars;
+    if (
+      !Number.isInteger(header.playerCarIndex) ||
+      header.playerCarIndex < 0 ||
+      header.playerCarIndex >= numCars
+    ) {
+      return null;
     }
-
-    // 2.ª passagem: correspondência dentro dos limites [minStride, maxStride] do formato
-    for (const nCars of carCounts) {
-      for (const trail of trailCandidates) {
-        const rem = msg.length - headerLen - trail;
-        if (rem > 0 && rem % nCars === 0) {
-          const s = rem / nCars;
-          if (s >= minStride && s <= maxStride) {
-            const rawIdx =
-              header.playerCarIndex < nCars ? header.playerCarIndex : 0;
-            const base = headerLen + rawIdx * s;
-            if (base + s <= msg.length) {
-              return { base, stride: s, numCars: nCars };
-            }
-          }
-        }
-      }
+    const rem = msg.length - headerLen;
+    if (rem <= 0 || rem % numCars !== 0) return null;
+    const stride = rem / numCars;
+    if (
+      stride < formatSpec.carDamagePacket.minStride ||
+      stride > formatSpec.carDamagePacket.maxStride
+    ) {
+      return null;
     }
-    const fallbackCars = formatSpec.maxCars;
-    const fallbackStride = Math.floor((msg.length - headerLen) / fallbackCars);
-    if (fallbackStride >= minStride && fallbackStride <= maxStride) {
-      const pIdx =
-        header.playerCarIndex < fallbackCars ? header.playerCarIndex : 0;
-      const base = headerLen + pIdx * fallbackStride;
-      if (base + fallbackStride <= msg.length) {
-        return { base, stride: fallbackStride, numCars: fallbackCars };
-      }
-    }
-    return null;
+    const base = headerLen + header.playerCarIndex * stride;
+    if (base + stride > msg.length) return null;
+    return { base, stride, numCars };
   };
 
   // ==========================================================================
@@ -10101,11 +10123,9 @@ function processF1UdpPacketBufferInternal(
   // ==========================================================================
   if (packetId === 6) {
     const tSpec = formatSpec.carTelemetryPacket;
-    const layout6 = resolveCarPacketBase(
-      [tSpec.officialTrailingBytes, 3, 0, 1, 2, 4],
-      tSpec.minStride,
-      tSpec.maxStride,
-      tSpec.officialStride
+    const layout6 = resolveStrictCarPacketBase(
+      tSpec.officialStride,
+      tSpec.officialTrailingBytes
     );
     if (!layout6) {
       return {
@@ -10298,11 +10318,9 @@ function processF1UdpPacketBufferInternal(
   // ==========================================================================
   if (packetId === 7) {
     const stSpec = formatSpec.carStatusPacket;
-    const layout7 = resolveCarPacketBase(
-      [stSpec.officialTrailingBytes, 0, 1, 2, 3, 4],
-      stSpec.minStride,
-      stSpec.maxStride,
-      stSpec.officialStride
+    const layout7 = resolveStrictCarPacketBase(
+      stSpec.officialStride,
+      stSpec.officialTrailingBytes
     );
     if (!layout7) {
       return {
@@ -10866,12 +10884,10 @@ function processF1UdpPacketBufferInternal(
   // PACKET ID 10 = Car Damage Packet (46 bytes por carro: Desgaste/Dano/Blisters nos 4 Pneus, Travões, Asas, Fundo, Difusor, Sidepods, DRS/ERS Fault, Caixa e Motor)
   // ==========================================================================
   if (packetId === 10) {
-    const layout10 = resolveCarPacketBase(
-      [0, 1, 2, 3, 4],
-      formatSpec.carDamagePacket.minStride,
-      formatSpec.carDamagePacket.maxStride,
-      formatSpec.carDamagePacket.officialStride
-    );
+    const layout10 =
+      packetFormat === 2023 || packetFormat === 2025 || packetFormat === 2026
+        ? resolveStrictCarPacketBase(formatSpec.carDamagePacket.officialStride, 0)
+        : resolveLegacy2024CarDamageBase();
     if (!layout10) {
       return {
         accepted: false,
