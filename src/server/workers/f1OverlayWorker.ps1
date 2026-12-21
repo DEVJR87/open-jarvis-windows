@@ -3062,6 +3062,7 @@ $timer.Add_Tick({
 
           $drsAct = [bool](GetJsonProp $msg "drsActive" $false)
           $drsAll = [bool](GetJsonProp $msg "drsAllowed" $false)
+          $drsAllAvail = [bool](GetJsonProp $msg "drsAllowedAvailable" $true)
           $drsFaultVal = GetJsonProp $msg "drsFault" $null
           if ($null -ne $drsFaultVal -and [int]$drsFaultVal -ne 0) {
             $drsText.Text = "DRS FALHA"
@@ -3069,9 +3070,12 @@ $timer.Add_Tick({
           } elseif ($drsAct) {
             $drsText.Text = "DRS ATIVO"
             $drsText.Foreground = ToBrush("#34D399")
-          } elseif ($drsAll) {
+          } elseif ($drsAllAvail -and $drsAll) {
             $drsText.Text = "DRS PRONTO"
             $drsText.Foreground = ToBrush($script:themeAccentHex)
+          } elseif (-not $drsAllAvail) {
+            $drsText.Text = "DRS --"
+            $drsText.Foreground = ToBrush($script:themeTextMutedHex)
           } else {
             $drsText.Text = "DRS OFF"
             $drsText.Foreground = ToBrush($script:themeTextMutedHex)
@@ -3085,14 +3089,17 @@ $timer.Add_Tick({
 
           $comp = [string](GetJsonProp $msg "visualTyreCompound" "")
           $compPt = [string](GetJsonProp $msg "visualTyreLabelPt" "")
-          $age = [int](GetJsonProp $msg "tyresAgeLaps" 0)
+          $ageRaw = GetJsonProp $msg "tyresAgeLaps" $null
+          $ageAvail = [bool](GetJsonProp $msg "tyresAgeAvailable" ($null -ne $ageRaw))
+          $ageStr = if ($ageAvail -and $null -ne $ageRaw) { "$([int]$ageRaw)V" } else { "--" }
           $maxW = [int](GetJsonProp $msg "maxTyreWear" 0)
           $ersAvail = [bool](GetJsonProp $msg "ersAvailable" $false)
-          $ersPct = [int](GetJsonProp $msg "ersBatteryPct" 0)
+          $ersPctRaw = GetJsonProp $msg "ersBatteryPct" $null
+          $ersBatteryAvail = [bool](GetJsonProp $msg "ersBatteryAvailable" ($ersAvail -and $null -ne $ersPctRaw))
           $compDisplay = if (-not [string]::IsNullOrWhiteSpace($compPt)) { $compPt.ToUpperInvariant() } elseif (-not [string]::IsNullOrWhiteSpace($comp)) { $comp.ToUpperInvariant() } else { "PNEU --" }
-          $ersSummaryStr = if ($ersAvail) { "$ersPct%" } else { "--%" }
-          $compoundCompactText.Text = "$compDisplay ($($age)V) | $WORD_MAX $maxW% | ERS $ersSummaryStr"
-          $carCompoundText.Text = "$compDisplay $SYM_DOT $($age)V"
+          $ersSummaryStr = if ($ersBatteryAvail -and $null -ne $ersPctRaw) { "$([Math]::Min(100, [Math]::Max(0, [int]$ersPctRaw)))%" } else { "--%" }
+          $compoundCompactText.Text = "$compDisplay ($ageStr) | $WORD_MAX $maxW% | ERS $ersSummaryStr"
+          $carCompoundText.Text = "$compDisplay $SYM_DOT $ageStr"
 
           # Pneus, Temperaturas e Danos Reais (com disponibilidade explicita)
           $dmgAvail = [bool](GetJsonProp $msg "damageAvailable" $false)
@@ -3248,9 +3255,13 @@ $timer.Add_Tick({
             $engPowertrainText.Text = "MOTOR $(FormatOptPct $effEngVal $true) | CAIXA $(FormatOptPct $dGbx $true) | $WORD_TRAVOES $brakeSumStr | FALHAS $faultsStr"
           }
 
-          # Combustivel - preserva semantica C1.5 (MARGEM FIM CORRIDA vs ESTIMATIVA SAIDA)
+          # Combustivel - preserva semantica C1.5 com disponibilidade individual por campo (distingue null de zero legitimo)
           $fuelAvail = [bool](GetJsonProp $msg "fuelAvailable" $false)
-          if (-not $fuelAvail) {
+          $fKgRaw = GetJsonProp $msg "fuelInTankKg" $null
+          $fLapsRaw = GetJsonProp $msg "fuelRemainingLaps" $null
+          $fuelTankAvail = [bool](GetJsonProp $msg "fuelInTankAvailable" ($fuelAvail -and $null -ne $fKgRaw))
+          $fuelLapsAvail = [bool](GetJsonProp $msg "fuelRemainingLapsAvailable" ($fuelAvail -and $null -ne $fLapsRaw))
+          if (-not $fuelTankAvail -and -not $fuelLapsAvail) {
             $fuelSemanticText.Text = $WORD_INDISPONIVEL
             $fuelSemanticText.Foreground = ToBrush("#94A3B8")
             $fuelHeadText.Text = "-- kg"
@@ -3258,31 +3269,47 @@ $timer.Add_Tick({
             $fuelLapsText.Foreground = ToBrush("#94A3B8")
             $compactFuelErsText.Text = "COMB -- kg | MARGEM --"
           } else {
-            $fKg = [double](GetJsonProp $msg "fuelInTankKg" 0.0)
-            $fLaps = [double](GetJsonProp $msg "fuelRemainingLaps" 0.0)
+            $tankStr = if ($fuelTankAvail -and $null -ne $fKgRaw) { (([double]$fKgRaw).ToString("0.0") + " kg") } else { "-- kg" }
+            $tankCompactStr = if ($fuelTankAvail -and $null -ne $fKgRaw) { (([double]$fKgRaw).ToString("0.0") + "kg") } else { "-- kg" }
             $isRaceMode = IsRaceOrSprintSession $sessType
-            $fuelHeadText.Text = ($fKg.ToString("0.0") + " kg")
+            $fuelHeadText.Text = $tankStr
             if ($isRaceMode) {
               $fuelSemanticText.Text = "MARGEM FIM CORRIDA"
               $fuelSemanticText.Foreground = ToBrush($script:themeTextMutedHex)
-              $fSign = if ($fLaps -ge 0.0) { "+" } else { "" }
-              $fMarginStr = ($fSign + $fLaps.ToString("0.00") + " VLT")
-              $fuelLapsText.Text = $fMarginStr
-              $fuelLapsText.Foreground = if ($fLaps -lt 0.35) { ToBrush("#F87171") } elseif ($fLaps -lt 1.0) { ToBrush("#FBBF24") } else { ToBrush("#34D399") }
-              $compactFuelErsText.Text = "COMB $($fKg.ToString("0.0"))kg | MARGEM $fMarginStr"
+              if ($fuelLapsAvail -and $null -ne $fLapsRaw) {
+                $fLaps = [double]$fLapsRaw
+                $fSign = if ($fLaps -ge 0.0) { "+" } else { "" }
+                $fMarginStr = ($fSign + $fLaps.ToString("0.00") + " VLT")
+                $fuelLapsText.Text = $fMarginStr
+                $fuelLapsText.Foreground = if ($fLaps -lt 0.35) { ToBrush("#F87171") } elseif ($fLaps -lt 1.0) { ToBrush("#FBBF24") } else { ToBrush("#34D399") }
+                $compactFuelErsText.Text = "COMB $tankCompactStr | MARGEM $fMarginStr"
+              } else {
+                $fuelLapsText.Text = "--"
+                $fuelLapsText.Foreground = ToBrush("#94A3B8")
+                $compactFuelErsText.Text = "COMB $tankCompactStr | MARGEM --"
+              }
             } else {
               $fuelSemanticText.Text = "ESTIMATIVA $WORD_SAIDA"
               $fuelSemanticText.Foreground = ToBrush($script:themeTextMutedHex)
-              $fEstStr = if ($fLaps -gt 0.0) { ("~" + $fLaps.ToString("0.0") + " VLT") } else { $SYM_EMDASH }
-              $fuelLapsText.Text = $fEstStr
-              $fuelLapsText.Foreground = ToBrush($script:themeTextStrongHex)
-              $compactFuelErsText.Text = "COMB $($fKg.ToString("0.0"))kg | EST. $fEstStr"
+              if ($fuelLapsAvail -and $null -ne $fLapsRaw) {
+                $fLaps = [double]$fLapsRaw
+                $fEstStr = if ($fLaps -ge 0.0) { ("~" + $fLaps.ToString("0.0") + " VLT") } else { $SYM_EMDASH }
+                $fuelLapsText.Text = $fEstStr
+                $fuelLapsText.Foreground = ToBrush($script:themeTextStrongHex)
+                $compactFuelErsText.Text = "COMB $tankCompactStr | EST. $fEstStr"
+              } else {
+                $fuelLapsText.Text = "--"
+                $fuelLapsText.Foreground = ToBrush("#94A3B8")
+                $compactFuelErsText.Text = "COMB $tankCompactStr | EST. --"
+              }
             }
           }
 
-          # ERS - barra visual proporcional, modo e disponibilidade real (zero recomendacao ofensiva)
+          # ERS - barra visual proporcional, modo e disponibilidade individual por campo (zero recomendacao ofensiva)
           $ersFaultNow = GetJsonProp $msg "ersFault" $null
-          if (-not $ersAvail) {
+          $ersModeRaw = GetJsonProp $msg "ersDeployMode" $null
+          $ersModeAvail = [bool](GetJsonProp $msg "ersDeployModeAvailable" ($ersAvail -and $null -ne $ersModeRaw))
+          if (-not $ersBatteryAvail -and -not $ersModeAvail) {
             $script:lastErsPct = -1
             $ersHeadText.Text = "ERS ($WORD_INDISPONIVEL)"
             $ersPctText.Text = "--%"
@@ -3291,24 +3318,37 @@ $timer.Add_Tick({
             $ersStateText.Text = "DADOS INDISPON" + $SYM_I_ACUTE + "VEIS"
             $ersStateText.Foreground = ToBrush("#94A3B8")
           } else {
-            $ersMode = [int](GetJsonProp $msg "ersDeployMode" 0)
             $ersLabels = @("OFF", $WORD_MEDIO, "HOTLAP", "OVERTAKE")
-            $ersLbl = if ($ersMode -ge 0 -and $ersMode -lt 4) { $ersLabels[$ersMode] } else { $WORD_MEDIO }
-            $clampedErs = [Math]::Min(100, [Math]::Max(0, $ersPct))
-            $script:lastErsPct = $clampedErs
+            $ersLbl = if ($ersModeAvail -and $null -ne $ersModeRaw -and ([int]$ersModeRaw) -ge 0 -and ([int]$ersModeRaw) -lt 4) { $ersLabels[[int]$ersModeRaw] } else { "N/D" }
             $ersHeadText.Text = "ERS ($ersLbl)"
-            $ersPctText.Text = "$clampedErs%"
-            $trackW = if ($ersBarTrack.ActualWidth -gt 20.0) { [double]$ersBarTrack.ActualWidth } else { 190.0 }
-            $ersBarFill.Width = [Math]::Max(2.0, ($trackW * ($clampedErs / 100.0)))
-            if ($null -ne $ersFaultNow -and [int]$ersFaultNow -ne 0) {
-              $ersBarFill.Background = ToBrush("#F87171")
-              $ersStateText.Text = "FALHA ERS DETETADA"
-              $ersStateText.Foreground = ToBrush("#F87171")
+            if ($ersBatteryAvail -and $null -ne $ersPctRaw) {
+              $clampedErs = [Math]::Min(100, [Math]::Max(0, [int]$ersPctRaw))
+              $script:lastErsPct = $clampedErs
+              $ersPctText.Text = "$clampedErs%"
+              $trackW = if ($ersBarTrack.ActualWidth -gt 20.0) { [double]$ersBarTrack.ActualWidth } else { 190.0 }
+              $ersBarFill.Width = [Math]::Max(2.0, ($trackW * ($clampedErs / 100.0)))
+              if ($null -ne $ersFaultNow -and [int]$ersFaultNow -ne 0) {
+                $ersBarFill.Background = ToBrush("#F87171")
+                $ersStateText.Text = "FALHA ERS DETETADA"
+                $ersStateText.Foreground = ToBrush("#F87171")
+              } else {
+                $ersCol = if ($clampedErs -ge 70) { "#34D399" } elseif ($clampedErs -ge 25) { $script:themeAccentHex } else { "#F87171" }
+                $ersBarFill.Background = ToBrush($ersCol)
+                $ersStateText.Text = "CARGA $WORD_DISPONIVEL $SYM_DOT MODO $ersLbl"
+                $ersStateText.Foreground = ToBrush($script:themeTextMutedHex)
+              }
             } else {
-              $ersCol = if ($clampedErs -ge 70) { "#34D399" } elseif ($clampedErs -ge 25) { $script:themeAccentHex } else { "#F87171" }
-              $ersBarFill.Background = ToBrush($ersCol)
-              $ersStateText.Text = "CARGA $WORD_DISPONIVEL $SYM_DOT MODO $ersLbl"
-              $ersStateText.Foreground = ToBrush($script:themeTextMutedHex)
+              $script:lastErsPct = -1
+              $ersPctText.Text = "--%"
+              $ersBarFill.Width = 0
+              $ersBarFill.Background = ToBrush("#475569")
+              if ($null -ne $ersFaultNow -and [int]$ersFaultNow -ne 0) {
+                $ersStateText.Text = "FALHA ERS DETETADA"
+                $ersStateText.Foreground = ToBrush("#F87171")
+              } else {
+                $ersStateText.Text = "CARGA N/D $SYM_DOT MODO $ersLbl"
+                $ersStateText.Foreground = ToBrush("#94A3B8")
+              }
             }
           }
 

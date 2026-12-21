@@ -342,7 +342,7 @@ describe('STARK F1 HF-F1-E (AUD-F1-04) — Strict Structural Validation for Pack
 
         // Inject distinct trap values (including Red Flag = 4) in car 0 whenever playerCarIndex > 0
         if (idx > 0) {
-          pkt.writeUInt8(1, layout.headerSize + 21);
+          pkt.writeUInt8(1, layout.headerSize + layout.carStatus.drsAllowedOffset);
           pkt.writeUInt8(16, layout.headerSize + 26);
           pkt.writeUInt8(99, layout.headerSize + 27);
           pkt.writeInt8(4, layout.headerSize + 28);

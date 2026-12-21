@@ -107,6 +107,8 @@ export interface IndependentF1UdpLayoutSpec {
   readonly carStatus: {
     readonly stride: number;
     readonly packetSize: number;
+    readonly maxGearsOffset: number;
+    readonly drsAllowedOffset: number;
     readonly ersStoreEnergyOffset: number;
     readonly ersDeployModeOffset: number;
   };
@@ -209,6 +211,8 @@ export const OFFICIAL_EA_UDP_LAYOUTS: Readonly<Record<OfficialEaF1Format, Indepe
     carStatus: {
       stride: 55,
       packetSize: 1239, // 29 + 22 * 55
+      maxGearsOffset: 21,
+      drsAllowedOffset: 22,
       ersStoreEnergyOffset: 37,
       ersDeployModeOffset: 41,
     },
@@ -310,6 +314,8 @@ export const OFFICIAL_EA_UDP_LAYOUTS: Readonly<Record<OfficialEaF1Format, Indepe
     carStatus: {
       stride: 55,
       packetSize: 1239, // 29 + 22 * 55
+      maxGearsOffset: 21,
+      drsAllowedOffset: 22,
       ersStoreEnergyOffset: 37,
       ersDeployModeOffset: 41,
     },
@@ -411,6 +417,8 @@ export const OFFICIAL_EA_UDP_LAYOUTS: Readonly<Record<OfficialEaF1Format, Indepe
     carStatus: {
       stride: 55,
       packetSize: 1239, // 29 + 22 * 55
+      maxGearsOffset: 21,
+      drsAllowedOffset: 22,
       ersStoreEnergyOffset: 37,
       ersDeployModeOffset: 41,
     },
@@ -520,6 +528,8 @@ export const INFERRED_UDP_2026_LAYOUT: IndependentF1UdpLayoutSpec = {
   carStatus: {
     stride: 59,
     packetSize: 1445, // 29 + 24 * 59
+    maxGearsOffset: 21,
+    drsAllowedOffset: 22,
     ersStoreEnergyOffset: 37,
     ersDeployModeOffset: 41,
   },

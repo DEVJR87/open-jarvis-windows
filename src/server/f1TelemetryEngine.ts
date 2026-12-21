@@ -1912,6 +1912,39 @@ export interface F1DomainFreshness {
   overallFrameIdentifier: number | null;
 }
 
+export type F1CarStatusFieldKey =
+  | 'fuelMix'
+  | 'fuelInTank'
+  | 'fuelRemainingLaps'
+  | 'drsAllowed'
+  | 'visualTyreCompound'
+  | 'tyresAgeLaps'
+  | 'ersBatteryPct'
+  | 'ersDeployMode';
+
+export interface F1CarStatusFieldValidityEntry {
+  valid: boolean;
+  lastValidAtMs: number;
+}
+
+export type F1CarStatusFieldValidityMap = Record<
+  F1CarStatusFieldKey,
+  F1CarStatusFieldValidityEntry
+>;
+
+export function createInitialF1CarStatusFieldValidity(): F1CarStatusFieldValidityMap {
+  return {
+    fuelMix: { valid: false, lastValidAtMs: 0 },
+    fuelInTank: { valid: false, lastValidAtMs: 0 },
+    fuelRemainingLaps: { valid: false, lastValidAtMs: 0 },
+    drsAllowed: { valid: false, lastValidAtMs: 0 },
+    visualTyreCompound: { valid: false, lastValidAtMs: 0 },
+    tyresAgeLaps: { valid: false, lastValidAtMs: 0 },
+    ersBatteryPct: { valid: false, lastValidAtMs: 0 },
+    ersDeployMode: { valid: false, lastValidAtMs: 0 },
+  };
+}
+
 export interface F1LiveTelemetryState {
   lastPacketAtMs: number;
   packetFormat: number;
@@ -2058,6 +2091,7 @@ export interface F1LiveTelemetryState {
   lastConfirmedRestartAtMs: number;
   raceStateInvalidatedByFlashback: boolean;
   lapDataInvalidatedByFlashback: boolean;
+  carStatusInvalidatedByFlashback: boolean;
   carDamageInvalidatedByFlashback: boolean;
   carDamageFullLayoutAvailable: boolean;
   lastFlashbackOverallFrame: number | null;
@@ -2077,6 +2111,7 @@ export interface F1LiveTelemetryState {
   airTempC: number;
   urgencyLevel: F1EngineerUrgencyLevel;
   // Packet 7 (Car Status)
+  carStatusFieldValidity: F1CarStatusFieldValidityMap;
   fuelInTankKg: number;
   fuelRemainingLaps: number;
   fuelMix: number; // 0=Lean, 1=Standard, 2=Rich, 3=Max
@@ -2297,6 +2332,7 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   lastConfirmedRestartAtMs: 0,
   raceStateInvalidatedByFlashback: false,
   lapDataInvalidatedByFlashback: false,
+  carStatusInvalidatedByFlashback: false,
   carDamageInvalidatedByFlashback: false,
   carDamageFullLayoutAvailable: false,
   lastFlashbackOverallFrame: null,
@@ -2315,6 +2351,7 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   trackTempC: 0,
   airTempC: 0,
   urgencyLevel: 'calm',
+  carStatusFieldValidity: createInitialF1CarStatusFieldValidity(),
   fuelInTankKg: 0,
   fuelRemainingLaps: 0,
   fuelMix: 0,
@@ -3029,6 +3066,15 @@ function pruneF1DeduplicationOnFlashback(
   // INT-01 HOTFIX 01 (HF-05): Marca janela transitória pós-Flashback para LapData/penalizações
   // (limpa exclusivamente quando chegar um Packet 2 pós-Flashback; preserva carParticipantsByIndex).
   f1TelemetryState.lapDataInvalidatedByFlashback = true;
+  // HF-2026-A (AUD-2026-02): Invalida também os campos de CarStatus (Packet 7) pós-Flashback
+  // até chegar um Packet 7 novo com campos válidos, impedindo reutilização de combustível/ERS/DRS/pneus antigos.
+  f1TelemetryState.carStatusInvalidatedByFlashback = true;
+  f1TelemetryState.carStatusFieldValidity =
+    createInitialF1CarStatusFieldValidity();
+  f1TelemetryState.carStatusBriefByIndex = {};
+  f1TelemetryState.drsAllowed = false;
+  f1TelemetryState.visualTyreCompound = '';
+  f1TelemetryState.visualTyreLabelPt = '';
   // INT-04: Invalida também o snapshot de danos pós-Flashback até chegar um Packet 10 novo,
   // impedindo que danos anteriores ao Flashback sejam reutilizados ou assumidos como limpos.
   f1TelemetryState.carDamageInvalidatedByFlashback = true;
@@ -3279,6 +3325,7 @@ export function isF1PacketCategoryFresh(
       );
     case 'carStatus':
       return (
+        !state.carStatusInvalidatedByFlashback &&
         state.hasCarStatusPacket &&
         state.lastCarStatusPacketAtMs > 0 &&
         nowMs - state.lastCarStatusPacketAtMs <= maxAgeMs
@@ -3293,6 +3340,53 @@ export function isF1PacketCategoryFresh(
     default:
       return false;
   }
+}
+
+/**
+ * HF-2026-A (AUD-2026-02): Verifica a validade e frescura de um campo específico do Packet 7 (CarStatus).
+ * Distingue rigorosamente ausência/invalidez de valores legítimos iguais a zero e impede que dados
+ * antigos ou valores iniciais predefinidos sejam tratados como medições confirmadas e atuais.
+ */
+export function isF1CarStatusFieldFresh(
+  field: F1CarStatusFieldKey,
+  nowMs = Date.now(),
+  maxAgeMs = F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+  state: F1LiveTelemetryState = f1TelemetryState
+): boolean {
+  if (
+    state.carStatusInvalidatedByFlashback ||
+    !state.hasCarStatusPacket ||
+    state.lastCarStatusPacketAtMs <= 0 ||
+    nowMs - state.lastCarStatusPacketAtMs > maxAgeMs
+  ) {
+    return false;
+  }
+  const entry = state.carStatusFieldValidity?.[field];
+  if (!entry || !entry.valid || entry.lastValidAtMs <= 0) {
+    return false;
+  }
+  return nowMs - entry.lastValidAtMs <= maxAgeMs;
+}
+
+/**
+ * Indica se pelo menos um campo de dados do Packet 7 (combustível, DRS, composto/idade ou ERS)
+ * possui medição validada e fresca nesta janela temporal.
+ */
+export function isF1CarStatusAnyDataFieldFresh(
+  nowMs = Date.now(),
+  maxAgeMs = F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+  state: F1LiveTelemetryState = f1TelemetryState
+): boolean {
+  return (
+    isF1CarStatusFieldFresh('fuelMix', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('fuelInTank', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('fuelRemainingLaps', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('drsAllowed', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('visualTyreCompound', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('tyresAgeLaps', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('ersBatteryPct', nowMs, maxAgeMs, state) ||
+    isF1CarStatusFieldFresh('ersDeployMode', nowMs, maxAgeMs, state)
+  );
 }
 
 /**
@@ -3434,6 +3528,7 @@ function buildDomainFreshness(
     ageMs !== null &&
     ageMs <= F1_CATEGORY_DEFAULT_MAX_AGE_MS &&
     !(packetId === 2 && state.lapDataInvalidatedByFlashback) &&
+    !(packetId === 7 && state.carStatusInvalidatedByFlashback) &&
     !(packetId === 10 && state.carDamageInvalidatedByFlashback);
   const rawFrame = state.lastOverallFrameByPacketId[packetId];
   return {
@@ -3751,6 +3846,54 @@ export function buildF1TelemetryApiSnapshot(
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
+  const fuelMixFresh = isF1CarStatusFieldFresh(
+    'fuelMix',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const fuelInTankFresh = isF1CarStatusFieldFresh(
+    'fuelInTank',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const fuelRemainingLapsFresh = isF1CarStatusFieldFresh(
+    'fuelRemainingLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const drsAllowedFresh = isF1CarStatusFieldFresh(
+    'drsAllowed',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const visualTyreFresh = isF1CarStatusFieldFresh(
+    'visualTyreCompound',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const tyresAgeFresh = isF1CarStatusFieldFresh(
+    'tyresAgeLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const ersBatteryFresh = isF1CarStatusFieldFresh(
+    'ersBatteryPct',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const ersDeployFresh = isF1CarStatusFieldFresh(
+    'ersDeployMode',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
   const damageFresh = isF1PacketCategoryFresh(
     'carDamage',
     nowMs,
@@ -3799,13 +3942,14 @@ export function buildF1TelemetryApiSnapshot(
     gear: state.gear,
     engineRpm: state.engineRpm,
     drsActive: state.drsActive,
-    drsAllowed: state.drsAllowed,
+    drsAllowed: drsAllowedFresh ? state.drsAllowed : false,
+    drsAllowedAvailable: drsAllowedFresh,
     gapToCarAheadSec: gapAheadFresh
       ? safeFiniteNumberOrNull(state.gapToCarAheadExactSec)
       : null,
-    visualTyreCompound: state.visualTyreCompound,
-    visualTyreLabelPt: state.visualTyreLabelPt,
-    tyresAgeLaps: state.tyresAgeLaps,
+    visualTyreCompound: visualTyreFresh ? state.visualTyreCompound : '',
+    visualTyreLabelPt: visualTyreFresh ? state.visualTyreLabelPt : '',
+    tyresAgeLaps: tyresAgeFresh ? state.tyresAgeLaps : null,
     tyresWear: state.tyresWear,
     maxTyreWear: state.maxTyreWear,
     mostWornTyreLabelPt: state.mostWornTyreLabelPt,
@@ -3814,11 +3958,15 @@ export function buildF1TelemetryApiSnapshot(
     tyreBlisters: state.tyreBlisters,
     tyresSurfaceTempC: state.tyresSurfaceTempC,
     tyresInnerTempC: state.tyresInnerTempC,
-    fuelInTankKg: state.fuelInTankKg,
-    fuelRemainingLaps: state.fuelRemainingLaps,
-    fuelMix: state.fuelMix,
-    ersBatteryPct: state.ersBatteryPct,
-    ersDeployMode: state.ersDeployMode,
+    fuelInTankKg: fuelInTankFresh
+      ? safeFiniteNumberOrNull(state.fuelInTankKg)
+      : null,
+    fuelRemainingLaps: fuelRemainingLapsFresh
+      ? safeFiniteNumberOrNull(state.fuelRemainingLaps)
+      : null,
+    fuelMix: fuelMixFresh ? state.fuelMix : null,
+    ersBatteryPct: ersBatteryFresh ? state.ersBatteryPct : null,
+    ersDeployMode: ersDeployFresh ? state.ersDeployMode : null,
     frontLeftWingDamage: state.frontLeftWingDamage,
     frontRightWingDamage: state.frontRightWingDamage,
     rearWingDamage: state.rearWingDamage,
@@ -3965,17 +4113,17 @@ export function buildF1TelemetryApiSnapshot(
     steer: telemetryFresh ? safeFiniteNumberOrNull(state.steer) : null,
 
     fuel: {
-      available: statusFresh,
-      inTankKg: statusFresh ? safeFiniteNumberOrNull(state.fuelInTankKg) : null,
-      remainingLaps: statusFresh
+      available: fuelInTankFresh || fuelRemainingLapsFresh || fuelMixFresh,
+      inTankKg: fuelInTankFresh ? safeFiniteNumberOrNull(state.fuelInTankKg) : null,
+      remainingLaps: fuelRemainingLapsFresh
         ? safeFiniteNumberOrNull(state.fuelRemainingLaps)
         : null,
-      mix: statusFresh ? state.fuelMix : null,
+      mix: fuelMixFresh ? state.fuelMix : null,
     },
     ers: {
-      available: statusFresh,
-      batteryPct: statusFresh ? state.ersBatteryPct : null,
-      deployMode: statusFresh ? state.ersDeployMode : null,
+      available: ersBatteryFresh || ersDeployFresh,
+      batteryPct: ersBatteryFresh ? state.ersBatteryPct : null,
+      deployMode: ersDeployFresh ? state.ersDeployMode : null,
     },
     temperatures: {
       available: telemetryFresh || sessionFresh,
@@ -3992,12 +4140,12 @@ export function buildF1TelemetryApiSnapshot(
       airC: sessionFresh ? safeFiniteNumberOrNull(state.airTempC) : null,
     },
     tyres: {
-      available: statusFresh || telemetryFresh,
+      available: visualTyreFresh || tyresAgeFresh || telemetryFresh,
       visualCompound:
-        statusFresh && state.visualTyreCompound ? state.visualTyreCompound : null,
+        visualTyreFresh && state.visualTyreCompound ? state.visualTyreCompound : null,
       visualLabelPt:
-        statusFresh && state.visualTyreLabelPt ? state.visualTyreLabelPt : null,
-      ageLaps: statusFresh ? state.tyresAgeLaps : null,
+        visualTyreFresh && state.visualTyreLabelPt ? state.visualTyreLabelPt : null,
+      ageLaps: tyresAgeFresh ? state.tyresAgeLaps : null,
       pressurePsi: tyresPressurePsi,
     },
     wear: {
@@ -4756,11 +4904,23 @@ export function evaluateF1RaceControlIntelligenceForState(
     pitStatus: lapFresh ? state.pitStatus : null,
     maxTyreWear:
       carDamageFresh && state.hasCarDamagePacket ? state.maxTyreWear : null,
-    tyresAgeLaps:
-      carStatusFresh && state.hasCarStatusPacket ? state.tyresAgeLaps : null,
+    tyresAgeLaps: isF1CarStatusFieldFresh(
+      'tyresAgeLaps',
+      nowMs,
+      F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+      state
+    )
+      ? state.tyresAgeLaps
+      : null,
     remainingLaps,
-    fuelRemainingLaps:
-      carStatusFresh && state.hasCarStatusPacket ? state.fuelRemainingLaps : null,
+    fuelRemainingLaps: isF1CarStatusFieldFresh(
+      'fuelRemainingLaps',
+      nowMs,
+      F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+      state
+    )
+      ? state.fuelRemainingLaps
+      : null,
     unservedDriveThroughPens:
       lapFresh && state.playerPenaltiesAvailable
         ? state.playerUnservedDriveThroughPens
@@ -4811,8 +4971,38 @@ function recordF1StintAdvisorSampleFromState(
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
-  const hasFreshStatus = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFreshVisualTyre = isF1CarStatusFieldFresh(
+    'visualTyreCompound',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshTyresAge = isF1CarStatusFieldFresh(
+    'tyresAgeLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshFuelInTank = isF1CarStatusFieldFresh(
+    'fuelInTank',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshFuelMargin = isF1CarStatusFieldFresh(
+    'fuelRemainingLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshErsBattery = isF1CarStatusFieldFresh(
+    'ersBatteryPct',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshErsDeploy = isF1CarStatusFieldFresh(
+    'ersDeployMode',
     nowMs,
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
@@ -4833,9 +5023,9 @@ function recordF1StintAdvisorSampleFromState(
     numPitStops: state.numPitStops,
     weatherStatus: state.weatherStatus,
     safetyCarStatus: state.safetyCarStatus,
-    compound: hasFreshStatus ? state.visualTyreCompound : '',
-    compoundLabelPt: hasFreshStatus ? state.visualTyreLabelPt : '',
-    tyresAgeLaps: hasFreshStatus && state.hasCarStatusPacket ? state.tyresAgeLaps : null,
+    compound: hasFreshVisualTyre ? state.visualTyreCompound : '',
+    compoundLabelPt: hasFreshVisualTyre ? state.visualTyreLabelPt : '',
+    tyresAgeLaps: hasFreshTyresAge ? state.tyresAgeLaps : null,
     tyresWear: hasFreshDamage && state.hasCarDamagePacket ? state.tyresWear : null,
     tyresDamage: hasFreshDamage && state.hasCarDamagePacket ? state.tyresDamage : null,
     tyreBlisters: hasFreshDamage && state.hasCarDamagePacket ? state.tyreBlisters : null,
@@ -4843,14 +5033,10 @@ function recordF1StintAdvisorSampleFromState(
       hasFreshTelemetry && state.hasCarTelemetryPacket ? state.tyresSurfaceTempC : null,
     tyresInnerTempC:
       hasFreshTelemetry && state.hasCarTelemetryPacket ? state.tyresInnerTempC : null,
-    fuelInTankKg:
-      hasFreshStatus && state.hasCarStatusPacket ? state.fuelInTankKg : null,
-    fuelRemainingLaps:
-      hasFreshStatus && state.hasCarStatusPacket ? state.fuelRemainingLaps : null,
-    ersBatteryPct:
-      hasFreshStatus && state.hasCarStatusPacket ? state.ersBatteryPct : null,
-    ersDeployMode:
-      hasFreshStatus && state.hasCarStatusPacket ? state.ersDeployMode : null,
+    fuelInTankKg: hasFreshFuelInTank ? state.fuelInTankKg : null,
+    fuelRemainingLaps: hasFreshFuelMargin ? state.fuelRemainingLaps : null,
+    ersBatteryPct: hasFreshErsBattery ? state.ersBatteryPct : null,
+    ersDeployMode: hasFreshErsDeploy ? state.ersDeployMode : null,
   });
 }
 
@@ -4867,8 +5053,43 @@ export function evaluateF1StintAdvisorForState(
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
-  const hasFreshStatus = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFreshAnyStatusData = isF1CarStatusAnyDataFieldFresh(
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshVisualTyre = isF1CarStatusFieldFresh(
+    'visualTyreCompound',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshTyresAge = isF1CarStatusFieldFresh(
+    'tyresAgeLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshFuelInTank = isF1CarStatusFieldFresh(
+    'fuelInTank',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshFuelMargin = isF1CarStatusFieldFresh(
+    'fuelRemainingLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshErsBattery = isF1CarStatusFieldFresh(
+    'ersBatteryPct',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshErsDeploy = isF1CarStatusFieldFresh(
+    'ersDeployMode',
     nowMs,
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
@@ -4891,7 +5112,7 @@ export function evaluateF1StintAdvisorForState(
     sessionUID: state.sessionUID,
     hasFreshSession: session.hasFreshSession,
     hasFreshLap,
-    hasFreshCarStatus: hasFreshStatus && state.hasCarStatusPacket,
+    hasFreshCarStatus: hasFreshAnyStatusData,
     hasFreshCarDamage: hasFreshDamage && state.hasCarDamagePacket,
     hasFreshCarTelemetry: hasFreshTelemetry && state.hasCarTelemetryPacket,
     lapDataInvalidatedByFlashback: state.lapDataInvalidatedByFlashback,
@@ -4904,9 +5125,9 @@ export function evaluateF1StintAdvisorForState(
     numPitStops: hasFreshLap ? state.numPitStops : null,
     weatherStatus: session.hasFreshSession ? state.weatherStatus : null,
     trackTempC: session.hasFreshSession ? state.trackTempC : null,
-    compound: hasFreshStatus ? state.visualTyreCompound : '',
-    compoundLabelPt: hasFreshStatus ? state.visualTyreLabelPt : '',
-    tyresAgeLaps: hasFreshStatus && state.hasCarStatusPacket ? state.tyresAgeLaps : null,
+    compound: hasFreshVisualTyre ? state.visualTyreCompound : '',
+    compoundLabelPt: hasFreshVisualTyre ? state.visualTyreLabelPt : '',
+    tyresAgeLaps: hasFreshTyresAge ? state.tyresAgeLaps : null,
     tyresWear: hasFreshDamage && state.hasCarDamagePacket ? state.tyresWear : null,
     maxTyreWear: hasFreshDamage && state.hasCarDamagePacket ? state.maxTyreWear : null,
     mostWornTyreLabelPt: state.mostWornTyreLabelPt || 'pneu mais exigido',
@@ -4916,14 +5137,10 @@ export function evaluateF1StintAdvisorForState(
       hasFreshTelemetry && state.hasCarTelemetryPacket ? state.tyresSurfaceTempC : null,
     tyresInnerTempC:
       hasFreshTelemetry && state.hasCarTelemetryPacket ? state.tyresInnerTempC : null,
-    fuelInTankKg:
-      hasFreshStatus && state.hasCarStatusPacket ? state.fuelInTankKg : null,
-    fuelRemainingLaps:
-      hasFreshStatus && state.hasCarStatusPacket ? state.fuelRemainingLaps : null,
-    ersBatteryPct:
-      hasFreshStatus && state.hasCarStatusPacket ? state.ersBatteryPct : null,
-    ersDeployMode:
-      hasFreshStatus && state.hasCarStatusPacket ? state.ersDeployMode : null,
+    fuelInTankKg: hasFreshFuelInTank ? state.fuelInTankKg : null,
+    fuelRemainingLaps: hasFreshFuelMargin ? state.fuelRemainingLaps : null,
+    ersBatteryPct: hasFreshErsBattery ? state.ersBatteryPct : null,
+    ersDeployMode: hasFreshErsDeploy ? state.ersDeployMode : null,
     position: hasFreshLap && state.position > 0 ? state.position : null,
     virtualPosition: null,
     gapToCarAheadSec:
@@ -5212,8 +5429,8 @@ export function evaluateF1MechanicalUrgency(
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
-  const hasStatus = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFreshFuelMargin = isF1CarStatusFieldFresh(
+    'fuelRemainingLaps',
     nowMs,
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
@@ -5262,7 +5479,7 @@ export function evaluateF1MechanicalUrgency(
         maxBrakeStructuralDamage >= 50 ||
         state.engineBlown === 1 ||
         state.engineSeized === 1)) ||
-    (hasStatus && state.currentLap >= 1 && state.fuelRemainingLaps < 0.4) ||
+    (hasFreshFuelMargin && state.currentLap >= 1 && state.fuelRemainingLaps < 0.4) ||
     (hasTelemetry && state.engineTempC >= 125)
   ) {
     return 'critical';
@@ -5276,7 +5493,7 @@ export function evaluateF1MechanicalUrgency(
         maxBrakeStructuralDamage >= 20 ||
         state.drsFault === 1 ||
         state.ersFault === 1)) ||
-    (hasStatus && state.currentLap >= 1 && state.fuelRemainingLaps < 1.0) ||
+    (hasFreshFuelMargin && state.currentLap >= 1 && state.fuelRemainingLaps < 1.0) ||
     (hasTelemetry && state.engineTempC >= 115)
   ) {
     return 'warning';
@@ -6504,13 +6721,13 @@ export function resolveF1DrsContextState(
   if (hasFreshTelemetry && state.drsActive) {
     return 'active';
   }
-  const hasFreshStatus = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFreshDrsAllowed = isF1CarStatusFieldFresh(
+    'drsAllowed',
     nowMs,
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
-  if (hasFreshStatus && state.drsAllowed) {
+  if (hasFreshDrsAllowed && state.drsAllowed) {
     return 'available';
   }
   return 'none';
@@ -6543,7 +6760,7 @@ function pickF1OvertakeCallout(
     );
   }
   const hasFreshLap = isF1PacketCategoryFresh('lap', nowMs);
-  const hasFreshStatus = isF1PacketCategoryFresh('carStatus', nowMs);
+  const hasFreshErsBattery = isF1CarStatusFieldFresh('ersBatteryPct', nowMs);
   const drsState = effectiveAuth.drsOffensiveAuthorized
     ? resolveF1DrsContextState(nowMs)
     : 'none';
@@ -6557,7 +6774,7 @@ function pickF1OvertakeCallout(
     const p1Lines = [
       `Assumimos a liderança, P1${lapSuffix}. Pista livre, controla o ritmo.`,
       `Subimos para P1${lapSuffix}. Abre margem na frente e mantém a consistência.`,
-      hasFreshStatus
+      hasFreshErsBattery
         ? `P1 confirmado${lapSuffix}. Pista limpa, gere os pneus e a bateria.`
         : `Liderança confirmada, P1${lapSuffix}. Ar limpo pela frente, mantém a consistência.`,
     ];
@@ -6631,7 +6848,7 @@ function pickF1PositionLossCallout(
       `Descemos para P${newPos}${lapSuffix}. Prioridade é gerir o carro em segurança e não forçar o ritmo.`
     );
   }
-  const hasFreshStatus = isF1PacketCategoryFresh('carStatus', nowMs);
+  const hasFreshErsBattery = isF1CarStatusFieldFresh('ersBatteryPct', nowMs);
   const drsState = effectiveAuth.drsOffensiveAuthorized
     ? resolveF1DrsContextState(nowMs)
     : 'none';
@@ -6643,7 +6860,7 @@ function pickF1PositionLossCallout(
   ];
   if (
     effectiveAuth.ersOffensiveAuthorized &&
-    hasFreshStatus &&
+    hasFreshErsBattery &&
     f1TelemetryState.ersBatteryPct < 50
   ) {
     lines.push(
@@ -7199,6 +7416,9 @@ export function invalidateF1PlayerCarTelemetryState(
   f1TelemetryState.hasCarTelemetryPacket = false;
   f1TelemetryState.hasCarStatusPacket = false;
   f1TelemetryState.hasCarDamagePacket = false;
+  f1TelemetryState.carStatusInvalidatedByFlashback = false;
+  f1TelemetryState.carStatusFieldValidity =
+    createInitialF1CarStatusFieldValidity();
   f1TelemetryState.carDamageInvalidatedByFlashback = false;
   f1TelemetryState.carDamageFullLayoutAvailable = false;
   f1TelemetryState.lastLapPacketAtMs = 0;
@@ -7510,6 +7730,7 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.lastConfirmedRestartAtMs = 0;
   f1TelemetryState.raceStateInvalidatedByFlashback = false;
   f1TelemetryState.lapDataInvalidatedByFlashback = false;
+  f1TelemetryState.carStatusInvalidatedByFlashback = false;
   f1TelemetryState.carDamageInvalidatedByFlashback = false;
   f1TelemetryState.carDamageFullLayoutAvailable = false;
   f1TelemetryState.lastFlashbackOverallFrame = null;
@@ -7529,6 +7750,8 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.airTempC = 0;
   f1TelemetryState.urgencyLevel = 'calm';
 
+  f1TelemetryState.carStatusFieldValidity =
+    createInitialF1CarStatusFieldValidity();
   f1TelemetryState.fuelInTankKg = 0;
   f1TelemetryState.fuelRemainingLaps = 0;
   f1TelemetryState.fuelMix = 0;
@@ -10334,6 +10557,7 @@ function processF1UdpPacketBufferInternal(
     f1TelemetryState.packetReceivedAtMs[7] = nowMs;
     f1TelemetryState.hasCarStatusPacket = true;
     f1TelemetryState.lastCarStatusPacketAtMs = nowMs;
+    f1TelemetryState.carStatusInvalidatedByFlashback = false;
     const wasAlreadyInRedFlagSuspension =
       f1TelemetryState.redFlagActive ||
       f1TelemetryState.vehicleRedFlagObserved ||
@@ -10443,10 +10667,6 @@ function processF1UdpPacketBufferInternal(
       }
     }
     reconcileF1CombatAlertExpiration(nowMs);
-    f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
-      f1TelemetryState,
-      nowMs
-    );
 
     if (f1TelemetryState.sessionLifecycleState === 'INACTIVE') {
       transitionF1SessionLifecycle('ACTIVE', {
@@ -10462,16 +10682,34 @@ function processF1UdpPacketBufferInternal(
       );
     }
 
+    const markCarStatusFieldValidity = (
+      field: F1CarStatusFieldKey,
+      isValid: boolean
+    ): void => {
+      f1TelemetryState.carStatusFieldValidity[field] = isValid
+        ? { valid: true, lastValidAtMs: nowMs }
+        : { valid: false, lastValidAtMs: 0 };
+    };
+
     // Offset 2: m_fuelMix (uint8), Offset 5: m_fuelInTank (float), Offset 13: m_fuelRemainingLaps (float)
     const mix = msg.readUInt8(base + 2);
     const fuelKg = msg.readFloatLE(base + 5);
     const fuelLaps = msg.readFloatLE(base + 13);
-    if (mix <= 3) f1TelemetryState.fuelMix = mix;
+    if (mix <= 3) {
+      f1TelemetryState.fuelMix = mix;
+      markCarStatusFieldValidity('fuelMix', true);
+    } else {
+      markCarStatusFieldValidity('fuelMix', false);
+    }
     if (Number.isFinite(fuelKg) && fuelKg >= 0 && fuelKg <= 160) {
       f1TelemetryState.fuelInTankKg = Number(fuelKg.toFixed(1));
+      markCarStatusFieldValidity('fuelInTank', true);
+    } else {
+      markCarStatusFieldValidity('fuelInTank', false);
     }
     if (Number.isFinite(fuelLaps) && fuelLaps >= -30 && fuelLaps <= 150) {
       f1TelemetryState.fuelRemainingLaps = Number(fuelLaps.toFixed(2));
+      markCarStatusFieldValidity('fuelRemainingLaps', true);
 
       // Alerta CRÍTICO (3): Combustível abaixo de 0.4 voltas (com trava anti-spam)
       if (fuelLaps > 0.85) {
@@ -10501,6 +10739,8 @@ function processF1UdpPacketBufferInternal(
           }
         );
       }
+    } else {
+      markCarStatusFieldValidity('fuelRemainingLaps', false);
     }
 
     // Offset 22: m_drsAllowed (uint8), Offset 26: m_visualTyreCompound (uint8), Offset 27: m_tyresAgeLaps (uint8)
@@ -10509,14 +10749,26 @@ function processF1UdpPacketBufferInternal(
     const ageLaps = msg.readUInt8(base + 27);
     if (drsAll === 0 || drsAll === 1) {
       f1TelemetryState.drsAllowed = drsAll === 1;
+      markCarStatusFieldValidity('drsAllowed', true);
+    } else {
+      f1TelemetryState.drsAllowed = false;
+      markCarStatusFieldValidity('drsAllowed', false);
     }
     if (ageLaps <= 200) {
       f1TelemetryState.tyresAgeLaps = ageLaps;
+      markCarStatusFieldValidity('tyresAgeLaps', true);
+    } else {
+      markCarStatusFieldValidity('tyresAgeLaps', false);
     }
     const mappedPlayerTyre = mapF1VisualTyreCompound(visComp);
     if (mappedPlayerTyre) {
       f1TelemetryState.visualTyreCompound = mappedPlayerTyre.compound;
       f1TelemetryState.visualTyreLabelPt = mappedPlayerTyre.labelPt;
+      markCarStatusFieldValidity('visualTyreCompound', true);
+    } else {
+      f1TelemetryState.visualTyreCompound = '';
+      f1TelemetryState.visualTyreLabelPt = '';
+      markCarStatusFieldValidity('visualTyreCompound', false);
     }
 
     // Regista composto e idade de pneus de todos os carros da grelha (para opponents[])
@@ -10544,8 +10796,12 @@ function processF1UdpPacketBufferInternal(
 
     const ersJoules = msg.readFloatLE(base + ersOffset);
     const deployMode = msg.readUInt8(base + ersOffset + 4);
-    if (deployMode <= 3) {
+    const deployModeValid = deployMode <= 3;
+    if (deployModeValid) {
       f1TelemetryState.ersDeployMode = deployMode;
+      markCarStatusFieldValidity('ersDeployMode', true);
+    } else {
+      markCarStatusFieldValidity('ersDeployMode', false);
     }
     if (
       Number.isFinite(ersJoules) &&
@@ -10556,6 +10812,7 @@ function processF1UdpPacketBufferInternal(
         Math.max(0, Math.min(100, (ersJoules / 4000000.0) * 100))
       );
       f1TelemetryState.ersBatteryPct = pct;
+      markCarStatusFieldValidity('ersBatteryPct', true);
 
       // Reset de travas ERS quando a bateria normaliza
       if (pct >= 35) f1TelemetryState.warnedLowErs = false;
@@ -10569,10 +10826,10 @@ function processF1UdpPacketBufferInternal(
         nowMs - f1TelemetryState.lastErsAlertAtMs > 45000 &&
         nowMs - f1TelemetryState.lastAlertAtMs > 6000
       ) {
-        // Alerta Proativo ERS 1: Bateria crítica (< 18% em modo alto Hotlap/Ultrapassagem ou <= 14% geral, incluindo 0% legítimo)
+        // Alerta Proativo ERS 1: Bateria crítica (< 18% em modo alto Hotlap/Ultrapassagem válido ou <= 14% geral, incluindo 0% legítimo)
         if (
           pct >= 0 &&
-          ((pct < 18 && deployMode >= 2) || pct <= 14) &&
+          ((pct < 18 && deployModeValid && deployMode >= 2) || pct <= 14) &&
           !f1TelemetryState.warnedLowErs
         ) {
           f1TelemetryState.warnedLowErs = true;
@@ -10602,10 +10859,15 @@ function processF1UdpPacketBufferInternal(
                 `Atenção à energia, ERS em ${pct}%. Desliga o modo alto e recupera nas travagens.`,
                 `Carga baixa, ${pct}% de bateria. Baixa para Médio agora para recuperar carga.`,
               ]);
-          enqueueF1VoiceAlert(lowErsCall, deployMode >= 2 ? 2 : 1, nowMs, {
-            category: 'fuel',
-            frameIdentifier: header.frameIdentifier,
-          });
+          enqueueF1VoiceAlert(
+            lowErsCall,
+            deployModeValid && deployMode >= 2 ? 2 : 1,
+            nowMs,
+            {
+              category: 'fuel',
+              frameIdentifier: header.frameIdentifier,
+            }
+          );
         } else if (
           evaluateF1EffectiveCombatAuthorization(f1TelemetryState, nowMs)
             .ersOffensiveAuthorized
@@ -10623,6 +10885,7 @@ function processF1UdpPacketBufferInternal(
           if (
             // Alerta Proativo ERS 2: Bateria cheia (> 92% em perseguição confirmada a < 1.8s ou >= 98% em velocidade de reta confirmada)
             !f1TelemetryState.warnedFullErs &&
+            deployModeValid &&
             deployMode <= 1 &&
             ((pct > 92 && chasingAhead) ||
               (pct >= 98 &&
@@ -10647,8 +10910,11 @@ function processF1UdpPacketBufferInternal(
           }
         }
       }
+    } else {
+      markCarStatusFieldValidity('ersBatteryPct', false);
     }
 
+    // HF-2026-A (AUD-2026-02): Avalia urgência mecânica e do engenheiro estritamente APÓS ler e validar todos os campos do Packet 7
     f1TelemetryState.urgencyLevel = evaluateF1EngineerUrgency(
       f1TelemetryState,
       nowMs
@@ -13035,10 +13301,10 @@ function processF1UdpPacketBufferInternal(
       const behindStr = f1TelemetryState.gapToCarBehindSec
         .toFixed(1)
         .replace('.', ',');
-      const hasFreshStatusForDef = isF1PacketCategoryFresh('carStatus', nowMs);
+      const hasFreshErsForDef = isF1CarStatusFieldFresh('ersBatteryPct', nowMs);
       const defendVariants = [
         `Atenção aos espelhos, o P${carPos + 1} está a ${behindStr} segundos. Defende a linha interna.`,
-        hasFreshStatusForDef && effectiveAuthLap.ersOffensiveAuthorized
+        hasFreshErsForDef && effectiveAuthLap.ersOffensiveAuthorized
           ? `Pressão atrás a ${behindStr} segundos. Guarda bateria para defender na reta.`
           : `Pressão atrás a ${behindStr} segundos. Prepara a defesa na saída de curva.`,
         `Perseguidor a ${behindStr} segundos. Fecha a trajetória interna na travagem.`,
@@ -13738,7 +14004,7 @@ export interface F1StrategicFactsSnapshot {
     fresh: boolean;
     maxTyreWear: number;
     mostWornTyreLabelPt: string;
-    tyresAgeLaps: number;
+    tyresAgeLaps: number | null;
     visualTyreLabelPt: string;
     maxTyreDamage: number;
     mostDamagedTyreLabelPt: string;
@@ -14144,15 +14410,24 @@ export function buildF1FuelSemantics(
 ): F1FuelSemantics {
   const sess = session ?? buildF1SessionSemantics(nowMs, state);
   const hasPacket = state.hasCarStatusPacket;
-  const fresh = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFuelInTank = isF1CarStatusFieldFresh(
+    'fuelInTank',
     nowMs,
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
+  const hasFuelMargin = isF1CarStatusFieldFresh(
+    'fuelRemainingLaps',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const fresh = hasFuelInTank && hasFuelMargin;
   const available = hasPacket && fresh;
-  const fuelInTankKg = available ? safeFiniteNumberOrNull(state.fuelInTankKg) : null;
-  const fuelMarginLaps = available
+  const fuelInTankKg = hasFuelInTank
+    ? safeFiniteNumberOrNull(state.fuelInTankKg)
+    : null;
+  const fuelMarginLaps = hasFuelMargin
     ? safeFiniteNumberOrNull(state.fuelRemainingLaps)
     : null;
 
@@ -14220,7 +14495,7 @@ export function buildF1FuelReplyPt(
   const marginAbsStr = formatFuelNumPt(Math.abs(fuel.fuelMarginLaps), 2);
   const ersTail =
     options?.includeErs && options.ersBatteryPct !== null && options.ersBatteryPct !== undefined
-      ? ` Bateria ERS a ${options.ersBatteryPct}%${options.ersDeployLabelPt ? ` no modo ${options.ersDeployLabelPt}` : ''}.`
+      ? ` Bateria ERS a ${options.ersBatteryPct}%${options.ersDeployLabelPt && options.ersDeployLabelPt !== 'N/D' ? ` no modo ${options.ersDeployLabelPt}` : ''}.`
       : '';
 
   if (session.isTerminal) {
@@ -14900,8 +15175,31 @@ export function buildF1StrategicFacts(
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
   );
-  const hasFreshStatus = isF1PacketCategoryFresh(
-    'carStatus',
+  const hasFreshAnyStatusData = isF1CarStatusAnyDataFieldFresh(
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshErsBattery = isF1CarStatusFieldFresh(
+    'ersBatteryPct',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshErsDeploy = isF1CarStatusFieldFresh(
+    'ersDeployMode',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshVisualTyre = isF1CarStatusFieldFresh(
+    'visualTyreCompound',
+    nowMs,
+    F1_CATEGORY_DEFAULT_MAX_AGE_MS,
+    state
+  );
+  const hasFreshTyresAge = isF1CarStatusFieldFresh(
+    'tyresAgeLaps',
     nowMs,
     F1_CATEGORY_DEFAULT_MAX_AGE_MS,
     state
@@ -15085,19 +15383,25 @@ export function buildF1StrategicFacts(
       };
     })(),
     ers: {
-      fresh: hasFreshStatus,
-      batteryPct: hasFreshStatus ? state.ersBatteryPct : null,
-      deployMode: hasFreshStatus ? state.ersDeployMode : null,
-      deployLabelPt: hasFreshStatus
-        ? deployNames[state.ersDeployMode] || 'Médio'
-        : 'N/D',
+      fresh: hasFreshErsBattery,
+      batteryPct: hasFreshErsBattery ? state.ersBatteryPct : null,
+      deployMode: hasFreshErsDeploy ? state.ersDeployMode : null,
+      deployLabelPt:
+        hasFreshErsDeploy &&
+        state.ersDeployMode >= 0 &&
+        state.ersDeployMode < deployNames.length
+          ? deployNames[state.ersDeployMode]
+          : 'N/D',
     },
     mechanical: {
       fresh: hasFreshDamage,
       maxTyreWear: state.maxTyreWear,
       mostWornTyreLabelPt: state.mostWornTyreLabelPt || 'pneu mais exigido',
-      tyresAgeLaps: state.tyresAgeLaps,
-      visualTyreLabelPt: state.visualTyreLabelPt || 'atual',
+      tyresAgeLaps: hasFreshTyresAge ? state.tyresAgeLaps : null,
+      visualTyreLabelPt:
+        hasFreshVisualTyre && state.visualTyreLabelPt
+          ? state.visualTyreLabelPt
+          : 'N/D',
       maxTyreDamage: tyreDmgMax.pct,
       mostDamagedTyreLabelPt: tyreDmgMax.labelPt,
       maxFrontWingDamage,
@@ -15120,7 +15424,7 @@ export function buildF1StrategicFacts(
       session: session.hasFreshSession,
       lap: standings.hasFreshLap,
       carTelemetry: hasFreshTelemetry,
-      carStatus: hasFreshStatus,
+      carStatus: hasFreshAnyStatusData,
       carDamage: hasFreshDamage,
       participants: standings.hasFreshParticipants,
     },
@@ -16408,7 +16712,7 @@ export function matchF1RadioLocalQuery(
   const hasFreshLap = isF1PacketCategoryFresh('lap', nowMs);
   const hasFreshSession = isF1PacketCategoryFresh('session', nowMs);
   const hasFreshTelemetry = isF1PacketCategoryFresh('carTelemetry', nowMs);
-  const hasFreshStatus = isF1PacketCategoryFresh('carStatus', nowMs);
+  const hasFreshErsBattery = isF1CarStatusFieldFresh('ersBatteryPct', nowMs);
   const hasFreshDamage = isF1PacketCategoryFresh('carDamage', nowMs);
   const drsState = resolveF1DrsContextState(nowMs);
   const mechUrgency = evaluateF1MechanicalUrgency(f1TelemetryState, nowMs);
@@ -16560,7 +16864,7 @@ export function matchF1RadioLocalQuery(
         };
       }
       if (activeCtx.topic === 'ers') {
-        if (!hasFreshStatus || facts.ers.batteryPct === null) {
+        if (!hasFreshErsBattery || facts.ers.batteryPct === null) {
           return {
             reply: sanitizeFn(
               'Os dados da bateria ERS estão desatualizados neste momento.'
@@ -17036,9 +17340,13 @@ export function matchF1RadioLocalQuery(
     if (opponentCarTelemetryQuery.kind === 'comparative') {
       const playerFactsParts: string[] = [];
       if (asksUnavailableOpponentMetric.ers) {
-        if (f1TelemetryState.hasCarStatusPacket && hasFreshStatus) {
+        if (isF1CarStatusFieldFresh('ersBatteryPct', nowMs)) {
+          const modeSuffix =
+            facts.ers.deployLabelPt && facts.ers.deployLabelPt !== 'N/D'
+              ? ` no modo ${facts.ers.deployLabelPt}`
+              : '';
           playerFactsParts.push(
-            `bateria ERS em ${f1TelemetryState.ersBatteryPct}% no modo ${facts.ers.deployLabelPt}`
+            `bateria ERS em ${f1TelemetryState.ersBatteryPct}%${modeSuffix}`
           );
         } else {
           playerFactsParts.push('dados de bateria ERS indisponíveis ou desatualizados');
@@ -17262,7 +17570,7 @@ export function matchF1RadioLocalQuery(
 
   if (isAskingErsComponentStatus && !isAskingErsRecommendation) {
     recordF1ConversationContext({ userKey, topic: 'ers', nowMs });
-    const batteryNote = hasFreshStatus
+    const batteryNote = isF1CarStatusFieldFresh('ersBatteryPct', nowMs)
       ? ` Carga atual da bateria em ${f1TelemetryState.ersBatteryPct}%.`
       : ' Carga atual da bateria indisponível na telemetria.';
     if (
@@ -18518,7 +18826,7 @@ export function matchF1RadioLocalQuery(
       if (gapBehind <= 1.0) {
         const defendLines = [
           `Atenção, ${behindOppLabel} está a ${bStr} segundos atrás. Protege a linha interna.`,
-          hasFreshStatus
+          hasFreshErsBattery
             ? `${behindOppLabel} colado a ${bStr} segundos. Usa a bateria na saída de curva para defender.`
             : `${behindOppLabel} colado a ${bStr} segundos. Prepara a defesa na saída de curva.`,
         ];
@@ -18590,7 +18898,7 @@ export function matchF1RadioLocalQuery(
               ])
             : pickRadioVariant('gap_ahead_push_none', [
                 `${aheadOppLabel} a apenas ${aStr} segundos. Prepara a saída de curva para atacar.`,
-                `Gap em ${aStr} segundos para ${aheadOppLabel}. Zona de ataque,${hasFreshStatus && f1TelemetryState.ersBatteryPct >= 25 ? ' usa a bateria na reta.' : ' aproveita o cone de aspiração.'}`,
+                `Gap em ${aStr} segundos para ${aheadOppLabel}. Zona de ataque,${isF1CarStatusFieldFresh('ersBatteryPct', nowMs) && f1TelemetryState.ersBatteryPct >= 25 ? ' usa a bateria na reta.' : ' aproveita o cone de aspiração.'}`,
               ]);
         return {
           reply: sanitizeFn(pushReply),
@@ -18743,7 +19051,8 @@ export function matchF1RadioLocalQuery(
     const wear = f1TelemetryState.maxTyreWear;
     const sc = hasFreshSession ? f1TelemetryState.safetyCarStatus : 0;
     const compoundLabel =
-      hasFreshStatus && f1TelemetryState.visualTyreLabelPt
+      isF1CarStatusFieldFresh('visualTyreCompound', nowMs) &&
+      f1TelemetryState.visualTyreLabelPt
         ? f1TelemetryState.visualTyreLabelPt
         : 'atual';
     const wornLabel =
@@ -19006,7 +19315,7 @@ export function matchF1RadioLocalQuery(
     const tTrack = f1TelemetryState.trackTempC;
     const tAir = f1TelemetryState.airTempC;
     const isWetWeather = f1TelemetryState.weatherStatus >= 3;
-    const compoundAdvice = !hasFreshStatus
+    const compoundAdvice = !isF1CarStatusFieldFresh('visualTyreCompound', nowMs)
       ? ''
       : isWetWeather
       ? f1TelemetryState.visualTyreCompound === 'INTER' ||
@@ -19033,10 +19342,9 @@ export function matchF1RadioLocalQuery(
         raceControlState,
         f1TelemetryState
       );
-      const batteryTail =
-        f1TelemetryState.hasCarStatusPacket && hasFreshStatus
-          ? ` A bateria está a ${f1TelemetryState.ersBatteryPct}%.`
-          : '';
+      const batteryTail = isF1CarStatusFieldFresh('ersBatteryPct', nowMs)
+        ? ` A bateria está a ${f1TelemetryState.ersBatteryPct}%.`
+        : '';
       return {
         reply: sanitizeFn(
           `Negativo, não tens autorização para usar o ERS em ataque agora. ${rcSuffix}${batteryTail}`
@@ -19055,7 +19363,7 @@ export function matchF1RadioLocalQuery(
         searchSources: [],
       };
     }
-    if (!hasFreshStatus) {
+    if (!isF1CarStatusFieldFresh('ersBatteryPct', nowMs)) {
       return {
         reply: sanitizeFn(
           'Os dados da bateria ERS estão desatualizados. A aguardar telemetria atual do carro.'
@@ -19157,9 +19465,14 @@ export function matchF1RadioLocalQuery(
         searchSources: [],
       };
     }
+    const hasFreshVisualTyre = isF1CarStatusFieldFresh(
+      'visualTyreCompound',
+      nowMs
+    );
+    const hasFreshTyresAge = isF1CarStatusFieldFresh('tyresAgeLaps', nowMs);
     if (
       !hasFreshTelemetry ||
-      !hasFreshStatus ||
+      !hasFreshVisualTyre ||
       (f1TelemetryState.hasCarDamagePacket && !hasFreshDamage)
     ) {
       return {
@@ -19179,12 +19492,14 @@ export function matchF1RadioLocalQuery(
         f1TelemetryState.tyresInnerTempC.rr) /
         4
     );
-    const comp = f1TelemetryState.visualTyreLabelPt || 'Pneu';
-    const age = f1TelemetryState.tyresAgeLaps;
+    const comp = f1TelemetryState.visualTyreLabelPt;
+    const age = hasFreshTyresAge ? f1TelemetryState.tyresAgeLaps : null;
 
     if (!f1TelemetryState.hasCarDamagePacket) {
       const ageTxtOnly =
-        age > 0 ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}` : '';
+        age !== null && age > 0
+          ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}`
+          : '';
       return {
         reply: sanitizeFn(
           `${comp}${ageTxtOnly} a ${avgInnerTemp} graus. Ainda não recebi o pacote de danos e desgaste (Packet 10); não posso confirmar que os pneus e o carro estão saudáveis.`
@@ -19350,7 +19665,9 @@ export function matchF1RadioLocalQuery(
     }
 
     const ageTxt =
-      age > 0 ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}` : '';
+      age !== null && age > 0
+        ? ` com ${age} ${age === 1 ? 'volta' : 'voltas'}`
+        : '';
 
     // DEF-12: Separar estado mecânico dos pneus da autorização de ritmo competitivo durante RED_FLAG
     if (raceControlState === 'RED_FLAG') {
@@ -19463,7 +19780,7 @@ export function matchF1RadioLocalQuery(
         searchSources: [],
       };
     }
-    if (!hasFreshStatus) {
+    if (!isF1CarStatusFieldFresh('ersBatteryPct', nowMs)) {
       return {
         reply: sanitizeFn(
           'Os dados da bateria ERS estão desatualizados. A aguardar telemetria atual do carro.'
@@ -20550,13 +20867,26 @@ export function matchF1RadioLocalQuery(
       const wear = f1TelemetryState.maxTyreWear;
       const ers = f1TelemetryState.ersBatteryPct;
 
-      if (mechUrgency === 'critical' && (hasFreshDamage || hasFreshStatus)) {
-        const fuelMarginSitTxt = hasFreshStatus
+      const hasFreshFuelMarginSit = isF1CarStatusFieldFresh(
+        'fuelRemainingLaps',
+        nowMs
+      );
+      const hasFreshErsSit = isF1CarStatusFieldFresh('ersBatteryPct', nowMs);
+      const hasFreshVisualTyreSit = isF1CarStatusFieldFresh(
+        'visualTyreCompound',
+        nowMs
+      );
+
+      if (
+        mechUrgency === 'critical' &&
+        (hasFreshDamage || hasFreshFuelMarginSit || hasFreshErsSit)
+      ) {
+        const fuelMarginSitTxt = hasFreshFuelMarginSit
           ? ` Margem de combustível de ${f1TelemetryState.fuelRemainingLaps >= 0 ? '+' : '-'}${formatFuelNumPt(Math.abs(f1TelemetryState.fuelRemainingLaps), 2)} voltas.`
           : '';
         const critSitLines = [
           `P${pos}${lapTxt}, atenção máxima!${hasFreshDamage ? ` Pneus em ${wear}%.` : ''}${fuelMarginSitTxt} Avalia a gestão do carro agora!`,
-          `Estamos em P${pos}${lapTxt} sob alerta mecânico crítico!${hasFreshDamage ? ` Desgaste em ${wear}%.` : ''}${hasFreshStatus ? ` ERS a ${ers}%.` : ''} Foco na gestão do carro!`,
+          `Estamos em P${pos}${lapTxt} sob alerta mecânico crítico!${hasFreshDamage ? ` Desgaste em ${wear}%.` : ''}${hasFreshErsSit ? ` ERS a ${ers}%.` : ''} Foco na gestão do carro!`,
         ];
         return {
           reply: sanitizeFn(pickRadioVariant('sit_critical', critSitLines)),
@@ -20596,7 +20926,7 @@ export function matchF1RadioLocalQuery(
             ? ` Carro de trás a ${formatGapPrecisePt(facts.standings.gapToCarBehindSec)}s.`
             : '';
         const statusNeutral =
-          hasFreshDamage && hasFreshStatus
+          hasFreshDamage && hasFreshErsSit
             ? ` Pneus em ${wear}% e bateria a ${ers}%.`
             : '';
         return {
@@ -20610,7 +20940,7 @@ export function matchF1RadioLocalQuery(
 
       if (effectiveCombatAuth.effectiveCombatAuthorized && urgency === 'defend') {
         const defSitLines = [
-          `P${pos}${lapTxt}, pressão atrás a ${formatGapPrecisePt(gapB)} segundos.${hasFreshStatus && effectiveCombatAuth.ersOffensiveAuthorized ? ` Tens ${ers}% de bateria,` : ''} defende a linha interna.`,
+          `P${pos}${lapTxt}, pressão atrás a ${formatGapPrecisePt(gapB)} segundos.${hasFreshErsSit && effectiveCombatAuth.ersOffensiveAuthorized ? ` Tens ${ers}% de bateria,` : ''} defende a linha interna.`,
           `Estás em P${pos}${lapTxt} sob ataque, carro de trás a ${formatGapPrecisePt(gapB)}s.${hasFreshDamage ? ` Pneus em ${wear}%,` : ''} fecha a trajetória na travagem.`,
         ];
         return {
@@ -20622,7 +20952,7 @@ export function matchF1RadioLocalQuery(
 
       if (effectiveCombatAuth.effectiveCombatAuthorized && urgency === 'push') {
         const pushSitLines = [
-          `P${pos}${lapTxt}, colado ao P${pos - 1} a ${formatGapPrecisePt(gapA)} segundos.${hasFreshDamage ? ` Pneus em ${wear}%` : ''}${hasFreshStatus && effectiveCombatAuth.ersOffensiveAuthorized ? ` e ${ers}% de bateria,` : ''} prepara o ataque.`,
+          `P${pos}${lapTxt}, colado ao P${pos - 1} a ${formatGapPrecisePt(gapA)} segundos.${hasFreshDamage ? ` Pneus em ${wear}%` : ''}${hasFreshErsSit && effectiveCombatAuth.ersOffensiveAuthorized ? ` e ${ers}% de bateria,` : ''} prepara o ataque.`,
           `Zona de ataque em P${pos}${lapTxt}, a ${formatGapPrecisePt(gapA)}s do carro da frente. Aproveita a reta para passar.`,
         ];
         return {
@@ -20643,7 +20973,8 @@ export function matchF1RadioLocalQuery(
           ? ` Trás a ${formatGapPrecisePt(facts.standings.gapToCarBehindSec)}s.`
           : '';
       const extraStatusTxt =
-        hasFreshStatus &&
+        hasFreshVisualTyreSit &&
+        hasFreshErsSit &&
         hasFreshDamage &&
         f1TelemetryState.visualTyreLabelPt
           ? ` ${f1TelemetryState.visualTyreLabelPt} em ${wear}% e bateria a ${ers}%.`
