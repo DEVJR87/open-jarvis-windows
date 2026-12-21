@@ -458,8 +458,8 @@ export const SUPPORTED_F1_UDP_FORMAT_SPECS: Readonly<
     carDamagePacket: {
       minStride: 42,
       maxStride: 54,
-      officialStride: 46,
-      wingDamageOffset: 28,
+      officialStride: 42,
+      wingDamageOffset: 24,
     },
   },
   2025: {
@@ -7909,47 +7909,26 @@ function processF1UdpPacketBufferInternal(
       };
     }
   } else if (packetId === 10) {
-    if (
-      packetFormat === 2023 ||
-      packetFormat === 2025 ||
-      packetFormat === 2026
-    ) {
-      const expectedOfficialDamageSize =
-        formatSpec.headerSize +
-        formatSpec.maxCars * formatSpec.carDamagePacket.officialStride;
-      if (msg.length < expectedOfficialDamageSize) {
-        return {
-          accepted: false,
-          reason: 'payload_truncated',
-          packetId,
-          packetFormat,
-          sessionUID: f1TelemetryState.sessionUID,
-          sessionResetTriggered: false,
-          playerCarChanged: false,
-          formatChanged: false,
-          flashbackDetected: false,
-        };
-      }
-      if (msg.length !== expectedOfficialDamageSize) {
-        return {
-          accepted: false,
-          reason: 'layout_unverified',
-          packetId,
-          packetFormat,
-          sessionUID: f1TelemetryState.sessionUID,
-          sessionResetTriggered: false,
-          playerCarChanged: false,
-          formatChanged: false,
-          flashbackDetected: false,
-        };
-      }
-    } else if (
-      msg.length <
-      formatSpec.headerSize + 20 * formatSpec.carDamagePacket.minStride
-    ) {
+    const expectedOfficialDamageSize =
+      formatSpec.headerSize +
+      formatSpec.maxCars * formatSpec.carDamagePacket.officialStride;
+    if (msg.length < expectedOfficialDamageSize) {
       return {
         accepted: false,
         reason: 'payload_truncated',
+        packetId,
+        packetFormat,
+        sessionUID: f1TelemetryState.sessionUID,
+        sessionResetTriggered: false,
+        playerCarChanged: false,
+        formatChanged: false,
+        flashbackDetected: false,
+      };
+    }
+    if (msg.length !== expectedOfficialDamageSize) {
+      return {
+        accepted: false,
+        reason: 'layout_unverified',
         packetId,
         packetFormat,
         sessionUID: f1TelemetryState.sessionUID,
@@ -8158,35 +8137,6 @@ function processF1UdpPacketBufferInternal(
       return null;
     }
     return { base, stride: officialStride, numCars };
-  };
-
-  // Caminho isolado exclusivo para Packet 10 UDP 2024 (P2-01 pendente — não alterado em HF-F1-E).
-  const resolveLegacy2024CarDamageBase = (): {
-    base: number;
-    stride: number;
-    numCars: number;
-  } | null => {
-    const headerLen = formatSpec.headerSize;
-    const numCars = formatSpec.maxCars;
-    if (
-      !Number.isInteger(header.playerCarIndex) ||
-      header.playerCarIndex < 0 ||
-      header.playerCarIndex >= numCars
-    ) {
-      return null;
-    }
-    const rem = msg.length - headerLen;
-    if (rem <= 0 || rem % numCars !== 0) return null;
-    const stride = rem / numCars;
-    if (
-      stride < formatSpec.carDamagePacket.minStride ||
-      stride > formatSpec.carDamagePacket.maxStride
-    ) {
-      return null;
-    }
-    const base = headerLen + header.playerCarIndex * stride;
-    if (base + stride > msg.length) return null;
-    return { base, stride, numCars };
   };
 
   // ==========================================================================
@@ -10884,10 +10834,10 @@ function processF1UdpPacketBufferInternal(
   // PACKET ID 10 = Car Damage Packet (46 bytes por carro: Desgaste/Dano/Blisters nos 4 Pneus, Travões, Asas, Fundo, Difusor, Sidepods, DRS/ERS Fault, Caixa e Motor)
   // ==========================================================================
   if (packetId === 10) {
-    const layout10 =
-      packetFormat === 2023 || packetFormat === 2025 || packetFormat === 2026
-        ? resolveStrictCarPacketBase(formatSpec.carDamagePacket.officialStride, 0)
-        : resolveLegacy2024CarDamageBase();
+    const layout10 = resolveStrictCarPacketBase(
+      formatSpec.carDamagePacket.officialStride,
+      0
+    );
     if (!layout10) {
       return {
         accepted: false,

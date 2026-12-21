@@ -4,8 +4,8 @@
  * CRITICAL ENGINEERING POLICY:
  * - This suite is executed ONLY via `npm run test:diagnostics`, NEVER bundled into `npm run test:regression`.
  * - Each active test asserts the EXPECTED CORRECT behavior for a confirmed production defect.
- * - Because this diagnostic suite tracks unresolved production defects (`P2-01`, `P2-02`), confirmed known bugs
- *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`, `P1-01`, `P1-02`) are migrated
+ * - Because this diagnostic suite tracks unresolved production defects (`P2-02`), confirmed known bugs
+ *   MUST FAIL HONESTLY here (`KNOWN ISSUE — REPRODUCED`) rather than being disguised as PASS. Fixed defects (such as `F-03`, `P1-01`, `P1-02`, `P2-01`) are migrated
  *   to permanent regression suites.
  * - Issues that cannot be reproduced offline without a real Windows capture or official spec are
  *   explicitly marked `KNOWN ISSUE — NOT YET REPRODUCED` using `t.todo(...)`.
@@ -21,14 +21,11 @@ import {
 
 import {
   processF1UdpPacketBuffer,
-  f1TelemetryState,
 } from '../../src/server/f1TelemetryEngine.ts';
 
 import {
   buildSessionPacket,
-  buildLapDataPacket,
   buildFinalClassificationPacket,
-  buildCarDamagePacket,
 } from '../f1/fixtures/udpPacketBuilder.ts';
 
 describe('STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)', () => {
@@ -38,39 +35,6 @@ describe('STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zer
 
   after(() => {
     restoreNetworkGuard();
-  });
-
-  it('[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24', () => {
-    const uid = 60606060606n;
-    const nowMs = 1_760_020_000_000;
-
-    processF1UdpPacketBuffer(buildSessionPacket(2024, { sessionUID: uid, frameIdentifier: 1, overallFrameIdentifier: 1 }), nowMs);
-
-    // Built directly from independent OFFICIAL_EA_UDP_LAYOUTS[2024] (42B/car, flWing at +24, NO override needed)
-    const f124AuthenticDamage = buildCarDamagePacket(
-      2024,
-      { sessionUID: uid, frameIdentifier: 2, overallFrameIdentifier: 2, playerCarIndex: 0 },
-      {
-        tyresWear: [12, 13, 14, 15],
-        flWing: 45,
-        frWing: 30,
-        rearWing: 10,
-        floor: 20,
-        diffuser: 0,
-        sidepod: 0,
-      }
-    );
-    assert.equal(f124AuthenticDamage.length, 953);
-
-    const outcome = processF1UdpPacketBuffer(f124AuthenticDamage, nowMs + 50);
-    assert.equal(outcome.accepted, true);
-    assert.equal(
-      f1TelemetryState.frontLeftWingDamage,
-      45,
-      `KNOWN ISSUE P2-01 REPRODUCED: Authentic 42B F1 24 CarDamage packet (953B) had flWing=45 at +24, ` +
-        `but f1TelemetryEngine.ts read frontLeftWingDamage=${f1TelemetryState.frontLeftWingDamage} ` +
-        `because SUPPORTED_F1_UDP_FORMAT_SPECS[2024].carDamagePacket.wingDamageOffset is 28 instead of 24.`
-    );
   });
 
   it('[P2-02 | KNOWN ISSUE — REPRODUCED] Authentic 45-byte/car F1 24 (1020B) Packet 8 FinalClassification should be accepted without payload_truncated rejection', () => {

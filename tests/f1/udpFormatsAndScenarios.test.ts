@@ -86,11 +86,15 @@ describe('Block 4 — B11: Independent EA F1 UDP Formats (2023–2026), Packet 8
     assert.equal(OFFICIAL_EA_UDP_LAYOUTS[2025].status, 'OFFICIAL_EA_SPEC');
     assert.equal(INFERRED_UDP_2026_LAYOUT.status, 'INFERRED_UNVERIFIED');
 
-    // Independent proof: official EA F1 24 CarDamage (42B/+24) and FinalClassification (45B/1020B)
-    // diverge from production assumptions (46B/+28 and hardcoded 46B/1042B) — proving non-circularity!
+    // P2-01 fixed (HF-F1-F): official EA F1 24 CarDamage (42B/+24) now matches production spec,
+    // while official EA F1 24 FinalClassification (45B/1020B, tracked as P2-02) still diverges from hardcoded 46B/1042B.
     assert.equal(OFFICIAL_EA_UDP_LAYOUTS[2024].carDamage.stride, 42);
     assert.equal(OFFICIAL_EA_UDP_LAYOUTS[2024].carDamage.frontLeftWingOffset, 24);
-    assert.notEqual(
+    assert.equal(
+      OFFICIAL_EA_UDP_LAYOUTS[2024].carDamage.stride,
+      SUPPORTED_F1_UDP_FORMAT_SPECS[2024].carDamagePacket.officialStride
+    );
+    assert.equal(
       OFFICIAL_EA_UDP_LAYOUTS[2024].carDamage.frontLeftWingOffset,
       SUPPORTED_F1_UDP_FORMAT_SPECS[2024].carDamagePacket.wingDamageOffset
     );
@@ -197,10 +201,8 @@ describe('Block 4 — B11: Independent EA F1 UDP Formats (2023–2026), Packet 8
         (nowMs += 50)
       );
       assert.equal(dmgRes.accepted, true, `Format ${fmt} CarDamage should be accepted`);
-      // For F1 23, F1 25, and F1 26 (inferred), flWing must decode accurately (F1 24 mismatch is tracked as P2-01)
-      if (fmt !== 2024) {
-        assert.equal(f1TelemetryState.frontLeftWingDamage, 12, `Format ${fmt} should decode flWing=12`);
-      }
+      // Across F1 23, F1 24 (P2-01 fixed), F1 25, and F1 26 (inferred), flWing must decode accurately
+      assert.equal(f1TelemetryState.frontLeftWingDamage, 12, `Format ${fmt} should decode flWing=12`);
 
       const motionRes = processF1UdpPacketBuffer(
         buildMotionPacket(
