@@ -33,25 +33,6 @@ function buildAuthenticDiagnosticTapFixture(): string {
     buildDiagnosticLeafBlock({
       index: 1,
       title:
-        '[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24',
-      yamlBody: [
-        'duration_ms: 1.9',
-        "type: 'test'",
-        "failureType: 'testCodeFailure'",
-        'error: |-',
-        '  KNOWN ISSUE P2-01 REPRODUCED: Authentic 42B F1 24 CarDamage packet (953B) had flWing=45 at +24, but f1TelemetryEngine.ts read frontLeftWingDamage=0 because SUPPORTED_F1_UDP_FORMAT_SPECS[2024].carDamagePacket.wingDamageOffset is 28 instead of 24.',
-        "code: 'ERR_ASSERTION'",
-        "name: 'AssertionError'",
-        'expected: 45',
-        'actual: 0',
-        "operator: 'strictEqual'",
-        'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:69:12)',
-      ].join('\n'),
-    }),
-    buildDiagnosticLeafBlock({
-      index: 2,
-      title:
         '[P2-02 | KNOWN ISSUE — REPRODUCED] Authentic 45-byte/car F1 24 (1020B) Packet 8 FinalClassification should be accepted without payload_truncated rejection',
       yamlBody: [
         'duration_ms: 1.2',
@@ -65,34 +46,34 @@ function buildAuthenticDiagnosticTapFixture(): string {
         'actual: false',
         "operator: 'strictEqual'",
         'stack: |-',
-        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:93:12)',
+        '  TestContext.<anonymous> (tests/diagnostics/known-issues.diagnostic.test.ts:55:12)',
       ].join('\n'),
     }),
     '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay',
-    '    ok 3 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
+    '    ok 2 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
     '      ---',
     '      duration_ms: 0.2',
     "      type: 'test'",
     '      ...',
     '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture',
-    '    ok 4 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
+    '    ok 3 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO KNOWN ISSUE — NOT YET REPRODUCED offline',
     '      ---',
     '      duration_ms: 0.2',
     "      type: 'test'",
     '      ...',
-    '    1..4',
+    '    1..3',
     'not ok 1 - STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
     '  ---',
     '  duration_ms: 25.0',
     "  type: 'suite'",
     "  failureType: 'subtestsFailed'",
-    "  error: '2 subtests failed'",
+    "  error: '1 subtest failed'",
     '  ...',
     '1..1',
-    '# tests 4',
+    '# tests 3',
     '# suites 1',
     '# pass 0',
-    '# fail 2',
+    '# fail 1',
     '# cancelled 0',
     '# skipped 0',
     '# todo 2',
@@ -112,68 +93,61 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
     });
     assert.equal(validVerdict.ok, true, `Expected genuine TAP to pass, got: ${validVerdict.errors.join('; ')}`);
 
-    // Reproduce exact false-positive scenario: unexpected TypeErrors under identical diagnostic titles, counts, TODOs, and exitCode=1
-    const twoTypeErrorTap = [
+    // Reproduce exact false-positive scenario: unexpected TypeError under identical diagnostic title, counts, TODOs, and exitCode=1
+    const typeErrorTap = [
       'TAP version 13',
       '# Subtest: STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
       buildDiagnosticLeafBlock({
         index: 1,
-        title: '[P2-01 | KNOWN ISSUE — REPRODUCED] Authentic 42-byte F1 24 (format 2024) CarDamage packet should read front-left wing damage at offset +24',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot read properties of null'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:69:5",
-      }),
-      buildDiagnosticLeafBlock({
-        index: 2,
         title: '[P2-02 | KNOWN ISSUE — REPRODUCED] Authentic 45-byte/car F1 24 (1020B) Packet 8 FinalClassification should be accepted without payload_truncated rejection',
-        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot convert undefined to object'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:93:5",
+        yamlBody: "type: 'test'\nfailureType: 'testCodeFailure'\nerror: 'Cannot convert undefined to object'\nname: 'TypeError'\nstack: |-\n  known-issues.diagnostic.test.ts:55:5",
       }),
       '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay',
-      '    ok 3 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO',
+      '    ok 2 - [KNOWN ISSUE — NOT YET REPRODUCED] Live F1 25 pit/SC anomaly (recv=22, valid=0, dots=0) requires real controlled Windows UDP capture replay # TODO',
       '      ---',
       "      type: 'test'",
       '      ...',
       '    # Subtest: [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture',
-      '    ok 4 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO',
+      '    ok 3 - [KNOWN ISSUE — NOT YET REPRODUCED] UDP 2026 CarStatusData 59-byte internal layout requires official EA 2026 specification or real capture # TODO',
       '      ---',
       "      type: 'test'",
       '      ...',
-      '    1..4',
+      '    1..3',
       'not ok 1 - STARK DIAGNOSTICS — Confirmed Known Issues (Honest Reproduction, Zero Fake PASS)',
       '  ---',
       "  type: 'suite'",
       "  failureType: 'subtestsFailed'",
-      "  error: '2 subtests failed'",
+      "  error: '1 subtest failed'",
       '  ...',
       '1..1',
-      '# tests 4',
+      '# tests 3',
       '# suites 1',
       '# pass 0',
-      '# fail 2',
+      '# fail 1',
       '# cancelled 0',
       '# skipped 0',
       '# todo 2',
     ].join('\n');
 
     const rejectedVerdict = validateDiagnosticTapOutput({
-      stdout: twoTypeErrorTap,
+      stdout: typeErrorTap,
       stderr: '',
       status: 1,
       signal: null,
       error: null,
     });
     assert.equal(rejectedVerdict.ok, false);
-    for (const id of ['P2-01', 'P2-02']) {
-      assert.ok(
-        rejectedVerdict.errors.some(
-          (e: string) => e.includes(id) && e.includes("TypeError")
-        ),
-        `Expected ${id} TypeError to be explicitly rejected; got: ${rejectedVerdict.errors.join(' | ')}`
-      );
-    }
+    assert.ok(
+      rejectedVerdict.errors.some(
+        (e: string) => e.includes('P2-02') && e.includes('TypeError')
+      ),
+      `Expected P2-02 TypeError to be explicitly rejected; got: ${rejectedVerdict.errors.join(' | ')}`
+    );
   });
 
   it('P1 negative control: rejects wrong assertion expectations, wrong error cause, and hook/cleanup failures', () => {
     const wrongCauseTap = buildAuthenticDiagnosticTapFixture()
-      .replace('actual: 0', 'actual: 99')
+      .replace('actual: false', 'actual: true')
       .replace('reason=payload_truncated', 'reason=unexpected_setup_error')
       .replace(
         "  failureType: 'subtestsFailed'",
@@ -188,7 +162,7 @@ describe('Block 1 — Validation Hardening Negative & Completeness Controls', ()
       error: null,
     });
     assert.equal(verdict.ok, false);
-    assert.ok(verdict.errors.some((e: string) => e.includes('P2-01') && e.includes('actual=99')));
+    assert.ok(verdict.errors.some((e: string) => e.includes('P2-02') && e.includes('actual=true')));
     assert.ok(verdict.errors.some((e: string) => e.includes('P2-02') && e.includes('payload_truncated')));
     assert.ok(verdict.errors.some((e: string) => e.includes('hookFailed') || e.includes('Hook/cleanup')));
   });
