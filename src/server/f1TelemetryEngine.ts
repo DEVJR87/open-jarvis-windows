@@ -2082,12 +2082,32 @@ export interface F1LiveTelemetryState {
   scarLastFrameIdentifier: number | null;
   scarLastAtMs: number;
   scarContradictionActive: boolean;
+  scarResumeSupersededByNewNeutralization: boolean;
+  sessionPacketConfirmedNeutralization: boolean;
+  lastActiveScOverallFrame: number | null;
+  postScarResumeLagScType: number | null;
+  postScarResumeLagFirstOverallFrame: number | null;
+  postScarResumeLagFirstAtMs: number;
   restartPending: boolean;
   restartPendingSinceLap: number;
   restartPendingSinceLapDist: number | null;
   restartPendingSinceFrame: number | null;
   restartPendingSinceOverallFrame: number | null;
   restartPendingSinceMs: number;
+  restartConfirmedByReconciliation: boolean;
+  restartConfirmedOrigin: F1RaceControlConfirmationOrigin | null;
+  restartConfirmedOverallFrame: number | null;
+  restartConfirmedAtMs: number;
+  lastRestartCompletedOverallFrame: number | null;
+  restartReconcilePendingOrigin: F1RestartPendingOrigin | null;
+  restartReconcileAnchorOverallFrame: number | null;
+  restartReconcileSessionGreenCount: number;
+  restartReconcileLastSessionOverallFrame: number | null;
+  restartReconcileMarshalGreenCount: number;
+  restartReconcileVehicleGreenCount: number;
+  restartReconcileLastCarStatusOverallFrame: number | null;
+  restartReconcileDrsEnabledOverallFrame: number | null;
+  restartReconcileObservedPitDuringPending: boolean;
   lastConfirmedRestartAtMs: number;
   raceStateInvalidatedByFlashback: boolean;
   lapDataInvalidatedByFlashback: boolean;
@@ -2323,12 +2343,32 @@ export const f1TelemetryState: F1LiveTelemetryState = {
   scarLastFrameIdentifier: null,
   scarLastAtMs: 0,
   scarContradictionActive: false,
+  scarResumeSupersededByNewNeutralization: false,
+  sessionPacketConfirmedNeutralization: false,
+  lastActiveScOverallFrame: null,
+  postScarResumeLagScType: null,
+  postScarResumeLagFirstOverallFrame: null,
+  postScarResumeLagFirstAtMs: 0,
   restartPending: false,
   restartPendingSinceLap: 0,
   restartPendingSinceLapDist: null,
   restartPendingSinceFrame: null,
   restartPendingSinceOverallFrame: null,
   restartPendingSinceMs: 0,
+  restartConfirmedByReconciliation: false,
+  restartConfirmedOrigin: null,
+  restartConfirmedOverallFrame: null,
+  restartConfirmedAtMs: 0,
+  lastRestartCompletedOverallFrame: null,
+  restartReconcilePendingOrigin: null,
+  restartReconcileAnchorOverallFrame: null,
+  restartReconcileSessionGreenCount: 0,
+  restartReconcileLastSessionOverallFrame: null,
+  restartReconcileMarshalGreenCount: 0,
+  restartReconcileVehicleGreenCount: 0,
+  restartReconcileLastCarStatusOverallFrame: null,
+  restartReconcileDrsEnabledOverallFrame: null,
+  restartReconcileObservedPitDuringPending: false,
   lastConfirmedRestartAtMs: 0,
   raceStateInvalidatedByFlashback: false,
   lapDataInvalidatedByFlashback: false,
@@ -2505,6 +2545,50 @@ interface F1RadioAlertHistoryEntry {
   category: F1VoiceAlertCategory;
 }
 
+export type F1RaceControlConfirmationOrigin =
+  | 'scar_resume'
+  | 'lgot_red_flag'
+  | 'multi_source_vehicle_green'
+  | 'multi_source_marshal_green'
+  | 'multi_source_drse_green'
+  | 'session_baseline';
+
+export type F1RestartPendingOrigin =
+  | 'packet1_sc_drop'
+  | 'scar_returning'
+  | 'scar_returned'
+  | 'vehicle_red_flag';
+
+export interface F1RaceControlTransitionRecord {
+  previousState: F1RaceControlState;
+  newState: F1RaceControlState;
+  reason: string;
+  confirmationOrigin: F1RaceControlConfirmationOrigin | null;
+  overallFrameIdentifier: number | null;
+  frameIdentifier: number | null;
+  atMs: number;
+}
+
+export interface F1RaceControlRejectedEventRecord {
+  packetId: number | null;
+  eventCode: string | null;
+  overallFrameIdentifier: number | null;
+  frameIdentifier: number | null;
+  reason: F1PacketRejectReason;
+  detail?: string | null;
+  atMs: number;
+}
+
+interface F1Packet3EventDedupEntry {
+  key: string;
+  sessionUID: string;
+  overallFrameIdentifier: number;
+  frameIdentifier: number;
+  eventCode: string;
+  payloadHex: string;
+  acceptedAtMs: number;
+}
+
 interface F1RaceStateFrameSnapshot {
   sessionUID: string;
   frameIdentifier: number;
@@ -2518,13 +2602,26 @@ interface F1RaceStateFrameSnapshot {
   scarSafetyCarType: number | null;
   scarEventType: number | null;
   restartPending: boolean;
+  restartConfirmedByReconciliation: boolean;
+  restartConfirmedOrigin: F1RaceControlConfirmationOrigin | null;
+  restartConfirmedOverallFrame: number | null;
   vehicleFiaFlags: number | null;
 }
+
+const F1_PACKET3_DEDUP_MAX_ENTRIES = 64;
+const F1_RC_DIAGNOSTIC_HISTORY_MAX = 32;
 
 let collisionDedupTable: F1CollisionDedupEntry[] = [];
 let penaltyDedupTable: F1PenaltyDedupEntry[] = [];
 let invalidatedLapDedupTable: F1InvalidatedLapDedupEntry[] = [];
 let raceControlSourceCorrelationTable: F1RaceControlCorrelationEntry[] = [];
+let packet3EventDedupTable: F1Packet3EventDedupEntry[] = [];
+let packet3CausalLastOverallByFamily: Record<string, number> = {};
+let packet3CausalLastFrameByFamily: Record<string, number> = {};
+let raceControlTransitionHistory: F1RaceControlTransitionRecord[] = [];
+let raceControlRejectedEventsHistory: F1RaceControlRejectedEventRecord[] = [];
+let lastTrackedRaceControlState: F1RaceControlState = 'SESSION_INACTIVE';
+let lastRaceControlTransitionReason: string | null = null;
 let radioAlertHistory: F1RadioAlertHistoryEntry[] = [];
 let raceStateFrameHistory: F1RaceStateFrameSnapshot[] = [];
 let terminalEnteredFrameIdentifier: number | null = null;
@@ -2535,6 +2632,399 @@ let lastPenaWarningAtMs = 0;
 let lastAppliedFlashbackSessionUID = '';
 let lastAppliedFlashbackOverallFrame: number | null = null;
 let lastAppliedFlashbackTargetFrame: number | null = null;
+
+function extractF1Packet3RelevantPayloadHex(
+  eventCode: string,
+  msg: Buffer,
+  packetFormat: number
+): string {
+  const safeSliceHex = (start: number, end: number): string => {
+    const s = Math.min(msg.length, Math.max(0, start));
+    const e = Math.min(msg.length, Math.max(s, end));
+    return msg.subarray(s, e).toString('hex');
+  };
+  switch (eventCode) {
+    case 'SCAR':
+      return safeSliceHex(33, 35); // safetyCarType + eventType
+    case 'FLBK':
+      return safeSliceHex(33, 41); // flashbackFrameIdentifier + flashbackSessionTime
+    case 'PENA':
+      return safeSliceHex(33, 40); // penaltyType..placesGained
+    case 'COLL':
+      return packetFormat === 2026 ? safeSliceHex(33, 36) : safeSliceHex(33, 35);
+    case 'RTMT':
+      return safeSliceHex(33, 35); // vehicleIdx + reason
+    case 'RCWN':
+    case 'DTSV':
+    case 'TMPT':
+      return safeSliceHex(33, 34); // vehicleIdx
+    case 'SGSV':
+    case 'FTLP':
+      return safeSliceHex(33, 38); // vehicleIdx + float32
+    case 'OVTK':
+      return safeSliceHex(33, 35); // overtakingVehicleIdx + beingOvertakenVehicleIdx
+    case 'STLG':
+      return safeSliceHex(33, 34); // numLights
+    case 'BUTN':
+      return safeSliceHex(33, 37); // buttonStatus uint32
+    case 'SPTP':
+      return safeSliceHex(33, 45);
+    default:
+      return safeSliceHex(33, 45);
+  }
+}
+
+function resolveF1Packet3CausalFamily(eventCode: string): string {
+  if (eventCode === 'SCAR') return 'SCAR';
+  if (eventCode === 'RDFL' || eventCode === 'LGOT') return 'RED_FLAG_LIFECYCLE';
+  if (
+    eventCode === 'SSTA' ||
+    eventCode === 'CHQF' ||
+    eventCode === 'SEND' ||
+    eventCode === 'RCWN'
+  ) {
+    return 'SESSION_LIFECYCLE';
+  }
+  if (eventCode === 'DRSE' || eventCode === 'DRSD') return 'DRS_CONTROL';
+  if (eventCode === 'FLBK') return 'FLBK';
+  return `EVENT:${eventCode}`;
+}
+
+function resetF1RestartReconciliationCounters(
+  state: F1LiveTelemetryState = f1TelemetryState
+): void {
+  state.restartReconcileSessionGreenCount = 0;
+  state.restartReconcileLastSessionOverallFrame = null;
+  state.restartReconcileMarshalGreenCount = 0;
+  state.restartReconcileVehicleGreenCount = 0;
+  state.restartReconcileLastCarStatusOverallFrame = null;
+  state.restartReconcileDrsEnabledOverallFrame = null;
+  state.restartReconcileObservedPitDuringPending = false;
+}
+
+function isF1ScarPendingSupersededByReconciliation(
+  state: F1LiveTelemetryState = f1TelemetryState
+): boolean {
+  const supersedingFrame =
+    state.restartConfirmedByReconciliation ||
+    state.restartConfirmedOrigin === 'lgot_red_flag'
+      ? state.restartConfirmedOverallFrame ??
+        state.lastRestartCompletedOverallFrame
+      : state.lastRestartCompletedOverallFrame;
+  if (supersedingFrame === null) {
+    return false;
+  }
+  if (state.scarLastOverallFrame === null) {
+    return true;
+  }
+  return (
+    compareUint32FrameOrder(supersedingFrame, state.scarLastOverallFrame) ===
+    'newer'
+  );
+}
+
+function hasPositiveGreenMarshalZones(
+  marshalZones: F1MarshalZoneRecord[]
+): boolean {
+  const validZones = marshalZones.filter(
+    (z) => typeof z.zoneFlag === 'number' && z.zoneFlag >= 0 && z.zoneFlag <= 4
+  );
+  if (validZones.length < 2) return false;
+  let greenCount = 0;
+  let yellowCount = 0;
+  for (const z of validZones) {
+    if (z.zoneFlag === 4) return false;
+    if (z.zoneFlag === 1) greenCount += 1;
+    if (z.zoneFlag === 3) yellowCount += 1;
+  }
+  if (yellowCount / validZones.length >= 0.5) return false;
+  return greenCount >= Math.ceil(validZones.length * 0.5);
+}
+
+function recordF1RaceControlTransition(
+  previousState: F1RaceControlState,
+  newState: F1RaceControlState,
+  reason: string,
+  confirmationOrigin: F1RaceControlConfirmationOrigin | null,
+  frameIdentifier: number | null,
+  overallFrameIdentifier: number | null,
+  nowMs: number
+): void {
+  lastTrackedRaceControlState = newState;
+  lastRaceControlTransitionReason = reason;
+  if (!f1TelemetryDiagnosticsEnabled) return;
+  raceControlTransitionHistory.push({
+    previousState,
+    newState,
+    reason,
+    confirmationOrigin,
+    overallFrameIdentifier,
+    frameIdentifier,
+    atMs: nowMs,
+  });
+  if (raceControlTransitionHistory.length > F1_RC_DIAGNOSTIC_HISTORY_MAX) {
+    raceControlTransitionHistory.shift();
+  }
+}
+
+function recordF1RaceControlRejectedEvent(
+  entry: F1RaceControlRejectedEventRecord
+): void {
+  if (!f1TelemetryDiagnosticsEnabled) return;
+  raceControlRejectedEventsHistory.push(entry);
+  if (raceControlRejectedEventsHistory.length > F1_RC_DIAGNOSTIC_HISTORY_MAX) {
+    raceControlRejectedEventsHistory.shift();
+  }
+}
+
+function hasPendingScRestartPhase(
+  state: F1LiveTelemetryState = f1TelemetryState
+): boolean {
+  if (state.restartPending) return true;
+  if (
+    (state.scarEventType === 1 || state.scarEventType === 2) &&
+    !isF1ScarPendingSupersededByReconciliation(state)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * HF-2026-RC (C): Reconciliação multi-fonte baseada exclusivamente em evidência UDP positiva,
+ * fresca e coerente (Packet 1 + Packet 2 + Packet 7, ou Packet 3 DRSE corroborado) para sair
+ * de `RESTART_PENDING` / `SAFETY_CAR_RETURNING` sem fabricar eventos `SCAR(3)` nem autorizar
+ * combate por temporizadores, velocidade, voltas ou ausência de bandeiras (`0`).
+ */
+function tryReconcileF1RestartPendingFromEvidence(
+  state: F1LiveTelemetryState,
+  triggerSource: string,
+  currentOverallFrame: number,
+  currentFrameId: number,
+  nowMs: number
+): boolean {
+  if (state.sessionLifecycleState !== 'ACTIVE') return false;
+  if (!hasPendingScRestartPhase(state)) return false;
+  // Nunca limpa Bandeira Vermelha (3 fontes) nem invalidação pós-Flashback
+  if (
+    state.redFlagActive ||
+    state.vehicleRedFlagObserved ||
+    isF1VehicleRedFlagActive(state, nowMs) ||
+    state.raceStateInvalidatedByFlashback
+  ) {
+    return false;
+  }
+  // Nunca limpa contradição SCAR(0) Deployed quando Packet 1 nunca confirmou a neutralização
+  if (
+    state.scarContradictionActive &&
+    state.scarEventType === 0 &&
+    !state.sessionPacketConfirmedNeutralization
+  ) {
+    return false;
+  }
+  if (state.safetyCarStatus !== F1SafetyCarStatus.NONE) return false;
+  if (state.postScarResumeLagScType !== null) return false;
+
+  const sessionFresh = isF1PacketCategoryFresh(
+    'session',
+    nowMs,
+    F1_RACE_CONTROL_SESSION_MAX_AGE_MS,
+    state
+  );
+  const lapFresh = isF1PacketCategoryFresh(
+    'lap',
+    nowMs,
+    F1_RACE_CONTROL_LAP_MAX_AGE_MS,
+    state
+  );
+  const statusFresh = isF1PacketCategoryFresh(
+    'carStatus',
+    nowMs,
+    F1_RACE_CONTROL_STATUS_MAX_AGE_MS,
+    state
+  );
+  if (!sessionFresh || !lapFresh || !statusFresh) return false;
+
+  // Exige >= 2 pacotes Packet 1 (Session) distintos e consecutivos com safetyCarStatus === 0
+  if (state.restartReconcileSessionGreenCount < 2) return false;
+
+  // Verifica coerência de sessão e validade do Packet 7 (nunca vermelho, amarelo nem inválido -1)
+  const fiaFlagSessionCoherent =
+    !state.vehicleFiaFlagsSessionUID ||
+    state.vehicleFiaFlagsSessionUID === state.sessionUID;
+  if (
+    !fiaFlagSessionCoherent ||
+    state.vehicleFiaFlags === null ||
+    state.vehicleFiaFlags < 0 ||
+    state.vehicleFiaFlags === 4 ||
+    state.vehicleFiaFlags === 3
+  ) {
+    return false;
+  }
+
+  // Verifica que nenhuma zona de comissários tem bandeira vermelha, amarela local no setor do jogador ou amarela generalizada
+  if (state.marshalZones.some((z) => z.zoneFlag === 4)) return false;
+  // HF-2026-RC.1 (RC-01): Nunca reconcilia para pista livre nem emite anúncio de bandeira verde
+  // enquanto existir bandeira amarela local ativa para o carro do jogador.
+  if (isF1PlayerInLocalYellowZone(state, nowMs)) return false;
+  if (state.marshalZones.length >= 3) {
+    const sectorCheck = analyzeF1MarshalZoneSectors({
+      sessionFresh,
+      lapFresh,
+      carStatusFresh: statusFresh,
+      marshalZones: state.marshalZones,
+      trackLength: state.trackLength,
+      playerLapDistance:
+        state.playerCarIndex >= 0
+          ? state.carLapDataByIndex[state.playerCarIndex]?.lapDistance ?? null
+          : null,
+      playerSectorZeroBased:
+        state.playerCarIndex >= 0
+          ? state.carLapDataByIndex[state.playerCarIndex]?.sector ?? null
+          : null,
+      vehicleFiaFlags: state.vehicleFiaFlags,
+      vehicleFiaFlagSessionCoherent: fiaFlagSessionCoherent,
+      playerInLocalYellowZone: false,
+    });
+    if (sectorCheck.widespreadYellow) return false;
+  }
+
+  // Exige ordem causal estrita pós-âncora (uint32-safe) para Packet 1, Packet 2 e Packet 7
+  const anchorOverall =
+    state.restartReconcileAnchorOverallFrame ??
+    state.restartPendingSinceOverallFrame ??
+    state.scarLastOverallFrame;
+  const lapOverall = state.lastOverallFrameByPacketId[2];
+  const statusOverall = state.lastOverallFrameByPacketId[7];
+  const sessionOverall = state.lastOverallFrameByPacketId[1];
+  if (
+    typeof lapOverall !== 'number' ||
+    typeof statusOverall !== 'number' ||
+    typeof sessionOverall !== 'number'
+  ) {
+    return false;
+  }
+  const isPostOrAtAnchor = (frameVal: number): boolean => {
+    if (anchorOverall === null) return true;
+    const ord = compareUint32FrameOrder(frameVal, anchorOverall);
+    return ord === 'newer' || ord === 'duplicate';
+  };
+  const isStrictlyPostAnchor = (frameVal: number): boolean => {
+    if (anchorOverall === null) return true;
+    return compareUint32FrameOrder(frameVal, anchorOverall) === 'newer';
+  };
+  if (
+    !isStrictlyPostAnchor(sessionOverall) ||
+    !isPostOrAtAnchor(lapOverall) ||
+    !isPostOrAtAnchor(statusOverall)
+  ) {
+    return false;
+  }
+
+  // Verifica que o jogador está ativo (não na garagem inativo / retirado)
+  const playerLap =
+    state.playerCarIndex >= 0
+      ? state.carLapDataByIndex[state.playerCarIndex]
+      : undefined;
+  if (
+    playerLap &&
+    playerLap.resultStatus !== null &&
+    playerLap.resultStatus !== 0 &&
+    playerLap.resultStatus !== F1PlayerResultStatus.ACTIVE
+  ) {
+    return false;
+  }
+
+  // Evidência POSITIVA de pista verde (NUNCA ausência de bandeiras / flags=0 / velocidade / voltas / tempo!):
+  // Via C1: Packet 7 vehicleFiaFlags === 1 confirmado (>= 2 frames distintos pós-âncora,
+  //         ou 1 frame vehicleFiaFlags === 1 corroborado por >= 1 Packet 1 com zonas verdes zoneFlag === 1)
+  // Via C2: Zonas de comissários explicitamente verdes (zoneFlag === 1 em >= 50% das zonas) em >= 2 Packet 1 pós-âncora
+  //         (cobre o jogador nas boxes quando o carro não recebe vehicleFiaFlags === 1 mas a pista emite zonas verdes)
+  // Via C3: Evento oficial Packet 3 DRSE (DRS Enabled pela Direção de Corrida) estritamente posterior à âncora
+  let confirmedOrigin: F1RaceControlConfirmationOrigin | null = null;
+  if (
+    state.restartReconcileVehicleGreenCount >= 2 ||
+    (state.restartReconcileVehicleGreenCount >= 1 &&
+      state.restartReconcileMarshalGreenCount >= 1)
+  ) {
+    confirmedOrigin = 'multi_source_vehicle_green';
+  } else if (state.restartReconcileMarshalGreenCount >= 2) {
+    confirmedOrigin = 'multi_source_marshal_green';
+  } else if (
+    state.restartReconcileDrsEnabledOverallFrame !== null &&
+    isStrictlyPostAnchor(state.restartReconcileDrsEnabledOverallFrame) &&
+    (state.lastActiveScOverallFrame === null ||
+      compareUint32FrameOrder(
+        state.restartReconcileDrsEnabledOverallFrame,
+        state.lastActiveScOverallFrame
+      ) === 'newer')
+  ) {
+    confirmedOrigin = 'multi_source_drse_green';
+  }
+
+  if (!confirmedOrigin) {
+    return false;
+  }
+
+  const prevRcState = evaluateF1RaceControlState(state, nowMs);
+  state.restartPending = false;
+  state.restartPendingSinceLap = 0;
+  state.restartPendingSinceLapDist = null;
+  state.restartPendingSinceFrame = null;
+  state.restartPendingSinceOverallFrame = null;
+  state.restartPendingSinceMs = 0;
+  state.scarContradictionActive = false;
+  state.sessionPacketConfirmedNeutralization = false;
+  state.restartConfirmedByReconciliation = true;
+  state.restartConfirmedOrigin = confirmedOrigin;
+  state.restartConfirmedOverallFrame = currentOverallFrame >>> 0;
+  state.lastRestartCompletedOverallFrame = currentOverallFrame >>> 0;
+  state.restartConfirmedAtMs = nowMs;
+  state.lastConfirmedRestartAtMs = nowMs;
+  state.restartReconcilePendingOrigin = null;
+  state.restartReconcileAnchorOverallFrame = null;
+  resetF1RestartReconciliationCounters(state);
+
+  const nextRcState = evaluateF1RaceControlState(state, nowMs);
+  recordF1RaceControlTransition(
+    prevRcState,
+    nextRcState,
+    `reconciled_via_${triggerSource}`,
+    confirmedOrigin,
+    currentFrameId,
+    currentOverallFrame,
+    nowMs
+  );
+
+  if (
+    nextRcState === 'GREEN' &&
+    !state.raceStateInvalidatedByFlashback &&
+    !isF1SessionInTerminalState(state) &&
+    state.alertsEnabled
+  ) {
+    state.lastAlertAtMs = nowMs;
+    const mechPostRestart = evaluateF1MechanicalSafetyForState(state, nowMs);
+    enqueueF1VoiceAlert(
+      mechPostRestart.status === 'CRITICAL'
+        ? 'Bandeira verde confirmada, mas o carro tem danos críticos. Gere o ritmo com máxima prudência e evita forçar ataques.'
+        : 'Bandeira verde, pista livre! Retoma o ritmo de corrida.',
+      2,
+      nowMs,
+      {
+        category: 'race_control',
+        frameIdentifier: currentFrameId,
+      }
+    );
+  }
+  state.urgencyLevel = evaluateF1EngineerUrgency(state, nowMs);
+  recordF1RaceStateFrameSnapshot(
+    currentFrameId,
+    currentOverallFrame,
+    nowMs,
+    state
+  );
+  return true;
+}
 
 function uint32FrameDistanceLocal(a: number, b: number): number {
   const diff = (a - b) >>> 0;
@@ -2771,6 +3261,11 @@ function recordF1RaceStateFrameSnapshot(
     lastSnap.scarSafetyCarType === state.scarSafetyCarType &&
     lastSnap.scarEventType === state.scarEventType &&
     lastSnap.restartPending === state.restartPending &&
+    lastSnap.restartConfirmedByReconciliation ===
+      state.restartConfirmedByReconciliation &&
+    lastSnap.restartConfirmedOrigin === state.restartConfirmedOrigin &&
+    lastSnap.restartConfirmedOverallFrame ===
+      state.restartConfirmedOverallFrame &&
     lastSnap.vehicleFiaFlags === state.vehicleFiaFlags
   ) {
     lastSnap.overallFrameIdentifier = normOverall;
@@ -2790,6 +3285,9 @@ function recordF1RaceStateFrameSnapshot(
     scarSafetyCarType: state.scarSafetyCarType,
     scarEventType: state.scarEventType,
     restartPending: state.restartPending,
+    restartConfirmedByReconciliation: state.restartConfirmedByReconciliation,
+    restartConfirmedOrigin: state.restartConfirmedOrigin,
+    restartConfirmedOverallFrame: state.restartConfirmedOverallFrame,
     vehicleFiaFlags: state.vehicleFiaFlags,
   });
   if (raceStateFrameHistory.length > 240) {
@@ -2802,6 +3300,9 @@ function clearF1EventDeduplicationTables(): void {
   penaltyDedupTable = [];
   invalidatedLapDedupTable = [];
   raceControlSourceCorrelationTable = [];
+  packet3EventDedupTable = [];
+  packet3CausalLastOverallByFamily = {};
+  packet3CausalLastFrameByFamily = {};
   radioAlertHistory = [];
   raceStateFrameHistory = [];
   terminalEnteredFrameIdentifier = null;
@@ -3038,6 +3539,48 @@ function pruneF1DeduplicationOnFlashback(
     }
     f1TelemetryState.scarContradictionActive = false;
   }
+
+  // HF-2026-RC: Poda deduplicação composta de Packet 3, histórico causal por família e contadores de reconciliação pós-Flashback
+  packet3EventDedupTable = packet3EventDedupTable.filter(
+    (entry) =>
+      entry.sessionUID === currentUid &&
+      !isFrameUndoneByFlashback(entry.frameIdentifier, normalizedTargetFrame)
+  );
+  for (const family of Object.keys(packet3CausalLastFrameByFamily)) {
+    const famFrame = packet3CausalLastFrameByFamily[family];
+    if (isFrameUndoneByFlashback(famFrame, normalizedTargetFrame)) {
+      delete packet3CausalLastFrameByFamily[family];
+      delete packet3CausalLastOverallByFamily[family];
+    }
+  }
+  const latestSurvivingForRc =
+    raceStateFrameHistory.length > 0
+      ? raceStateFrameHistory[raceStateFrameHistory.length - 1]
+      : null;
+  f1TelemetryState.scarResumeSupersededByNewNeutralization = false;
+  f1TelemetryState.lastRestartCompletedOverallFrame = null;
+  f1TelemetryState.sessionPacketConfirmedNeutralization =
+    (latestSurvivingForRc?.safetyCarStatus ?? 0) ===
+      F1SafetyCarStatus.FULL_SAFETY_CAR ||
+    (latestSurvivingForRc?.safetyCarStatus ?? 0) ===
+      F1SafetyCarStatus.VIRTUAL_SAFETY_CAR;
+  f1TelemetryState.lastActiveScOverallFrame =
+    f1TelemetryState.sessionPacketConfirmedNeutralization
+      ? (latestSurvivingForRc?.overallFrameIdentifier ?? null)
+      : null;
+  f1TelemetryState.postScarResumeLagScType = null;
+  f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+  f1TelemetryState.postScarResumeLagFirstAtMs = 0;
+  f1TelemetryState.restartConfirmedByReconciliation =
+    latestSurvivingForRc?.restartConfirmedByReconciliation ?? false;
+  f1TelemetryState.restartConfirmedOrigin =
+    latestSurvivingForRc?.restartConfirmedOrigin ?? null;
+  f1TelemetryState.restartConfirmedOverallFrame =
+    latestSurvivingForRc?.restartConfirmedOverallFrame ?? null;
+  f1TelemetryState.restartConfirmedAtMs = 0;
+  f1TelemetryState.restartReconcilePendingOrigin = null;
+  f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+  resetF1RestartReconciliationCounters(f1TelemetryState);
 
   // HF-F1-B / HF-F1-B.1 / HF-F1-B.2: Mantém o contador histórico `numRedFlags` e o estado de reconciliação
   // das 3 fontes (Packet 1, RDFL e Packet 7) coerentes com o instante sobrevivente do Flashback.
@@ -4409,23 +4952,10 @@ function findMarshalZoneForTrackFraction(
  * combinando `vehicleFiaFlags === 3` (Packet 7) e `marshalZones` + `lapDistance` / `trackLength` (Packet 1 + Packet 2),
  * incluindo zonas que atravessam a linha de meta (wrap-around).
  */
-export function isF1PlayerInLocalYellowZone(
+function isF1PlayerMarshalZoneYellow(
   state: F1LiveTelemetryState = f1TelemetryState,
   nowMs = Date.now()
 ): boolean {
-  const hasFreshStatus = isF1PacketCategoryFresh(
-    'carStatus',
-    nowMs,
-    F1_RACE_CONTROL_STATUS_MAX_AGE_MS,
-    state
-  );
-  const fiaFlagSessionCoherent =
-    !state.vehicleFiaFlagsSessionUID ||
-    state.vehicleFiaFlagsSessionUID === state.sessionUID;
-  if (hasFreshStatus && fiaFlagSessionCoherent && state.vehicleFiaFlags === 3) {
-    return true;
-  }
-
   const hasFreshSession = isF1PacketCategoryFresh(
     'session',
     nowMs,
@@ -4477,6 +5007,26 @@ export function isF1PlayerInLocalYellowZone(
   return (
     currentZone?.zoneFlag === 3 || aheadZone?.zoneFlag === 3
   );
+}
+
+export function isF1PlayerInLocalYellowZone(
+  state: F1LiveTelemetryState = f1TelemetryState,
+  nowMs = Date.now()
+): boolean {
+  const hasFreshStatus = isF1PacketCategoryFresh(
+    'carStatus',
+    nowMs,
+    F1_RACE_CONTROL_STATUS_MAX_AGE_MS,
+    state
+  );
+  const fiaFlagSessionCoherent =
+    !state.vehicleFiaFlagsSessionUID ||
+    state.vehicleFiaFlagsSessionUID === state.sessionUID;
+  if (hasFreshStatus && fiaFlagSessionCoherent && state.vehicleFiaFlags === 3) {
+    return true;
+  }
+
+  return isF1PlayerMarshalZoneYellow(state, nowMs);
 }
 
 /**
@@ -4567,30 +5117,41 @@ export function evaluateF1RaceControlState(
     return 'FORMATION_LAP';
   }
 
+  const scarPendingSuperseded =
+    isF1ScarPendingSupersededByReconciliation(state);
+
   if (state.safetyCarStatus === F1SafetyCarStatus.FULL_SAFETY_CAR) {
-    if (state.scarEventType === 1) {
+    if (state.scarEventType === 1 && !scarPendingSuperseded) {
       return 'SAFETY_CAR_RETURNING';
     }
     return 'FULL_SAFETY_CAR';
   }
 
   if (state.safetyCarStatus === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) {
-    if (state.scarEventType === 1) {
+    if (state.scarEventType === 1 && !scarPendingSuperseded) {
       return 'SAFETY_CAR_RETURNING';
     }
     return 'VIRTUAL_SAFETY_CAR';
   }
 
-  // Quando safetyCarStatus === 0 mas SCAR indicou Returning (1) ou Returned (2) ou transição 1/2 -> 0 sem SCAR Resume genuíno
-  if (state.scarEventType === 1) {
+  // Quando safetyCarStatus === 0 mas SCAR indicou Returning (1) ou Returned (2) ou transição 1/2 -> 0 sem confirmação verde genuína
+  if (state.scarEventType === 1 && !scarPendingSuperseded) {
     return 'SAFETY_CAR_RETURNING';
   }
-  if (state.restartPending || state.scarEventType === 2) {
+  if (
+    state.restartPending ||
+    (state.scarEventType === 2 && !scarPendingSuperseded)
+  ) {
     return 'RESTART_PENDING';
   }
 
-  // Para autorizar GREEN, exige frescura específica de Packet 1 (Session), Packet 2 (LapData) e Packet 7 (CarStatus/vehicleFiaFlags) (DEF-09)
-  if (!lapFresh || !statusFresh) {
+  // Para autorizar GREEN, exige frescura específica de Packet 1 (Session), Packet 2 (LapData) e Packet 7 (CarStatus/vehicleFiaFlags válido >= 0) (DEF-09 / HF-2026-RC)
+  if (
+    !lapFresh ||
+    !statusFresh ||
+    state.vehicleFiaFlags === null ||
+    state.vehicleFiaFlags < 0
+  ) {
     return 'UNKNOWN';
   }
 
@@ -4640,7 +5201,57 @@ export type F1RaceControlUnknownReason =
   | 'session_packet_stale'
   | 'lap_packet_stale'
   | 'car_status_packet_stale'
+  | 'vehicle_fia_flag_invalid'
   | null;
+
+export interface F1RaceControlDiagnosticsSnapshot {
+  previousState: F1RaceControlState | null;
+  currentState: F1RaceControlState;
+  reason: string | null;
+  confirmationOrigin: F1RaceControlConfirmationOrigin | null;
+  combatStrategyAuthorized: boolean;
+  combatBlockReason: string | null;
+  packetAgesMs: {
+    session: number | null;
+    lap: number | null;
+    carStatus: number | null;
+    event: number | null;
+  };
+  frames: {
+    sessionOverallFrame: number | null;
+    lapOverallFrame: number | null;
+    carStatusOverallFrame: number | null;
+    eventOverallFrame: number | null;
+    lastActiveScOverallFrame: number | null;
+    restartAnchorOverallFrame: number | null;
+    restartConfirmedOverallFrame: number | null;
+  };
+  scar: {
+    safetyCarStatus: number;
+    scarSafetyCarType: number | null;
+    scarEventType: number | null;
+    scarLastOverallFrame: number | null;
+    scarLastFrameIdentifier: number | null;
+    scarResumeSupersededByNewNeutralization: boolean;
+    postScarResumeLagScType: number | null;
+    restartPending: boolean;
+    restartPendingOrigin: F1RestartPendingOrigin | null;
+    restartConfirmedByReconciliation: boolean;
+    sessionGreenCount: number;
+    marshalGreenCount: number;
+    vehicleGreenCount: number;
+    drsEnabledOverallFrame: number | null;
+    observedPitDuringPending: boolean;
+  };
+  contradictions: {
+    scarContradictionActive: boolean;
+    vehicleRedFlagObserved: boolean;
+    vehicleRedFlagContradictionPending: boolean;
+    raceStateInvalidatedByFlashback: boolean;
+  };
+  recentTransitions: F1RaceControlTransitionRecord[];
+  rejectedEvents: F1RaceControlRejectedEventRecord[];
+}
 
 export interface F1TelemetryDiagnosticsSnapshot {
   enabled: boolean;
@@ -4656,6 +5267,7 @@ export interface F1TelemetryDiagnosticsSnapshot {
   droppedByReason: Readonly<Record<string, number>>;
   droppedByPacketId: Readonly<Record<string, number>>;
   skippedCorruptMotionSlots: number;
+  raceControlDiagnostics: F1RaceControlDiagnosticsSnapshot;
 }
 
 let f1TelemetryDiagnosticsEnabled = true;
@@ -4696,6 +5308,10 @@ function resetF1TelemetryDiagnosticsForSession(): void {
   f1MotionImmutableConsecutiveFrames = 0;
   f1LastOpponentsMotionFingerprint = '';
   f1SkippedCorruptMotionSlots = 0;
+  raceControlTransitionHistory.length = 0;
+  raceControlRejectedEventsHistory.length = 0;
+  lastTrackedRaceControlState = 'SESSION_INACTIVE';
+  lastRaceControlTransitionReason = null;
   for (const k of Object.keys(f1PacketDropByReason)) {
     f1PacketDropByReason[k] = 0;
   }
@@ -4758,6 +5374,9 @@ export function explainF1RaceControlUnknownReason(
   ) {
     return 'car_status_packet_stale';
   }
+  if (state.vehicleFiaFlags === null || state.vehicleFiaFlags < 0) {
+    return 'vehicle_fia_flag_invalid';
+  }
   return null;
 }
 
@@ -4808,16 +5427,23 @@ export function getF1TelemetryDiagnosticsSnapshot(
     }
   }
 
-  const raceControlState = evaluateF1RaceControlState(state, nowMs);
+  const effAuth = evaluateF1EffectiveCombatAuthorization(state, nowMs);
+  const raceControlState = effAuth.raceControlState;
+  const unknownReason =
+    raceControlState === 'UNKNOWN'
+      ? explainF1RaceControlUnknownReason(state, nowMs)
+      : null;
+  const lastTransition =
+    raceControlTransitionHistory.length > 0
+      ? raceControlTransitionHistory[raceControlTransitionHistory.length - 1]
+      : null;
+
   return {
     enabled: f1TelemetryDiagnosticsEnabled,
     sessionUID: state.sessionUID,
     snapshotGeneration: state.snapshotGeneration,
     raceControlState,
-    raceControlUnknownReason:
-      raceControlState === 'UNKNOWN'
-        ? explainF1RaceControlUnknownReason(state, nowMs)
-        : null,
+    raceControlUnknownReason: unknownReason,
     validParticipantsCount,
     validMotionCarsCount,
     opponentsMotionImmutable:
@@ -4827,6 +5453,78 @@ export function getF1TelemetryDiagnosticsSnapshot(
     droppedByReason: { ...f1PacketDropByReason },
     droppedByPacketId: { ...f1PacketDropByPacketId },
     skippedCorruptMotionSlots: f1SkippedCorruptMotionSlots,
+    raceControlDiagnostics: {
+      previousState: lastTransition?.previousState ?? null,
+      currentState: raceControlState,
+      reason:
+        unknownReason ??
+        lastRaceControlTransitionReason ??
+        lastTransition?.reason ??
+        null,
+      confirmationOrigin: state.restartConfirmedOrigin,
+      combatStrategyAuthorized: effAuth.effectiveCombatAuthorized,
+      combatBlockReason:
+        effAuth.blockSource === 'none' ? null : effAuth.blockSource,
+      packetAgesMs: {
+        session: lastPacketAgeMsByType['1'] ?? null,
+        lap: lastPacketAgeMsByType['2'] ?? null,
+        carStatus: lastPacketAgeMsByType['7'] ?? null,
+        event: lastPacketAgeMsByType['3'] ?? null,
+      },
+      frames: {
+        sessionOverallFrame:
+          typeof state.lastOverallFrameByPacketId[1] === 'number'
+            ? state.lastOverallFrameByPacketId[1]
+            : null,
+        lapOverallFrame:
+          typeof state.lastOverallFrameByPacketId[2] === 'number'
+            ? state.lastOverallFrameByPacketId[2]
+            : null,
+        carStatusOverallFrame:
+          typeof state.lastOverallFrameByPacketId[7] === 'number'
+            ? state.lastOverallFrameByPacketId[7]
+            : null,
+        eventOverallFrame:
+          typeof state.lastOverallFrameByPacketId[3] === 'number'
+            ? state.lastOverallFrameByPacketId[3]
+            : null,
+        lastActiveScOverallFrame: state.lastActiveScOverallFrame,
+        restartAnchorOverallFrame: state.restartReconcileAnchorOverallFrame,
+        restartConfirmedOverallFrame: state.restartConfirmedOverallFrame,
+      },
+      scar: {
+        safetyCarStatus: state.safetyCarStatus,
+        scarSafetyCarType: state.scarSafetyCarType,
+        scarEventType: state.scarEventType,
+        scarLastOverallFrame: state.scarLastOverallFrame,
+        scarLastFrameIdentifier: state.scarLastFrameIdentifier,
+        scarResumeSupersededByNewNeutralization:
+          state.scarResumeSupersededByNewNeutralization,
+        postScarResumeLagScType: state.postScarResumeLagScType,
+        restartPending: state.restartPending,
+        restartPendingOrigin: state.restartReconcilePendingOrigin,
+        restartConfirmedByReconciliation:
+          state.restartConfirmedByReconciliation,
+        sessionGreenCount: state.restartReconcileSessionGreenCount,
+        marshalGreenCount: state.restartReconcileMarshalGreenCount,
+        vehicleGreenCount: state.restartReconcileVehicleGreenCount,
+        drsEnabledOverallFrame: state.restartReconcileDrsEnabledOverallFrame,
+        observedPitDuringPending: state.restartReconcileObservedPitDuringPending,
+      },
+      contradictions: {
+        scarContradictionActive: state.scarContradictionActive,
+        vehicleRedFlagObserved: state.vehicleRedFlagObserved,
+        vehicleRedFlagContradictionPending:
+          state.vehicleRedFlagContradictionPending,
+        raceStateInvalidatedByFlashback: state.raceStateInvalidatedByFlashback,
+      },
+      recentTransitions: f1TelemetryDiagnosticsEnabled
+        ? raceControlTransitionHistory.map((item) => ({ ...item }))
+        : [],
+      rejectedEvents: f1TelemetryDiagnosticsEnabled
+        ? raceControlRejectedEventsHistory.map((item) => ({ ...item }))
+        : [],
+    },
   };
 }
 
@@ -4875,13 +5573,19 @@ export function evaluateF1RaceControlIntelligenceForState(
       ? Math.max(0, state.totalLaps - state.currentLap)
       : null;
 
+  const effectiveScarEventType = isF1ScarPendingSupersededByReconciliation(
+    state
+  )
+    ? null
+    : state.scarEventType;
+
   return evaluateF1RaceControlIntelligence({
     canonicalState: effAuth.raceControlState,
     sessionLifecycleState: state.sessionLifecycleState,
     playerResultStatus: state.playerResultStatus,
     safetyCarStatus: state.safetyCarStatus,
     scarSafetyCarType: state.scarSafetyCarType,
-    scarEventType: state.scarEventType,
+    scarEventType: effectiveScarEventType,
     restartPending: state.restartPending,
     redFlagActive: isF1EffectiveRedFlagActive(state, nowMs),
     raceStateInvalidatedByFlashback: state.raceStateInvalidatedByFlashback,
@@ -7487,6 +8191,9 @@ export function invalidateF1PlayerCarTelemetryState(
   f1TelemetryState.vehicleRedFlagObservedAtOverallFrame = null;
   f1TelemetryState.vehicleRedFlagContradictionPending = false;
   f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
+  f1TelemetryState.restartReconcileVehicleGreenCount = 0;
+  f1TelemetryState.restartReconcileLastCarStatusOverallFrame = null;
+  f1TelemetryState.restartReconcileObservedPitDuringPending = false;
   f1TelemetryState.safetyCarDeltaSec = null;
   f1TelemetryState.mechanicalUrgencyLevel = 'normal';
 
@@ -7721,6 +8428,12 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.scarLastFrameIdentifier = null;
   f1TelemetryState.scarLastAtMs = 0;
   f1TelemetryState.scarContradictionActive = false;
+  f1TelemetryState.scarResumeSupersededByNewNeutralization = false;
+  f1TelemetryState.sessionPacketConfirmedNeutralization = false;
+  f1TelemetryState.lastActiveScOverallFrame = null;
+  f1TelemetryState.postScarResumeLagScType = null;
+  f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+  f1TelemetryState.postScarResumeLagFirstAtMs = 0;
   f1TelemetryState.restartPending = false;
   f1TelemetryState.restartPendingSinceLap = 0;
   f1TelemetryState.restartPendingSinceLapDist = null;
@@ -7728,6 +8441,14 @@ export function resetF1SessionTelemetryState(): void {
   f1TelemetryState.restartPendingSinceOverallFrame = null;
   f1TelemetryState.restartPendingSinceMs = 0;
   f1TelemetryState.lastConfirmedRestartAtMs = 0;
+  f1TelemetryState.restartConfirmedByReconciliation = false;
+  f1TelemetryState.restartConfirmedOrigin = null;
+  f1TelemetryState.restartConfirmedOverallFrame = null;
+  f1TelemetryState.lastRestartCompletedOverallFrame = null;
+  f1TelemetryState.restartConfirmedAtMs = 0;
+  f1TelemetryState.restartReconcilePendingOrigin = null;
+  f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+  resetF1RestartReconciliationCounters(f1TelemetryState);
   f1TelemetryState.raceStateInvalidatedByFlashback = false;
   f1TelemetryState.lapDataInvalidatedByFlashback = false;
   f1TelemetryState.carStatusInvalidatedByFlashback = false;
@@ -7854,9 +8575,29 @@ export function processF1UdpPacketBuffer(
   msg: Buffer,
   nowMs = Date.now()
 ): F1PacketProcessOutcome {
+  const prevRcState = evaluateF1RaceControlState(f1TelemetryState, nowMs);
   const outcome = processF1UdpPacketBufferInternal(msg, nowMs);
   if (outcome.accepted) {
     f1TelemetryState.snapshotGeneration += 1;
+    const nextRcState = evaluateF1RaceControlState(f1TelemetryState, nowMs);
+    if (
+      nextRcState !== prevRcState &&
+      lastTrackedRaceControlState !== nextRcState
+    ) {
+      const reasonSuffix =
+        outcome.packetId === 3 && f1TelemetryState.lastEventStringCode
+          ? `event_${f1TelemetryState.lastEventStringCode}`
+          : `packet_${outcome.packetId ?? 'unknown'}`;
+      recordF1RaceControlTransition(
+        prevRcState,
+        nextRcState,
+        reasonSuffix,
+        f1TelemetryState.restartConfirmedOrigin,
+        f1TelemetryState.frameIdentifier,
+        f1TelemetryState.overallFrameIdentifier,
+        nowMs
+      );
+    }
   } else {
     recordF1PacketDrop(outcome.packetId, outcome.reason);
   }
@@ -8244,16 +8985,67 @@ function processF1UdpPacketBufferInternal(
   }
 
   // 4. Ordenação e frescura por packetId usando overallFrameIdentifier (com suporte a Flashbacks e rollover uint32)
-  const prevOverallFrame =
-    f1TelemetryState.lastOverallFrameByPacketId[packetId];
-  const prevFrame = f1TelemetryState.lastFrameByPacketId[packetId];
+  // HF-2026-RC (A): Packet 3 (Event) utiliza deduplicação composta por (sessionUID, overallFrameIdentifier,
+  // eventCode, payload relevante) e ordenação causal por família de eventos, permitindo múltiplos eventos
+  // distintos no mesmo frame (ex.: SCAR(2)+SCAR(3), RTMT+SCAR(3), DRSE+SCAR(3), PENA+SCAR(3)) enquanto
+  // rejeita duplicados idênticos (`duplicate_frame`) e eventos atrasados/regressivos (`out_of_order_frame`).
+  let packet3EventCodePreparsed: string | null = null;
+  let packet3PayloadHexPreparsed = '';
+  let packet3CausalFamilyPreparsed = '';
 
-  if (typeof prevOverallFrame === 'number') {
-    const order = compareUint32FrameOrder(
-      header.overallFrameIdentifier,
-      prevOverallFrame
+  if (packetId === 3) {
+    for (let i = 29; i < 33; i++) {
+      const ch = msg.readUInt8(i);
+      if (ch < 0x20 || ch > 0x7e) {
+        recordF1RaceControlRejectedEvent({
+          packetId: 3,
+          eventCode: null,
+          reason: 'layout_unverified',
+          overallFrameIdentifier: header.overallFrameIdentifier,
+          frameIdentifier: header.frameIdentifier,
+          atMs: nowMs,
+        });
+        return {
+          accepted: false,
+          reason: 'layout_unverified',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected: false,
+        };
+      }
+    }
+
+    const eventCode = msg.toString('ascii', 29, 33);
+    const payloadHex = extractF1Packet3RelevantPayloadHex(
+      eventCode,
+      msg,
+      packetFormat
     );
-    if (order === 'duplicate') {
+    const causalFamily = resolveF1Packet3CausalFamily(eventCode);
+    packet3EventCodePreparsed = eventCode;
+    packet3PayloadHexPreparsed = payloadHex;
+    packet3CausalFamilyPreparsed = causalFamily;
+
+    const isExactPacket3Duplicate = packet3EventDedupTable.some(
+      (entry) =>
+        entry.sessionUID === f1TelemetryState.sessionUID &&
+        entry.overallFrameIdentifier === header.overallFrameIdentifier &&
+        entry.eventCode === eventCode &&
+        entry.payloadHex === payloadHex
+    );
+    if (isExactPacket3Duplicate) {
+      recordF1RaceControlRejectedEvent({
+        packetId: 3,
+        eventCode,
+        reason: 'duplicate_frame',
+        overallFrameIdentifier: header.overallFrameIdentifier,
+        frameIdentifier: header.frameIdentifier,
+        atMs: nowMs,
+      });
       return {
         accepted: false,
         reason: 'duplicate_frame',
@@ -8266,58 +9058,190 @@ function processF1UdpPacketBufferInternal(
         flashbackDetected: false,
       };
     }
-    if (order === 'out_of_order') {
-      return {
-        accepted: false,
-        reason: 'out_of_order_frame',
-        packetId,
-        packetFormat,
-        sessionUID: f1TelemetryState.sessionUID,
-        sessionResetTriggered,
-        playerCarChanged,
-        formatChanged,
-        flashbackDetected: false,
-      };
+
+    const familyPrevOverall = packet3CausalLastOverallByFamily[causalFamily];
+    if (typeof familyPrevOverall === 'number') {
+      const familyOrder = compareUint32FrameOrder(
+        header.overallFrameIdentifier,
+        familyPrevOverall
+      );
+      if (familyOrder === 'out_of_order') {
+        recordF1RaceControlRejectedEvent({
+          packetId: 3,
+          eventCode,
+          reason: 'out_of_order_frame',
+          overallFrameIdentifier: header.overallFrameIdentifier,
+          frameIdentifier: header.frameIdentifier,
+          atMs: nowMs,
+        });
+        return {
+          accepted: false,
+          reason: 'out_of_order_frame',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected: false,
+        };
+      }
+      if (familyOrder === 'duplicate' && eventCode === 'SCAR' && msg.length >= 35) {
+        const incomingScarEvType = msg.readUInt8(34);
+        if (
+          f1TelemetryState.scarLastOverallFrame ===
+            header.overallFrameIdentifier &&
+          f1TelemetryState.scarEventType !== null &&
+          incomingScarEvType <= f1TelemetryState.scarEventType
+        ) {
+          recordF1RaceControlRejectedEvent({
+            packetId: 3,
+            eventCode,
+            reason: 'out_of_order_frame',
+            overallFrameIdentifier: header.overallFrameIdentifier,
+            frameIdentifier: header.frameIdentifier,
+            atMs: nowMs,
+          });
+          return {
+            accepted: false,
+            reason: 'out_of_order_frame',
+            packetId,
+            packetFormat,
+            sessionUID: f1TelemetryState.sessionUID,
+            sessionResetTriggered,
+            playerCarChanged,
+            formatChanged,
+            flashbackDetected: false,
+          };
+        }
+      }
     }
 
-    // Se overallFrameIdentifier avançou mas frameIdentifier recuou num pacote contínuo de simulação
-    // (Motion=0, Session=1, LapData=2, CarTelemetry=6, CarStatus=7, CarDamage=10) com frame válido (>0),
-    // ocorreu um Flashback legítimo. Pacotes assíncronos/auxiliares (Event=3 exceto FLBK explícito,
-    // Participants=4, CarSetups=5, Lobby=9, SessionHistory=11, TyreSets=12, MotionEx=13, TimeTrial=14,
-    // LapPositions=15) podem transportar frameIdentifier=0 ou desfasado e NÃO devem disparar falsos Flashbacks.
-    const isContinuousTimelinePacket =
-      packetId === 0 ||
-      packetId === 1 ||
-      packetId === 2 ||
-      packetId === 6 ||
-      packetId === 7 ||
-      packetId === 10;
-    if (
-      isContinuousTimelinePacket &&
-      typeof prevFrame === 'number' &&
-      prevFrame > 0 &&
-      prevFrame !== 0xffffffff &&
-      header.frameIdentifier > 0 &&
-      header.frameIdentifier !== 0xffffffff
-    ) {
-      const frameOrder = compareUint32FrameOrder(
-        header.frameIdentifier,
-        prevFrame
-      );
-      if (frameOrder === 'out_of_order') {
-        flashbackDetected = pruneF1DeduplicationOnFlashback(
-          header.frameIdentifier,
+    // HF-2026-RC.1 (RC-02): Reconciliação causal entre fontes (uint32-safe) para eventos permissivos SCAR(3) Resume.
+    // Um SCAR(3) pertencente a um overallFrameIdentifier estritamente anterior à evidência restritiva mais recente
+    // de Packet 1 (Safety Car / VSC ativo) ou Bandeira Vermelha ativa é obsoleto e nunca pode autorizar retoma.
+    // Preserva integralmente eventos simultâneos genuínos no mesmo overallFrameIdentifier ('duplicate').
+    if (eventCode === 'SCAR' && msg.length >= 35 && msg.readUInt8(34) === 3) {
+      const olderThanActiveSessionSc =
+        f1TelemetryState.lastActiveScOverallFrame !== null &&
+        compareUint32FrameOrder(
           header.overallFrameIdentifier,
-          nowMs
+          f1TelemetryState.lastActiveScOverallFrame
+        ) === 'out_of_order';
+      const activeRedFlagOverallFrame =
+        f1TelemetryState.redFlagActive
+          ? f1TelemetryState.redFlagActivatedAtOverallFrame
+          : f1TelemetryState.vehicleRedFlagObserved
+            ? f1TelemetryState.vehicleRedFlagObservedAtOverallFrame
+            : null;
+      const olderThanActiveRedFlag =
+        activeRedFlagOverallFrame !== null &&
+        compareUint32FrameOrder(
+          header.overallFrameIdentifier,
+          activeRedFlagOverallFrame
+        ) === 'out_of_order';
+
+      if (olderThanActiveSessionSc || olderThanActiveRedFlag) {
+        recordF1RaceControlRejectedEvent({
+          packetId: 3,
+          eventCode,
+          reason: 'out_of_order_frame',
+          detail: olderThanActiveSessionSc
+            ? 'scar_resume_older_than_active_session_sc'
+            : 'scar_resume_older_than_red_flag',
+          overallFrameIdentifier: header.overallFrameIdentifier,
+          frameIdentifier: header.frameIdentifier,
+          atMs: nowMs,
+        });
+        return {
+          accepted: false,
+          reason: 'out_of_order_frame',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected: false,
+        };
+      }
+    }
+  } else {
+    const prevOverallFrame =
+      f1TelemetryState.lastOverallFrameByPacketId[packetId];
+    const prevFrame = f1TelemetryState.lastFrameByPacketId[packetId];
+
+    if (typeof prevOverallFrame === 'number') {
+      const order = compareUint32FrameOrder(
+        header.overallFrameIdentifier,
+        prevOverallFrame
+      );
+      if (order === 'duplicate') {
+        return {
+          accepted: false,
+          reason: 'duplicate_frame',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected: false,
+        };
+      }
+      if (order === 'out_of_order') {
+        return {
+          accepted: false,
+          reason: 'out_of_order_frame',
+          packetId,
+          packetFormat,
+          sessionUID: f1TelemetryState.sessionUID,
+          sessionResetTriggered,
+          playerCarChanged,
+          formatChanged,
+          flashbackDetected: false,
+        };
+      }
+
+      // Se overallFrameIdentifier avançou mas frameIdentifier recuou num pacote contínuo de simulação
+      // (Motion=0, Session=1, LapData=2, CarTelemetry=6, CarStatus=7, CarDamage=10) com frame válido (>0),
+      // ocorreu um Flashback legítimo. Pacotes assíncronos/auxiliares (Event=3 exceto FLBK explícito,
+      // Participants=4, CarSetups=5, Lobby=9, SessionHistory=11, TyreSets=12, MotionEx=13, TimeTrial=14,
+      // LapPositions=15) podem transportar frameIdentifier=0 ou desfasado e NÃO devem disparar falsos Flashbacks.
+      const isContinuousTimelinePacket =
+        packetId === 0 ||
+        packetId === 1 ||
+        packetId === 2 ||
+        packetId === 6 ||
+        packetId === 7 ||
+        packetId === 10;
+      if (
+        isContinuousTimelinePacket &&
+        typeof prevFrame === 'number' &&
+        prevFrame > 0 &&
+        prevFrame !== 0xffffffff &&
+        header.frameIdentifier > 0 &&
+        header.frameIdentifier !== 0xffffffff
+      ) {
+        const frameOrder = compareUint32FrameOrder(
+          header.frameIdentifier,
+          prevFrame
         );
+        if (frameOrder === 'out_of_order') {
+          flashbackDetected = pruneF1DeduplicationOnFlashback(
+            header.frameIdentifier,
+            header.overallFrameIdentifier,
+            nowMs
+          );
+        }
       }
     }
   }
 
-  // HF-F1-B.1 / HF-F1-B.2: Deteção central de corte global de telemetria (>20s sem qualquer pacote UDP na mesma sessão).
+  // HF-F1-B.1 / HF-F1-B.2 / HF-2026-RC: Deteção central de corte global de telemetria (>20s sem qualquer pacote UDP na mesma sessão).
   // Preserva a necessidade de recalibrar m_numRedFlagPeriods até chegar a primeira amostra válida do contador
-  // em Packet 1, mesmo que cheguem primeiro outros pacotes (ex.: Packet 6) ou Packet 1 curto sem contador,
-  // e limpa observação obsoleta de Packet 7 (vehicleRedFlagObserved) anterior ao corte.
+  // em Packet 1, limpa observação obsoleta de Packet 7 (vehicleRedFlagObserved) anterior ao corte,
+  // e invalida contadores de reconciliação / guarda de atraso anteriores ao corte.
   if (
     !sessionResetTriggered &&
     !formatChanged &&
@@ -8334,6 +9258,10 @@ function processF1UdpPacketBufferInternal(
       f1TelemetryState.vehicleRedFlagContradictionPending = false;
       f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
     }
+    f1TelemetryState.postScarResumeLagScType = null;
+    f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+    f1TelemetryState.postScarResumeLagFirstAtMs = 0;
+    resetF1RestartReconciliationCounters(f1TelemetryState);
   }
 
   // HF-F1-E (AUD-F1-04): Resolução estritamente determinística do offset base por carro.
@@ -8870,16 +9798,97 @@ function processF1UdpPacketBufferInternal(
     f1TelemetryState.sessionType = nextSessionType;
     f1TelemetryState.trackId = nextTrackId;
 
+    // HF-2026-RC (B & C): Reconciliação de Race Control entre Packet 1 (2 Hz) e eventos SCAR autênticos.
+    // 1) Nunca fabrica `scarEventType = 0` a partir de Packet 1 nem destrói `scarEventType = 3` (SCAR Resume).
+    // 2) Se chegar um Packet 1 atrasado (scStatus=1/2) imediatamente após SCAR(3):
+    //    - Se overallFrame <= scarLastOverallFrame: é pacote anterior ao Resume -> ignorado (mantém NONE).
+    //    - Se for o 1.º tick estritamente posterior na janela de propagação (<=1500ms e <=45 frames, mesmo tipo):
+    //      bloqueia ataque imediatamente (fail-closed contra novo SC rápido!) sem corromper `scarEventType = 3`
+    //      nem emitir falso alarme; o Packet 1 seguinte com scStatus=0 recupera imediatamente para GREEN.
+    //    - Se houver 2.º tick com scStatus=1/2, mudança de tipo (ex.: SC -> VSC) ou fora da janela de atraso:
+    //      confirma nova neutralização genuína (marca `scarResumeSupersededByNewNeutralization = true`).
+    const scarPendingSuperseded =
+      isF1ScarPendingSupersededByReconciliation(f1TelemetryState);
+    let effectiveScStatusForState = scStatus;
+    let suppressScAlertForSingleLagTick = false;
+    let justPromotedNewNeutralization = false;
+
+    const hasActiveScarResume =
+      f1TelemetryState.scarEventType === 3 &&
+      !f1TelemetryState.scarResumeSupersededByNewNeutralization &&
+      f1TelemetryState.scarLastOverallFrame !== null &&
+      f1TelemetryState.scarLastAtMs > 0;
+
+    if (
+      (scStatus === F1SafetyCarStatus.FULL_SAFETY_CAR ||
+        scStatus === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) &&
+      hasActiveScarResume &&
+      f1TelemetryState.scarLastOverallFrame !== null
+    ) {
+      const orderVsScarResume = compareUint32FrameOrder(
+        header.overallFrameIdentifier,
+        f1TelemetryState.scarLastOverallFrame
+      );
+      if (orderVsScarResume !== 'newer') {
+        effectiveScStatusForState = F1SafetyCarStatus.NONE;
+      } else {
+        const scarAgeMs = nowMs - f1TelemetryState.scarLastAtMs;
+        const scarFrameDist = uint32FrameDistanceLocal(
+          header.overallFrameIdentifier,
+          f1TelemetryState.scarLastOverallFrame
+        );
+        const withinPostResumeLagWindow =
+          scarAgeMs <= 1500 &&
+          scarFrameDist <= 45 &&
+          f1TelemetryState.scarSafetyCarType === scStatus &&
+          f1TelemetryState.postScarResumeLagScType === null;
+
+        if (withinPostResumeLagWindow) {
+          // Guarda conservadora de 1 tick: bloqueia ataque imediatamente sem destruir SCAR(3) nem fabricar SCAR(0)
+          effectiveScStatusForState = scStatus;
+          f1TelemetryState.postScarResumeLagScType = scStatus;
+          f1TelemetryState.postScarResumeLagFirstOverallFrame =
+            header.overallFrameIdentifier;
+          f1TelemetryState.postScarResumeLagFirstAtMs = nowMs;
+          suppressScAlertForSingleLagTick = true;
+          purgeObsoleteF1CombatAlerts('post_scar_resume_sc_guard', nowMs);
+        } else {
+          // 2.º tick consecutivo de SC/VSC, mudança de tipo ou fora da janela de atraso -> nova neutralização confirmada!
+          f1TelemetryState.scarResumeSupersededByNewNeutralization = true;
+          f1TelemetryState.postScarResumeLagScType = null;
+          f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+          f1TelemetryState.postScarResumeLagFirstAtMs = 0;
+          effectiveScStatusForState = scStatus;
+          justPromotedNewNeutralization = true;
+        }
+      }
+    }
+
     // Deteção de contradição entre Packet 1 (safetyCarStatus=0) e evento SCAR recente (Deployed/Returning)
     // HF02 (RE-19): Packet 1 (Session) é emitido a ~1-2 Hz e pode chegar com safetyCarStatus=0 logo após
     // o evento assíncrono SCAR Deployed/Ending (mesmo frame ou atraso <= 1500 ms e <= 45 frames).
     // Nessa janela curta de propagação, preserva-se o estado restritivo (fail-closed, zero ataque)
-    // sem degradar prematuramente para UNKNOWN; se a contradição persistir após a janela, ativa UNKNOWN.
-    let effectiveScStatusForState = scStatus;
+    // sem degradar prematuramente para UNKNOWN; se a contradição persistir após a janela sem que o Packet 1
+    // tenha alguma vez confirmado a neutralização deste ciclo, ativa UNKNOWN.
+    // HF-2026-RC: Se o Packet 1 JÁ confirmou este ciclo de SC/VSC e está agora a terminar (1/2 -> 0) sem SCAR(3),
+    // NÃO existe contradição — segue o fluxo fail-closed de RESTART_PENDING + reconciliação positiva.
+    const scarAlreadyConfirmedOrEndedBySession =
+      scarPendingSuperseded ||
+      f1TelemetryState.restartPending ||
+      (f1TelemetryState.sessionPacketConfirmedNeutralization &&
+        (f1TelemetryState.scarEventType === 1 ||
+          (f1TelemetryState.lastActiveScOverallFrame !== null &&
+            f1TelemetryState.scarLastOverallFrame !== null &&
+            compareUint32FrameOrder(
+              f1TelemetryState.lastActiveScOverallFrame,
+              f1TelemetryState.scarLastOverallFrame
+            ) !== 'out_of_order')));
+
     if (
       scStatus === 0 &&
+      !scarAlreadyConfirmedOrEndedBySession &&
       (f1TelemetryState.scarEventType === 0 ||
-        f1TelemetryState.scarEventType === 1) &&
+        (f1TelemetryState.scarEventType === 1 && !scarPendingSuperseded)) &&
       f1TelemetryState.scarLastFrameIdentifier !== null &&
       f1TelemetryState.scarLastAtMs > 0 &&
       nowMs - f1TelemetryState.scarLastAtMs <=
@@ -8914,47 +9923,68 @@ function processF1UdpPacketBufferInternal(
         purgeObsoleteF1CombatAlerts('scar_propagation_lag', nowMs);
       } else {
         f1TelemetryState.scarContradictionActive = true;
+        f1TelemetryState.restartReconcileMarshalGreenCount = 0;
+        f1TelemetryState.restartReconcileVehicleGreenCount = 0;
+        f1TelemetryState.restartReconcileDrsEnabledOverallFrame = null;
         purgeObsoleteF1CombatAlerts('scar_contradiction', nowMs);
       }
     } else {
       f1TelemetryState.scarContradictionActive = false;
     }
 
+    const alreadyResumedByScar =
+      f1TelemetryState.scarEventType === 3 &&
+      !f1TelemetryState.scarResumeSupersededByNewNeutralization &&
+      f1TelemetryState.scarLastFrameIdentifier !== null &&
+      f1TelemetryState.scarLastAtMs > 0 &&
+      nowMs - f1TelemetryState.scarLastAtMs <=
+        F1_RACE_CONTROL_SCAR_CORRELATION_MAX_AGE_MS &&
+      compareUint32FrameOrder(
+        header.frameIdentifier,
+        f1TelemetryState.scarLastFrameIdentifier
+      ) !== 'out_of_order' &&
+      uint32FrameDistanceLocal(
+        header.frameIdentifier,
+        f1TelemetryState.scarLastFrameIdentifier
+      ) <= 180;
+
     if (effectiveScStatusForState >= 1) {
       f1TelemetryState.restartPending = false;
       f1TelemetryState.restartPendingSinceOverallFrame = null;
       if (
-        f1TelemetryState.scarEventType === 2 ||
-        f1TelemetryState.scarEventType === 3
+        (effectiveScStatusForState === F1SafetyCarStatus.FULL_SAFETY_CAR ||
+          effectiveScStatusForState === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) &&
+        f1TelemetryState.postScarResumeLagScType === null
       ) {
-        f1TelemetryState.scarEventType = 0;
-        f1TelemetryState.scarSafetyCarType = effectiveScStatusForState;
-        f1TelemetryState.scarLastAtMs = nowMs;
-        f1TelemetryState.scarLastFrameIdentifier = header.frameIdentifier;
-        f1TelemetryState.scarLastOverallFrame = header.overallFrameIdentifier;
+        f1TelemetryState.sessionPacketConfirmedNeutralization = true;
+        f1TelemetryState.lastActiveScOverallFrame =
+          header.overallFrameIdentifier;
+        f1TelemetryState.restartConfirmedByReconciliation = false;
+        f1TelemetryState.restartConfirmedOrigin = null;
+        f1TelemetryState.restartConfirmedOverallFrame = null;
+        f1TelemetryState.restartConfirmedAtMs = 0;
+        f1TelemetryState.restartReconcilePendingOrigin = null;
+        f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+        resetF1RestartReconciliationCounters(f1TelemetryState);
       }
       purgeObsoleteF1CombatAlerts('safety_car_active', nowMs);
+    } else if (
+      f1TelemetryState.postScarResumeLagScType !== null &&
+      alreadyResumedByScar
+    ) {
+      // O único tick atrasado pós-SCAR(3) resolveu-se no Packet 1 seguinte com scStatus=0 -> regressa a GREEN sem RESTART_PENDING!
+      f1TelemetryState.postScarResumeLagScType = null;
+      f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+      f1TelemetryState.postScarResumeLagFirstAtMs = 0;
     } else if (
       hadPreviousSessionPacket &&
       (prevScStatus === F1SafetyCarStatus.FULL_SAFETY_CAR ||
         prevScStatus === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) &&
       scStatus === 0
     ) {
-      const alreadyResumedByScar =
-        f1TelemetryState.scarEventType === 3 &&
-        f1TelemetryState.scarLastFrameIdentifier !== null &&
-        f1TelemetryState.scarLastAtMs > 0 &&
-        nowMs - f1TelemetryState.scarLastAtMs <=
-          F1_RACE_CONTROL_SCAR_CORRELATION_MAX_AGE_MS &&
-        compareUint32FrameOrder(
-          header.frameIdentifier,
-          f1TelemetryState.scarLastFrameIdentifier
-        ) !== 'out_of_order' &&
-        uint32FrameDistanceLocal(
-          header.frameIdentifier,
-          f1TelemetryState.scarLastFrameIdentifier
-        ) <= 180;
-
+      f1TelemetryState.postScarResumeLagScType = null;
+      f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+      f1TelemetryState.postScarResumeLagFirstAtMs = 0;
       if (!alreadyResumedByScar) {
         f1TelemetryState.restartPending = true;
         f1TelemetryState.restartPendingSinceLap = f1TelemetryState.currentLap;
@@ -8965,7 +9995,68 @@ function processF1UdpPacketBufferInternal(
         f1TelemetryState.restartPendingSinceOverallFrame =
           header.overallFrameIdentifier;
         f1TelemetryState.restartPendingSinceMs = nowMs;
+        f1TelemetryState.restartConfirmedByReconciliation = false;
+        f1TelemetryState.restartConfirmedOrigin = null;
+        f1TelemetryState.restartConfirmedOverallFrame = null;
+        f1TelemetryState.restartConfirmedAtMs = 0;
+        f1TelemetryState.restartReconcilePendingOrigin = 'packet1_sc_drop';
+        f1TelemetryState.restartReconcileAnchorOverallFrame =
+          f1TelemetryState.lastActiveScOverallFrame ??
+          header.overallFrameIdentifier;
+        f1TelemetryState.restartReconcileSessionGreenCount = 1;
+        f1TelemetryState.restartReconcileLastSessionOverallFrame =
+          header.overallFrameIdentifier;
+        const sessionLocalYellowOrContradiction =
+          f1TelemetryState.scarContradictionActive ||
+          isF1PlayerMarshalZoneYellow(f1TelemetryState, nowMs);
+        f1TelemetryState.restartReconcileMarshalGreenCount =
+          !sessionLocalYellowOrContradiction &&
+          hasPositiveGreenMarshalZones(parsedMarshalZones)
+            ? 1
+            : 0;
+        f1TelemetryState.restartReconcileVehicleGreenCount = 0;
+        f1TelemetryState.restartReconcileLastCarStatusOverallFrame = null;
+        f1TelemetryState.restartReconcileDrsEnabledOverallFrame = null;
+        f1TelemetryState.restartReconcileObservedPitDuringPending =
+          f1TelemetryState.pitStatus === 1 || f1TelemetryState.pitStatus === 2;
         purgeObsoleteF1CombatAlerts('restart_pending', nowMs);
+      }
+    } else if (
+      scStatus === 0 &&
+      hasPendingScRestartPhase(f1TelemetryState)
+    ) {
+      if (f1TelemetryState.restartReconcileAnchorOverallFrame === null) {
+        f1TelemetryState.restartReconcileAnchorOverallFrame =
+          f1TelemetryState.restartPendingSinceOverallFrame ??
+          f1TelemetryState.scarLastOverallFrame ??
+          f1TelemetryState.lastActiveScOverallFrame ??
+          header.overallFrameIdentifier;
+      }
+      const isDistinctSessionFrame =
+        f1TelemetryState.restartReconcileLastSessionOverallFrame === null ||
+        compareUint32FrameOrder(
+          header.overallFrameIdentifier,
+          f1TelemetryState.restartReconcileLastSessionOverallFrame
+        ) === 'newer';
+      if (isDistinctSessionFrame) {
+        f1TelemetryState.restartReconcileSessionGreenCount += 1;
+        f1TelemetryState.restartReconcileLastSessionOverallFrame =
+          header.overallFrameIdentifier;
+        const sessionLocalYellowOrContradiction =
+          f1TelemetryState.scarContradictionActive ||
+          isF1PlayerMarshalZoneYellow(f1TelemetryState, nowMs);
+        if (
+          !sessionLocalYellowOrContradiction &&
+          hasPositiveGreenMarshalZones(parsedMarshalZones)
+        ) {
+          f1TelemetryState.restartReconcileMarshalGreenCount += 1;
+        } else if (
+          sessionLocalYellowOrContradiction ||
+          parsedMarshalZones.some((z) => z.zoneFlag === 4)
+        ) {
+          f1TelemetryState.restartReconcileMarshalGreenCount = 0;
+          f1TelemetryState.restartReconcileDrsEnabledOverallFrame = null;
+        }
       }
     }
 
@@ -8973,19 +10064,30 @@ function processF1UdpPacketBufferInternal(
     // 0 = NONE, 1 = FULL_SAFETY_CAR, 2 = VIRTUAL_SAFETY_CAR, 3 = FORMATION_LAP
     // NUNCA classificar scStatus === 3 como Bandeira Vermelha!
     if (
+      !suppressScAlertForSingleLagTick &&
       !isF1SessionInTerminalState(f1TelemetryState) &&
       f1TelemetryState.alertsEnabled &&
-      scStatus >= 1 &&
-      (!hadPreviousSessionPacket || scStatus !== prevScStatus)
+      effectiveScStatusForState >= 1 &&
+      (!hadPreviousSessionPacket ||
+        effectiveScStatusForState !== prevScStatus ||
+        justPromotedNewNeutralization)
     ) {
       const alreadyAnnouncedByRecentScar =
         f1TelemetryState.scarEventType === 0 &&
-        f1TelemetryState.scarSafetyCarType === scStatus &&
+        f1TelemetryState.scarSafetyCarType === effectiveScStatusForState &&
         f1TelemetryState.scarLastAtMs > 0 &&
         nowMs - f1TelemetryState.scarLastAtMs <= 4000;
 
-      if (!alreadyAnnouncedByRecentScar) {
-        if (scStatus === F1SafetyCarStatus.FULL_SAFETY_CAR) {
+      const alreadyAnnouncedCurrentNeutralization =
+        hadPreviousSessionPacket &&
+        effectiveScStatusForState === prevScStatus &&
+        !justPromotedNewNeutralization;
+
+      if (
+        !alreadyAnnouncedByRecentScar &&
+        !alreadyAnnouncedCurrentNeutralization
+      ) {
+        if (effectiveScStatusForState === F1SafetyCarStatus.FULL_SAFETY_CAR) {
           f1TelemetryState.lastAlertAtMs = nowMs;
           enqueueF1VoiceAlert(
             'Safety Car na pista! Respeita o delta, mantém a posição e avaliamos a janela de box se necessário.',
@@ -8996,7 +10098,9 @@ function processF1UdpPacketBufferInternal(
               frameIdentifier: header.frameIdentifier,
             }
           );
-        } else if (scStatus === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR) {
+        } else if (
+          effectiveScStatusForState === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR
+        ) {
           f1TelemetryState.lastAlertAtMs = nowMs;
           enqueueF1VoiceAlert(
             'Safety Car Virtual ativado! Respeita o delta positivo, mantém a posição e poupa pneus.',
@@ -9007,7 +10111,9 @@ function processF1UdpPacketBufferInternal(
               frameIdentifier: header.frameIdentifier,
             }
           );
-        } else if (scStatus === F1SafetyCarStatus.FORMATION_LAP) {
+        } else if (
+          effectiveScStatusForState === F1SafetyCarStatus.FORMATION_LAP
+        ) {
           f1TelemetryState.lastAlertAtMs = nowMs;
           enqueueF1VoiceAlert(
             'Volta de formação em curso. Aquece bem os pneus e os travões antes de alinhar na grelha.',
@@ -9023,6 +10129,18 @@ function processF1UdpPacketBufferInternal(
     }
 
     f1TelemetryState.safetyCarStatus = effectiveScStatusForState;
+    if (
+      effectiveScStatusForState === F1SafetyCarStatus.NONE &&
+      hasPendingScRestartPhase(f1TelemetryState)
+    ) {
+      tryReconcileF1RestartPendingFromEvidence(
+        f1TelemetryState,
+        'packet1_session',
+        header.overallFrameIdentifier,
+        header.frameIdentifier,
+        nowMs
+      );
+    }
     if (isF1PlayerInLocalYellowZone(f1TelemetryState, nowMs)) {
       purgeObsoleteF1CombatAlerts('marshal_zone_yellow', nowMs);
     }
@@ -9414,13 +10532,57 @@ function processF1UdpPacketBufferInternal(
     f1TelemetryState.overallFrameIdentifier = header.overallFrameIdentifier;
     f1TelemetryState.playerCarIndex = header.playerCarIndex;
     f1TelemetryState.secondaryPlayerCarIndex = header.secondaryPlayerCarIndex;
-    f1TelemetryState.lastOverallFrameByPacketId[3] =
-      header.overallFrameIdentifier;
-    f1TelemetryState.lastFrameByPacketId[3] = header.frameIdentifier;
+    const prevPacket3Overall = f1TelemetryState.lastOverallFrameByPacketId[3];
+    if (
+      typeof prevPacket3Overall !== 'number' ||
+      compareUint32FrameOrder(
+        header.overallFrameIdentifier,
+        prevPacket3Overall
+      ) === 'newer'
+    ) {
+      f1TelemetryState.lastOverallFrameByPacketId[3] =
+        header.overallFrameIdentifier;
+      f1TelemetryState.lastFrameByPacketId[3] = header.frameIdentifier;
+    }
     f1TelemetryState.packetReceivedAtMs[3] = nowMs;
     f1TelemetryState.hasEventPacket = true;
     f1TelemetryState.lastEventPacketAtMs = nowMs;
     f1TelemetryState.lastEventStringCode = eventCode;
+
+    // HF-2026-RC (A): Regista identidade composta do Packet 3 aceite e avança o marcador causal da família
+    const dedupEventCode = packet3EventCodePreparsed ?? eventCode;
+    const dedupPayloadHex =
+      packet3PayloadHexPreparsed ||
+      extractF1Packet3RelevantPayloadHex(dedupEventCode, msg, packetFormat);
+    const dedupCausalFamily =
+      packet3CausalFamilyPreparsed ||
+      resolveF1Packet3CausalFamily(dedupEventCode);
+    packet3EventDedupTable.push({
+      key: `${f1TelemetryState.sessionUID}|${header.overallFrameIdentifier}|${dedupEventCode}|${dedupPayloadHex}`,
+      sessionUID: f1TelemetryState.sessionUID,
+      overallFrameIdentifier: header.overallFrameIdentifier,
+      frameIdentifier: header.frameIdentifier,
+      eventCode: dedupEventCode,
+      payloadHex: dedupPayloadHex,
+      acceptedAtMs: nowMs,
+    });
+    if (packet3EventDedupTable.length > F1_MAX_DEDUP_ENTRIES) {
+      packet3EventDedupTable.shift();
+    }
+    const prevFamilyOverall =
+      packet3CausalLastOverallByFamily[dedupCausalFamily];
+    if (
+      typeof prevFamilyOverall !== 'number' ||
+      compareUint32FrameOrder(
+        header.overallFrameIdentifier,
+        prevFamilyOverall
+      ) !== 'out_of_order'
+    ) {
+      packet3CausalLastOverallByFamily[dedupCausalFamily] =
+        header.overallFrameIdentifier;
+      packet3CausalLastFrameByFamily[dedupCausalFamily] =
+        header.frameIdentifier;
+    }
 
     if (!f1TelemetryState.hasLoggedConnection) {
       f1TelemetryState.hasLoggedConnection = true;
@@ -9450,6 +10612,19 @@ function processF1UdpPacketBufferInternal(
       f1TelemetryState.restartPending = false;
       f1TelemetryState.restartPendingSinceOverallFrame = null;
       f1TelemetryState.scarContradictionActive = false;
+      f1TelemetryState.scarResumeSupersededByNewNeutralization = false;
+      f1TelemetryState.sessionPacketConfirmedNeutralization = false;
+      f1TelemetryState.lastActiveScOverallFrame = null;
+      f1TelemetryState.postScarResumeLagScType = null;
+      f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+      f1TelemetryState.postScarResumeLagFirstAtMs = 0;
+      f1TelemetryState.restartConfirmedByReconciliation = false;
+      f1TelemetryState.restartConfirmedOrigin = null;
+      f1TelemetryState.restartConfirmedOverallFrame = null;
+      f1TelemetryState.restartConfirmedAtMs = 0;
+      f1TelemetryState.restartReconcilePendingOrigin = null;
+      f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+      resetF1RestartReconciliationCounters(f1TelemetryState);
       f1TelemetryState.raceStateInvalidatedByFlashback = false;
       transitionF1SessionLifecycle('ACTIVE', {
         nowMs,
@@ -9498,6 +10673,20 @@ function processF1UdpPacketBufferInternal(
         f1TelemetryState.restartPendingSinceOverallFrame = null;
         f1TelemetryState.restartPendingSinceMs = 0;
         f1TelemetryState.scarContradictionActive = false;
+        f1TelemetryState.sessionPacketConfirmedNeutralization = false;
+        f1TelemetryState.postScarResumeLagScType = null;
+        f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+        f1TelemetryState.postScarResumeLagFirstAtMs = 0;
+        f1TelemetryState.restartConfirmedByReconciliation = false;
+        f1TelemetryState.restartConfirmedOrigin = 'lgot_red_flag';
+        f1TelemetryState.restartConfirmedOverallFrame =
+          header.overallFrameIdentifier >>> 0;
+        f1TelemetryState.lastRestartCompletedOverallFrame =
+          header.overallFrameIdentifier >>> 0;
+        f1TelemetryState.restartConfirmedAtMs = nowMs;
+        f1TelemetryState.restartReconcilePendingOrigin = null;
+        f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+        resetF1RestartReconciliationCounters(f1TelemetryState);
         f1TelemetryState.lastConfirmedRestartAtMs = nowMs;
         if (
           !isF1SessionInTerminalState(f1TelemetryState) &&
@@ -9543,17 +10732,42 @@ function processF1UdpPacketBufferInternal(
 
       if (!isOutOfOrderScar) {
         const prevScStatusBeforeScar = f1TelemetryState.safetyCarStatus;
+        const alreadyAnnouncedByMultiSourceReconciliation =
+          evType === 3 &&
+          f1TelemetryState.restartConfirmedByReconciliation &&
+          f1TelemetryState.restartConfirmedOrigin !== null &&
+          f1TelemetryState.restartConfirmedOrigin !== 'scar_resume' &&
+          f1TelemetryState.restartConfirmedAtMs > 0 &&
+          nowMs - f1TelemetryState.restartConfirmedAtMs <=
+            F1_RACE_CONTROL_SCAR_CORRELATION_MAX_AGE_MS;
+
         f1TelemetryState.scarSafetyCarType = scType;
         f1TelemetryState.scarEventType = evType;
         f1TelemetryState.scarLastOverallFrame = header.overallFrameIdentifier;
         f1TelemetryState.scarLastFrameIdentifier = header.frameIdentifier;
         f1TelemetryState.scarLastAtMs = nowMs;
         f1TelemetryState.scarContradictionActive = false;
+        f1TelemetryState.scarResumeSupersededByNewNeutralization = false;
+        f1TelemetryState.postScarResumeLagScType = null;
+        f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+        f1TelemetryState.postScarResumeLagFirstAtMs = 0;
         // DEF-04: Evento SCAR isolado NÃO limpa `raceStateInvalidatedByFlashback`; aguarda Packet 1 pós-Flashback.
 
         if (evType === 0) {
+          if (prevScStatusBeforeScar === F1SafetyCarStatus.NONE) {
+            f1TelemetryState.sessionPacketConfirmedNeutralization = false;
+          }
           f1TelemetryState.restartPending = false;
           f1TelemetryState.restartPendingSinceOverallFrame = null;
+          f1TelemetryState.restartConfirmedByReconciliation = false;
+          f1TelemetryState.restartConfirmedOrigin = null;
+          f1TelemetryState.restartConfirmedOverallFrame = null;
+          f1TelemetryState.restartConfirmedAtMs = 0;
+          f1TelemetryState.restartReconcilePendingOrigin = null;
+          f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+          resetF1RestartReconciliationCounters(f1TelemetryState);
+          f1TelemetryState.lastActiveScOverallFrame =
+            header.overallFrameIdentifier;
           if (scType >= 1 && scType <= 3) {
             f1TelemetryState.safetyCarStatus = scType;
           }
@@ -9605,6 +10819,17 @@ function processF1UdpPacketBufferInternal(
         } else if (evType === 1) {
           f1TelemetryState.restartPending = false;
           f1TelemetryState.restartPendingSinceOverallFrame = null;
+          f1TelemetryState.restartConfirmedByReconciliation = false;
+          f1TelemetryState.restartConfirmedOrigin = null;
+          f1TelemetryState.restartConfirmedOverallFrame = null;
+          f1TelemetryState.restartConfirmedAtMs = 0;
+          f1TelemetryState.restartReconcilePendingOrigin = 'scar_returning';
+          f1TelemetryState.restartReconcileAnchorOverallFrame =
+            header.overallFrameIdentifier;
+          resetF1RestartReconciliationCounters(f1TelemetryState);
+          f1TelemetryState.restartReconcileObservedPitDuringPending =
+            f1TelemetryState.pitStatus === 1 ||
+            f1TelemetryState.pitStatus === 2;
           purgeObsoleteF1CombatAlerts(
             scType === F1SafetyCarStatus.VIRTUAL_SAFETY_CAR
               ? 'event_SCAR_vsc_ending'
@@ -9639,6 +10864,17 @@ function processF1UdpPacketBufferInternal(
           f1TelemetryState.restartPendingSinceOverallFrame =
             header.overallFrameIdentifier;
           f1TelemetryState.restartPendingSinceMs = nowMs;
+          f1TelemetryState.restartConfirmedByReconciliation = false;
+          f1TelemetryState.restartConfirmedOrigin = null;
+          f1TelemetryState.restartConfirmedOverallFrame = null;
+          f1TelemetryState.restartConfirmedAtMs = 0;
+          f1TelemetryState.restartReconcilePendingOrigin = 'scar_returned';
+          f1TelemetryState.restartReconcileAnchorOverallFrame =
+            header.overallFrameIdentifier;
+          resetF1RestartReconciliationCounters(f1TelemetryState);
+          f1TelemetryState.restartReconcileObservedPitDuringPending =
+            f1TelemetryState.pitStatus === 1 ||
+            f1TelemetryState.pitStatus === 2;
           purgeObsoleteF1CombatAlerts('event_SCAR_returned', nowMs);
           if (
             !isF1SessionInTerminalState(f1TelemetryState) &&
@@ -9679,6 +10915,7 @@ function processF1UdpPacketBufferInternal(
             isCoherentWithVehicleRedFlag
           ) {
             f1TelemetryState.safetyCarStatus = F1SafetyCarStatus.NONE;
+            f1TelemetryState.sessionPacketConfirmedNeutralization = false;
             if (
               f1TelemetryState.vehicleRedFlagObserved &&
               f1TelemetryState.rdflPendingCounterFloor !== null
@@ -9697,28 +10934,56 @@ function processF1UdpPacketBufferInternal(
             f1TelemetryState.restartPendingSinceFrame = null;
             f1TelemetryState.restartPendingSinceOverallFrame = null;
             f1TelemetryState.restartPendingSinceMs = 0;
+            f1TelemetryState.restartConfirmedByReconciliation = false;
+            f1TelemetryState.restartConfirmedOrigin = 'scar_resume';
+            f1TelemetryState.restartConfirmedOverallFrame =
+              header.overallFrameIdentifier >>> 0;
+            f1TelemetryState.lastRestartCompletedOverallFrame =
+              header.overallFrameIdentifier >>> 0;
+            f1TelemetryState.restartConfirmedAtMs = nowMs;
+            f1TelemetryState.restartReconcilePendingOrigin = null;
+            f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+            resetF1RestartReconciliationCounters(f1TelemetryState);
             f1TelemetryState.lastConfirmedRestartAtMs = nowMs;
+            const postScarRcState = evaluateF1RaceControlState(
+              f1TelemetryState,
+              nowMs
+            );
             if (
+              !alreadyAnnouncedByMultiSourceReconciliation &&
               !f1TelemetryState.raceStateInvalidatedByFlashback &&
               !isF1SessionInTerminalState(f1TelemetryState) &&
               f1TelemetryState.alertsEnabled
             ) {
-              f1TelemetryState.lastAlertAtMs = nowMs;
-              const mechPostRestart = evaluateF1MechanicalSafetyForState(
-                f1TelemetryState,
-                nowMs
-              );
-              enqueueF1VoiceAlert(
-                mechPostRestart.status === 'CRITICAL'
-                  ? 'Bandeira verde confirmada, mas o carro tem danos críticos. Gere o ritmo com máxima prudência e evita forçar ataques.'
-                  : 'Bandeira verde, pista livre! Retoma o ritmo de corrida.',
-                2,
-                nowMs,
-                {
-                  category: 'race_control',
-                  frameIdentifier: header.frameIdentifier,
-                }
-              );
+              if (postScarRcState === 'GREEN') {
+                f1TelemetryState.lastAlertAtMs = nowMs;
+                const mechPostRestart = evaluateF1MechanicalSafetyForState(
+                  f1TelemetryState,
+                  nowMs
+                );
+                enqueueF1VoiceAlert(
+                  mechPostRestart.status === 'CRITICAL'
+                    ? 'Bandeira verde confirmada, mas o carro tem danos críticos. Gere o ritmo com máxima prudência e evita forçar ataques.'
+                    : 'Bandeira verde, pista livre! Retoma o ritmo de corrida.',
+                  2,
+                  nowMs,
+                  {
+                    category: 'race_control',
+                    frameIdentifier: header.frameIdentifier,
+                  }
+                );
+              } else if (postScarRcState === 'YELLOW_LOCAL') {
+                f1TelemetryState.lastAlertAtMs = nowMs;
+                enqueueF1VoiceAlert(
+                  'Safety Car encerrado, mas há bandeira amarela no teu setor. Mantém prudência e não ultrapasses até pista livre.',
+                  2,
+                  nowMs,
+                  {
+                    category: 'race_control',
+                    frameIdentifier: header.frameIdentifier,
+                  }
+                );
+              }
             }
           }
         }
@@ -9734,6 +10999,65 @@ function processF1UdpPacketBufferInternal(
           f1TelemetryState
         );
       }
+    } else if (eventCode === 'DRSE') {
+      // HF-2026-RC (C3) & HF-2026-RC.1: Evento oficial DRSE (DRS Enabled pela Direção de Corrida)
+      // só é retido como evidência positiva quando estritamente posterior ao último SC ativo e à âncora,
+      // sem neutralização ativa, sem bandeira amarela/vermelha e sem contradição/Flashback pendente.
+      if (hasPendingScRestartPhase(f1TelemetryState)) {
+        const anchorOverall =
+          f1TelemetryState.restartReconcileAnchorOverallFrame ??
+          f1TelemetryState.restartPendingSinceOverallFrame ??
+          f1TelemetryState.scarLastOverallFrame;
+        const drsePostAnchor =
+          anchorOverall === null ||
+          compareUint32FrameOrder(
+            header.overallFrameIdentifier,
+            anchorOverall
+          ) === 'newer';
+        const drsePostActiveSc =
+          f1TelemetryState.lastActiveScOverallFrame === null ||
+          compareUint32FrameOrder(
+            header.overallFrameIdentifier,
+            f1TelemetryState.lastActiveScOverallFrame
+          ) === 'newer';
+        const drseAllowedContext =
+          f1TelemetryState.safetyCarStatus === F1SafetyCarStatus.NONE &&
+          f1TelemetryState.postScarResumeLagScType === null &&
+          !f1TelemetryState.redFlagActive &&
+          !f1TelemetryState.vehicleRedFlagObserved &&
+          !isF1VehicleRedFlagActive(f1TelemetryState, nowMs) &&
+          !f1TelemetryState.raceStateInvalidatedByFlashback &&
+          !f1TelemetryState.scarContradictionActive &&
+          !isF1PlayerInLocalYellowZone(f1TelemetryState, nowMs) &&
+          f1TelemetryState.vehicleFiaFlags !== 3 &&
+          f1TelemetryState.vehicleFiaFlags !== 4 &&
+          (f1TelemetryState.vehicleFiaFlags === null ||
+            f1TelemetryState.vehicleFiaFlags >= 0);
+
+        if (drsePostAnchor && drsePostActiveSc && drseAllowedContext) {
+          f1TelemetryState.restartReconcileDrsEnabledOverallFrame =
+            header.overallFrameIdentifier >>> 0;
+          tryReconcileF1RestartPendingFromEvidence(
+            f1TelemetryState,
+            'event_DRSE',
+            header.overallFrameIdentifier,
+            header.frameIdentifier,
+            nowMs
+          );
+        } else if (!drsePostAnchor || !drsePostActiveSc) {
+          recordF1RaceControlRejectedEvent({
+            packetId: 3,
+            eventCode: 'DRSE',
+            reason: 'out_of_order_frame',
+            detail: 'drse_older_than_active_sc_or_anchor',
+            overallFrameIdentifier: header.overallFrameIdentifier,
+            frameIdentifier: header.frameIdentifier,
+            atMs: nowMs,
+          });
+        }
+      }
+    } else if (eventCode === 'DRSD') {
+      f1TelemetryState.restartReconcileDrsEnabledOverallFrame = null;
     } else if (eventCode === 'RDFL') {
       const wasAlreadyRedFlagActive = f1TelemetryState.redFlagActive;
       const wasAlreadyInRedFlagSuspension =
@@ -9766,6 +11090,13 @@ function processF1UdpPacketBufferInternal(
       f1TelemetryState.restartPending = false;
       f1TelemetryState.restartPendingSinceOverallFrame = null;
       f1TelemetryState.scarContradictionActive = false;
+      f1TelemetryState.postScarResumeLagScType = null;
+      f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+      f1TelemetryState.postScarResumeLagFirstAtMs = 0;
+      f1TelemetryState.restartConfirmedByReconciliation = false;
+      f1TelemetryState.restartReconcilePendingOrigin = null;
+      f1TelemetryState.restartReconcileAnchorOverallFrame = null;
+      resetF1RestartReconciliationCounters(f1TelemetryState);
       purgeObsoleteF1CombatAlerts('event_RDFL', nowMs);
       if (
         !wasAlreadyInRedFlagSuspension &&
@@ -10579,6 +11910,11 @@ function processF1UdpPacketBufferInternal(
         header.overallFrameIdentifier;
       f1TelemetryState.vehicleRedFlagContradictionPending = false;
       f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
+      f1TelemetryState.restartReconcileVehicleGreenCount = 0;
+      f1TelemetryState.restartReconcileDrsEnabledOverallFrame = null;
+      f1TelemetryState.postScarResumeLagScType = null;
+      f1TelemetryState.postScarResumeLagFirstOverallFrame = null;
+      f1TelemetryState.postScarResumeLagFirstAtMs = 0;
       if (
         !wasAlreadyInRedFlagSuspension &&
         f1TelemetryState.numRedFlags !== null &&
@@ -10617,12 +11953,18 @@ function processF1UdpPacketBufferInternal(
         nowMs,
         f1TelemetryState
       );
-    } else if (rawFiaFlag === 3) {
+    } else if (rawFiaFlag === 3 || rawFiaFlag < 0) {
       if (f1TelemetryState.vehicleRedFlagObserved) {
         f1TelemetryState.vehicleRedFlagContradictionPending = true;
         f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
       }
-      purgeObsoleteF1CombatAlerts('vehicle_fia_yellow', nowMs);
+      f1TelemetryState.restartReconcileVehicleGreenCount = 0;
+      f1TelemetryState.restartReconcileMarshalGreenCount = 0;
+      f1TelemetryState.restartReconcileDrsEnabledOverallFrame = null;
+      purgeObsoleteF1CombatAlerts(
+        rawFiaFlag === 3 ? 'vehicle_fia_yellow' : 'vehicle_fia_invalid',
+        nowMs
+      );
     } else if (f1TelemetryState.vehicleRedFlagObserved) {
       // Um único pacote verde/neutro contraditório após vehicleFiaFlags === 4 NUNCA limpa a restrição isoladamente.
       // Só limpa quando NÃO há redFlagActive global (RDFL/Packet 1), chegou Packet 1 pós-bandeira-vermelha
@@ -10665,6 +12007,40 @@ function processF1UdpPacketBufferInternal(
         f1TelemetryState.vehicleRedFlagContradictionPending = true;
         f1TelemetryState.vehicleRedFlagGreenConfirmCount = 0;
       }
+    } else if (hasPendingScRestartPhase(f1TelemetryState)) {
+      // HF-2026-RC (C): Packet 7 NUNCA limpa sozinho `restartPending` nem sintetiza `SCAR(3)`,
+      // mas fornece evidência positiva (`vehicleFiaFlags === 1`) pós-âncora para a reconciliação
+      // multi-fonte com Packet 1 (`>= 2` pacotes `scStatus=0`) e Packet 2 fresco.
+      if (rawFiaFlag === 1) {
+        const anchorOverall =
+          f1TelemetryState.restartReconcileAnchorOverallFrame ??
+          f1TelemetryState.restartPendingSinceOverallFrame ??
+          f1TelemetryState.scarLastOverallFrame;
+        const isPostOrAtAnchor =
+          anchorOverall === null ||
+          compareUint32FrameOrder(
+            header.overallFrameIdentifier,
+            anchorOverall
+          ) !== 'out_of_order';
+        const isDistinctCarStatusFrame =
+          f1TelemetryState.restartReconcileLastCarStatusOverallFrame === null ||
+          compareUint32FrameOrder(
+            header.overallFrameIdentifier,
+            f1TelemetryState.restartReconcileLastCarStatusOverallFrame
+          ) === 'newer';
+        if (isPostOrAtAnchor && isDistinctCarStatusFrame) {
+          f1TelemetryState.restartReconcileVehicleGreenCount += 1;
+          f1TelemetryState.restartReconcileLastCarStatusOverallFrame =
+            header.overallFrameIdentifier;
+        }
+      }
+      tryReconcileF1RestartPendingFromEvidence(
+        f1TelemetryState,
+        'packet7_car_status',
+        header.overallFrameIdentifier,
+        header.frameIdentifier,
+        nowMs
+      );
     }
     reconcileF1CombatAlertExpiration(nowMs);
 
@@ -12670,6 +14046,20 @@ function processF1UdpPacketBufferInternal(
     // DEF-01 & DEF-03: Packet 2 (LapData) NUNCA anula `redFlagActive` nem `restartPending`
     // com base em velocidade (> 60 km/h), distância percorrida (250 m), volta nova, DRS disponível ou bandeira verde local,
     // e NUNCA sintetiza `scarEventType = 3`.
+    // HF-2026-RC (C): Apenas regista passagem pelas boxes durante pendência e dispara verificação
+    // multi-fonte caso todas as evidências positivas de Packet 1/7/DRSE já estejam satisfeitas.
+    if (hasPendingScRestartPhase(f1TelemetryState)) {
+      if (pitStat === 1 || pitStat === 2) {
+        f1TelemetryState.restartReconcileObservedPitDuringPending = true;
+      }
+      tryReconcileF1RestartPendingFromEvidence(
+        f1TelemetryState,
+        'packet2_lap_data',
+        header.overallFrameIdentifier,
+        header.frameIdentifier,
+        nowMs
+      );
+    }
     if (isF1PlayerInLocalYellowZone(f1TelemetryState, nowMs)) {
       purgeObsoleteF1CombatAlerts('lap_local_yellow', nowMs);
     }
