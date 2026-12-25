@@ -570,6 +570,132 @@ $xamlStr = @"
       </Grid>
     </Border>
 
+    <!-- CAMADA VISUAL INDEPENDENTE DE AVISOS TEMPORARIOS DE RACE CONTROL (HF03 REV02 - DESTAQUE VISUAL ELEVADO, ZERO REFLOW, ZERO INTERFERENCIA CLICK-THROUGH/RESIZE) -->
+    <Grid x:Name="RaceControlAlertOverlayLayer"
+          Margin="6,6,6,0"
+          VerticalAlignment="Top"
+          HorizontalAlignment="Stretch"
+          IsHitTestVisible="False"
+          Visibility="Collapsed">
+      <Border x:Name="RaceControlAlertBanner"
+              MinHeight="82"
+              HorizontalAlignment="Stretch"
+              CornerRadius="8"
+              Background="#F2040B16"
+              BorderBrush="#EE34D399"
+              BorderThickness="2.2"
+              Padding="12,8,14,8"
+              IsHitTestVisible="False">
+        <Border.LayoutTransform>
+          <ScaleTransform x:Name="RaceControlAlertScale" ScaleX="1.0" ScaleY="1.0" />
+        </Border.LayoutTransform>
+        <Grid IsHitTestVisible="False">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="Auto" />
+            <ColumnDefinition Width="*" />
+          </Grid.ColumnDefinitions>
+          <!-- Barra lateral de acento reforcada na cor canonica do estado -->
+          <Border x:Name="RaceControlAlertAccentBar"
+                  Grid.Column="0"
+                  Width="7"
+                  CornerRadius="3.5"
+                  Background="#34D399"
+                  Margin="0,1,12,1"
+                  IsHitTestVisible="False" />
+          <!-- Icone vetorial nativo WPF de elevada legibilidade -->
+          <Border x:Name="RaceControlAlertIconBadge"
+                  Grid.Column="1"
+                  Width="50"
+                  Height="50"
+                  CornerRadius="8"
+                  Background="#30064E3B"
+                  BorderBrush="#8834D399"
+                  BorderThickness="1.5"
+                  Margin="0,0,14,0"
+                  VerticalAlignment="Center"
+                  IsHitTestVisible="False">
+            <Path x:Name="RaceControlAlertIconPath"
+                  Data="M 2,1 L 2,13 M 2,2 L 12,2 L 10,5.5 L 12,9 L 2,9 Z"
+                  Stroke="#34D399"
+                  Fill="#4434D399"
+                  StrokeThickness="2.2"
+                  StrokeStartLineCap="Round"
+                  StrokeEndLineCap="Round"
+                  StrokeLineJoin="Round"
+                  Width="28"
+                  Height="28"
+                  Stretch="Uniform"
+                  HorizontalAlignment="Center"
+                  VerticalAlignment="Center"
+                  IsHitTestVisible="False" />
+          </Border>
+          <!-- Bloco principal empilhado: titulo de alto impacto + linha tecnica + subtitulo operacional -->
+          <Grid Grid.Column="2" VerticalAlignment="Center" IsHitTestVisible="False">
+            <Grid.RowDefinitions>
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+              <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <Viewbox Grid.Row="0"
+                     Stretch="Uniform"
+                     StretchDirection="DownOnly"
+                     HorizontalAlignment="Left"
+                     IsHitTestVisible="False">
+              <TextBlock x:Name="RaceControlAlertTitleText"
+                         Text="BANDEIRA VERDE"
+                         FontFamily="Segoe UI, Consolas, Lucida Console"
+                         FontSize="28"
+                         FontWeight="ExtraBold"
+                         Foreground="#34D399"
+                         IsHitTestVisible="False" />
+            </Viewbox>
+            <Border x:Name="RaceControlAlertDivider"
+                    Grid.Row="1"
+                    Height="1.5"
+                    HorizontalAlignment="Stretch"
+                    Background="#5534D399"
+                    Margin="0,3,0,3"
+                    Opacity="0.72"
+                    IsHitTestVisible="False" />
+            <Viewbox Grid.Row="2"
+                     Stretch="Uniform"
+                     StretchDirection="DownOnly"
+                     HorizontalAlignment="Left"
+                     IsHitTestVisible="False">
+              <TextBlock x:Name="RaceControlAlertSubText"
+                         Text="PISTA LIBERTADA"
+                         FontFamily="Consolas, Lucida Console, Segoe UI"
+                         FontSize="14.5"
+                         FontWeight="Bold"
+                         Foreground="#D1FAE5"
+                         IsHitTestVisible="False" />
+            </Viewbox>
+            <!-- Etiqueta auxiliar colapsada para evitar redundancia visual e maximizar largura util -->
+            <Border x:Name="RaceControlAlertTagBadge"
+                    Grid.Row="0"
+                    Visibility="Collapsed"
+                    CornerRadius="4"
+                    Background="#220F172A"
+                    BorderBrush="#6634D399"
+                    BorderThickness="1"
+                    Padding="6,1.5"
+                    HorizontalAlignment="Right"
+                    VerticalAlignment="Top"
+                    IsHitTestVisible="False">
+              <TextBlock x:Name="RaceControlAlertTagText"
+                         Text="RACE CONTROL"
+                         FontFamily="Consolas, Lucida Console, Segoe UI"
+                         FontSize="8.8"
+                         FontWeight="Bold"
+                         Foreground="#34D399"
+                         IsHitTestVisible="False" />
+            </Border>
+          </Grid>
+        </Grid>
+      </Border>
+    </Grid>
+
     <!-- CAMADA DE REDIMENSIONAMENTO LIVRE (8 THUMBS NATIVOS: 4 EXTREMIDADES + 4 CANTOS - ATIVA SO QUANDO DESBLOQUEADA) -->
     <Grid x:Name="ResizeOverlayLayer" Visibility="Collapsed">
       <!-- Borda visual subtil ambar indicando modo edicao/redimensionamento ativo -->
@@ -622,6 +748,19 @@ $scaleBadge = $window.FindName("ScaleBadge")
 $scaleText = $window.FindName("ScaleText")
 $lockBadge = $window.FindName("LockBadge")
 $lockText = $window.FindName("LockText")
+
+# Referencias da camada independente de avisos temporarios Race Control (HF03)
+$raceControlAlertOverlayLayer = $window.FindName("RaceControlAlertOverlayLayer")
+$raceControlAlertBanner = $window.FindName("RaceControlAlertBanner")
+$raceControlAlertScale = $window.FindName("RaceControlAlertScale")
+$raceControlAlertAccentBar = $window.FindName("RaceControlAlertAccentBar")
+$raceControlAlertIconBadge = $window.FindName("RaceControlAlertIconBadge")
+$raceControlAlertIconPath = $window.FindName("RaceControlAlertIconPath")
+$raceControlAlertTitleText = $window.FindName("RaceControlAlertTitleText")
+$raceControlAlertDivider = $window.FindName("RaceControlAlertDivider")
+$raceControlAlertSubText = $window.FindName("RaceControlAlertSubText")
+$raceControlAlertTagBadge = $window.FindName("RaceControlAlertTagBadge")
+$raceControlAlertTagText = $window.FindName("RaceControlAlertTagText")
 
 $headerBar = $window.FindName("HeaderBar")
 $posLapBadge = $window.FindName("PosLapBadge")
@@ -1175,6 +1314,10 @@ function ApplyResponsiveLayout([double]$winW, [double]$winH, [string]$modeName) 
 
   $rootScale.ScaleX = $uiScale
   $rootScale.ScaleY = $uiScale
+  if ($null -ne $raceControlAlertScale) {
+    $raceControlAlertScale.ScaleX = $uiScale
+    $raceControlAlertScale.ScaleY = $uiScale
+  }
 
   # Visibilidade dos 3 modos + colapso real de Row 3 (RootMainBodyRow = 0px em compacto, 1* em corrida/engenheiro)
   if ($modeName -eq "compact") {
@@ -1714,6 +1857,419 @@ function ApplyTheme([string]$rawThemeName, [double]$opacityVal) {
     $compactRadioText.Foreground = ToBrush($textMutedHex)
   }
 }
+
+# ============================================================================
+# AVISOS VISUAIS TEMPORARIOS DE RACE CONTROL (HF03 - CAMADA DE APRESENTACAO)
+# - Exclusivamente alimentado pelo estado canonico ja recebido no IPC.
+# - Stopwatch monotonico (100% compativel com Windows PowerShell 5.1 / .NET 4.x).
+# - Reutiliza o DispatcherTimer existente de 80 ms (zero timers adicionais).
+# ============================================================================
+$script:RC_ALERT_DURATION_MS = [int64]4000
+$script:rcAlertClock = [System.Diagnostics.Stopwatch]::StartNew()
+$script:rcAlertIconCache = @{}
+
+function NewRaceControlAlertState() {
+  return @{
+    SessionUID = ""
+    HasBaseline = $false
+    LastConfirmedState = ""
+    BannerVisible = $false
+    BannerState = ""
+    ExpiresAtMs = [int64]0
+  }
+}
+
+$script:rcAlertState = NewRaceControlAlertState
+
+function IsRaceControlOperationalState([string]$rcState) {
+  switch ($rcState) {
+    "GREEN" { return $true }
+    "YELLOW_LOCAL" { return $true }
+    "FULL_SAFETY_CAR" { return $true }
+    "VIRTUAL_SAFETY_CAR" { return $true }
+    "SAFETY_CAR_RETURNING" { return $true }
+    "VSC_ENDING" { return $true }
+    "RESTART_PENDING" { return $true }
+    "RED_FLAG" { return $true }
+    "SESSION_TERMINAL" { return $true }
+    "FORMATION_LAP" { return $true }
+    default { return $false }
+  }
+}
+
+function IsRaceControlBannerEligibleState([string]$rcState) {
+  switch ($rcState) {
+    "GREEN" { return $true }
+    "YELLOW_LOCAL" { return $true }
+    "FULL_SAFETY_CAR" { return $true }
+    "VIRTUAL_SAFETY_CAR" { return $true }
+    "SAFETY_CAR_RETURNING" { return $true }
+    "VSC_ENDING" { return $true }
+    "RESTART_PENDING" { return $true }
+    "RED_FLAG" { return $true }
+    "SESSION_TERMINAL" { return $true }
+    default { return $false }
+  }
+}
+
+# Mapeamento visual dedicado para o banner temporario HF03.
+# Nota de salvaguarda: SESSION_TERMINAL apresenta sempre "SESSAO TERMINADA" (nunca assume
+# bandeira de xadrez sem evidencia inequivoca no contrato IPC atual).
+function ResolveRaceControlAlertVisual([string]$rcState, $scDeltaObj = $null) {
+  $deltaPrefix = ""
+  if ($null -ne $scDeltaObj) {
+    try {
+      $dVal = [double]$scDeltaObj
+      if ((-not [double]::IsNaN($dVal)) -and (-not [double]::IsInfinity($dVal))) {
+        $dSign = if ($dVal -ge 0.0) { "+" } else { "" }
+        $deltaPrefix = "DELTA $dSign" + $dVal.ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture) + "s $SYM_DOT "
+      }
+    } catch {}
+  }
+
+  switch ($rcState) {
+    "GREEN" {
+      return @{
+        Title = "BANDEIRA VERDE"
+        Sub = "PISTA LIBERTADA $SYM_DOT REGIME NORMAL"
+        AccentHex = "#34D399"
+        TextHex = "#34D399"
+        SubHex = "#D1FAE5"
+        BgHex = "#F2041F17"
+        BorderHex = "#EE34D399"
+        BadgeBgHex = "#30064E3B"
+        BadgeBorderHex = "#8834D399"
+        IconFillHex = "#4434D399"
+        IconKind = "flag"
+      }
+    }
+    "YELLOW_LOCAL" {
+      return @{
+        Title = "BANDEIRA AMARELA"
+        Sub = "SETOR NEUTRALIZADO $SYM_DOT CAUTELA"
+        AccentHex = "#FACC15"
+        TextHex = "#FACC15"
+        SubHex = "#FEF9C3"
+        BgHex = "#F21C1604"
+        BorderHex = "#EEFACC15"
+        BadgeBgHex = "#34713F12"
+        BadgeBorderHex = "#99FACC15"
+        IconFillHex = "#44FACC15"
+        IconKind = "flag"
+      }
+    }
+    "FULL_SAFETY_CAR" {
+      return @{
+        Title = "SAFETY CAR EM PISTA"
+        Sub = "${deltaPrefix}ATAQUE BLOQUEADO"
+        AccentHex = "#F59E0B"
+        TextHex = "#FBBF24"
+        SubHex = "#FEF3C7"
+        BgHex = "#F21E1404"
+        BorderHex = "#EEF59E0B"
+        BadgeBgHex = "#3878350F"
+        BadgeBorderHex = "#AAF59E0B"
+        IconFillHex = "#38F59E0B"
+        IconKind = "warning"
+      }
+    }
+    "VIRTUAL_SAFETY_CAR" {
+      return @{
+        Title = "VIRTUAL SAFETY CAR"
+        Sub = "${deltaPrefix}RESPEITAR DELTA VSC"
+        AccentHex = "#F59E0B"
+        TextHex = "#FBBF24"
+        SubHex = "#FEF3C7"
+        BgHex = "#F21E1404"
+        BorderHex = "#EEF59E0B"
+        BadgeBgHex = "#3878350F"
+        BadgeBorderHex = "#AAF59E0B"
+        IconFillHex = "#38F59E0B"
+        IconKind = "warning"
+      }
+    }
+    "SAFETY_CAR_RETURNING" {
+      return @{
+        Title = "SAFETY CAR A RECOLHER"
+        Sub = "PREPARA RELAN" + $SYM_C_CED + "AMENTO $SYM_DOT SEM ULTRAPASSAGENS"
+        AccentHex = "#F97316"
+        TextHex = "#FB923C"
+        SubHex = "#FFEDD5"
+        BgHex = "#F2201005"
+        BorderHex = "#EEF97316"
+        BadgeBgHex = "#3A7C2D12"
+        BadgeBorderHex = "#AAF97316"
+        IconFillHex = "#00000000"
+        IconKind = "chevron"
+      }
+    }
+    "VSC_ENDING" {
+      return @{
+        Title = "VSC A TERMINAR"
+        Sub = "${deltaPrefix}AGUARDA BANDEIRA VERDE"
+        AccentHex = "#F97316"
+        TextHex = "#FB923C"
+        SubHex = "#FFEDD5"
+        BgHex = "#F2201005"
+        BorderHex = "#EEF97316"
+        BadgeBgHex = "#3A7C2D12"
+        BadgeBorderHex = "#AAF97316"
+        IconFillHex = "#00000000"
+        IconKind = "chevron"
+      }
+    }
+    "RESTART_PENDING" {
+      return @{
+        Title = "RELAN" + $SYM_C_CED + "AMENTO IMINENTE"
+        Sub = "AGUARDA BANDEIRA VERDE"
+        AccentHex = "#F97316"
+        TextHex = "#FB923C"
+        SubHex = "#FFEDD5"
+        BgHex = "#F2201005"
+        BorderHex = "#EEF97316"
+        BadgeBgHex = "#3A7C2D12"
+        BadgeBorderHex = "#AAF97316"
+        IconFillHex = "#00000000"
+        IconKind = "chevron"
+      }
+    }
+    "RED_FLAG" {
+      return @{
+        Title = "BANDEIRA VERMELHA"
+        Sub = "$WORD_SESSAO INTERROMPIDA"
+        AccentHex = "#EF4444"
+        TextHex = "#F87171"
+        SubHex = "#FEE2E2"
+        BgHex = "#F222070A"
+        BorderHex = "#EEEF4444"
+        BadgeBgHex = "#407F1D1D"
+        BadgeBorderHex = "#CCEF4444"
+        IconFillHex = "#44EF4444"
+        IconKind = "flag"
+      }
+    }
+    "SESSION_TERMINAL" {
+      return @{
+        Title = "$WORD_SESSAO TERMINADA"
+        Sub = "FIM DE $WORD_SESSAO CONFIRMADO"
+        AccentHex = "#CBD5E1"
+        TextHex = "#F1F5F9"
+        SubHex = "#CBD5E1"
+        BgHex = "#F20F172A"
+        BorderHex = "#DD94A3B8"
+        BadgeBgHex = "#30334155"
+        BadgeBorderHex = "#99CBD5E1"
+        IconFillHex = "#44CBD5E1"
+        IconKind = "terminal"
+      }
+    }
+    default {
+      return $null
+    }
+  }
+}
+
+function ResetRaceControlAlertTracker($st, [string]$newSessionUID = "") {
+  if ($null -eq $st) { return $false }
+  $wasVisible = [bool]$st.BannerVisible
+  if (-not [string]::IsNullOrWhiteSpace($newSessionUID)) {
+    $st.SessionUID = $newSessionUID
+  }
+  $st.HasBaseline = $false
+  $st.LastConfirmedState = ""
+  $st.BannerVisible = $false
+  $st.BannerState = ""
+  $st.ExpiresAtMs = [int64]0
+  return $wasVisible
+}
+
+function CheckRaceControlAlertExpiration($st, [int64]$nowMs) {
+  if ($null -eq $st -or (-not $st.BannerVisible)) {
+    return $false
+  }
+  if ($nowMs -ge [int64]$st.ExpiresAtMs) {
+    $st.BannerVisible = $false
+    $st.BannerState = ""
+    $st.ExpiresAtMs = [int64]0
+    return $true
+  }
+  return $false
+}
+
+function StepRaceControlAlertState(
+  $st,
+  [string]$rcEffectiveState,
+  [bool]$isActive,
+  [bool]$isStale,
+  [bool]$sessionAvailable,
+  [bool]$isFlashbackInvalidated,
+  [string]$sessionUID,
+  [int64]$nowMs,
+  [int64]$durationMs = 4000
+) {
+  if ($null -eq $st) {
+    return @{ Action = "none"; State = ""; Reason = "null_state" }
+  }
+
+  $clearedVisibleOnSessionChange = $false
+  if ((-not [string]::IsNullOrWhiteSpace($sessionUID)) -and (-not [string]::IsNullOrWhiteSpace($st.SessionUID)) -and ($sessionUID -ne $st.SessionUID)) {
+    $clearedVisibleOnSessionChange = ResetRaceControlAlertTracker $st $sessionUID
+  } elseif ((-not [string]::IsNullOrWhiteSpace($sessionUID)) -and ([string]::IsNullOrWhiteSpace($st.SessionUID))) {
+    $st.SessionUID = $sessionUID
+  }
+
+  $isOperational = IsRaceControlOperationalState $rcEffectiveState
+  $isDiscontinuity = (-not $isActive) -or $isStale -or (-not $sessionAvailable) -or $isFlashbackInvalidated -or (-not $isOperational)
+  if ($isDiscontinuity) {
+    $wasVis = ResetRaceControlAlertTracker $st ""
+    $needHide = $wasVis -or $clearedVisibleOnSessionChange
+    return @{
+      Action = if ($needHide) { "hide" } else { "none" }
+      State = ""
+      Reason = "discontinuity"
+    }
+  }
+
+  # Primeira leitura operacional confirmada (arranque, mudanca de sessao ou pos-recuperacao): arming silencioso
+  if (-not $st.HasBaseline) {
+    $st.HasBaseline = $true
+    $st.LastConfirmedState = $rcEffectiveState
+    return @{
+      Action = if ($clearedVisibleOnSessionChange) { "hide" } else { "none" }
+      State = ""
+      Reason = "silent_arm"
+    }
+  }
+
+  # Snapshots repetidos do mesmo estado nunca renovam nem reabrem o banner
+  if ($rcEffectiveState -eq $st.LastConfirmedState) {
+    if (CheckRaceControlAlertExpiration $st $nowMs) {
+      return @{ Action = "hide"; State = ""; Reason = "expired" }
+    }
+    return @{ Action = "none"; State = $st.BannerState; Reason = "unchanged" }
+  }
+
+  # Transicao operacional real e confirmada
+  $prevState = $st.LastConfirmedState
+  $st.LastConfirmedState = $rcEffectiveState
+
+  if (IsRaceControlBannerEligibleState $rcEffectiveState) {
+    $st.BannerVisible = $true
+    $st.BannerState = $rcEffectiveState
+    $st.ExpiresAtMs = $nowMs + $durationMs
+    return @{
+      Action = "show"
+      State = $rcEffectiveState
+      PrevState = $prevState
+      Reason = "confirmed_transition"
+    }
+  }
+
+  # Transicao para estado operacional sem banner proprio (ex.: FORMATION_LAP)
+  $wasVisNonBanner = [bool]$st.BannerVisible
+  $st.BannerVisible = $false
+  $st.BannerState = ""
+  $st.ExpiresAtMs = [int64]0
+  return @{
+    Action = if ($wasVisNonBanner -or $clearedVisibleOnSessionChange) { "hide" } else { "none" }
+    State = ""
+    Reason = "non_banner_operational"
+  }
+}
+
+function GetRaceControlAlertIconGeometry([string]$iconKind) {
+  if ([string]::IsNullOrWhiteSpace($iconKind)) { $iconKind = "flag" }
+  if (-not $script:rcAlertIconCache.ContainsKey($iconKind)) {
+    $pathData = switch ($iconKind) {
+      "warning" { "M 7,1 L 13,12 L 1,12 Z M 7,5 L 7,8.5 M 7,10.2 L 7,10.6" }
+      "chevron" { "M 2,2 L 7,7 L 2,12 M 7,2 L 12,7 L 7,12" }
+      "terminal" { "M 3,3 L 11,3 L 11,11 L 3,11 Z" }
+      default { "M 2,1 L 2,13 M 2,2 L 12,2 L 10,5.5 L 12,9 L 2,9 Z" }
+    }
+    try {
+      $geom = [System.Windows.Media.Geometry]::Parse($pathData)
+      if ($null -ne $geom -and $geom.CanFreeze) { $geom.Freeze() }
+      $script:rcAlertIconCache[$iconKind] = $geom
+    } catch {
+      $script:rcAlertIconCache[$iconKind] = $null
+    }
+  }
+  return $script:rcAlertIconCache[$iconKind]
+}
+
+function HideRaceControlAlertBannerUI() {
+  if ($null -ne $raceControlAlertOverlayLayer) {
+    $raceControlAlertOverlayLayer.Visibility = [System.Windows.Visibility]::Collapsed
+  }
+}
+
+function ShowRaceControlAlertBannerUI($alertVis) {
+  if ($null -eq $alertVis -or $null -eq $raceControlAlertOverlayLayer) {
+    HideRaceControlAlertBannerUI
+    return
+  }
+  $raceControlAlertBanner.Background = ToBrush($alertVis.BgHex)
+  $raceControlAlertBanner.BorderBrush = ToBrush($alertVis.BorderHex)
+  $raceControlAlertAccentBar.Background = ToBrush($alertVis.AccentHex)
+  $raceControlAlertIconBadge.Background = ToBrush($alertVis.BadgeBgHex)
+  $raceControlAlertIconBadge.BorderBrush = ToBrush($alertVis.BadgeBorderHex)
+  $iconGeom = GetRaceControlAlertIconGeometry $alertVis.IconKind
+  if ($null -ne $iconGeom) {
+    $raceControlAlertIconPath.Data = $iconGeom
+  }
+  $raceControlAlertIconPath.Stroke = ToBrush($alertVis.TextHex)
+  $raceControlAlertIconPath.Fill = ToBrush($alertVis.IconFillHex)
+  $raceControlAlertTitleText.Text = $alertVis.Title
+  $raceControlAlertTitleText.Foreground = ToBrush($alertVis.TextHex)
+  $raceControlAlertDivider.Background = ToBrush($alertVis.BadgeBorderHex)
+  $raceControlAlertSubText.Text = $alertVis.Sub
+  $raceControlAlertSubText.Foreground = ToBrush($alertVis.SubHex)
+  $raceControlAlertTagBadge.Background = ToBrush($alertVis.BadgeBgHex)
+  $raceControlAlertTagBadge.BorderBrush = ToBrush($alertVis.BadgeBorderHex)
+  $raceControlAlertTagText.Foreground = ToBrush($alertVis.TextHex)
+  $raceControlAlertOverlayLayer.Visibility = [System.Windows.Visibility]::Visible
+}
+
+function InvalidateRaceControlAlertUI([string]$newSessionUID = "") {
+  $wasVis = ResetRaceControlAlertTracker $script:rcAlertState $newSessionUID
+  if ($wasVis) {
+    HideRaceControlAlertBannerUI
+  }
+}
+
+function ProcessRaceControlAlertTelemetry(
+  [string]$rcEffectiveState,
+  $scDeltaObj,
+  [bool]$isActive,
+  [bool]$isStale,
+  [bool]$sessionAvailable,
+  [bool]$isFlashbackInvalidated,
+  [string]$sessionUID
+) {
+  $nowMs = [int64]$script:rcAlertClock.ElapsedMilliseconds
+  $step = StepRaceControlAlertState $script:rcAlertState $rcEffectiveState $isActive $isStale $sessionAvailable $isFlashbackInvalidated $sessionUID $nowMs $script:RC_ALERT_DURATION_MS
+  if ($step.Action -eq "show") {
+    $vis = ResolveRaceControlAlertVisual $step.State $scDeltaObj
+    if ($null -ne $vis) {
+      ShowRaceControlAlertBannerUI $vis
+    } else {
+      HideRaceControlAlertBannerUI
+    }
+  } elseif ($step.Action -eq "hide") {
+    HideRaceControlAlertBannerUI
+  }
+}
+
+function UpdateRaceControlAlertExpirationUI() {
+  if ($null -eq $script:rcAlertState -or (-not $script:rcAlertState.BannerVisible)) {
+    return
+  }
+  $nowMs = [int64]$script:rcAlertClock.ElapsedMilliseconds
+  if (CheckRaceControlAlertExpiration $script:rcAlertState $nowMs) {
+    HideRaceControlAlertBannerUI
+  }
+}
+# END_HF03_RACE_CONTROL_ALERTS
 
 # ============================================================================
 # FUNCOES SEMANTICAS STARK PIT WALL (F1.4-C2)
@@ -2913,11 +3469,12 @@ function RenderTrackMapGeometry($msg, [bool]$advanceDecay = $true) {
   $rotKey = "$sessionUID|$trackIdVal"
   $sessionTrackKey = "$rotKey|$([int][Math]::Round($trackLen))"
 
-  # Mudanca de sessao ou circuito limpa imediatamente carros anteriores e retencao visual
+  # Mudanca de sessao ou circuito limpa imediatamente carros anteriores, retencao visual e avisos Race Control (HF03)
   if ((-not [string]::IsNullOrWhiteSpace($sessionUID)) -and (-not [string]::IsNullOrWhiteSpace($script:lastTrackSessionUID)) -and ($sessionUID -ne $script:lastTrackSessionUID)) {
     $script:lastTrackCars = @()
     ResetOverlayFramingRetention $true
     HideAllTrackMapCars
+    InvalidateRaceControlAlertUI $sessionUID
   } elseif ((-not [string]::IsNullOrWhiteSpace($script:retainedTrackSessionTrackKey)) -and ($sessionTrackKey -ne $script:retainedTrackSessionTrackKey)) {
     ResetOverlayFramingRetention $true
   }
@@ -2946,6 +3503,7 @@ function RenderTrackMapGeometry($msg, [bool]$advanceDecay = $true) {
     if ($geomPruned) {
       $script:retainedTrackBounds = $null
       $script:retainedTrackUnsupportedTicks = 0
+      InvalidateRaceControlAlertUI ""
     }
     if ($obsBuckets -gt 0) {
       $script:lastTrackObservedBuckets = $obsBuckets
@@ -3292,6 +3850,7 @@ $timer.Add_Tick({
 
         if (-not $active) {
           # ESTADO INDISPONIVEL (ZERO DADOS SIMULADOS, ZERO VERDE FALSO)
+          ProcessRaceControlAlertTelemetry $rcEffectiveState $scDelta $false $dataStale $false $false $script:lastTrackSessionUID
           $script:lastPlayerPos = 0
           $script:lastErsPct = -1
           $script:lastTyreWears = @{ "fl" = 0; "fr" = 0; "rl" = 0; "rr" = 0 }
@@ -3737,8 +4296,26 @@ $timer.Add_Tick({
           $warnStr = if ($lapAvail) { "$warnCnt" } else { "--" }
           $engTrackText.Text = "PISTA $trkTempStr $SYM_DOT AR $airTempStr $SYM_DOT $wLblStr $SYM_DOT PEN $penStr $SYM_DOT AV $warnStr"
 
-          # Atualiza apenas posicoes dos carros no Live Track Map (sem reconstruir geometria)
+          # HF03: Avalia invalidacao (flashback_invalidation, regressao de volta, poda de geometria) ANTES de apresentar o banner
           $mMeta = GetJsonProp $msg "mapMeta" $null
+          try {
+            $rcUnknownReason = [string](GetJsonProp $msg "raceControlUnknownReason" "")
+            $rcLapRegressed = ($lap -gt 0 -and $script:lastTrackCurrentLap -gt 0 -and $lap -lt $script:lastTrackCurrentLap)
+            $rcMetaPruned = $false
+            if ($null -ne $mMeta) {
+              $rcMetaAvail = [bool](GetJsonProp $mMeta "available" $false)
+              $rcMetaObs = [int](GetJsonProp $mMeta "observedBuckets" 0)
+              if ($rcMetaAvail -and $rcMetaObs -gt 0 -and $script:lastTrackObservedBuckets -gt 0 -and $rcMetaObs -lt $script:lastTrackObservedBuckets) {
+                $rcMetaPruned = $true
+              }
+            }
+            $rcFlashbackInvalidated = ($rcUnknownReason -eq "flashback_invalidation") -or $rcLapRegressed -or $rcMetaPruned
+            ProcessRaceControlAlertTelemetry $rcEffectiveState $scDelta $true $dataStale $sessionAvail $rcFlashbackInvalidated $script:lastTrackSessionUID
+          } catch {
+            ReportTrackMapDiagnostic "telemetry" "ProcessRaceControlAlertTelemetry" $_
+          }
+
+          # Atualiza apenas posicoes dos carros no Live Track Map (sem reconstruir geometria)
           try {
             $carsArr = GetJsonProp $msg "cars" $null
             $script:lastTrackCars = @()
@@ -3829,6 +4406,11 @@ $timer.Add_Tick({
     } catch {
       ReportTrackMapDiagnostic $msgType "DispatcherTimerTick" $_
     }
+  }
+  try {
+    UpdateRaceControlAlertExpirationUI
+  } catch {
+    ReportTrackMapDiagnostic "timer" "UpdateRaceControlAlertExpirationUI" $_
   }
 })
 $timer.Start()
