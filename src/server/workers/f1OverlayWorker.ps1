@@ -1005,6 +1005,7 @@ $script:currentRev = 0
 $script:lastAppliedLayoutNarrow = $false
 $script:lastErsPct = -1
 $script:lastTyreWears = @{ "fl" = 0; "fr" = 0; "rl" = 0; "rr" = 0 }
+$script:lastWearAvailable = $false
 
 $script:themePrimaryHex = "#00F3FF"
 $script:themeAccentHex = "#FF9900"
@@ -1143,9 +1144,11 @@ function RefreshProportionalMeters() {
     foreach ($pair in $tyreTrackPairs) {
       $k = $pair[0]; $trk = $pair[1]; $bar = $pair[2]
       $wVal = [int]$script:lastTyreWears[$k]
-      if ($script:telemetryActive -and $null -ne $trk -and $null -ne $bar) {
+      if ($script:telemetryActive -and $script:lastWearAvailable -and $null -ne $trk -and $null -ne $bar) {
         $tw = if ($trk.ActualWidth -gt 16.0) { [double]$trk.ActualWidth } else { 88.0 }
         $bar.Width = [Math]::Min($tw, [Math]::Max(3.0, ($tw * ($wVal / 100.0))))
+      } elseif ($null -ne $bar) {
+        $bar.Width = 0.0
       }
     }
   } catch {}
@@ -1779,10 +1782,11 @@ function ResolveRaceControlVisual([string]$rcState, $scDeltaObj, [bool]$isActive
     $dVal = [double]$scDeltaObj
     if ((-not [double]::IsNaN($dVal)) -and (-not [double]::IsInfinity($dVal))) {
       $dSign = if ($dVal -ge 0.0) { "+" } else { "" }
-      $deltaStr = "DELTA $dSign" + $dVal.ToString("0.00") + "s"
+      $deltaStr = "DELTA $dSign" + $dVal.ToString("0.00", [System.Globalization.CultureInfo]::InvariantCulture) + "s"
     }
   }
   $staleSuffix = if ($isStale) { " $SYM_DOT DADOS DESATUALIZADOS" } else { "" }
+  $deltaPrefix = if ($deltaStr) { "$deltaStr $SYM_DOT " } else { "" }
 
   switch ($rcState) {
     "GREEN" {
@@ -1798,7 +1802,7 @@ function ResolveRaceControlVisual([string]$rcState, $scDeltaObj, [bool]$isActive
     "FULL_SAFETY_CAR" {
       return @{
         Label = "SAFETY CAR EM PISTA"
-        Sub = (if ($deltaStr) { "$deltaStr $SYM_DOT " } else { "" }) + "ATAQUE BLOQUEADO$staleSuffix"
+        Sub = "${deltaPrefix}ATAQUE BLOQUEADO$staleSuffix"
         TextHex = "#FBBF24"
         BgHex = "#3878350F"
         BorderHex = "#DDF59E0B"
@@ -1808,7 +1812,7 @@ function ResolveRaceControlVisual([string]$rcState, $scDeltaObj, [bool]$isActive
     "VIRTUAL_SAFETY_CAR" {
       return @{
         Label = "VIRTUAL SAFETY CAR"
-        Sub = (if ($deltaStr) { "$deltaStr $SYM_DOT " } else { "" }) + "RESPEITAR DELTA VSC$staleSuffix"
+        Sub = "${deltaPrefix}RESPEITAR DELTA VSC$staleSuffix"
         TextHex = "#FBBF24"
         BgHex = "#3878350F"
         BorderHex = "#DDF59E0B"
@@ -1828,7 +1832,7 @@ function ResolveRaceControlVisual([string]$rcState, $scDeltaObj, [bool]$isActive
     "VSC_ENDING" {
       return @{
         Label = "VSC A TERMINAR"
-        Sub = (if ($deltaStr) { "$deltaStr $SYM_DOT " } else { "" }) + "AGUARDA BANDEIRA VERDE$staleSuffix"
+        Sub = "${deltaPrefix}AGUARDA BANDEIRA VERDE$staleSuffix"
         TextHex = "#FB923C"
         BgHex = "#387C2D12"
         BorderHex = "#DDF97316"
@@ -1935,29 +1939,33 @@ function GetDamagePalette($dmgVal, [bool]$available) {
   return @{ Level = "healthy"; Label = $WORD_SAUDAVEL; Fill = "#063227"; Stroke = "#34D399"; Text = "#34D399" }
 }
 
-# Estado visual combinado de pneu: SEPARA desgaste de dano estrutural (nunca classifica dano alto + desgaste baixo como saudavel)
-function GetTyreCornerVisual([int]$wear, $dmgObj, [bool]$dmgAvail) {
+# Estado visual combinado de pneu: SEPARA desgaste de dano estrutural (nunca classifica dano alto + desgaste baixo ou desgaste indisponivel como saudavel)
+function GetTyreCornerVisual([int]$wear, $dmgObj, [bool]$dmgAvail, [bool]$wearAvail = $true) {
   $dmgVal = if ($dmgAvail -and $null -ne $dmgObj) { [int][Math]::Round([double]$dmgObj) } else { -1 }
-  $wearStroke = if ($wear -ge 68) { "#F87171" } elseif ($wear -ge 45) { "#FBBF24" } else { "#34D399" }
-  $wearFill = if ($wear -ge 68) { "#451018" } elseif ($wear -ge 45) { "#3D2808" } else { "#062D24" }
+  $wearStroke = if (-not $wearAvail) { "#64748B" } elseif ($wear -ge 68) { "#F87171" } elseif ($wear -ge 45) { "#FBBF24" } else { "#34D399" }
+  $wearFill = if (-not $wearAvail) { "#1E293B" } elseif ($wear -ge 68) { "#451018" } elseif ($wear -ge 45) { "#3D2808" } else { "#062D24" }
+  $wearTextColor = if (-not $wearAvail) { "#94A3B8" } else { $wearStroke }
 
   if ($dmgVal -ge 65) {
-    return @{ Stroke = "#F87171"; Fill = "#4C111B"; WearColor = $wearStroke; DmgColor = "#F87171" }
+    return @{ Stroke = "#F87171"; Fill = "#4C111B"; WearColor = $wearTextColor; DmgColor = "#F87171" }
   }
   if ($dmgVal -ge 35) {
-    return @{ Stroke = "#FB923C"; Fill = "#4A1F0B"; WearColor = $wearStroke; DmgColor = "#FB923C" }
+    return @{ Stroke = "#FB923C"; Fill = "#4A1F0B"; WearColor = $wearTextColor; DmgColor = "#FB923C" }
   }
   if ($dmgVal -ge 15) {
-    $effStroke = if ($wear -ge 68) { "#F87171" } else { "#FBBF24" }
-    $effFill = if ($wear -ge 68) { "#451018" } else { "#422B09" }
-    return @{ Stroke = $effStroke; Fill = $effFill; WearColor = $wearStroke; DmgColor = "#FBBF24" }
+    $effStroke = if ($wearAvail -and $wear -ge 68) { "#F87171" } else { "#FBBF24" }
+    $effFill = if ($wearAvail -and $wear -ge 68) { "#451018" } else { "#422B09" }
+    return @{ Stroke = $effStroke; Fill = $effFill; WearColor = $wearTextColor; DmgColor = "#FBBF24" }
   }
   if ($dmgVal -ge 1) {
-    $effStroke = if ($wear -ge 68) { "#F87171" } elseif ($wear -ge 45) { "#FBBF24" } else { "#84CC16" }
-    $effFill = if ($wear -ge 68) { "#451018" } elseif ($wear -ge 45) { "#3D2808" } else { "#14381E" }
-    return @{ Stroke = $effStroke; Fill = $effFill; WearColor = $wearStroke; DmgColor = "#A3E635" }
+    $effStroke = if ($wearAvail -and $wear -ge 68) { "#F87171" } elseif ($wearAvail -and $wear -ge 45) { "#FBBF24" } else { "#84CC16" }
+    $effFill = if ($wearAvail -and $wear -ge 68) { "#451018" } elseif ($wearAvail -and $wear -ge 45) { "#3D2808" } else { "#14381E" }
+    return @{ Stroke = $effStroke; Fill = $effFill; WearColor = $wearTextColor; DmgColor = "#A3E635" }
   }
-  return @{ Stroke = $wearStroke; Fill = $wearFill; WearColor = $wearStroke; DmgColor = if ($dmgVal -ge 0) { "#94A3B8" } else { "#64748B" } }
+  if (-not $wearAvail) {
+    return @{ Stroke = "#475569"; Fill = "#1E293B"; WearColor = "#94A3B8"; DmgColor = if ($dmgVal -ge 0) { "#94A3B8" } else { "#64748B" } }
+  }
+  return @{ Stroke = $wearStroke; Fill = $wearFill; WearColor = $wearTextColor; DmgColor = if ($dmgVal -ge 0) { "#94A3B8" } else { "#64748B" } }
 }
 
 function TyreTempColorHex([int]$tempC, [bool]$avail) {
@@ -3287,6 +3295,7 @@ $timer.Add_Tick({
           $script:lastPlayerPos = 0
           $script:lastErsPct = -1
           $script:lastTyreWears = @{ "fl" = 0; "fr" = 0; "rl" = 0; "rr" = 0 }
+          $script:lastWearAvailable = $false
           $posLapText.Text = "P-- $SYM_DOT VOLTA --"
           $gapAheadText.Text = "FRT $SYM_EMDASH"
           $gapBehindText.Text = "TRS $SYM_EMDASH"
@@ -3394,11 +3403,21 @@ $timer.Add_Tick({
             $drsText.Foreground = ToBrush($script:themeTextMutedHex)
           }
 
-          $spd = [int](GetJsonProp $msg "speedKmh" 0)
-          $gr = [int](GetJsonProp $msg "gear" 0)
-          $rpm = [int](GetJsonProp $msg "engineRpm" 0)
-          $grStr = if ($gr -eq 0) { "N" } elseif ($gr -eq -1) { "R" } else { "$gr" }
-          $speedGearRpmText.Text = "$spd KM/H $SYM_DOT M$grStr $SYM_DOT $rpm RPM"
+          $defaultTelemAvail = -not $dataStale
+          $carTelemAvail = [bool](GetJsonProp $msg "carTelemetryAvailable" $defaultTelemAvail)
+          $speedAvail = [bool](GetJsonProp $msg "speedAvailable" $carTelemAvail)
+          $gearAvail = [bool](GetJsonProp $msg "gearAvailable" $carTelemAvail)
+          $rpmAvail = [bool](GetJsonProp $msg "rpmAvailable" $carTelemAvail)
+          $spdRaw = GetJsonProp $msg "speedKmh" $null
+          $grRaw = GetJsonProp $msg "gear" $null
+          $rpmRaw = GetJsonProp $msg "engineRpm" $null
+          $spdStr = if ($speedAvail -and $null -ne $spdRaw) { "$([int]$spdRaw) KM/H" } else { "-- KM/H" }
+          $grStr = if ($gearAvail -and $null -ne $grRaw) {
+            $grVal = [int]$grRaw
+            if ($grVal -eq 0) { "MN" } elseif ($grVal -eq -1) { "MR" } else { "M$grVal" }
+          } else { "M-" }
+          $rpmStr = if ($rpmAvail -and $null -ne $rpmRaw) { "$([int]$rpmRaw) RPM" } else { "---- RPM" }
+          $speedGearRpmText.Text = "$spdStr $SYM_DOT $grStr $SYM_DOT $rpmStr"
 
           $comp = [string](GetJsonProp $msg "visualTyreCompound" "")
           $compPt = [string](GetJsonProp $msg "visualTyreLabelPt" "")
@@ -3406,12 +3425,14 @@ $timer.Add_Tick({
           $ageAvail = [bool](GetJsonProp $msg "tyresAgeAvailable" ($null -ne $ageRaw))
           $ageStr = if ($ageAvail -and $null -ne $ageRaw) { "$([int]$ageRaw)V" } else { "--" }
           $maxW = [int](GetJsonProp $msg "maxTyreWear" 0)
+          $wearAvail = [bool](GetJsonProp $msg "wearAvailable" ([bool](GetJsonProp $msg "damageAvailable" $false)))
+          $maxWStr = if ($wearAvail) { "$maxW%" } else { "--%" }
           $ersAvail = [bool](GetJsonProp $msg "ersAvailable" $false)
           $ersPctRaw = GetJsonProp $msg "ersBatteryPct" $null
           $ersBatteryAvail = [bool](GetJsonProp $msg "ersBatteryAvailable" ($ersAvail -and $null -ne $ersPctRaw))
           $compDisplay = if (-not [string]::IsNullOrWhiteSpace($compPt)) { $compPt.ToUpperInvariant() } elseif (-not [string]::IsNullOrWhiteSpace($comp)) { $comp.ToUpperInvariant() } else { "PNEU --" }
           $ersSummaryStr = if ($ersBatteryAvail -and $null -ne $ersPctRaw) { "$([Math]::Min(100, [Math]::Max(0, [int]$ersPctRaw)))%" } else { "--%" }
-          $compoundCompactText.Text = "$compDisplay ($ageStr) | $WORD_MAX $maxW% | ERS $ersSummaryStr"
+          $compoundCompactText.Text = "$compDisplay ($ageStr) | $WORD_MAX $maxWStr | ERS $ersSummaryStr"
           $carCompoundText.Text = "$compDisplay $SYM_DOT $ageStr"
 
           # Pneus, Temperaturas e Danos Reais (com disponibilidade explicita)
@@ -3429,6 +3450,7 @@ $timer.Add_Tick({
           $wRl = if ($null -ne $tw) { [int](GetJsonProp $tw "rl" 0) } else { 0 }
           $wRr = if ($null -ne $tw) { [int](GetJsonProp $tw "rr" 0) } else { 0 }
           $script:lastTyreWears = @{ "fl" = $wFl; "fr" = $wFr; "rl" = $wRl; "rr" = $wRr }
+          $script:lastWearAvailable = $wearAvail
 
           $iFl = if ($null -ne $ti) { [int](GetJsonProp $ti "fl" 0) } else { 0 }
           $iFr = if ($null -ne $ti) { [int](GetJsonProp $ti "fr" 0) } else { 0 }
@@ -3468,7 +3490,8 @@ $timer.Add_Tick({
             $wVal = [int]$cs[9]; $iVal = [int]$cs[10]; $tdVal = $cs[11]; $bdVal = $cs[12]; $btVal = $cs[13]
             $cBox = $cs[14]; $cTxt = $cs[15]
 
-            $vis = GetTyreCornerVisual $wVal $tdVal $dmgAvail
+            $vis = GetTyreCornerVisual $wVal $tdVal $dmgAvail $wearAvail
+            $wearPctStr = if ($wearAvail) { "$wVal%" } else { "--%" }
             $tempStr = if ($tempsAvail) { "$($iVal)$($SYM_DEG)C" } else { "--$($SYM_DEG)C" }
             $tdInt = if ($dmgAvail -and $null -ne $tdVal) { [int][Math]::Round([double]$tdVal) } else { -1 }
             $tdStr = if ($tdInt -ge 0) { "$tdInt%" } else { "--%" }
@@ -3477,10 +3500,10 @@ $timer.Add_Tick({
             $box.BorderBrush = ToBrush($vis.Stroke)
             $head.Text = "$lbl $SYM_DOT $tempStr"
             $head.Foreground = ToBrush((TyreTempColorHex $iVal $tempsAvail))
-            $wearTxt.Text = "DESG $wVal%"
+            $wearTxt.Text = "DESG $wearPctStr"
             $wearTxt.Foreground = ToBrush($vis.WearColor)
             $trkW = if ($trk.ActualWidth -gt 16.0) { [double]$trk.ActualWidth } else { 88.0 }
-            $bar.Width = [Math]::Min($trkW, [Math]::Max(3.0, ($trkW * ($wVal / 100.0))))
+            $bar.Width = if ($wearAvail) { [Math]::Min($trkW, [Math]::Max(3.0, ($trkW * ($wVal / 100.0)))) } else { 0.0 }
             $bar.Background = ToBrush($vis.WearColor)
             $metaTxt.Text = "DANO $tdStr $SYM_DOT TRV $btStr"
             $metaTxt.Foreground = ToBrush($vis.DmgColor)
@@ -3488,7 +3511,7 @@ $timer.Add_Tick({
             $cBox.BorderBrush = ToBrush($vis.Stroke)
             $cDmgTag = if ($tdInt -gt 0) { " D$tdInt%" } else { "" }
             $cTempShort = if ($tempsAvail) { "$($iVal)$SYM_DEG" } else { "--$SYM_DEG" }
-            $cTxt.Text = "$lbl $wVal%$cDmgTag $SYM_DOT $cTempShort"
+            $cTxt.Text = "$lbl $wearPctStr$cDmgTag $SYM_DOT $cTempShort"
             $cTxt.Foreground = ToBrush($vis.Stroke)
 
             $wheelShape.Fill = ToBrush($vis.Fill)
@@ -3705,7 +3728,14 @@ $timer.Add_Tick({
             $engInnerMotorText.Text = "N" + $SYM_U_ACUTE + "C: FL --$SYM_DEG FR --$SYM_DEG RL --$SYM_DEG RR --$SYM_DEG $SYM_DOT MOT --$SYM_DEG"
             $engBrakesTempText.Text = "TRV: FL --$SYM_DEG FR --$SYM_DEG RL --$SYM_DEG RR --$SYM_DEG"
           }
-          $engTrackText.Text = "PISTA $($trkTemp)$SYM_DEG $SYM_DOT AR $($airTemp)$SYM_DEG $SYM_DOT $wLbl $SYM_DOT PEN $($penSec)s $SYM_DOT AV $warnCnt"
+          $sessionAvail = [bool](GetJsonProp $msg "sessionDataAvailable" (-not $dataStale))
+          $lapAvail = [bool](GetJsonProp $msg "lapDataAvailable" (-not $dataStale))
+          $trkTempStr = if ($sessionAvail) { "$($trkTemp)$SYM_DEG" } else { "--$SYM_DEG" }
+          $airTempStr = if ($sessionAvail) { "$($airTemp)$SYM_DEG" } else { "--$SYM_DEG" }
+          $wLblStr = if ($sessionAvail) { $wLbl } else { $WORD_INDISPONIVEL }
+          $penStr = if ($lapAvail) { "$($penSec)s" } else { "--" }
+          $warnStr = if ($lapAvail) { "$warnCnt" } else { "--" }
+          $engTrackText.Text = "PISTA $trkTempStr $SYM_DOT AR $airTempStr $SYM_DOT $wLblStr $SYM_DOT PEN $penStr $SYM_DOT AV $warnStr"
 
           # Atualiza apenas posicoes dos carros no Live Track Map (sem reconstruir geometria)
           $mMeta = GetJsonProp $msg "mapMeta" $null

@@ -21,6 +21,7 @@ import {
   F1_RACE_CONTROL_SESSION_MAX_AGE_MS,
   F1_RACE_CONTROL_LAP_MAX_AGE_MS,
   F1_RACE_CONTROL_STATUS_MAX_AGE_MS,
+  parseF1RequestedStandingsTarget,
   type F1RaceControlState,
 } from './f1TelemetryEngine';
 import {
@@ -31,6 +32,7 @@ import {
   buildMechanicalSafeFallbackReplyPt,
   buildMechanicalSafetyLlmContextLine,
   buildMechanicalStatusQueryReplyPt,
+  detectContradictoryFrontWingRepairLlmClaim,
   detectUnsafeMechanicalLlmAdvice,
 } from './mechanicalSafetyEngine';
 import {
@@ -3962,6 +3964,21 @@ export function buildLiveF1FreshContextBlockForLlm(
     );
 
     // Resumo de Adversários & Classificação UDP (Packet 4 + Packet 2) — evita analisarTelaWindows desnecessário!
+    const runningStandings = stGaps.standings.filter(
+      (o) => !o.isRetiredOrInactive && !o.isFinished
+    );
+    const classifiedStandings = stGaps.standings.filter(
+      (o) => !o.isRetiredOrInactive
+    );
+    const lastActiveOpponent =
+      runningStandings.length > 0
+        ? runningStandings[runningStandings.length - 1]
+        : null;
+    const lastClassifiedOpponent =
+      classifiedStandings.length > 0
+        ? classifiedStandings[classifiedStandings.length - 1]
+        : null;
+
     const keyOpponents = new Map<number, (typeof stGaps.standings)[number]>();
     for (const candidate of [
       stGaps.leader,
@@ -3969,6 +3986,8 @@ export function buildLiveF1FreshContextBlockForLlm(
       stGaps.p3,
       stGaps.carAheadByPosition,
       stGaps.carBehindByPosition,
+      lastActiveOpponent,
+      lastClassifiedOpponent,
     ]) {
       if (candidate) keyOpponents.set(candidate.carIdx, candidate);
     }
@@ -4041,6 +4060,31 @@ export function buildLiveF1FreshContextBlockForLlm(
         });
       parts.push(
         `[Classificação e Adversários UDP (${stGaps.activeCarsCount} carros ativos)]: ${oppLines.join(' | ')}`
+      );
+    }
+
+    if (stGaps.standings.length > 0) {
+      const compactGrid = stGaps.standings
+        .slice(0, 24)
+        .map((o) => {
+          const nm = o.isPlayer
+            ? 'JOGADOR'
+            : o.nameAvailable && o.name
+            ? o.name
+            : 'N/D';
+          const tag = o.isRetiredOrInactive
+            ? '[FORA]'
+            : o.isFinished
+            ? '[FIN]'
+            : '';
+          return `P${o.carPosition}:${nm}${tag}`;
+        })
+        .join(' | ');
+      const lastActLabel = lastActiveOpponent
+        ? `P${lastActiveOpponent.carPosition}:${lastActiveOpponent.isPlayer ? 'JOGADOR' : lastActiveOpponent.nameAvailable && lastActiveOpponent.name ? lastActiveOpponent.name : 'N/D'}`
+        : 'N/D';
+      parts.push(
+        `[Grelha Classificação UDP P1..P${stGaps.standings.length} (Último Ativo=${lastActLabel})]: ${compactGrid}`
       );
     }
 
@@ -4247,32 +4291,126 @@ export function evaluateF1VisionToolGate(params: {
     return { allowVision: true, reason: 'udp_unavailable_or_stale' };
   }
 
+  const parsedTarget = parseF1RequestedStandingsTarget(normMsg);
+  const isPureGapTarget =
+    parsedTarget !== null &&
+    (parsedTarget.kind === 'gap_to_position' || parsedTarget.kind === 'gap_to_last');
   const isAskingGapOrPosition =
+    parsedTarget !== null ||
     /\b(gap|distancia|diferenca|intervalo|vantagem|posicao|lugar|volta|combustivel|pneus|ers|bateria|motor|danos)\b/.test(
       normMsg
     );
-  const isAskingWho = /\bquem\b/.test(normMsg);
+  const isAskingWho =
+    /\bquem\b/.test(normMsg) || (parsedTarget !== null && !isPureGapTarget);
 
   if (isAskingWho) {
-    const targetOpp = /\b(?:segundo|p2)\b/.test(normMsg)
-      ? facts.standings.p2
-      : /\b(?:lider|primeiro|p1)\b/.test(normMsg)
-      ? facts.standings.leader
-      : /\b(?:terceiro|p3)\b/.test(normMsg)
-      ? facts.standings.p3
-      : /\b(?:atras|perseguidor)\b/.test(normMsg)
-      ? facts.standings.carBehindByPosition
-      : /\b(?:frente)\b/.test(normMsg)
-      ? facts.standings.carAheadByPosition
-      : facts.standings.p2;
+    if (parsedTarget !== null && !isPureGapTarget) {
+      let targetOpp:
+        | (typeof facts.standings.standings)[number]
+        | null = null;
+      let targetExistsInGrid = true;
 
-    if (!targetOpp || !targetOpp.nameAvailable || !targetOpp.name) {
+      const resolveLastOpp = (basis: 'last_active' | 'last_classified') => {
+        const running = facts.standings.standings.filter(
+          (o) => !o.isRetiredOrInactive && !o.isFinished
+        );
+        const classified = facts.standings.standings.filter(
+          (o) => !o.isRetiredOrInactive
+        );
+        return basis === 'last_classified'
+          ? classified[classified.length - 1] ?? running[running.length - 1] ?? null
+          : running[running.length - 1] ?? classified[classified.length - 1] ?? null;
+      };
+
+      if (parsedTarget.kind === 'position') {
+        const matches = facts.standings.standings.filter(
+          (o) => o.carPosition === parsedTarget.position
+        );
+        if (matches.length === 1) {
+          targetOpp = matches[0];
+        } else if (matches.length === 0) {
+          targetExistsInGrid = false;
+        }
+      } else if (parsedTarget.kind === 'relative_to_position') {
+        if (parsedTarget.direction === 'ahead' && parsedTarget.position <= 1) {
+          return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+        }
+        const resolvedPos =
+          parsedTarget.direction === 'ahead'
+            ? parsedTarget.position - 1
+            : parsedTarget.position + 1;
+        if (resolvedPos < 1 || resolvedPos > 24) {
+          return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+        }
+        const matches = facts.standings.standings.filter(
+          (o) => o.carPosition === resolvedPos
+        );
+        if (matches.length === 1) {
+          targetOpp = matches[0];
+        } else if (matches.length === 0) {
+          targetExistsInGrid = false;
+        }
+      } else if (parsedTarget.kind === 'relative_to_last') {
+        const anchor = resolveLastOpp(parsedTarget.basis);
+        if (!anchor) {
+          targetExistsInGrid = false;
+        } else if (parsedTarget.direction === 'ahead' && anchor.carPosition <= 1) {
+          return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+        } else {
+          const resolvedPos =
+            parsedTarget.direction === 'ahead'
+              ? anchor.carPosition - 1
+              : anchor.carPosition + 1;
+          const matches = facts.standings.standings.filter(
+            (o) => o.carPosition === resolvedPos
+          );
+          if (matches.length === 1) {
+            targetOpp = matches[0];
+          } else if (matches.length === 0) {
+            targetExistsInGrid = false;
+          }
+        }
+      } else if (parsedTarget.kind === 'behind') {
+        if (facts.standings.isLastPlace) {
+          return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+        }
+        targetOpp = facts.standings.carBehindByPosition;
+      } else if (parsedTarget.kind === 'ahead') {
+        if (facts.standings.isLeader) {
+          return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+        }
+        targetOpp = facts.standings.carAheadByPosition;
+      } else if (parsedTarget.kind === 'direct_rival') {
+        targetOpp = facts.standings.isLeader
+          ? facts.standings.p2
+          : facts.standings.carAheadByPosition;
+      } else if (
+        parsedTarget.kind === 'last_active' ||
+        parsedTarget.kind === 'last_classified'
+      ) {
+        targetOpp = resolveLastOpp(parsedTarget.kind);
+      }
+
+      if (!targetExistsInGrid) {
+        return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+      }
+      if (!targetOpp) {
+        return {
+          allowVision: true,
+          reason: 'participant_name_unavailable_in_udp',
+        };
+      }
+      if (targetOpp.isPlayer || (targetOpp.nameAvailable && targetOpp.name)) {
+        return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+      }
       return {
         allowVision: true,
         reason: 'participant_name_unavailable_in_udp',
       };
     }
-    return { allowVision: false, reason: 'udp_has_fresh_gap_or_standings' };
+
+    // Sem alvo classificativo reconhecido: nunca usar P2 como fallback cego
+    return { allowVision: true, reason: 'non_telemetry_visual_query' };
   }
 
   if (isAskingGapOrPosition) {
@@ -4587,6 +4725,40 @@ export function guardF1StrategicLlmReply(params: {
         blockedByGuard: true,
         raceControlState,
         blockReason: mechGuardResult.reason || 'mechanical_combat_blocked',
+      };
+    }
+
+    // 1B-1. HF02: Verificação factual pós-LLM para alegações de substituição/reparação da asa dianteira
+    // ou integridade total do carro incompatíveis com CarDamage fresco/expirado/invalidado
+    const hasFreshLapForPen = isF1PacketCategoryFresh('lap', nowMs);
+    const mandatoryPenParts: string[] = [];
+    if (hasFreshLapForPen && f1TelemetryState.unservedDriveThroughPens > 0) {
+      mandatoryPenParts.push('Drive-Through');
+    }
+    if (hasFreshLapForPen && f1TelemetryState.unservedStopGoPens > 0) {
+      mandatoryPenParts.push('Stop-and-Go');
+    }
+    const unservedMandatoryPenaltyNotePt =
+      mandatoryPenParts.length > 0
+        ? `Atenção: manténs penalização obrigatória de ${mandatoryPenParts.join(' e ')} por cumprir.`
+        : null;
+    const fwRepairGuardResult = detectContradictoryFrontWingRepairLlmClaim(
+      params.rawReply,
+      effectiveAuthGuard.mechanicalEvaluation,
+      {
+        frontLeftWingDamage: f1TelemetryState.frontLeftWingDamage,
+        frontRightWingDamage: f1TelemetryState.frontRightWingDamage,
+        unservedMandatoryPenaltyNotePt,
+      }
+    );
+    if (fwRepairGuardResult.unsafe && fwRepairGuardResult.safeFallbackPt) {
+      return {
+        reply: fwRepairGuardResult.safeFallbackPt,
+        blockedByGuard: true,
+        raceControlState,
+        blockReason:
+          fwRepairGuardResult.reason ||
+          'mechanical_contradicts_live_front_wing_damage',
       };
     }
 

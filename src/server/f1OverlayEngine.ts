@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   buildF1TelemetryApiSnapshot,
+  compareUint32FrameOrder,
   f1TelemetryState,
   isF1CombatAlertCategory,
 } from './f1TelemetryEngine';
@@ -225,6 +226,17 @@ export interface F1OverlayTelemetryReadOnlySnapshot {
   // INT-08: Coerência de geração de snapshot e diagnóstico leve de Race Control
   snapshotGeneration?: number;
   raceControlUnknownReason?: string | null;
+  // HF02: Disponibilidade e frescura explícitas por categoria (distingue 0 real de dado expirado/ausente)
+  carTelemetryAvailable: boolean;
+  speedAvailable: boolean;
+  gearAvailable: boolean;
+  rpmAvailable: boolean;
+  lapDataAvailable: boolean;
+  sessionDataAvailable: boolean;
+  carStatusAvailable: boolean;
+  motionAvailable: boolean;
+  wearAvailable: boolean;
+  telemetryPartiallyStale: boolean;
 }
 
 const ALLOWED_MODES = new Set<F1OverlayMode>(['compact', 'race', 'engineer']);
@@ -829,7 +841,9 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
   }
   const lapFresh = Boolean(apiSnap?.freshness.lap.fresh);
   const telemetryFresh = Boolean(apiSnap?.freshness.carTelemetry.fresh);
+  const statusFresh = Boolean(apiSnap?.freshness.carStatus.fresh);
   const sessionFresh = Boolean(apiSnap?.freshness.session.fresh);
+  const motionFresh = Boolean(apiSnap?.freshness.motion.fresh);
   const fuelInTankVal =
     isLive &&
     apiSnap &&
@@ -887,22 +901,55 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
 
   const dmgAvail = Boolean(apiSnap?.damage.available);
   const wearAvail = Boolean(apiSnap?.wear.available);
-  const posNow = isLive && apiSnap && lapFresh ? apiSnap.position : 0;
+  const finalClassValidAfterFlashback = Boolean(
+    !f1TelemetryState.lapDataInvalidatedByFlashback ||
+      (f1TelemetryState.lastFlashbackOverallFrame !== null &&
+        typeof f1TelemetryState.lastOverallFrameByPacketId[8] === 'number' &&
+        compareUint32FrameOrder(
+          f1TelemetryState.lastOverallFrameByPacketId[8],
+          f1TelemetryState.lastFlashbackOverallFrame
+        ) === 'newer')
+  );
+  const isTerminalFinalPos = Boolean(
+    apiSnap &&
+      (apiSnap.sessionState === 'PLAYER_FINISHED' ||
+        apiSnap.sessionState === 'SESSION_ENDED') &&
+      f1TelemetryState.hasFinalClassificationPacket &&
+      finalClassValidAfterFlashback &&
+      f1TelemetryState.finalClassification !== null &&
+      f1TelemetryState.finalClassification.sessionUID ===
+        f1TelemetryState.sessionUID &&
+      f1TelemetryState.finalClassification.position > 0 &&
+      apiSnap.sessionUID === f1TelemetryState.sessionUID &&
+      apiSnap.position > 0
+  );
+  const posNow =
+    isLive && apiSnap && (lapFresh || isTerminalFinalPos) ? apiSnap.position : 0;
   const isLastPosition =
-    isLive && posNow > 0 && maxActivePos > 0 && posNow >= maxActivePos;
+    isLive && lapFresh && posNow > 0 && maxActivePos > 0 && posNow >= maxActivePos;
 
-  const dataStale = Boolean(
-    isLive &&
-      apiSnap?.freshness &&
+  const anyCoreReceived = Boolean(
+    apiSnap?.freshness &&
       (apiSnap.freshness.lap.received ||
         apiSnap.freshness.carTelemetry.received ||
         apiSnap.freshness.carStatus.received ||
-        apiSnap.freshness.session.received) &&
-      !apiSnap.freshness.lap.fresh &&
-      !apiSnap.freshness.carTelemetry.fresh &&
-      !apiSnap.freshness.carStatus.fresh &&
-      !apiSnap.freshness.session.fresh
+        apiSnap.freshness.session.received)
   );
+  const anyCoreFresh = Boolean(
+    lapFresh || telemetryFresh || statusFresh || sessionFresh
+  );
+  const anyReceivedCoreStale = Boolean(
+    apiSnap?.freshness &&
+      ((apiSnap.freshness.lap.received && !lapFresh) ||
+        (apiSnap.freshness.carTelemetry.received && !telemetryFresh) ||
+        (apiSnap.freshness.carStatus.received && !statusFresh) ||
+        (apiSnap.freshness.session.received && !sessionFresh) ||
+        (apiSnap.freshness.motion.received && !motionFresh))
+  );
+  const telemetryPartiallyStale = Boolean(
+    isLive && anyCoreReceived && anyCoreFresh && anyReceivedCoreStale
+  );
+  const dataStale = Boolean(isLive && anyCoreReceived && !anyCoreFresh);
 
   return {
     type: 'telemetry',
@@ -1066,6 +1113,16 @@ export function buildReadOnlyF1OverlayTelemetrySnapshot(
     snapshotGeneration: apiSnap?.snapshotGeneration ?? 0,
     raceControlUnknownReason:
       apiSnap?.telemetryDiagnostics?.raceControlUnknownReason ?? null,
+    carTelemetryAvailable: Boolean(isLive && telemetryFresh),
+    speedAvailable: Boolean(isLive && telemetryFresh),
+    gearAvailable: Boolean(isLive && telemetryFresh),
+    rpmAvailable: Boolean(isLive && telemetryFresh),
+    lapDataAvailable: Boolean(isLive && lapFresh),
+    sessionDataAvailable: Boolean(isLive && sessionFresh),
+    carStatusAvailable: Boolean(isLive && statusFresh),
+    motionAvailable: Boolean(isLive && motionFresh),
+    wearAvailable: Boolean(isLive && wearAvail),
+    telemetryPartiallyStale,
   };
 }
 
