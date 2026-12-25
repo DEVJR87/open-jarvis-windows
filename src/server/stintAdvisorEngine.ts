@@ -17,7 +17,11 @@
  */
 
 import type { F1MechanicalSafetyEvaluation } from './mechanicalSafetyEngine';
-import type { F1RaceControlIntelligenceReport } from './raceControlIntelligence';
+import {
+  evaluatePitLanePresenceGuidance,
+  formatPendingStopPenaltyLabelPt,
+  type F1RaceControlIntelligenceReport,
+} from './raceControlIntelligence';
 
 export interface F1StintTyresFour {
   rl: number;
@@ -63,7 +67,10 @@ export interface StintAdvisorEvalContext {
   totalLaps: number;
   remainingLaps: number | null;
   isFixedDistanceRace: boolean;
+  isLastLap?: boolean;
   pitStatus: number | null;
+  pitStatusFresh?: boolean;
+  driverStatus?: number | null;
   numPitStops: number | null;
   weatherStatus: number | null;
   trackTempC: number | null;
@@ -87,7 +94,10 @@ export interface StintAdvisorEvalContext {
   gapToCarBehindSec: number | null;
   unservedDriveThroughPens: number | null;
   unservedStopGoPens: number | null;
+  pitStopShouldServePen?: number | null;
   penaltiesSec: number | null;
+  hasTerminalEngineFailure?: boolean;
+  terminalEngineFailureLabelPt?: string | null;
   mechanical: F1MechanicalSafetyEvaluation;
   raceControl: F1RaceControlIntelligenceReport;
 }
@@ -837,16 +847,107 @@ export function evaluatePitWindowAdvice(
   ctx: StintAdvisorEvalContext,
   tyres: TyreStintAdvice
 ): PitWindowAdvice {
-  if (ctx.lapDataInvalidatedByFlashback || ctx.carDamageInvalidatedByFlashback) {
+  const raceStateInvalidatedByFlashback =
+    ctx.raceControl.unknownReason === 'flashback_invalidation';
+  const formatFlashbackScopePt = (opts: {
+    lap: boolean;
+    race: boolean;
+    damage: boolean;
+  }): string => {
+    const parts: string[] = [];
+    if (opts.lap) parts.push('voltas');
+    if (opts.race) parts.push('direção de corrida');
+    if (opts.damage) parts.push('integridade do carro');
+    if (parts.length === 0) return 'telemetria do carro';
+    if (parts.length === 1) return parts[0];
+    if (parts.length === 2) return `${parts[0]} e ${parts[1]}`;
+    return `${parts.slice(0, -1).join(', ')} e ${parts[parts.length - 1]}`;
+  };
+
+  // B4/D6: Nunca reutilizar danos pré-Flashback invalidados; identificar apenas domínios efetivamente invalidados
+  // e preservar menção factual de penalização obrigatória se LapData já estiver fresco pós-Flashback.
+  if (ctx.carDamageInvalidatedByFlashback) {
+    const scopePt = formatFlashbackScopePt({
+      lap: ctx.lapDataInvalidatedByFlashback,
+      race: raceStateInvalidatedByFlashback,
+      damage: true,
+    });
+    const pitFreshPostFb =
+      !ctx.lapDataInvalidatedByFlashback && (ctx.pitStatusFresh ?? ctx.hasFreshLap);
+    const penLabelPostFb = pitFreshPostFb
+      ? formatPendingStopPenaltyLabelPt(
+          ctx.unservedDriveThroughPens,
+          ctx.unservedStopGoPens,
+          ctx.pitStopShouldServePen
+        )
+      : null;
+    if (penLabelPostFb) {
+      return {
+        decision: 'INSUFFICIENT_DATA',
+        reasonsPt: [
+          `dados de ${scopePt} invalidados após Flashback`,
+          `penalização obrigatória nas boxes pendente (${penLabelPostFb})`,
+        ],
+        summaryPt: `Atenção: os dados frescos de voltas já indicam ${penLabelPostFb} pendente, mas ainda estou a aguardar dados atualizados de ${scopePt} após o Flashback antes de avaliar completamente a paragem nas boxes.`,
+      };
+    }
     return {
       decision: 'INSUFFICIENT_DATA',
-      reasonsPt: ['dados invalidados após Flashback'],
-      summaryPt:
-        'A aguardar telemetria atualizada após o Flashback antes de recomendar qualquer paragem nas boxes.',
+      reasonsPt: [`dados de ${scopePt} invalidados após Flashback`],
+      summaryPt: `A aguardar dados atualizados de ${scopePt} após o Flashback antes de recomendar qualquer paragem nas boxes.`,
     };
   }
 
-  // Se estamos sob neutralização ativa (SC/VSC), delegar coerência com INT-05
+  // 0. Falha terminal no motor (nunca reparável nas boxes; prevalece com CarDamage fresco e válido)
+  if (
+    ctx.hasFreshCarDamage &&
+    (ctx.hasTerminalEngineFailure || ctx.mechanical.hasTerminalFault)
+  ) {
+    const termLabel = ctx.terminalEngineFailureLabelPt || 'falha terminal no motor';
+    return {
+      decision: 'CONTINUE_STINT',
+      reasonsPt: [`falha terminal (${termLabel})`],
+      summaryPt: `Falha terminal confirmada (${termLabel}), não reparável nas boxes. Não forces o ritmo; leva o carro em segurança para fora da trajetória e segue as instruções da direção de corrida.`,
+    };
+  }
+
+  const hasUrgentRepairableRisk =
+    ctx.hasFreshCarDamage &&
+    (ctx.mechanical.pitUrgent ||
+      ctx.mechanical.hasRepairableCriticalIssue ||
+      tyres.classification === 'URGENT_PIT' ||
+      tyres.classification === 'PUNCTURE_RISK');
+
+  // B4/D6: Se LapData foi invalidado por Flashback mas há dano crítico reparável fresco pós-Flashback,
+  // preservar aviso factual crítico identificando apenas os domínios efetivamente em reconciliação.
+  if (ctx.lapDataInvalidatedByFlashback) {
+    const scopePt = formatFlashbackScopePt({
+      lap: true,
+      race: raceStateInvalidatedByFlashback,
+      damage: false,
+    });
+    if (hasUrgentRepairableRisk) {
+      const critFactors: string[] = [];
+      if (ctx.mechanical.repairableIssuesPt.length > 0) {
+        critFactors.push(`danos reparáveis (${ctx.mechanical.repairableIssuesPt.join(', ')})`);
+      }
+      if (tyres.available && tyres.maxWearPct !== null) {
+        critFactors.push(`desgaste máximo de pneus em ${tyres.maxWearPct}%`);
+      }
+      return {
+        decision: 'URGENT_BOX',
+        reasonsPt: [`dados de ${scopePt} em reconciliação após Flashback`, ...critFactors],
+        summaryPt: `Os dados de ${scopePt} ainda estão em reconciliação após o Flashback, mas a telemetria fresca do carro confirma risco crítico (${critFactors.join('; ') || 'integridade crítica'}). Reduz o ritmo e avalia parar nas boxes apenas se for seguro e permitido segundo as indicações oficiais do jogo.`,
+      };
+    }
+    return {
+      decision: 'INSUFFICIENT_DATA',
+      reasonsPt: [`dados de ${scopePt} invalidados após Flashback`],
+      summaryPt: `A aguardar dados atualizados de ${scopePt} após o Flashback antes de recomendar qualquer paragem nas boxes.`,
+    };
+  }
+
+  // Se estamos sob neutralização ou transição ativa (SC/VSC/VSC_ENDING/SC_RETURNING/RESTART_PENDING), delegar coerência canónica com INT-05
   if (ctx.raceControl.neutralizationPit.applicable) {
     const rec = ctx.raceControl.neutralizationPit.recommendation;
     const mapped: PitDecisionLevel =
@@ -865,47 +966,182 @@ export function evaluatePitWindowAdvice(
   }
 
   const reasons: string[] = [];
+  const pitStatusFresh = ctx.pitStatusFresh ?? ctx.hasFreshLap;
   const hasUnservedStopPen =
-    ctx.hasFreshLap &&
-    ((ctx.unservedDriveThroughPens ?? 0) > 0 || (ctx.unservedStopGoPens ?? 0) > 0);
-  if (hasUnservedStopPen) {
-    reasons.push('penalização obrigatória nas boxes pendente');
+    pitStatusFresh &&
+    ((ctx.unservedDriveThroughPens ?? 0) > 0 ||
+      (ctx.unservedStopGoPens ?? 0) > 0 ||
+      ctx.pitStopShouldServePen === 1);
+  const pendingStopPenLabelPt = hasUnservedStopPen
+    ? formatPendingStopPenaltyLabelPt(
+        ctx.unservedDriveThroughPens,
+        ctx.unservedStopGoPens,
+        ctx.pitStopShouldServePen
+      )
+    : null;
+  if (hasUnservedStopPen && pendingStopPenLabelPt) {
+    reasons.push(`penalização obrigatória nas boxes pendente (${pendingStopPenLabelPt})`);
   }
-  if (ctx.mechanical.repairableIssuesPt.length > 0) {
+  if (ctx.hasFreshCarDamage && ctx.mechanical.repairableIssuesPt.length > 0) {
     reasons.push(`danos reparáveis (${ctx.mechanical.repairableIssuesPt.join(', ')})`);
+  }
+  if (ctx.hasFreshCarDamage && ctx.mechanical.nonRepairableIssuesPt.length > 0) {
+    reasons.push(
+      `danos não reparáveis nas boxes (${ctx.mechanical.nonRepairableIssuesPt.join(', ')})`
+    );
   }
   if (tyres.available && tyres.maxWearPct !== null) {
     reasons.push(`desgaste máximo de pneus em ${tyres.maxWearPct}%`);
   }
-  if (ctx.isFixedDistanceRace && ctx.remainingLaps !== null) {
-    reasons.push(`${ctx.remainingLaps} ${ctx.remainingLaps === 1 ? 'volta restante' : 'voltas restantes'}`);
+  const isLastLap = Boolean(
+    ctx.isFixedDistanceRace &&
+      ctx.hasFreshSession &&
+      ctx.hasFreshLap &&
+      (ctx.isLastLap === true ||
+        (ctx.remainingLaps !== null && ctx.remainingLaps === 0))
+  );
+  if (isLastLap) {
+    reasons.push('última volta da corrida');
+  } else if (ctx.isFixedDistanceRace && ctx.remainingLaps !== null) {
+    reasons.push(
+      `${ctx.remainingLaps} ${ctx.remainingLaps === 1 ? 'volta restante' : 'voltas restantes'}`
+    );
   }
 
-  if (!tyres.available && !hasUnservedStopPen && !ctx.mechanical.mechanicalDataAvailable) {
+  // Bandeira vermelha: nunca ordenar entrada estratégica; preservar alertas factuais críticos e remeter para direção de corrida
+  if (ctx.raceControl.canonicalState === 'RED_FLAG') {
+    const criticalNote =
+      reasons.length > 0 ? ` Dados confirmados: ${reasons.join('; ')}.` : '';
     return {
-      decision: 'INSUFFICIENT_DATA',
-      reasonsPt: reasons,
-      summaryPt:
-        'Não tenho dados frescos suficientes de pneus e integridade do carro para avaliar a janela de boxes.',
+      decision: 'CONTINUE_STINT',
+      reasonsPt: ['bandeira vermelha', ...reasons],
+      summaryPt: `A corrida está suspensa por bandeira vermelha.${criticalNote} Segue as instruções oficiais da direção de corrida.`,
     };
   }
 
-  // 1. Paragem urgente
-  if (
-    hasUnservedStopPen ||
-    ctx.mechanical.pitUrgent ||
-    tyres.classification === 'URGENT_PIT' ||
-    tyres.classification === 'PUNCTURE_RISK'
-  ) {
+  // Race Control UNKNOWN ou contraditório (inclui Flashback recente na direção de corrida):
+  // nunca inventar SC/VSC, retorno a GREEN ou abertura das boxes; preservar risco crítico fresco.
+  if (ctx.raceControl.canonicalState === 'UNKNOWN') {
+    const unknownReasonPt =
+      ctx.raceControl.unknownReason === 'scar_contradiction'
+        ? 'contradição ou transição de direção de corrida ainda em reconciliação'
+        : ctx.raceControl.unknownReason === 'flashback_invalidation'
+        ? 'Flashback recente ainda em reconciliação na direção de corrida'
+        : 'dados de direção de corrida desatualizados ou indisponíveis';
+    if (hasUrgentRepairableRisk) {
+      return {
+        decision: 'URGENT_BOX',
+        reasonsPt: [unknownReasonPt, ...reasons],
+        summaryPt: `O estado da direção de corrida está por confirmar (${unknownReasonPt}), mas os dados atuais do carro confirmam risco crítico (${reasons.join('; ')}). Reduz o ritmo e avalia parar nas boxes apenas se for seguro e permitido segundo as indicações oficiais do jogo.`,
+      };
+    }
+    const nonRepNote =
+      ctx.hasFreshCarDamage && ctx.mechanical.nonRepairableIssuesPt.length > 0
+        ? ` Nota: parar nas boxes não resolve os danos não reparáveis detetados (${ctx.mechanical.nonRepairableIssuesPt.join(', ')}).`
+        : '';
+    const factualNote =
+      reasons.length > 0 ? ` Dados atuais do carro: ${reasons.join('; ')}.` : '';
+    return {
+      decision: 'INSUFFICIENT_DATA',
+      reasonsPt: [unknownReasonPt, ...reasons],
+      summaryPt: `O estado da direção de corrida está temporariamente por confirmar (${unknownReasonPt}), pelo que não devo recomendar uma paragem de oportunidade sem confirmar o regime de pista.${factualNote}${nonRepNote} Mantém prudência e segue as indicações oficiais do jogo.`,
+    };
+  }
+
+  // Estado operacional da via das boxes (entrada, área das boxes, saída/out-lap, ou obsoleto/desconhecido)
+  const pitPresence = evaluatePitLanePresenceGuidance({
+    pitStatusFresh,
+    pitStatus: ctx.pitStatus,
+    driverStatus: ctx.driverStatus ?? null,
+    contextSuffixPt: '',
+    factorsPt: reasons,
+    hasUrgentRepairableRisk,
+    hasPendingStopPen: hasUnservedStopPen,
+    pendingStopPenLabelPt,
+    isNeutralization: false,
+  });
+  if (pitPresence.handled && pitPresence.recommendation !== null) {
+    const mapped: PitDecisionLevel =
+      pitPresence.recommendation === 'URGENT_BOX'
+        ? 'URGENT_BOX'
+        : pitPresence.recommendation === 'STAY_OUT'
+        ? 'CONTINUE_STINT'
+        : 'INSUFFICIENT_DATA';
+    return {
+      decision: mapped,
+      reasonsPt: pitPresence.factorsPt,
+      summaryPt: pitPresence.summaryPt,
+    };
+  }
+
+  // D2: Nunca tratar CarDamage expirado (dataState === 'STALE') ou indisponível como dados confirmados para CONTINUE_STINT.
+  // Preservar penalizações obrigatórias frescas independentes (seguem para URGENT_BOX com ressalva explícita).
+  const hasFreshMechanicalData =
+    ctx.hasFreshCarDamage &&
+    ctx.mechanical.mechanicalDataFresh &&
+    ctx.mechanical.dataState !== 'STALE' &&
+    ctx.mechanical.dataState !== 'UNAVAILABLE';
+  if (!hasFreshMechanicalData && !tyres.available && !hasUnservedStopPen) {
+    const isStale = ctx.mechanical.dataState === 'STALE';
+    return {
+      decision: 'INSUFFICIENT_DATA',
+      reasonsPt: [
+        isStale
+          ? 'dados de desgaste de pneus e danos do carro desatualizados'
+          : 'dados de desgaste de pneus e danos do carro indisponíveis',
+        ...reasons,
+      ],
+      summaryPt: isStale
+        ? 'Os dados de desgaste de pneus e integridade do carro estão desatualizados. A aguardar telemetria atual para avaliar a janela de boxes.'
+        : 'Não tenho dados frescos suficientes de pneus e integridade do carro para avaliar a janela de boxes.',
+    };
+  }
+
+  // 1. Paragem urgente (penalização obrigatória em pista verde, dano reparável crítico ou risco de pneu)
+  if (hasUnservedStopPen || hasUrgentRepairableRisk) {
+    const missingDamageCaveat =
+      hasUnservedStopPen && (!ctx.hasFreshCarDamage || !tyres.available)
+        ? ' Os dados de desgaste de pneus e danos do carro estão indisponíveis ou desatualizados neste momento.'
+        : '';
     const baseCause = hasUnservedStopPen
-      ? 'Existe uma penalização obrigatória nas boxes pendente'
-      : ctx.mechanical.pitUrgent && ctx.mechanical.repairableIssuesPt.length > 0
+      ? `Existe ${pendingStopPenLabelPt || 'uma penalização obrigatória nas boxes'} pendente`
+      : ctx.mechanical.repairableIssuesPt.length > 0
       ? `Danos reparáveis críticos (${ctx.mechanical.repairableIssuesPt.join(', ')})`
       : `Risco elevado de pneus (${tyres.maxWearPct}% de desgaste)`;
     return {
       decision: 'URGENT_BOX',
       reasonsPt: reasons,
-      summaryPt: `Paragem urgente recomendada: ${baseCause}. Prepara a entrada nas boxes em segurança assim que possível.`,
+      summaryPt: `Paragem urgente a considerar: ${baseCause}.${missingDamageCaveat} Avalia a entrada nas boxes em segurança assim que for permitido no jogo.`,
+    };
+  }
+
+  // 1b. Danos não reparáveis nas boxes sem desgaste crítico nem dano reparável degradado/crítico
+  if (
+    ctx.hasFreshCarDamage &&
+    ctx.mechanical.nonRepairableIssuesPt.length > 0 &&
+    ctx.mechanical.repairableIssuesPt.length === 0 &&
+    (!tyres.available || (tyres.maxWearPct ?? 0) < 65)
+  ) {
+    const minorRepairablePt = ctx.mechanical.minorIssues
+      .filter((a) => a.repairableInPit)
+      .map((a) => a.detailPt);
+    const minorRepNote =
+      minorRepairablePt.length > 0
+        ? ` Nota: existe também dano reparável ligeiro (${minorRepairablePt.join(', ')}), atualmente sem urgência de paragem.`
+        : '';
+    return {
+      decision: 'CONTINUE_STINT',
+      reasonsPt: reasons,
+      summaryPt: `Os danos detetados (${ctx.mechanical.nonRepairableIssuesPt.join(', ')}) não são reparáveis nas boxes, pelo que parar agora não resolve esse problema (${reasons.join('; ')}). Gere o carro com prudência em pista.${minorRepNote}`,
+    };
+  }
+
+  // 1c. Última volta sem urgência crítica — nunca recomendar paragem de mera oportunidade
+  if (isLastLap) {
+    return {
+      decision: 'CONTINUE_STINT',
+      reasonsPt: reasons,
+      summaryPt: `Estamos na última volta (${reasons.join('; ')}). Sem urgência mecânica reparável, permanece em pista até à meta.`,
     };
   }
 
@@ -916,12 +1152,12 @@ export function evaluatePitWindowAdvice(
     (tyres.available &&
       tyres.maxWearPct !== null &&
       tyres.maxWearPct >= 65 &&
-      (ctx.remainingLaps === null || ctx.remainingLaps >= 2))
+      (!ctx.isFixedDistanceRace || ctx.remainingLaps === null || ctx.remainingLaps >= 2))
   ) {
     return {
       decision: 'RECOMMENDED_BOX',
       reasonsPt: reasons,
-      summaryPt: `Paragem recomendada nas próximas voltas (${reasons.join('; ')}). Não tenho o tempo exato perdido nas boxes nem a estratégia dos adversários, pelo que avalia o tráfego antes de entrar.`,
+      summaryPt: `Paragem recomendada nas próximas voltas (${reasons.join('; ')}). Não tenho o tempo exato perdido nas boxes nem a estratégia dos adversários, pelo que não posso garantir ganho de posição — avalia o tráfego e as indicações do jogo antes de entrar.`,
     };
   }
 
@@ -932,7 +1168,7 @@ export function evaluatePitWindowAdvice(
     (tyres.available &&
       tyres.maxWearPct !== null &&
       tyres.maxWearPct >= 48 &&
-      (ctx.remainingLaps === null || ctx.remainingLaps >= 4))
+      (!ctx.isFixedDistanceRace || ctx.remainingLaps === null || ctx.remainingLaps >= 4))
   ) {
     return {
       decision: 'POTENTIAL_WINDOW',
@@ -966,14 +1202,10 @@ export function evaluateFullStintAdvisory(
   const pit = evaluatePitWindowAdvice(ctx, tyres);
 
   const strategyParts: string[] = [];
-  if (ctx.raceControl.isNeutralized) {
+  if (ctx.raceControl.isNeutralized && pit.decision !== 'URGENT_BOX') {
     strategyParts.push(`${ctx.raceControl.labelPt}: mantém a posição e respeita o ritmo de neutralização.`);
   }
-  if (pit.decision === 'URGENT_BOX' || pit.decision === 'RECOMMENDED_BOX') {
-    strategyParts.push(pit.summaryPt);
-  } else {
-    strategyParts.push(pit.summaryPt);
-  }
+  strategyParts.push(pit.summaryPt);
   if (fuel.available && fuel.needsFuelSaving) {
     strategyParts.push('Em paralelo, aplica gestão de combustível com Lift and Coast.');
   } else if (ers.available && ers.kind === 'CONSERVE' && !ctx.raceControl.isNeutralized) {

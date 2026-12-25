@@ -46,14 +46,14 @@ export interface F1ClientTelemetryData {
   visualTyreCompound: string;
   visualTyreLabelPt: string;
   tyresAgeLaps: number | null;
-  tyresWear: F1ClientTyresFour;
-  maxTyreWear: number;
+  tyresWear: F1ClientTyresFour | null;
+  maxTyreWear: number | null;
   mostWornTyreLabelPt: string;
-  tyresDamage?: F1ClientTyresFour;
-  brakesDamage?: F1ClientTyresFour;
-  tyreBlisters?: F1ClientTyresFour;
-  tyresSurfaceTempC: F1ClientTyresFour;
-  tyresInnerTempC: F1ClientTyresFour;
+  tyresDamage?: F1ClientTyresFour | null;
+  brakesDamage?: F1ClientTyresFour | null;
+  tyreBlisters?: F1ClientTyresFour | null;
+  tyresSurfaceTempC: F1ClientTyresFour | null;
+  tyresInnerTempC: F1ClientTyresFour | null;
   brakesTempC?: F1ClientTyresFour | null;
   tyresPressurePsi?: F1ClientTyresFour | null;
   engineTempC?: number | null;
@@ -65,18 +65,18 @@ export interface F1ClientTelemetryData {
   fuelMix: number | null;
   ersBatteryPct: number | null;
   ersDeployMode: number | null;
-  frontLeftWingDamage: number;
-  frontRightWingDamage: number;
-  rearWingDamage: number;
-  floorDamage: number;
-  diffuserDamage?: number;
-  sidepodDamage?: number;
-  drsFault?: number;
-  ersFault?: number;
-  gearBoxDamage?: number;
-  engineDamage?: number;
-  engineBlown?: number;
-  engineSeized?: number;
+  frontLeftWingDamage: number | null;
+  frontRightWingDamage: number | null;
+  rearWingDamage: number | null;
+  floorDamage: number | null;
+  diffuserDamage?: number | null;
+  sidepodDamage?: number | null;
+  drsFault?: number | null;
+  ersFault?: number | null;
+  gearBoxDamage?: number | null;
+  engineDamage?: number | null;
+  engineBlown?: number | null;
+  engineSeized?: number | null;
   penaltiesSec?: number;
   cornerWarnings?: number;
   totalWarnings?: number;
@@ -116,6 +116,7 @@ export interface F1ClientTelemetryData {
   };
   temperatures?: {
     available: boolean;
+    tyresAvailable?: boolean;
     brakesC: F1ClientTyresFour | null;
     tyresSurfaceC: F1ClientTyresFour | null;
     tyresInnerC: F1ClientTyresFour | null;
@@ -178,6 +179,17 @@ export interface F1ClientTelemetryData {
   };
   playerMotion?: F1ClientCarMotion | null;
   opponents?: F1ClientOpponent[];
+  // HF02: Indicadores explícitos de disponibilidade e expiração parcial por categoria
+  lapDataAvailable?: boolean;
+  carTelemetryAvailable?: boolean;
+  speedAvailable?: boolean;
+  gearAvailable?: boolean;
+  rpmAvailable?: boolean;
+  sessionDataAvailable?: boolean;
+  carStatusAvailable?: boolean;
+  motionDataAvailable?: boolean;
+  telemetryPartiallyStale?: boolean;
+  dataStale?: boolean;
 }
 
 export type F1OverlayModeId = 'compact' | 'race' | 'engineer';
@@ -750,6 +762,9 @@ export function resolveF1RaceControlVisual(
 
 export function isF1TelemetryStale(telemetry: F1ClientTelemetryData | null): boolean {
   if (!telemetry || !telemetry.active) return false;
+  if (typeof telemetry.dataStale === 'boolean') {
+    return telemetry.dataStale;
+  }
   const f = telemetry.freshness;
   if (!f) return false;
   const checks = [f.lap, f.carTelemetry, f.carStatus, f.session].filter(Boolean);
@@ -757,6 +772,192 @@ export function isF1TelemetryStale(telemetry: F1ClientTelemetryData | null): boo
   const anyReceived = checks.some((c) => c?.received);
   const anyFresh = checks.some((c) => c?.fresh);
   return anyReceived && !anyFresh;
+}
+
+export function isF1TelemetryPartiallyStale(
+  telemetry: F1ClientTelemetryData | null
+): boolean {
+  if (!telemetry || !telemetry.active) return false;
+  if (isF1TelemetryStale(telemetry)) return false;
+  if (typeof telemetry.telemetryPartiallyStale === 'boolean') {
+    return telemetry.telemetryPartiallyStale;
+  }
+  const f = telemetry.freshness;
+  if (!f) return false;
+  const core = [f.lap, f.carTelemetry, f.carStatus, f.session].filter(Boolean);
+  const withMotion = [...core, f.motion].filter(Boolean);
+  const anyCoreReceived = core.some((c) => c?.received);
+  const anyCoreFresh = core.some((c) => c?.fresh);
+  const anyReceivedStale = withMotion.some((c) => c?.received && !c?.fresh);
+  return anyCoreReceived && anyCoreFresh && anyReceivedStale;
+}
+
+export interface F1SpeedGearRpmVisual {
+  carTelemetryAvailable: boolean;
+  speedAvailable: boolean;
+  gearAvailable: boolean;
+  rpmAvailable: boolean;
+  speedText: string;
+  gearText: string;
+  rpmText: string;
+  drsActive: boolean;
+}
+
+/**
+ * HF02 REV01 (D1): Distingue rigorosamente velocidade/RPM/mudança 0 reais (carro parado com CarTelemetry fresco)
+ * de telemetria indisponível ou expirada (`-- KM/H · M- · ---- RPM`), em paridade com o overlay nativo.
+ */
+export function resolveF1SpeedGearRpmDisplay(
+  telemetry: F1ClientTelemetryData | null
+): F1SpeedGearRpmVisual {
+  const isLive = Boolean(telemetry?.active);
+  if (!isLive || !telemetry) {
+    return {
+      carTelemetryAvailable: false,
+      speedAvailable: false,
+      gearAvailable: false,
+      rpmAvailable: false,
+      speedText: '--',
+      gearText: '-',
+      rpmText: '----',
+      drsActive: false,
+    };
+  }
+
+  const defaultCarTelemAvail =
+    typeof telemetry.carTelemetryAvailable === 'boolean'
+      ? telemetry.carTelemetryAvailable
+      : telemetry.freshness?.carTelemetry
+      ? Boolean(telemetry.freshness.carTelemetry.fresh)
+      : !isF1TelemetryStale(telemetry);
+  const speedAvailable =
+    typeof telemetry.speedAvailable === 'boolean'
+      ? telemetry.speedAvailable
+      : defaultCarTelemAvail;
+  const gearAvailable =
+    typeof telemetry.gearAvailable === 'boolean'
+      ? telemetry.gearAvailable
+      : defaultCarTelemAvail;
+  const rpmAvailable =
+    typeof telemetry.rpmAvailable === 'boolean'
+      ? telemetry.rpmAvailable
+      : defaultCarTelemAvail;
+
+  const speedText =
+    speedAvailable &&
+    typeof telemetry.speedKmh === 'number' &&
+    Number.isFinite(telemetry.speedKmh)
+      ? `${telemetry.speedKmh}`
+      : '--';
+  const gearText =
+    gearAvailable &&
+    typeof telemetry.gear === 'number' &&
+    Number.isFinite(telemetry.gear)
+      ? telemetry.gear === 0
+        ? 'N'
+        : telemetry.gear === -1
+        ? 'R'
+        : String(telemetry.gear)
+      : '-';
+  const rpmText =
+    rpmAvailable &&
+    typeof telemetry.engineRpm === 'number' &&
+    Number.isFinite(telemetry.engineRpm)
+      ? `${telemetry.engineRpm}`
+      : '----';
+
+  return {
+    carTelemetryAvailable: defaultCarTelemAvail,
+    speedAvailable,
+    gearAvailable,
+    rpmAvailable,
+    speedText,
+    gearText,
+    rpmText,
+    drsActive: defaultCarTelemAvail && Boolean(telemetry.drsActive),
+  };
+}
+
+/**
+ * HF02 REV02 (Defeito #3): Distingue ausência de confirmação de falhas (`faults.available === false` -> `N/D`)
+ * de ausência confirmada de avarias (`faults.available === true` sem falhas -> `NENHUMA`).
+ */
+export function resolveF1FaultsDisplayLabel(
+  telemetry: F1ClientTelemetryData | null
+): string {
+  const isLive = Boolean(telemetry?.active);
+  if (!isLive || !telemetry) {
+    return 'N/D';
+  }
+  const hasFaultsData = telemetry.faults
+    ? Boolean(telemetry.faults.available)
+    : typeof telemetry.drsFault === 'number' ||
+      typeof telemetry.ersFault === 'number' ||
+      typeof telemetry.engineBlown === 'number' ||
+      typeof telemetry.engineSeized === 'number';
+  if (!hasFaultsData) {
+    return 'N/D';
+  }
+  const engineFault = telemetry.faults
+    ? Boolean(telemetry.faults.engineBlown || telemetry.faults.engineSeized)
+    : Boolean(telemetry.engineBlown || telemetry.engineSeized);
+  if (engineFault) {
+    return 'MOTOR CRÍTICO';
+  }
+  const drsFault = telemetry.faults
+    ? Boolean(telemetry.faults.drsFault)
+    : Boolean(telemetry.drsFault);
+  const ersFault = telemetry.faults
+    ? Boolean(telemetry.faults.ersFault)
+    : Boolean(telemetry.ersFault);
+  if (drsFault || ersFault) {
+    return `${drsFault ? 'DRS ' : ''}${ersFault ? 'ERS' : ''}`.trim();
+  }
+  return 'NENHUMA';
+}
+
+export interface F1UdpStatusBadgeVisual {
+  text: string;
+  isStale: boolean;
+  isPartiallyStale: boolean;
+}
+
+/**
+ * HF02 REV01 (D1): Distingue atividade do socket UDP da validade efetiva de todas as categorias
+ * de telemetria (UDP INATIVO / DADOS DESATUALIZADOS / TELEMETRIA PARCIAL / UDP 20777 ATIVO).
+ */
+export function resolveF1UdpStatusBadge(
+  telemetry: F1ClientTelemetryData | null
+): F1UdpStatusBadgeVisual {
+  const isLive = Boolean(telemetry?.active);
+  if (!isLive) {
+    return {
+      text: 'UDP INATIVO',
+      isStale: false,
+      isPartiallyStale: false,
+    };
+  }
+  const stale = isF1TelemetryStale(telemetry);
+  if (stale) {
+    return {
+      text: 'DADOS DESATUALIZADOS',
+      isStale: true,
+      isPartiallyStale: false,
+    };
+  }
+  const partial = isF1TelemetryPartiallyStale(telemetry);
+  if (partial) {
+    return {
+      text: 'TELEMETRIA PARCIAL',
+      isStale: false,
+      isPartiallyStale: true,
+    };
+  }
+  return {
+    text: 'UDP 20777 ATIVO',
+    isStale: false,
+    isPartiallyStale: false,
+  };
 }
 
 /**
@@ -1027,34 +1228,42 @@ export function resolveF1TyreCornerVisual(
   const hasTempsData =
     isLive &&
     (telemetry?.temperatures
-      ? Boolean(telemetry.temperatures.available)
+      ? Boolean(
+          typeof telemetry.temperatures.tyresAvailable === 'boolean'
+            ? telemetry.temperatures.tyresAvailable
+            : telemetry.temperatures.available
+        )
       : Boolean(telemetry?.tyresInnerTempC));
 
   const wearPct =
     hasWearData && telemetry
-      ? telemetry.wear?.tyres?.[corner] ?? telemetry.tyresWear?.[corner] ?? null
+      ? telemetry.wear
+        ? telemetry.wear.tyres?.[corner] ?? null
+        : telemetry.tyresWear?.[corner] ?? null
       : null;
   const damagePct =
     hasDamageData && telemetry
-      ? telemetry.damage?.tyres?.[corner] ?? telemetry.tyresDamage?.[corner] ?? null
+      ? telemetry.damage
+        ? telemetry.damage.tyres?.[corner] ?? null
+        : telemetry.tyresDamage?.[corner] ?? null
       : null;
   const innerTempC =
     hasTempsData && telemetry
-      ? telemetry.temperatures?.tyresInnerC?.[corner] ??
-        telemetry.tyresInnerTempC?.[corner] ??
-        null
+      ? telemetry.temperatures
+        ? telemetry.temperatures.tyresInnerC?.[corner] ?? null
+        : telemetry.tyresInnerTempC?.[corner] ?? null
       : null;
   const surfaceTempC =
     hasTempsData && telemetry
-      ? telemetry.temperatures?.tyresSurfaceC?.[corner] ??
-        telemetry.tyresSurfaceTempC?.[corner] ??
-        null
+      ? telemetry.temperatures
+        ? telemetry.temperatures.tyresSurfaceC?.[corner] ?? null
+        : telemetry.tyresSurfaceTempC?.[corner] ?? null
       : null;
   const brakeTempC =
     hasTempsData && telemetry
-      ? telemetry.temperatures?.brakesC?.[corner] ??
-        telemetry.brakesTempC?.[corner] ??
-        null
+      ? telemetry.temperatures
+        ? telemetry.temperatures.brakesC?.[corner] ?? null
+        : telemetry.brakesTempC?.[corner] ?? null
       : null;
   const brakeDamagePct =
     hasDamageData && telemetry
@@ -1962,6 +2171,23 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
   const fuelVisual = useMemo(() => resolveF1FuelDisplay(f1Telemetry), [f1Telemetry]);
   const ersVisual = useMemo(() => resolveF1ErsDisplay(f1Telemetry), [f1Telemetry]);
   const dataStale = useMemo(() => isF1TelemetryStale(f1Telemetry), [f1Telemetry]);
+  const udpStatusBadge = useMemo(
+    () => resolveF1UdpStatusBadge(f1Telemetry),
+    [f1Telemetry]
+  );
+  const speedGearRpm = useMemo(
+    () => resolveF1SpeedGearRpmDisplay(f1Telemetry),
+    [f1Telemetry]
+  );
+  const lapDataAvailable = Boolean(
+    isLive &&
+      f1Telemetry &&
+      (typeof f1Telemetry.lapDataAvailable === 'boolean'
+        ? f1Telemetry.lapDataAvailable
+        : f1Telemetry.freshness?.lap
+        ? f1Telemetry.freshness.lap.fresh
+        : !dataStale)
+  );
 
   const hasDamageData = Boolean(
     isLive &&
@@ -2087,14 +2313,7 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
     ? 'text-emerald-300'
     : 'text-sky-300';
 
-  const gearDisplay =
-    !isLive || !f1Telemetry
-      ? '-'
-      : f1Telemetry.gear === 0
-      ? 'N'
-      : f1Telemetry.gear === -1
-      ? 'R'
-      : String(f1Telemetry.gear);
+  const gearDisplay = speedGearRpm.gearText;
 
   const modeButtons: Array<{ id: F1OverlayModeId; label: string; title: string }> = [
     {
@@ -2189,15 +2408,13 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
       ? WEATHER_LABELS_PT[weatherIdx]
       : '--';
 
-  const hasEngineFault =
-    Boolean(f1Telemetry?.faults?.engineBlown || f1Telemetry?.engineBlown) ||
-    Boolean(f1Telemetry?.faults?.engineSeized || f1Telemetry?.engineSeized);
-  const drsFaultActive = Boolean(
-    f1Telemetry?.faults?.drsFault || f1Telemetry?.drsFault
-  );
   const ersFaultActive = Boolean(
-    f1Telemetry?.faults?.ersFault || f1Telemetry?.ersFault
+    isLive &&
+      (f1Telemetry?.faults
+        ? f1Telemetry.faults.available && f1Telemetry.faults.ersFault
+        : f1Telemetry?.ersFault)
   );
+  const faultsDisplayLabel = resolveF1FaultsDisplayLabel(f1Telemetry);
 
   return (
     <div
@@ -2239,12 +2456,14 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
                 {f1Telemetry.safetyCarDeltaSec.toFixed(2).replace('.', ',')}s
               </span>
             )}
-          <span className={dataStale ? 'text-amber-300' : ''}>
-            {!isLive
-              ? 'UDP INATIVO'
-              : dataStale
-              ? 'DADOS DESATUALIZADOS'
-              : 'UDP 20777 ATIVO'}
+          <span
+            className={
+              udpStatusBadge.isStale || udpStatusBadge.isPartiallyStale
+                ? 'text-amber-300'
+                : ''
+            }
+          >
+            {udpStatusBadge.text}
           </span>
           <span className="opacity-50" aria-hidden="true">
             |
@@ -2291,7 +2510,7 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
 
         <div className="flex flex-wrap items-center gap-2 text-[10px] tabular-nums">
           <span className="font-bold stark-text-strong">
-            {isLive && f1Telemetry ? `${f1Telemetry.speedKmh}` : '--'}{' '}
+            {speedGearRpm.speedText}{' '}
             <span className="text-[8.5px] stark-text-muted font-normal">KM/H</span>
           </span>
           <span className="stark-text-dim" aria-hidden="true">
@@ -2302,7 +2521,7 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
             ·
           </span>
           <span className="stark-text-muted">
-            {isLive && f1Telemetry ? f1Telemetry.engineRpm : '----'}{' '}
+            {speedGearRpm.rpmText}{' '}
             <span className="text-[8.5px]">RPM</span>
           </span>
           <span className="stark-text-dim" aria-hidden="true">
@@ -2312,7 +2531,7 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
             className={`font-extrabold ${
               !isLive || !f1Telemetry
                 ? 'text-slate-400'
-                : f1Telemetry.drsActive
+                : speedGearRpm.drsActive
                 ? 'text-emerald-300'
                 : f1Telemetry.drsAllowed
                 ? 'stark-text-accent'
@@ -2321,11 +2540,12 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
           >
             {!isLive || !f1Telemetry
               ? 'DRS --'
-              : f1Telemetry.drsActive
+              : speedGearRpm.drsActive
               ? 'DRS ATIVO'
               : f1Telemetry.drsAllowed
               ? 'DRS PRONTO'
-              : f1Telemetry.drsAllowedAvailable === false
+              : f1Telemetry.drsAllowedAvailable === false ||
+                !speedGearRpm.carTelemetryAvailable
               ? 'DRS --'
               : 'DRS OFF'}
           </span>
@@ -2684,7 +2904,7 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
                     brakeFr={brakeFr}
                     brakeRl={brakeRl}
                     brakeRr={brakeRr}
-                    drsActive={Boolean(isLive && f1Telemetry?.drsActive)}
+                    drsActive={speedGearRpm.drsActive}
                     compact
                   />
                 </div>
@@ -2870,23 +3090,16 @@ export const F1TelemetryHudPanel: React.FC<F1TelemetryHudPanelProps> = ({
                       ? `${Math.round(f1Telemetry.engineTempC)}°C`
                       : '--°C'}{' '}
                     · PEN:{' '}
-                    {isLive && typeof f1Telemetry?.penaltiesSec === 'number'
+                    {lapDataAvailable && typeof f1Telemetry?.penaltiesSec === 'number'
                       ? `${f1Telemetry.penaltiesSec}s`
                       : '--'}{' '}
                     · AV:{' '}
-                    {isLive && typeof f1Telemetry?.cornerWarnings === 'number'
+                    {lapDataAvailable && typeof f1Telemetry?.cornerWarnings === 'number'
                       ? f1Telemetry.cornerWarnings
                       : '--'}
                   </span>
                   <span className="stark-text-muted">
-                    FALHAS:{' '}
-                    {hasEngineFault
-                      ? 'MOTOR CRÍTICO'
-                      : drsFaultActive || ersFaultActive
-                      ? `${drsFaultActive ? 'DRS ' : ''}${ersFaultActive ? 'ERS' : ''}`.trim()
-                      : hasDamageData
-                      ? 'NENHUMA'
-                      : 'N/D'}
+                    FALHAS: {faultsDisplayLabel}
                     {f1Telemetry?.puWear?.available &&
                     typeof f1Telemetry.puWear.ice === 'number'
                       ? ` · ICE ${f1Telemetry.puWear.ice}% / MGUK ${f1Telemetry.puWear.mguk ?? '--'}%`

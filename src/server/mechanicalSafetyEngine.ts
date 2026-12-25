@@ -1533,11 +1533,14 @@ export function buildMechanicalStatusQueryReplyPt(
       | 'will_car_last'
       | 'has_serious_damage'
       | 'front_wing_status'
+      | 'front_wing_post_pit_check'
       | 'general_car_status';
     raceControlNeutralReplyPt?: string;
     remainingLaps?: number | null;
     pitStatus?: number | null;
     isTerminalSession?: boolean;
+    frontLeftWingDamage?: number | null;
+    frontRightWingDamage?: number | null;
   }
 ): string {
   // Precedência absoluta de Race Control para perguntas de ataque/defesa
@@ -1676,6 +1679,68 @@ export function buildMechanicalStatusQueryReplyPt(
           : 'front_wing_critical',
     });
     return `A asa dianteira apresenta dano crítico de ${maxFw}%, reparável nas boxes. ${pitGuidance}`;
+  }
+
+  if (opts.queryKind === 'front_wing_post_pit_check') {
+    const nonRepairableCritical = mech.criticalIssues.filter(
+      (i) => !i.repairableInPit
+    );
+    const nonRepairableCriticalTail = mech.hasTerminalFault
+      ? ' Atenção adicional: há falha terminal no motor confirmada na telemetria (não reparável nas boxes).'
+      : nonRepairableCritical.length > 0
+      ? ` Atenção adicional: também está confirmado dano crítico não reparável nas boxes em ${nonRepairableCritical
+          .map((i) => i.detailPt)
+          .join(', ')} — preserva o carro.`
+      : '';
+
+    if (
+      mech.dataState === 'POST_FLASHBACK_PENDING' ||
+      mech.dataState === 'POST_COLLISION_PENDING' ||
+      mech.dataState === 'UNAVAILABLE' ||
+      mech.dataState === 'STALE'
+    ) {
+      return `Não consigo confirmar se a asa dianteira foi substituída ou reparada. ${mech.primaryReasonPt}`;
+    }
+    const maxFw = mech.maxFrontWingDamage;
+    if (maxFw === null) {
+      return `Não consigo confirmar se a asa dianteira foi substituída ou reparada porque o estado da asa não está confirmado na telemetria atual.${nonRepairableCriticalTail}`;
+    }
+    if (maxFw === 0) {
+      return `A telemetria atual mostra 0% de dano na asa dianteira, mas dano zero isoladamente não prova que houve substituição física da peça nas boxes.${nonRepairableCriticalTail}`;
+    }
+    const fl =
+      typeof opts.frontLeftWingDamage === 'number' &&
+      Number.isFinite(opts.frontLeftWingDamage)
+        ? Math.round(opts.frontLeftWingDamage)
+        : null;
+    const fr =
+      typeof opts.frontRightWingDamage === 'number' &&
+      Number.isFinite(opts.frontRightWingDamage)
+        ? Math.round(opts.frontRightWingDamage)
+        : null;
+    const fwDetail =
+      fl !== null && fr !== null && fl > 0 && fr > 0
+        ? `asa dianteira mantém dano residual confirmado (esquerda ${fl}%, direita ${fr}%)`
+        : fl !== null && fl > 0
+        ? `asa dianteira esquerda mantém ${fl}% de dano residual confirmado`
+        : fr !== null && fr > 0
+        ? `asa dianteira direita mantém ${fr}% de dano residual confirmado`
+        : `asa dianteira mantém ${maxFw}% de dano residual confirmado`;
+    if (maxFw >= MECHANICAL_SAFETY_THRESHOLDS.frontWing.criticalMinPct) {
+      // D6 / B1: Apenas o dano reparável da própria asa define o nível de urgência da box (nunca escalar para URGENT_BOX por dano não reparável de motor/caixa)
+      const pitGuidance = buildRestrictedAwarePitGuidancePt({
+        mech,
+        raceControlState: effectiveAuth.raceControlState,
+        pitStatus: opts.pitStatus,
+        isTerminalSession: opts.isTerminalSession,
+        context:
+          maxFw >= MECHANICAL_SAFETY_THRESHOLDS.frontWing.urgentBoxMinPct
+            ? 'front_wing_urgent'
+            : 'front_wing_critical',
+      });
+      return `Não — a ${fwDetail} na telemetria, reparável nas boxes. ${pitGuidance}${nonRepairableCriticalTail}`;
+    }
+    return `Não — a ${fwDetail} na telemetria, reparável nas boxes. O carro continua controlável; evita corretores agressivos.${nonRepairableCriticalTail}`;
   }
 
   if (opts.queryKind === 'has_serious_damage') {
@@ -2264,6 +2329,350 @@ export function detectUnsafeMechanicalLlmAdvice(
         safeFallbackPt,
       };
     }
+  }
+
+  return { unsafe: false };
+}
+
+/**
+ * HF02 + REV01 (D2/D7): Verificação factual pós-LLM para alegações de substituição/reparação da asa dianteira
+ * ou integridade total do carro após paragem nas boxes.
+ * - Aplica negação estritamente localizada ao verbo da alegação (palavras como "não", "nunca" ou "residual"
+ *   noutra parte da frase NUNCA desativam a proteção).
+ * - Distingue asa dianteira esquerda vs direita (com FL=38% e FR=0%, "A asa dianteira direita está intacta." é permitida).
+ * - Exclui cláusulas condicionais, hipotéticas, de incerteza explícita ou referências históricas a voltas/stints anteriores.
+ * - Uniformiza "está reparada", "ficou reparada" e "foi reparada" como afirmação de intervenção física
+ *   (dano 0% isoladamente não prova substituição física).
+ * - Com CarDamage expirado/ausente/invalidado (ex.: Flashback): informa que não é possível confirmar.
+ */
+export function detectContradictoryFrontWingRepairLlmClaim(
+  rawReply: string,
+  mech: F1MechanicalSafetyEvaluation,
+  opts?: {
+    frontLeftWingDamage?: number | null;
+    frontRightWingDamage?: number | null;
+    unservedMandatoryPenaltyNotePt?: string | null;
+  }
+): {
+  unsafe: boolean;
+  reason?: string;
+  safeFallbackPt?: string;
+} {
+  const text = String(rawReply || '').trim();
+  if (!text) return { unsafe: false };
+
+  const normalize = (s: string) =>
+    s
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase();
+
+  const sentences = text
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  type WingSide = 'left' | 'right' | 'both';
+
+  const detectWingSide = (fragment: string): WingSide => {
+    const hasLeft = /\besquerd[ao]\b/.test(fragment);
+    const hasRight = /\bdireit[ao]\b/.test(fragment);
+    if (hasLeft && !hasRight) return 'left';
+    if (hasRight && !hasLeft) return 'right';
+    return 'both';
+  };
+
+  const explicitUncertaintyOrRefusalRe =
+    /\b(nao\s+(?:consigo|posso|podemos|consigamos|da\s+para|e\s+possivel|ha\s+como)\s+(?:confirmar|garantir|provar|afirmar|dizer|assegurar)|sem\s+confirmacao\s+(?:de\s+que|se|atualizada)|nao\s+(?:prova|comprova|garante|significa)\s+(?:que|a\s+(?:troca|substituicao|reparacao))|impossivel\s+confirmar)\b/;
+
+  const conditionalOrHypotheticalRe =
+    /(?:^\s*(?:se|caso|supondo\s+que|mesmo\s+que|se\s+por\s+acaso)\b|\b(?:poderia\s+(?:ter\s+sido|ser|estar)|teria\s+sido|seria\s+(?:trocada|substituida|reparada)|se\s+(?:a\s+)?asa(?:\s+(?:dianteira|da\s+frente))?\s+(?:fosse|for|tivesse\s+sido|estivesse))\b)/;
+
+  const isMatchLocallyNegated = (clause: string, matchIndex: number, matchText: string): boolean => {
+    const prefix = clause.slice(Math.max(0, matchIndex - 32), matchIndex);
+    if (
+      /\b(?:nao|nunca|negativo|nem|jamais|sem\s+que|nao\s+ha\s+prova\s+de\s+que|nao\s+indica\s+que)\s*$/.test(
+        prefix.trimEnd()
+      )
+    ) {
+      return true;
+    }
+    if (
+      /\b(?:nao|nunca|jamais)\s+(?:foi|ficou|esta|estao|trocaram|substituiram|repararam|arranjaram|mudaram|trocamos|substituimos|reparamos|arranjamos|mudamos|trocou|substituiu|reparou|colocaram|colocamos|voltou|saiu)\b/.test(
+        matchText
+      )
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  // Afirmações de intervenção física (substituição/reparação) — uniformiza foi/ficou/está e 1ª/3ª pessoa; exclui asa traseira
+  const physicalReplacementPatterns: RegExp[] = [
+    /\b(?:a\s+)?asa(?!\s+traseir[ao]\b)(?:\s+(?:dianteira|da\s+frente)(?:\s+(?:esquerda|direita))?|\s+(?:esquerda|direita))?[^.!?;,]{0,36}\b(?:ja\s+)?(?:foi|ficou|esta)\s+(?:trocada|substituida|reparada|arranjada|mudada)\b/g,
+    /\b(?:trocaram|substituiram|repararam|arranjaram|mudaram|trocamos|substituimos|reparamos|arranjamos|mudamos|trocou|substituiu|reparou|colocaram\s+(?:uma\s+)?nova|colocamos\s+(?:uma\s+)?nova)\b[^.!?;,]{0,32}\b(?:asa(?!\s+traseir[ao]\b)(?:\s+(?:dianteira|da\s+frente)(?:\s+(?:esquerda|direita))?|\s+(?:esquerda|direita))?)\b/g,
+    /\b(?:substituicao|troca|reparacao)\s+(?:da\s+)?asa(?!\s+traseir[ao]\b)(?:\s+(?:dianteira|da\s+frente)(?:\s+(?:esquerda|direita))?|\s+(?:esquerda|direita))?\s+(?:foi\s+)?(?:feita|concluida|confirmada|efetuada|realizada)\b/g,
+  ];
+
+  // Afirmações de estado atual limpo/intacto da asa dianteira (sem afirmar necessariamente troca física; past imperfect "estava"/"tinha" fica naturalmente fora)
+  const frontWingCleanPatterns: RegExp[] = [
+    /\b(?:a\s+)?asa(?!\s+traseir[ao]\b)(?:\s+(?:dianteira|da\s+frente)(?:\s+(?:esquerda|direita))?|\s+(?:esquerda|direita))?[^.!?;,]{0,32}\b(?:esta|ficou|voltou|saiu)\s+(?:100%\s+)?(?:nova|limpa|intacta|impecavel|sem\s+danos?|sem\s+qualquer\s+dano|a\s+zero|com\s+(?:0%|zero(?:\s+por\s+cento)?)\s+(?:de\s+)?danos?(?:\s+residuais?)?)\b/g,
+    /\b(?:a\s+)?asa(?!\s+traseir[ao]\b)(?:\s+(?:dianteira|da\s+frente)(?:\s+(?:esquerda|direita))?|\s+(?:esquerda|direita))?[^.!?;,]{0,28}\b(?:ja\s+)?nao\s+(?:tem|apresenta|mantem)\s+(?:mais\s+)?(?:qualquer\s+)?danos?\b/g,
+  ];
+
+  // Predicados coordenados/elípticos de estado atual limpo quando o sujeito "asa" surgiu numa cláusula anterior da mesma frase
+  const ellipticalWingCleanPatterns: RegExp[] = [
+    /^\s*(?:agora\s+|ja\s+)?(?:esta|ficou|voltou|saiu)\s+(?:agora\s+)?(?:100%\s+)?(?:nova|limpa|intacta|impecavel|sem\s+danos?|sem\s+qualquer\s+dano|a\s+zero|com\s+(?:0%|zero(?:\s+por\s+cento)?)\s+(?:de\s+)?danos?(?:\s+residuais?)?)\b/g,
+    /^\s*(?:agora\s+)?(?:ja\s+)?nao\s+(?:tem|apresenta|mantem)\s+(?:mais\s+)?(?:qualquer\s+)?danos?\b/g,
+  ];
+
+  // Afirmações de integridade total do carro (incluindo 2ª/1ª pessoa no presente: "já não tens danos")
+  const generalCarCleanPatterns: RegExp[] = [
+    /\b(?:o\s+carro|tudo)\s+(?:ja\s+)?(?:foi|esta|ficou|saiu)\s+(?:100%\s+)?(?:reparad[oa]|limp[oa]|intact[oa]|impecavel|como\s+nov[oa]|sem\s+danos?|sem\s+qualquer\s+dano)\b/g,
+    /\b(?:o\s+carro)\s+(?:ja\s+)?nao\s+(?:tem|apresenta|mantem)\s+(?:mais\s+)?(?:qualquer\s+)?danos?\b/g,
+    /\b(?:ja\s+)?nao\s+(?:tens|temos)\s+(?:mais\s+)?(?:qualquer\s+)?danos?\b/g,
+  ];
+
+  const frontWingMentionRe =
+    /\b(?:a\s+)?asa(?!\s+traseir[ao]\b)(?:\s+(?:dianteira|da\s+frente)(?:\s+(?:esquerda|direita))?|\s+(?:esquerda|direita))?\b/;
+  const otherComponentMentionRe =
+    /\b(?:asa\s+traseir[ao]|motor|caixa(?:\s+de\s+velocidades)?|assoalho|difusor|sidepod|pneus?|trav[ao]es?|drs|ers)\b/;
+
+  const replacementSides = new Set<WingSide>();
+  const cleanWingSides = new Set<WingSide>();
+  let claimsGeneralCarClean = false;
+
+  for (const s of sentences) {
+    const ns = normalize(s);
+    // Perguntas diretas não constituem afirmação factual
+    if (ns.endsWith('?')) continue;
+
+    // Separa cláusulas adversativas/pontuadas e também coordenação "e + predicado atual de estado limpo"
+    // para que uma referência histórica inicial nunca desative a verificação de afirmações atuais na mesma frase.
+    const clauses = ns
+      .split(
+        /(?:\b(?:mas|porem|contudo|entretanto|todavia|embora|enquanto\s+que)\b|[,;]+|\be\s+(?=(?:agora\s+|ja\s+)?(?:nao\s+(?:tem|tens|temos|apresenta|mantem)|(?:esta|ficou|voltou|saiu)\s+(?:agora\s+)?(?:100%\s+)?(?:nova|limpa|intacta|impecavel|sem\s+danos?|sem\s+qualquer\s+dano|a\s+zero|com\s+(?:0%|zero)))))+/
+      )
+      .map((c) => c.trim())
+      .filter(Boolean);
+
+    let lastMentionedWingSide: WingSide | null = null;
+
+    for (const clause of clauses) {
+      const wingMention = frontWingMentionRe.exec(clause);
+      if (wingMention) {
+        lastMentionedWingSide = detectWingSide(wingMention[0]);
+      } else if (otherComponentMentionRe.test(clause)) {
+        lastMentionedWingSide = null;
+      }
+
+      if (
+        explicitUncertaintyOrRefusalRe.test(clause) ||
+        conditionalOrHypotheticalRe.test(clause)
+      ) {
+        continue;
+      }
+
+      for (const re of physicalReplacementPatterns) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(clause)) !== null) {
+          if (isMatchLocallyNegated(clause, m.index, m[0])) continue;
+          replacementSides.add(detectWingSide(m[0]));
+        }
+      }
+
+      for (const re of frontWingCleanPatterns) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(clause)) !== null) {
+          // Nota: "ja nao tem danos" já contém "nao" intencionalmente -> apenas verificar negação externa antes de match.index
+          const isZeroDamageNegationForm = /\bnao\s+(?:tem|apresenta|mantem)\b/.test(m[0]);
+          if (
+            isZeroDamageNegationForm
+              ? /\b(?:nao\s+e\s+verdade\s+que|nao\s+significa\s+que)\s*$/.test(
+                  clause.slice(Math.max(0, m.index - 28), m.index).trimEnd()
+                )
+              : isMatchLocallyNegated(clause, m.index, m[0])
+          ) {
+            continue;
+          }
+          cleanWingSides.add(detectWingSide(m[0]));
+        }
+      }
+
+      if (lastMentionedWingSide !== null && !wingMention && !otherComponentMentionRe.test(clause)) {
+        for (const re of ellipticalWingCleanPatterns) {
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(clause)) !== null) {
+            const isZeroDamageNegationForm = /\bnao\s+(?:tem|apresenta|mantem)\b/.test(m[0]);
+            if (
+              isZeroDamageNegationForm
+                ? /\b(?:nao\s+e\s+verdade\s+que|nao\s+significa\s+que)\s*$/.test(
+                    clause.slice(Math.max(0, m.index - 28), m.index).trimEnd()
+                  )
+                : isMatchLocallyNegated(clause, m.index, m[0])
+            ) {
+              continue;
+            }
+            cleanWingSides.add(lastMentionedWingSide);
+          }
+        }
+      }
+
+      for (const re of generalCarCleanPatterns) {
+        re.lastIndex = 0;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(clause)) !== null) {
+          const isZeroDamageNegationForm = /\bnao\s+(?:tem|tens|temos|apresenta|mantem)\b/.test(m[0]);
+          if (
+            isZeroDamageNegationForm
+              ? /\b(?:nao\s+e\s+verdade\s+que|nao\s+significa\s+que)\s*$/.test(
+                  clause.slice(Math.max(0, m.index - 28), m.index).trimEnd()
+                )
+              : isMatchLocallyNegated(clause, m.index, m[0])
+          ) {
+            continue;
+          }
+          claimsGeneralCarClean = true;
+        }
+      }
+    }
+  }
+
+  const claimsPhysicalReplacement = replacementSides.size > 0;
+  const claimsFrontWingClean = cleanWingSides.size > 0;
+
+  if (
+    !claimsPhysicalReplacement &&
+    !claimsFrontWingClean &&
+    !claimsGeneralCarClean
+  ) {
+    return { unsafe: false };
+  }
+
+  const penaltyTail = opts?.unservedMandatoryPenaltyNotePt
+    ? ` ${opts.unservedMandatoryPenaltyNotePt.trim()}`
+    : '';
+  const nonRepairableCritical = mech.criticalIssues.filter(
+    (i) => !i.repairableInPit
+  );
+  const nonRepairableTail = mech.hasTerminalFault
+    ? ' Atenção adicional: há falha terminal no motor confirmada na telemetria (não reparável nas boxes).'
+    : nonRepairableCritical.length > 0
+    ? ` Atenção adicional: também está confirmado dano crítico não reparável nas boxes em ${nonRepairableCritical
+        .map((i) => i.detailPt)
+        .join(', ')}.`
+    : '';
+
+  const isDamageDataConfirmed =
+    (mech.dataState === 'COMPLETE_FRESH' || mech.dataState === 'PARTIAL_FRESH') &&
+    mech.maxFrontWingDamage !== null;
+
+  // 1. Dados indisponíveis, expirados ou invalidados (Flashback / contacto pendente)
+  if (!isDamageDataConfirmed) {
+    const reasonDetail =
+      mech.dataState === 'POST_FLASHBACK_PENDING'
+        ? 'Após o Flashback ainda estou a aguardar telemetria atualizada de danos do carro.'
+        : mech.dataState === 'STALE'
+        ? 'Os dados de integridade e danos do carro estão desatualizados.'
+        : mech.dataState === 'POST_COLLISION_PENDING'
+        ? 'Ainda estou a aguardar confirmação atualizada de danos após o contacto.'
+        : 'Ainda não há confirmação atualizada de danos do carro na telemetria.';
+    return {
+      unsafe: true,
+      reason: 'mechanical_unconfirmed_front_wing_repair_claim',
+      safeFallbackPt: `Não consigo confirmar se a asa dianteira foi substituída ou reparada. ${reasonDetail}${penaltyTail}`,
+    };
+  }
+
+  const maxFw = mech.maxFrontWingDamage!;
+  const fl =
+    typeof opts?.frontLeftWingDamage === 'number' &&
+    Number.isFinite(opts.frontLeftWingDamage)
+      ? Math.round(opts.frontLeftWingDamage)
+      : null;
+  const fr =
+    typeof opts?.frontRightWingDamage === 'number' &&
+    Number.isFinite(opts.frontRightWingDamage)
+      ? Math.round(opts.frontRightWingDamage)
+      : null;
+
+  const sideHasResidualDamage = (side: WingSide): boolean => {
+    if (side === 'left') return fl !== null ? fl > 0 : maxFw > 0;
+    if (side === 'right') return fr !== null ? fr > 0 : maxFw > 0;
+    return maxFw > 0;
+  };
+
+  const formatWingResidualDetail = (side: WingSide): string => {
+    if (side === 'left' && fl !== null && fl > 0) {
+      return `a asa dianteira esquerda mantém ${fl}% de dano residual confirmado`;
+    }
+    if (side === 'right' && fr !== null && fr > 0) {
+      return `a asa dianteira direita mantém ${fr}% de dano residual confirmado`;
+    }
+    if (fl !== null && fr !== null && fl > 0 && fr > 0) {
+      return `a asa dianteira mantém dano residual confirmado (esquerda ${fl}%, direita ${fr}%)`;
+    }
+    if (fl !== null && fl > 0) {
+      return `a asa dianteira esquerda mantém ${fl}% de dano residual confirmado`;
+    }
+    if (fr !== null && fr > 0) {
+      return `a asa dianteira direita mantém ${fr}% de dano residual confirmado`;
+    }
+    return `a asa dianteira mantém ${maxFw}% de dano residual confirmado`;
+  };
+
+  // 2. Dano residual confirmado contradiz alegação de substituição/reparação ou limpeza do lado referido
+  const contradictedReplacementSide = Array.from(replacementSides).find((side) =>
+    sideHasResidualDamage(side)
+  );
+  const contradictedCleanSide = Array.from(cleanWingSides).find((side) =>
+    sideHasResidualDamage(side)
+  );
+
+  if (contradictedReplacementSide || contradictedCleanSide || (claimsGeneralCarClean && maxFw > 0)) {
+    const reportSide: WingSide =
+      contradictedReplacementSide ?? contradictedCleanSide ?? 'both';
+    const fwDetail = formatWingResidualDetail(reportSide);
+    return {
+      unsafe: true,
+      reason: 'mechanical_contradicts_live_front_wing_damage',
+      safeFallbackPt: `Atenção: a telemetria atual contraria essa afirmação — ${fwDetail}, reparável nas boxes.${nonRepairableTail}${penaltyTail}`,
+    };
+  }
+
+  // 3. Carro ainda apresenta outros danos residuais confirmados mas o LLM afirmou que o carro ficou limpo
+  if (
+    claimsGeneralCarClean &&
+    (mech.status === 'CRITICAL' ||
+      mech.status === 'DEGRADED' ||
+      mech.minorIssues.length > 0)
+  ) {
+    const issueDetails =
+      formatCriticalOrDegradedDetailsPt(mech) ||
+      mech.minorIssues.map((i) => i.detailPt).join(', ');
+    return {
+      unsafe: true,
+      reason: 'mechanical_contradicts_live_car_damage',
+      safeFallbackPt: `Atenção: a telemetria atual contraria essa afirmação — o carro mantém danos confirmados (${issueDetails}).${penaltyTail}`,
+    };
+  }
+
+  // 4. Dano atual igual a 0% NÃO prova isoladamente substituição física da asa (nem do lado específico nem de ambas)
+  if (claimsPhysicalReplacement) {
+    const sideLabel =
+      replacementSides.size === 1 && replacementSides.has('left')
+        ? 'na asa dianteira esquerda'
+        : replacementSides.size === 1 && replacementSides.has('right')
+        ? 'na asa dianteira direita'
+        : 'na asa dianteira';
+    return {
+      unsafe: true,
+      reason: 'mechanical_unproven_front_wing_replacement_claim',
+      safeFallbackPt: `A telemetria atual mostra 0% de dano ${sideLabel}, mas dano zero isoladamente não prova que houve substituição física da peça nas boxes.${nonRepairableTail}${penaltyTail}`,
+    };
   }
 
   return { unsafe: false };
